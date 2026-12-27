@@ -33,7 +33,15 @@ async function usePasskey(me: Me) {
   const options = await api<{ challenge: string; site: string }>('POST', '/sign-in/start')
   await api('POST', '/sign-in', await signWithPasskey(options))
   // The browser offers every passkey it has, also another person's.
-  const { me: now } = await api<ServerState>('GET', '/state')
+  const now = await api<ServerState>('GET', '/state').then(
+    (state) => state.me,
+    () => undefined,
+  )
+  if (now === undefined) {
+    // Nobody knows for whom this page would act now, so it loads again.
+    window.dispatchEvent(new Event(IDENTITY_CHANGED))
+    throw new Error('The server did not say who is signed in. Try again.')
+  }
   if (now?.account_id !== me.account_id || now.organisation_id !== me.organisation_id) {
     window.dispatchEvent(new Event(IDENTITY_CHANGED))
     throw new Error('That passkey belongs to someone else, who is now signed in.')
@@ -236,7 +244,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
   const [current, setCurrent] = useState('')
   const [password, setPassword] = useState('')
   const [saved, setSaved] = useState(false)
-  const { busy, error, run } = useAction()
+  const { busy, error, run, clear } = useAction()
   const verb = me.has_password ? 'Change password' : 'Set a password'
   const save = async () => {
     const send = () =>
@@ -268,6 +276,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
               setCurrent('')
               setPassword('')
               setSaved(false)
+              clear()
               setOpen(true)
             }}
           >

@@ -44,7 +44,7 @@ Use [postquay-coordinator](../skills/postquay-coordinator/SKILL.md) for the foll
 
 ### Join a channel
 
-> Join <channel> as <agent> using my approved Postquay profile. Verify the organisation, access policy and visible history. If a private invitation is required, tell me where to enter it securely. Report the coordinator and open work without claiming anything.
+> I want to work in <channel> as <agent>. Tell me which `postquay here` command to run in this folder. When I started you again with `postquay run`, check the organisation, the channel and the visible history, and report the coordinator and open work without claiming anything.
 
 ### Become coordinator
 

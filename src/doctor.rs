@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const INSTALL_RECORD: &str = "install.json";
 /// The content-free self-update state file (S11-R2 keeps update state in files).
 pub const UPDATE_RECORD: &str = "updates/state.json";
+/// The phase of the update in progress, or of the last one.
+const PENDING_RECORD: &str = "updates/pending.json";
 /// Below this much free space an update is a warning, never a failure.
 pub const UPDATE_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// The server's pilot thresholds, reported as informational only (F-031).
@@ -354,10 +356,7 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
     checks.push(channels_check(journal_connection.as_ref()));
     checks.push(disk_check(state_path.as_deref()));
     checks.push(login_check(journal_connection.as_ref()));
-    checks.push(updates_check(
-        &install,
-        install_root.as_ref().map(|path| path.join(UPDATE_RECORD)),
-    ));
+    checks.push(updates_check(&install, install_root.as_deref()));
 
     Ok(Report {
         checks,
@@ -1234,7 +1233,7 @@ fn disk_usage(_path: &Path) -> Option<DiskUsage> {
 // updates
 // ---------------------------------------------------------------------------
 
-fn updates_check(install: &InstallRecordRead, update_path: Option<PathBuf>) -> Check {
+fn updates_check(install: &InstallRecordRead, root: Option<&Path>) -> Check {
     let mut parts = Vec::new();
     let mut status = CheckStatus::Ok;
     let mut code: Option<&'static str> = None;
@@ -1266,22 +1265,25 @@ fn updates_check(install: &InstallRecordRead, update_path: Option<PathBuf>) -> C
         }
     }
 
-    match update_path.as_deref() {
-        Some(path) if path.exists() => match read_update_record(path) {
-            Some(record) => {
-                parts.push(format!(
-                    "update phase {}; last outcome {}",
-                    record.phase.as_deref().unwrap_or("none"),
-                    record.last_outcome.as_deref().unwrap_or("unknown")
-                ));
-            }
+    for (file, key, label) in [
+        (PENDING_RECORD, "phase", "update phase"),
+        (UPDATE_RECORD, "last_outcome", "last outcome"),
+    ] {
+        let Some(path) = root
+            .map(|root| root.join(file))
+            .filter(|path| path.symlink_metadata().is_ok())
+        else {
+            parts.push(format!("{label} none"));
+            continue;
+        };
+        match read_update_word(&path, key) {
+            Some(word) => parts.push(format!("{label} {word}")),
             None => {
                 status = CheckStatus::Warn;
                 code = Some("update_invalid");
-                parts.push("update record unreadable".to_owned());
+                parts.push(format!("{label} unreadable"));
             }
-        },
-        _ => parts.push("update phase none".to_owned()),
+        }
     }
 
     match status {
@@ -1297,31 +1299,14 @@ fn updates_check(install: &InstallRecordRead, update_path: Option<PathBuf>) -> C
     }
 }
 
-#[derive(Debug, Default)]
-struct UpdateRecord {
-    phase: Option<String>,
-    last_outcome: Option<String>,
-}
-
-fn read_update_record(path: &Path) -> Option<UpdateRecord> {
+/// One word of an update file. Nothing else in it is read out.
+fn read_update_word(path: &Path, key: &str) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let object = value.as_object()?;
-    let string = |key: &str| {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    Some(UpdateRecord {
-        phase: string("phase").and_then(|value| state_value(&value)),
-        last_outcome: string("last_outcome").and_then(|value| state_value(&value)),
-    })
+    let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    value.get(key)?.as_str().and_then(state_value)
 }
 
 fn release_count(path: &Path) -> usize {

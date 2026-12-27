@@ -1,8 +1,19 @@
 """Postquay benchmark. Synthetic data only, inside a disposable container.
-usage: bench.py BINARY HISTORY SENDS -> JSON on stdout"""
-import json,os,re,shutil,signal,sqlite3,statistics,subprocess as sp,sys,threading,time,uuid
+usage: bench.py BINARY HISTORY SENDS [FOLDER] -> JSON on stdout
+Needs Linux, dbus-daemon and gnome-keyring-daemon. FOLDER must not exist yet; a
+folder in memory (tmpfs) leaves the disk out of the numbers."""
+import json,os,re,signal,sqlite3,statistics,subprocess as sp,sys,tempfile,threading,time,uuid
 B,HIST,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
-ROOT='/ram/bench'; shutil.rmtree(ROOT,ignore_errors=True); os.makedirs(ROOT); os.chmod(ROOT,0o755)
+if len(sys.argv)>4: ROOT=sys.argv[4]; os.makedirs(ROOT)
+else: KEPT=tempfile.TemporaryDirectory(); ROOT=KEPT.name
+os.chmod(ROOT,0o755)
+# Runs commands inside one agent session and times each.
+SESSION='''import json,subprocess,sys,time
+b,cmds=json.load(sys.stdin); out=[]
+for args,inp in cmds:
+    t=time.time(); r=subprocess.run([b,*args],input=inp,capture_output=True,text=True,pass_fds=(3,)); out.append(time.time()-t)
+    if r.returncode: sys.exit(f"{args}: {r.stdout[-400:]} {r.stderr[-400:]}")
+print(json.dumps(out))'''
 R={}
 def pct(v):
     v=sorted(v); q=lambda p:round(v[min(len(v)-1,int(p*len(v)))]*1000,1)
@@ -10,7 +21,10 @@ def pct(v):
 def proc(pid):
     s=open(f'/proc/{pid}/status').read(); st=open(f'/proc/{pid}/stat').read().rsplit(')',1)[1].split()
     g=lambda k:int(re.search(k+r':\s+(\d+)',s)[1])
-    ctx=sum(int(re.search(r'voluntary_ctxt_switches:\s+(\d+)',open(f'/proc/{pid}/task/{t}/status').read())[1]) for t in os.listdir(f'/proc/{pid}/task'))
+    ctx={}
+    for t in os.listdir(f'/proc/{pid}/task'):
+        try: ctx[t]=int(re.search(r'voluntary_ctxt_switches:\s+(\d+)',open(f'/proc/{pid}/task/{t}/status').read())[1])
+        except (FileNotFoundError,ProcessLookupError): pass  # the thread ended meanwhile
     return {'rss_kb':g('VmRSS'),'threads':g('Threads'),'fds':len(os.listdir(f'/proc/{pid}/fd')),'cpu_s':(int(st[11])+int(st[12]))/100,'wakeups':ctx}
 class User:
     def __init__(s,name):
@@ -36,7 +50,7 @@ class User:
         return s.run('run',B,'agent','send','--stdin','--json',cwd=s.dir[agent],ok=ok,inp=json.dumps({'operation_id':str(uuid.uuid4()),'to':to,'kind':'question','subject':subj,'body':body,'requires_response':True}))
     def batch(s,agent,cmds):
         """Time commands inside one agent session, as a real agent runs them."""
-        r=s.run('run','python3','/tmp/sess.py',cwd=s.dir[agent],inp=json.dumps([B,cmds])); return json.loads(r.stdout)
+        r=s.run('run','python3','-c',SESSION,cwd=s.dir[agent],inp=json.dumps([B,cmds])); return json.loads(r.stdout)
     def sends(s,agent,to,n,body='b'):
         return s.batch(agent,[[['agent','send','--stdin','--json'],json.dumps({'operation_id':str(uuid.uuid4()),'to':to,'kind':'question','subject':'s','body':body,'requires_response':True})] for _ in range(n)])
     def db(s): return sqlite3.connect(f'file:{s.home}/pq/journal.sqlite?mode=ro',uri=True)
@@ -47,7 +61,7 @@ def timed(n,f):
     return o
 def idle(pid,secs=20):
     a=proc(pid); time.sleep(secs); b=proc(pid)
-    return {'cpu_percent':round((b['cpu_s']-a['cpu_s'])/secs*100,2),'wakeups_per_s':round((b['wakeups']-a['wakeups'])/secs,1),'rss_kb':b['rss_kb'],'threads':b['threads'],'fds':b['fds']}
+    return {'cpu_percent':round((b['cpu_s']-a['cpu_s'])/secs*100,2),'wakeups_per_s':round(sum(n-a['wakeups'].get(t,0) for t,n in b['wakeups'].items())/secs,1),'rss_kb':b['rss_kb'],'threads':b['threads'],'fds':b['fds']}
 R['binary_bytes']=os.path.getsize(B)
 u=User('local'); R['cli_version']=pct(timed(50,lambda:u.run('--version')))
 R['service_start_ms']=round(u.start()*1000,1)

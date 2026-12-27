@@ -957,3 +957,53 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
     wait_exit(&mut child);
     cleanup(&base);
 }
+
+/// Ctrl-C belongs to the program that was launched, and a request to end reaches
+/// it. The launcher stays until it is gone, because it closes the session.
+#[cfg(unix)]
+#[test]
+fn a_launcher_outlives_its_program() {
+    use std::io::{BufRead, BufReader};
+
+    let base = private_base();
+    let mut service = start(&base, &["service", "start"]);
+    wait_ready(&base);
+    let workspace = base.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let created = run(
+        &base,
+        &["channel", "create", "synthetic", "--agent", "infra"],
+    );
+    assert!(created.status.success(), "{created:?}");
+    let binding = bind(&base, &workspace, "synthetic", "infra");
+    let script = "trap 'echo caught' INT; trap 'exit 7' TERM; echo ready; \
+                  while :; do sleep 0.05; done";
+    let mut launcher = command(
+        &base,
+        &[
+            "session",
+            "launch",
+            "--binding",
+            &binding,
+            "--",
+            "sh",
+            "-c",
+            script,
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("launch");
+    let mut shown = BufReader::new(launcher.stdout.take().expect("stdout")).lines();
+    assert_eq!(shown.next().expect("a line").expect("text"), "ready");
+    let signal = |signal| unsafe { libc::kill(launcher.id() as i32, signal) };
+    assert_eq!(signal(libc::SIGINT), 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(signal(libc::SIGTERM), 0);
+    let status = launcher.wait().expect("wait");
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    let _ = run(&base, &["service", "stop"]);
+    wait_exit(&mut service.child);
+    cleanup(&base);
+}

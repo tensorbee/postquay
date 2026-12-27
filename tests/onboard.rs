@@ -79,18 +79,17 @@ fn unlock_keyring() {
 }
 
 fn start_server() -> (TestServer, String) {
-    let directory = private_tempdir();
-    let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
+    start_server_for(&[OrganisationSeed {
         id: ORG,
         name: "Acme Tools",
         admin: "sam",
-    }];
-    fs::write(
-        &config,
-        config_text(directory.path(), "127.0.0.1:0", &seeds),
-    )
-    .expect("config");
+    }])
+}
+
+fn start_server_for(seeds: &[OrganisationSeed]) -> (TestServer, String) {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    fs::write(&config, config_text(directory.path(), "127.0.0.1:0", seeds)).expect("config");
     let server = TestServer::start(&config, directory);
     wait_until_ready(server.address);
     let origin = format!("http://{}", server.address);
@@ -148,6 +147,15 @@ impl Computer {
         let output = text(&self.run_in(self.folder.path(), &full, input));
         serde_json::from_str::<Value>(&output).expect("an envelope")["data"].clone()
     }
+}
+
+fn profiles(computer: &Computer) -> Vec<Value> {
+    let listed = text(&computer.run(&["profile", "list", "--all", "--json"]));
+    let listed: Value = serde_json::from_str(&listed).expect("profiles");
+    listed["data"]["profiles"]
+        .as_array()
+        .expect("profiles")
+        .clone()
 }
 
 impl Drop for Computer {
@@ -274,14 +282,6 @@ fn a_new_person_needs_one_link_and_two_commands() {
 
     // A computer the server disconnected says so, and a new link brings the
     // same profile and folders back.
-    let profiles = |computer: &Computer| -> Vec<serde_json::Value> {
-        let listed = text(&computer.run(&["profile", "list", "--all", "--json"]));
-        let listed: serde_json::Value = serde_json::from_str(&listed).expect("profiles");
-        listed["data"]["profiles"]
-            .as_array()
-            .expect("profiles")
-            .clone()
-    };
     let before = profiles(&maya);
     let come_back = || {
         let link = operator(server.address, &["invite", "maya", "--restore"]);
@@ -435,4 +435,63 @@ fn files_sent_to_another_computer_arrive() {
         };
         assert_eq!(&fs::read_to_string(path).expect("the file"), content);
     }
+}
+
+/// Two organisations share one server. A key does not say which one it is for,
+/// and connecting to one must not stand in the way of the other.
+#[test]
+fn a_key_connects_to_its_own_organisation() {
+    if !inside_disposable_keyring("a_key_connects_to_its_own_organisation") {
+        return;
+    }
+    unlock_keyring();
+    let seeds = [
+        OrganisationSeed {
+            id: ORG,
+            name: "Acme Tools",
+            admin: "sam",
+        },
+        OrganisationSeed {
+            id: "99999999-9999-4999-8999-999999999999",
+            name: "Second Works",
+            admin: "nora",
+        },
+    ];
+    let (server, origin) = start_server_for(&seeds);
+    let script = Computer::new();
+    let key = |user: &str, organisation: &str| {
+        let args = [
+            "key",
+            "create",
+            "--user",
+            user,
+            "--label",
+            "nightly",
+            "--organisation",
+            organisation,
+        ];
+        operator(server.address, &args)["key"]
+            .as_str()
+            .expect("key")
+            .to_owned()
+    };
+    let connect = |key: &str| {
+        let args = ["connect", "--key-stdin", "--origin", &origin, "--yes"];
+        script.run_in(script.folder.path(), &args, key)
+    };
+    let first = key("sam", "Acme Tools");
+    text(&connect(&first));
+    text(&connect(&key("nora", "Second Works")));
+    // The first key again is refused, and what it connected before still works.
+    assert_eq!(error_code(&connect(&first)), "profile_exists");
+    let mut connected: Vec<_> = profiles(&script)
+        .iter()
+        .map(|profile| {
+            let part = |key: &str| profile[key].as_str().unwrap_or_default().to_owned();
+            (part("name"), part("observed_state"))
+        })
+        .collect();
+    connected.sort();
+    let expected = ["acme-tools", "second-works"].map(|name| (name.into(), "connected".into()));
+    assert_eq!(connected, expected);
 }

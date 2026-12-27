@@ -388,13 +388,15 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     );
 }
 
-fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
-    let width = area.width.clamp(1, 92);
-    let rows = state
-        .selected_channel()
-        .map_or(0, |channel| channel.roster.len());
-    let desired_height = (rows as u16).saturating_add(3);
-    let height = desired_height.min(area.height).max(4);
+/// A centred window that is as tall as its text needs after wrapping.
+fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, width: u16, area: Rect) {
+    let width = area.width.clamp(1, width);
+    let block = card(title.into(), MINT);
+    let inside = block.inner(Rect::new(0, 0, width, area.height));
+    let frame = area.height.saturating_sub(inside.height);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let rows = text.line_count(inside.width) as u16;
+    let height = rows.saturating_add(frame).min(area.height).max(1);
     let popup = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
@@ -402,6 +404,10 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         height,
     );
     f.render_widget(Clear, popup);
+    f.render_widget(text.block(block), popup);
+}
+
+fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
     match state.selected_channel() {
         None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
@@ -439,26 +445,11 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
     }
     lines.push(Line::from("I or Esc close · full IDs in JSON".fg(MUTED)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("ROSTER · SESSIONS".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    draw_popup(f, "ROSTER · SESSIONS", lines, 92, area);
 }
 
 fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
     let bind = form.kind == crate::tui::FormKind::Bind;
-    let width = area.width.clamp(1, 76);
-    let desired_height = (if bind { 9 } else { 8 }) + usize::from(!form.error.is_empty());
-    let height = (desired_height as u16).min(area.height).max(1);
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, popup);
     let title = if bind {
         "BIND WORKSPACE"
     } else {
@@ -486,12 +477,7 @@ fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
         lines.push(Line::from(form.error.clone().fg(ROSE)));
     }
     lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(title.into(), MINT))
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    draw_popup(f, title, lines, 76, area);
 }
 
 fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
@@ -1988,7 +1974,6 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 }
 
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
-    let width = area.width.clamp(1, 76);
     let title = match &form.kind {
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
@@ -2035,20 +2020,7 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
         lines.push(Line::from(form.error.clone().fg(ROSE)));
     }
     lines.push(Line::from("Tab next · Enter submit · Esc cancel".fg(MUTED)));
-    let block = card(title.into(), MINT);
-    let inside = block.inner(Rect::new(0, 0, width, area.height));
-    let frame = area.height.saturating_sub(inside.height);
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let rows = text.line_count(inside.width) as u16;
-    let height = rows.saturating_add(frame).min(area.height).max(1);
-    let popup = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    f.render_widget(Clear, popup);
-    f.render_widget(text.block(block), popup);
+    draw_popup(f, title, lines, 76, area);
 }
 
 fn compact_status(state: &crate::tui::LiveState) -> Line<'static> {
@@ -2229,23 +2201,27 @@ fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         );
         return;
     };
-    let summary_height = if channel.held_drafts.is_empty() {
-        7
-    } else {
-        7 + channel.held_drafts.len().min(2) as u16
-    };
-    let [summary, threads_area, messages_area] = Layout::vertical([
+    let summary = live_summary(channel);
+    let block = card(format!("CHANNEL  {}", fit(&channel.name, 30)), MINT);
+    let inside = block.inner(area);
+    let frame = area.height.saturating_sub(inside.height);
+    let rows = summary.line_count(inside.width) as u16;
+    // Threads and messages keep three rows each, their frames included.
+    let summary_height = rows
+        .saturating_add(frame)
+        .min(area.height.saturating_sub(6));
+    let [summary_area, threads_area, messages_area] = Layout::vertical([
         Constraint::Length(summary_height),
         Constraint::Min(3),
         Constraint::Min(3),
     ])
     .areas(area);
-    live_summary(f, channel, summary);
+    f.render_widget(summary.block(block), summary_area);
     live_threads(f, state, channel, threads_area);
     live_messages(f, state, messages_area);
 }
 
-fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
+fn live_summary(channel: &crate::tui::ChannelView) -> Paragraph<'static> {
     let mut lines = vec![
         Line::from(vec![
             tag(format!("# {}", fit(&channel.name, 32)), MINT),
@@ -2318,6 +2294,16 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             channel.last_seq.to_string().fg(TEXT),
         ]));
     }
+    // Before the lists, so a short window still says that something is missing.
+    let truncation = match (channel.truncated, channel.bindings_truncated) {
+        (true, true) => Some("Bindings and history truncated"),
+        (true, false) => Some("History truncated · recent messages only"),
+        (false, true) => Some("Bindings truncated · more bindings on disk"),
+        (false, false) => None,
+    };
+    if let Some(text) = truncation {
+        lines.push(Line::from(text.fg(GOLD)));
+    }
     if channel.bindings.is_empty() {
         lines.push(Line::from("No workspace bindings.".fg(MUTED)));
     } else {
@@ -2363,21 +2349,7 @@ fn live_summary(f: &mut Frame, channel: &crate::tui::ChannelView, area: Rect) {
             .fg(MUTED),
         ));
     }
-    let truncation = match (channel.truncated, channel.bindings_truncated) {
-        (true, true) => Some("Bindings and history truncated"),
-        (true, false) => Some("History truncated · recent messages only"),
-        (false, true) => Some("Bindings truncated · more bindings on disk"),
-        (false, false) => None,
-    };
-    if let Some(text) = truncation {
-        lines.push(Line::from(text.fg(GOLD)));
-    }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card(format!("CHANNEL  {}", fit(&channel.name, 30)), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 fn live_threads(

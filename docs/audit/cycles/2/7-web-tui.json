@@ -1,0 +1,357 @@
+{
+ "checks_run": [
+  "Static source inspection of web/src/ (all components, pages, libs, styles, and unit tests), web/dist/index.html, web/vite.config.ts, web/package.json, src/server/web/ (mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs), src/server/routes/uploads.rs, src/server/routes/admin.rs, src/server/approvals.rs, src/server/stream.rs, src/server/sync.rs, src/server/http.rs, src/server/people.rs, src/server/tenancy.rs, src/server/db.rs, src/server/uploads.rs, src/tui.rs, src/ui.rs, src/model.rs, deploy/Caddyfile.template, scripts/verify.py, tests/web.rs, tests/tui_coordination.rs, tests/server_uploads.rs, tests/guide.rs, docs/guide/index.html, docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, docs/system.md, docs/release/RELEASE_CANDIDATE.md, and docs/release/RELEASE_DECISION.md.",
+  "Manual WCAG 2.2 AA relative luminance contrast calculation for web/src/app.css palette tokens (--color-quiet #696264 on #e4e4e4 = 4.68:1, on #fbfbfb = 5.75:1, on #ffffff = 5.95:1; --color-line #e4e4e4 on --color-ink #4c4648 = 7.25:1).",
+  "No commands, builds, Cargo tests, Vitest suites, live servers, headless browser/axe-core checks, or PTY TUI sessions were executed because this review environment is strictly read-only with no network and shell execution is disallowed."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Verified fixed. src/server/routes/uploads.rs:514-565 passes the browser session hash into uploads::recheck_stream, which calls sessions::lookup_hash (src/server/uploads.rs:1002-1005). Regression test a_stream_recheck_fails_after_the_browser_signs_out (src/server/uploads.rs:2772-2807) revokes web_sessions and asserts AuthError::SignInRequired, so it would fail without the fix."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-020",
+   "note": "Verified fixed. router.ts::useTitle sets per-page titles across Welcome, Page, and Channels; clipboard.ts falls back to selectAllChildren + execCommand('copy') (tested by clipboard.test.ts); channels.tsx:241-250 manages focus when toggling mobile reading mode and adds role='region' aria-label='Conversation' tabIndex={0}; --color-quiet #696264 achieves 4.68:1 contrast on #e4e4e4 hover rows."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Verified fixed. web/vite.config.ts sets apply: 'build' on the fontLicence plugin so running vitest no longer appends duplicate licences to web/dist/licences.txt."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-025",
+   "note": "Verified fixed. src/server/web/passwords.rs:197-244 keys failure limits per (org_id, account_id) and only clears the account whose password matched; regression test one_known_password_does_not_clear_guesses_at_another covers the shared-name bypass."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-027",
+   "note": "Verified fixed. src/server/web/sessions.rs binds registration challenges to the session hash (Registrant::Session(session_hash)), re-verifies the session via lookup_hash inside finish_registration, and deletes passkey_challenges in forget_ways_in; tested by a_passkey_cannot_be_added_once_the_browser_that_asked_has_ended."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-033",
+   "note": "Incomplete fix (reported as WT2-01). web/src/lib/session.ts::tracked() unconditionally sets held = current() whenever fetch() resolves on OWN_CHANGE paths, even on HTTP 4xx/5xx error responses (e.g. 401 wrong_password or 403 forbidden) or 200 multi-org disambiguation responses that set no cookies. web/src/lib/session.test.ts only tests reply(204)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-036",
+   "note": "Verified fixed. web/src/lib/api.ts::isWithdrawn identifies not_found/forbidden; useData clears data and useMessages clears messages on withdrawal; ChannelView calls onListChanged when detail is lost, and Channels hides any channel absent from /channels. Covered by session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-037",
+   "note": "Verified fixed. src/server/web/passwords.rs:205-245 isolates per-org failure windows and returns all matching organisations for disambiguation in src/server/web/api.rs:514-520 and web/src/pages/welcome.tsx:332-360; tested in passwords.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Verified fixed. src/server/web/passwords.rs:163-178 moves OwnedSemaphorePermit into tokio::task::spawn_blocking so dropped/cancelled requests cannot release permits early; tested by hanging_up_does_not_start_more_slow_work_than_allowed."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-039",
+   "note": "Verified fixed. src/server/limiter.rs adds sign_in_starts bucket and masks IPv6 addresses to /64; src/server/web/api.rs:344-348 checks it on /sign-in/start; tested in limiter.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed. docs/guide/index.html lines 1617, 1628, 1637, and 1656 accurately document both password and passkey sign-in."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-060",
+   "note": "Verified fixed. web/src/lib/threads.ts:69-74 uses the message's own subject for standalone status notes instead of 'No subject'; tested in web/src/lib/threads.test.ts:67-72."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-074",
+   "note": "Verified fixed. src/server/web/passwords.rs:530-564 synchronizes worker completion via mpsc::channel instead of wall-clock sleeps."
+  },
+  {
+   "depth": "full",
+   "module": "WT-01",
+   "note": "Verified fixed. src/tui.rs includes HistoryApply in is_mutation(), enforces settling_block() for UpdateApply/RollbackApply in block_for(), and checks block_for() in submit_action() for both key-driven and pending_action follow-ups; tested by every_change_waits_for_a_settled_view."
+  },
+  {
+   "depth": "full",
+   "module": "WT-02",
+   "note": "Verified fixed. AuthRuntime::public_origin() falls back to people::public_origin in SQLite; GET /web/api/state (api.rs:248) and require_origin (web/mod.rs:265) use it; tested by tests/web.rs::the_web_app_knows_an_address_that_was_set_later."
+  },
+  {
+   "depth": "full",
+   "module": "WT-03",
+   "note": "Verified fixed. StartChannel, StopChannel, and Bind in src/tui.rs carry Option<String> profile and pass it to service::channel_start, channel_stop, and bind; tested by channel_actions_name_the_profile_of_the_selected_channel."
+  },
+  {
+   "depth": "full",
+   "module": "WT-04",
+   "note": "Verified fixed. open_view(LiveView::Departure) submits CoordinationRead, view_departure lists 'No successor' at index 0 followed by transfer_targets(), and selected_successor indexes via checked_sub(1); tested in tui.rs and tests/tui_coordination.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT-05",
+   "note": "Verified fixed. GET /web/api/channels/{id}/messages supports thread_id and returns retention_revision (api.rs:1244-1275, sync.rs:268-315); web/src/pages/channels.tsx fetches missing thread starts via threadsWithoutStart and only rereads from from.current on retention_revision change; tested by tests/web.rs::one_conversation_can_be_read_on_its_own and threads.test.ts. (Separate error-recovery defect on failed initial load reported as WT2-08.)"
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Verified fixed. src/server/db.rs::Readers reuses up to 8 pooled read-only connections and src/server/stream.rs::StreamHub::open caps concurrent streams at 100 per account (tested by a_reader_is_used_again_until_the_server_stops and one_account_cannot_hold_every_connection). live() still queries still_visible per org-wide hint via the pooled reader to ensure immediate membership revocation enforcement."
+  },
+  {
+   "depth": "full",
+   "module": "WT-07",
+   "note": "Verified fixed. src/tui.rs:5745-5751 intercepts all keys while show_roster is true, allowing only Esc/i/I to close; tested by the_open_roster_takes_every_key."
+  },
+  {
+   "depth": "full",
+   "module": "WT-08",
+   "note": "Verified fixed by code inspection. src/ui.rs:2204-2205 computes first = (selected_row + 2).saturating_sub(visible).min(selected_row) and takes visible rows so both lines of the selected channel stay on screen. No dedicated unit test was added."
+  },
+  {
+   "depth": "full",
+   "module": "WT-09",
+   "note": "Verified fixed for draw_coord_form (src/ui.rs:2024-2035 uses Paragraph::line_count(inside.width); tested by a_confirmation_shows_its_phrase_error_and_keys). Same popup-height under-allocation remains in draw_roster and draw_form (reported as WT2-03)."
+  },
+  {
+   "depth": "full",
+   "module": "WT-10",
+   "note": "Partially fixed (reported as WT2-07). People and Computers now clear errors on dialog transitions, and Setup returns to step -1 on invite_not_found, but Setup never calls clear() when advancing from step -1 to step 0 or moving Back/Next, and Settings PasswordSection never calls clear() when closing/reopening its dialog."
+  },
+  {
+   "depth": "full",
+   "module": "WT-11",
+   "note": "Verified fixed. live.ts starts at 'Connecting' and switches to 'Live' in onopen; ChannelView renders an sr-only <h1> and demotes thread heading to <h2>; dialog.tsx passes aria-describedby={undefined} instead of an empty string when description is omitted."
+  },
+  {
+   "depth": "full",
+   "module": "WT-12",
+   "note": "Verified fixed. src/server/routes/uploads.rs:479-510 emits Content-Disposition: attachment with sanitized filename and RFC 5987 filename* plus X-Content-Type-Options: nosniff and Cache-Control: no-store; tested by a_file_name_cannot_change_the_header and tests/server_uploads.rs:196-198."
+  },
+  {
+   "depth": "full",
+   "module": "WT-13",
+   "note": "Verified fixed. src/ui.rs:549 accurately states 'F removes the previewed text from this computer \u00b7 T trims the server' and src/tui.rs:5758-5761 maps Enter to Pane::Detail."
+  },
+  {
+   "depth": "full",
+   "module": "PERF-03",
+   "note": "Verified fixed (web/SSE scope). Readers connection pool and WT-05/WT-06 changes eliminate per-request/per-hint SQLite open overhead and redundant full-window message refetches."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed (web verification gate). scripts/verify.py runs npm test and checks committed web/dist against a fresh build."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Verified fixed in RELEASE_CANDIDATE.md and RELEASE_DECISION.md, which now note server schema 18 and local journal 20; however docs/guide/operator-reference.html:926 was missed and still cites server schema 015 and local journal 19 (reported as WT2-09)."
+  },
+  {
+   "depth": "full",
+   "module": "web/src/",
+   "note": "Read all TypeScript/TSX source files, CSS, and Vitest unit tests (main.tsx, app.css, lib/*, pages/*, components/*). Found WT2-01, WT2-06, WT2-07, WT2-08."
+  },
+  {
+   "depth": "full",
+   "module": "web/dist/ and web build config",
+   "note": "Read web/index.html, web/dist/index.html, web/vite.config.ts, web/package.json, and build.rs. Compiled web/dist/app.js was not manually decompiled; checked against web/src and scripts/verify.py drift check."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/",
+   "note": "Read mod.rs, api.rs, sessions.rs, passwords.rs, and passkeys.rs in full, plus limiter.rs, approvals.rs, stream.rs, routes/uploads.rs, routes/admin.rs, and relevant paths in http.rs, sync.rs, people.rs, tenancy.rs, db.rs, uploads.rs, and deploy/Caddyfile.template. Found WT2-05."
+  },
+  {
+   "depth": "full",
+   "module": "src/tui.rs, src/ui.rs, src/model.rs",
+   "note": "Read src/tui.rs (all 9,253 lines), src/ui.rs (all 2,964 lines), src/model.rs (all 600 lines), and tests/tui_coordination.rs in full. Found WT2-02, WT2-03, WT2-04."
+  },
+  {
+   "depth": "full",
+   "module": "docs/guide/ and docs/release/",
+   "note": "Read docs/guide/operator-reference.html in full, all non-image prose and SVG sections of docs/guide/index.html, tests/guide.rs, docs/hld/17-keys-and-web-app.md, docs/system.md, docs/release/RELEASE_CANDIDATE.md, and docs/release/RELEASE_DECISION.md. Found WT2-09."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Browser session security / cross-tab identity isolation (PQ-033 incomplete fix)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In web/src/lib/session.ts:48-57, tracked() runs `const answer = await send(); if (held !== undefined) held = current(); return answer`. Because fetch() resolves (does not throw) on HTTP 4xx/5xx responses, any failing request on an OWN_CHANGE path (`POST /password/confirm`, `POST /passkeys`, `POST /sign-out`, `POST /sign-in/password`, `POST /sign-in`, `POST /join`, `POST /join/password`, `POST /link`) or a 200 multi-org disambiguation response (`{ organisations }` from src/server/web/api.rs:514-520) that sets no cookies still overwrites `held` with `current()`. Immediately afterward, web/src/lib/api.ts:53 evaluates `if ((method === 'GET' || !response.ok) && isStale(path))`, which sees `current() === held` (changedElsewhere() === false) and never dispatches IDENTITY_CHANGED. Similarly, in web/src/pages/settings.tsx:30-39 (usePasskey), if `POST /sign-in` succeeds for another person's passkey (updating `held` to the new user's CSRF token) and the follow-up `GET /state` throws transiently (`offline`), IDENTITY_CHANGED is never dispatched while `held` already holds the other person's token. web/src/lib/session.test.ts:62-84 only mocks `reply(204)` for OWN_CHANGE paths.",
+   "id": "WT2-01",
+   "impact": "Defeats PQ-033 cross-tab identity protection during any error or multi-org race on OWN_CHANGE endpoints: Tab A stays mounted displaying Alice's UI and organisation while silently holding Bob's CSRF token. Subsequent mutations from Tab A (e.g., renaming the org, removing people/devices/keys after client-side navigation) are sent with Bob's CSRF token and Bob's session cookie and execute silently as Bob, and window focus/visibility checks never detect the switch because `held === current()`.",
+   "location": "web/src/lib/session.ts:15-17,48-57; web/src/lib/api.ts:36-65; web/src/pages/settings.tsx:30-39; web/src/lib/session.test.ts:62-84",
+   "recommendation": "Have tracked() inspect the Response (or let callers opt in via a predicate) and update `held = current()` only when the server actually rotated/cleared session cookies (status === 204 for the cookie-issuing endpoints, and never on 4xx/5xx or 200 JSON responses). In settings.tsx::usePasskey, do not adopt the new token into `held` until `GET /state` confirms the same account_id and organisation_id (or dispatch IDENTITY_CHANGED if `GET /state` fails after `POST /sign-in` succeeded). Add unit tests in session.test.ts covering 401/403/500 and 200 `{organisations}` responses on OWN_CHANGE paths while another tab replaces the CSRF cookie.",
+   "regression_risk": "low",
+   "reproduction": "1. Open Tab A on /settings signed in as Alice (held = 'alice-csrf').\n2. Open the 'Confirm it is you' password dialog (e.g. clicking 'Add passkey' on an older session) and submit a wrong password (or submit concurrently with a tab switch), sending `POST /web/api/password/confirm`.\n3. While Argon2id verification runs on the server (~50-200 ms), sign in as Bob in Tab B, replacing `__Host-postquay` and `__Host-postquay-csrf` with Bob's cookies ('bob-csrf').\n4. Tab A's `POST /web/api/password/confirm` returns HTTP 401 `wrong_password` (or 403 `forbidden` if cookies swapped before sending), setting no cookies.\n5. tracked() resolves and executes `held = current()`, setting `held = 'bob-csrf'`. api.ts:53 checks `isStale('/password/confirm')` which returns false because `held === current()`.\n6. Tab A remains mounted as Alice. Navigating via `<Link>` to /people or /settings and submitting any form sends `x-postquay-csrf: bob-csrf` with Bob's session cookie, acting as Bob.",
+   "root_cause": "tracked() assumes every non-throwing fetch() on an OWN_CHANGE path succeeded and replaced the browser's session cookies, ignoring HTTP status codes and non-cookie 200 JSON responses.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-033 incomplete fix: tracked() silently adopts another tab's CSRF token on failed or non-cookie OWN_CHANGE responses",
+   "tradeoffs": "Restricting `held` updates to HTTP 204 (or explicit response check) keeps session.ts coupled to the server's 204 convention for cookie-setting routes, which is already uniform across all cookie-issuing handlers in src/server/web/api.rs (`begin_session` and `sign_out`).",
+   "verification": "Add Vitest regression tests in web/src/lib/session.test.ts asserting that a 401, 403, or 200 `{organisations}` response on OWN_CHANGE paths while another tab changes the cookie does not update `held`, rejects with `identity_changed`, and dispatches `IDENTITY_CHANGED`. Test `usePasskey` failing on `GET /state` after `POST /sign-in`. Run `npm test` in `web/`."
+  },
+  {
+   "category": "TUI layout / information loss",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/ui.rs:2227-2239, live_detail() fixes `summary_height` to `7` when `held_drafts` is empty (or `7 + held_drafts.len().min(2)`), and live_summary() renders inside `card(...)` (2 border rows), leaving only 5 inner rows when there are no held drafts. For any remote channel (`channel.profile.is_some()`), live_summary() (src/ui.rs:2242-2380) emits 5 lines before bindings (`# name`, `Bindings`, `Queue`, `Profile`, `Sync`), followed by `@agent /root` (line 6), optional `+N more bindings` (line 7), held drafts (each containing two 36-char UUIDs that wrap to 2-3 lines inside a 52-80 column detail pane, plus optional `+N more held drafts` which is not counted in `summary_height`), and truncation warnings (`History truncated \u00b7 recent messages only` / `Bindings truncated`, line 8-9). live_summary() has no scroll, so lines 6+ are silently clipped. Even a local channel with >1 binding and a truncation warning emits 6 lines into 5 inner rows and clips the truncation notice.",
+   "id": "WT2-02",
+   "impact": "On every remote channel at any terminal size (including 120x40), operators cannot see workspace binding paths, extra binding counts, or truncation warnings (`History truncated` / `Bindings truncated`) in the channel summary card; held-draft rows also wrap and clip subsequent held drafts and warnings.",
+   "location": "src/ui.rs:2227-2380 (live_detail, live_summary)",
+   "recommendation": "Build the summary `lines` first in live_detail() and compute `summary_height` from `Paragraph::new(lines).wrap(Wrap { trim: false }).line_count(inside_width) + 2`, clamped to `area.height.saturating_sub(6)` so the Threads and Messages panes always retain at least `Min(3)` rows each (and prioritize showing truncation warnings if clamped on very short terminals).",
+   "regression_risk": "low",
+   "reproduction": "1. Render `ui::draw_live` at 120x40 (or 86x24) with a remote channel (`profile: Some(\"engineering\")`) having 1 workspace binding and `truncated: true`.\n2. Inspect the `CHANNEL` summary card buffer: only the 5 lines `# name`, `Bindings`, `Queue`, `Profile`, and `Sync` appear; `@agent /path` and `History truncated \u00b7 recent messages only` are completely absent.",
+   "root_cause": "live_detail() hardcodes `summary_height = 7` (designed for a 4-5 line local channel summary) without accounting for the 2 extra lines emitted for remote channels (`Profile` and `Sync`), `+N more bindings`, `+N more held drafts`, truncation banners, or line wrapping.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "TUI live_summary hardcodes 5 inner rows and clips workspace bindings and truncation warnings on every remote channel",
+   "tradeoffs": "Dynamic summary height slightly reduces vertical rows available to the Threads and Messages panes on channels with held drafts or truncation banners, bounded by clamping so both lower panes remain usable.",
+   "verification": "Add a `TestBackend` unit test in src/tui.rs rendering a remote channel with 2 bindings, 3 held drafts, and `truncated: true` at both 86x24 and 120x40, asserting that the workspace binding, `+1 more bindings`, held draft info, and `History truncated` banner all appear in the rendered buffer."
+  },
+  {
+   "category": "TUI layout / modal clipping (WT-09 sibling defect)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "WT-09 fixed draw_coord_form() (src/ui.rs:2024-2035) to size modal height using `Paragraph::line_count(inside.width) + frame`, but draw_roster() (src/ui.rs:394-447) and draw_form() (src/ui.rs:449-495) still use raw line counts. draw_roster() caps popup width at 92 (inner width <= 90, or 62 on a 64x20 terminal) and sets `desired_height = rows + 3` (2 borders + 1 footer + 1 row per session). Each remote roster line formats `@agent  username@hostname  kind \u00b7 status  tool ...  seen <RFC3339>` (commonly 95-150 chars), wrapping onto 2-3 rows under `Wrap { trim: false }` and clipping later entries and the `\"I or Esc close \u00b7 full IDs in JSON\"` footer. draw_form() hardcodes `desired_height = (if bind { 9 } else { 8 }) + usize::from(!form.error.is_empty())`; on a 64-col terminal with a long workspace path (up to MAX_FORM_FIELD=200 chars, 4 wrapped rows) and a wrapped error (2 rows), 11 rows are needed in a 10-row box, clipping `\"Tab next \u00b7 Enter submit \u00b7 Esc cancel\"`.",
+   "id": "WT2-03",
+   "impact": "Opening the Roster overlay (`I`) on a channel with normal remote sessions (including `tool` and `last_seen` timestamps) clips sessions and hides the close hint at every terminal width; binding a long path on a narrow (64x20) terminal with an error clips the form key legend.",
+   "location": "src/ui.rs:394-495 (draw_roster, draw_form)",
+   "recommendation": "Extract a shared modal-sizing helper (matching draw_coord_form) that computes `text.line_count(inside.width) + frame`, clamped to `area.height`, and use it in both draw_roster() and draw_form().",
+   "regression_risk": "low",
+   "reproduction": "1. Open `postquay tui` at 92x24 (or 120x30) on a remote channel whose roster has 2 sessions with `tool: Some(\"claude-code\")` and `last_seen: Some(\"2026-12-27T12:00:00Z\")`.\n2. Press `I` to open the roster overlay.\n3. Because popup inner width is capped at 90 and each session line wraps to 2 rows, the 5-row popup (inner height 3) renders only the first session and half of the second, clipping the rest of the second session and the `\"I or Esc close \u00b7 full IDs in JSON\"` footer.",
+   "root_cause": "draw_roster() and draw_form() calculate popup height before text wrapping instead of measuring wrapped rows via `Paragraph::line_count(inside.width)`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "TUI draw_roster and draw_form under-allocate popup height, clipping wrapped session rows and modal footers (WT-09 sibling)",
+   "tradeoffs": "None; matches the exact pattern already proven in draw_coord_form().",
+   "verification": "Add `TestBackend` tests in src/tui.rs rendering `draw_roster` with 2 realistic remote sessions (with `tool` and `last_seen`) at 92x24 and `draw_form` (Bind) with a 180-char path and wrapped error at 64x20, asserting the last entry and footer line are visible in the buffer."
+  },
+  {
+   "category": "TUI state transition / UX bug",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:3455-3464, `apply_action` handles a successful `OperatorAction::Leave` by inserting `channel_id` into `self.hidden_channels`, returning to `LiveView::Channels`, and immediately calling `self.schedule_coordination_read()`. Unlike `OperatorAction::Detach` (src/tui.rs:3851-3866), `Leave` does not clear `self.selected_channel` or call `self.resolve_selection()`, and `selected_channel()` (src/tui.rs:3103-3107) does not filter out `hidden_channels`. Consequently, `schedule_coordination_read()` (src/tui.rs:3869-3874) calls `selected_remote()` on the channel the user just left and queues `OperatorAction::CoordinationRead { channel, profile }` in `pending_action`. In `run()` (src/tui.rs:6501-6503), `pending_action` is immediately submitted; the daemon/server rejects the coordination read for the departed channel, and `apply_action` overwrites `self.action_notice` (\"Left ...\") with an error (`action_error = true`).",
+   "id": "WT2-04",
+   "impact": "Immediately after a successful channel departure (`V` -> `LEAVE`), the TUI briefly keeps the departed channel in the detail pane, issues a guaranteed-to-fail coordination read for it, and replaces the success confirmation banner with a red error notice, misleading the operator into thinking the departure failed.",
+   "location": "src/tui.rs:3455-3464 (apply_action Leave), 3103-3107 (selected_channel), 3869-3874 (schedule_coordination_read)",
+   "recommendation": "In the `OperatorAction::Leave` success branch of `apply_action()`, mirror `OperatorAction::Detach`: clear `self.coord = None; self.coord_error = None;`, clear `self.selected_channel` / call `self.resolve_selection()` after inserting into `self.hidden_channels`, and remove the `self.schedule_coordination_read()` call.",
+   "regression_risk": "low",
+   "reproduction": "1. Select a remote channel in `postquay tui`, press `V` (Departure), preview, and confirm `LEAVE`.\n2. `OperatorAction::Leave` returns `ok: true` with `channel_id`.\n3. `apply_action()` hides `channel_id` without updating `selected_channel` and sets `pending_action = Some(OperatorAction::CoordinationRead { ... })` for the departed channel.\n4. `run()` immediately executes `pending_action`; the coordination read fails because membership was removed, setting `action_error = true` and overwriting the departure success notice.",
+   "root_cause": "`OperatorAction::Leave` reused `schedule_coordination_read()` (appropriate for in-channel mutations like Grant/Transfer) even though leaving exits the view and removes the channel from the user's memberships.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "TUI successful Leave keeps departed channel selected and schedules a failing CoordinationRead that overwrites the success notice",
+   "tradeoffs": "None.",
+   "verification": "Add a unit test in src/tui.rs invoking `apply_action` with a successful `OperatorAction::Leave` and asserting `state.pending_action.is_none()`, `state.selected_channel != Some(left_id)`, and `state.coord_loading == false`."
+  },
+  {
+   "category": "HTTP security headers / response caching",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/server/web/mod.rs:70-100, `page()`, `join()`, and `download_attachment()` explicitly set `Cache-Control: no-store` and `common_headers` (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `COOP: same-origin`, `CORP: same-origin`), while `api::open_routes()`, `api::session_routes()`, and `api::live_routes()` set none of these headers (`json_reply` in src/server/web/api.rs:116-118 returns bare `Json(value).into_response()`). Although `deploy/Caddyfile.template:40-45` adds `Cache-Control \"no-store\"` and `X-Content-Type-Options \"nosniff\"`, `postquay serve` run directly on localhost or behind nginx/Traefik/Cloudflare without those custom proxy rules serves authenticated JSON (messages, people, activity logs, one-time invite links, and one-time raw script keys from `POST /web/api/keys`) and `/web/api/live` without `Cache-Control: no-store`, `nosniff`, or `CORP: same-origin`.",
+   "id": "WT2-05",
+   "impact": "On non-Caddy reverse proxies or direct `postquay serve` deployments, browsers and intermediary caches are not instructed to avoid caching sensitive authenticated JSON responses (channel messages, member lists, invite links, script keys), and responses lack defense-in-depth `nosniff` and `CORP: same-origin` headers.",
+   "location": "src/server/web/mod.rs:70-100,152-167; src/server/web/api.rs:116-123,1349-1404",
+   "recommendation": "Add a lightweight Axum middleware layer to `api::open_routes()`, `api::session_routes()`, and `api::live_routes()` in `src/server/web/mod.rs::router()` that sets `common_headers` and `Cache-Control: no-store` on every `/web/api/*` response.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay serve` directly (without Caddy) or inspect a `router.oneshot()` response in `tests/web.rs` for `GET /web/api/state`, `GET /web/api/channels/{id}/messages`, or `POST /web/api/keys`.\n2. Observe that `Cache-Control`, `X-Content-Type-Options`, and `Cross-Origin-Resource-Policy` headers are absent on the response.",
+   "root_cause": "`common_headers()` and `Cache-Control: no-store` were applied per-handler in `page()`, `asset()`, `join()`, and `download_attachment()` rather than via a router layer covering `/web/api/*`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "/web/api/* JSON and SSE routes omit Cache-Control: no-store and security headers when served without Caddy",
+   "tradeoffs": "Minimal overhead (inserting static header values per response); `download_attachment` already sets identical `no-store` and `nosniff` values so there is no conflict.",
+   "verification": "Add assertions in `tests/web.rs` verifying that `GET /web/api/state`, `GET /web/api/channels/{id}/messages`, and `GET /web/api/live` return `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Cross-Origin-Resource-Policy: same-origin`."
+  },
+  {
+   "category": "Browser session / CSRF cookie precedence",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In web/src/lib/session.ts:21-27, `current()` scans `document.cookie` with `.find(([name]) => name === 'postquay-csrf' || name === '__Host-postquay-csrf')`, returning whichever cookie appears first. On HTTPS origins, the server exclusively sets and validates `__Host-postquay-csrf` (src/server/web/mod.rs:306,338). Because `postquay-csrf` lacks the `__Host-` prefix, any sibling subdomain (`evil.example.com`) or plain-HTTP page on the parent domain can set `postquay-csrf=x; Domain=example.com; Path=/` (or a stale HTTP localhost cookie can remain after enabling TLS). If `postquay-csrf` appears before `__Host-postquay-csrf` in `document.cookie`, `current()` returns the wrong token.",
+   "id": "WT2-06",
+   "impact": "A sibling subdomain (cookie tossing) or stale HTTP cookie on the same host causes every non-GET request in the web app on HTTPS to fail with `403 forbidden` (\"You are not allowed to do that.\") until the user manually clears browser cookies.",
+   "location": "web/src/lib/session.ts:21-27 (current)",
+   "recommendation": "Look up `__Host-postquay-csrf` first (or select `__Host-postquay-csrf` when `globalThis.location?.protocol === 'https:'`) and fall back to `postquay-csrf` only when `__Host-postquay-csrf` is absent.",
+   "regression_risk": "low",
+   "reproduction": "1. On an HTTPS Postquay origin (`https://chat.example.com`), have a sibling subdomain set `Set-Cookie: postquay-csrf=injected; Domain=example.com; Path=/`, or retain an older `postquay-csrf` cookie before signing in so it precedes `__Host-postquay-csrf` in `document.cookie`.\n2. Sign in and submit any form (e.g. Add person or Rename organisation).\n3. `current()` returns `injected` instead of `__Host-postquay-csrf`, and `require_session()` rejects every write with 403 `forbidden`.",
+   "root_cause": "`current()` treats `postquay-csrf` and `__Host-postquay-csrf` as interchangeable in document order rather than preferring the host-locked `__Host-` cookie.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "session.ts::current() prefers postquay-csrf over __Host-postquay-csrf when both cookies exist, enabling cookie-tossing DoS on HTTPS",
+   "tradeoffs": "Preferring `__Host-postquay-csrf` first works seamlessly on both HTTPS (where `__Host-postquay-csrf` is set) and HTTP localhost (where only `postquay-csrf` can exist) without requiring `location` mocks in unit tests.",
+   "verification": "Add a unit test in `web/src/lib/session.test.ts` with `browser.cookie = 'postquay-csrf=stale; __Host-postquay-csrf=real'` asserting `token()` sends `'real'`."
+  },
+  {
+   "category": "Web UI/UX / stale error state (WT-10 partial follow-up)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "WT-10 introduced `clear()` on `useAction()` and wired it into `People` and `Computers`, and added step `-1` code re-entry in `Setup`. However, in web/src/pages/welcome.tsx:23,56-63,78-128, `Setup` never destructures or calls `clear()` when submitting a replacement code (`setStep(0)` at line 60) or moving between questions (`Next` / `Back`). Consequently, after an `invite_not_found` error sends the user to step `-1` and they enter a new code, `\"That setup code is not right. Copy it again from the terminal.\"` remains rendered on Questions 1, 2, and 3 until `Finish setup` is submitted. Similarly, in web/src/pages/settings.tsx:222-227,259-280 (`PasswordSection`), `useAction()` lives outside the `<Dialog>` and neither the open button nor `onClose` calls `clear()`, so a validation/wrong-password error from an aborted attempt immediately appears when reopening an empty password dialog.",
+   "id": "WT2-07",
+   "impact": "Users recovering from a mistyped setup code are persistently told their new code is wrong across all three setup questions; users who cancel and reopen the Change/Set password dialog see a stale error before typing anything.",
+   "location": "web/src/pages/welcome.tsx:23,56-63,78-128 (Setup); web/src/pages/settings.tsx:222-227,259-280 (PasswordSection)",
+   "recommendation": "Destructure `clear` from `useAction()` in both `Setup` and `PasswordSection`. Call `clear()` in `Setup` whenever `setStep(...)` changes steps (Continue, Next, Back) and in `PasswordSection` when opening or closing the dialog.",
+   "regression_risk": "low",
+   "reproduction": "1. Open `/setup#WRONGCODE`, answer Questions 1-3, click 'Finish setup' -> returns to step -1 with error 'That setup code is not right...'. Paste the valid setup code and click 'Continue' -> Questions 1, 2, and 3 all still show the stale error.\n2. On `/settings`, click 'Change password', submit a short/wrong password -> error appears -> close dialog -> click 'Change password' again -> the fresh empty dialog still displays the previous error.",
+   "root_cause": "`clear()` was omitted in `Setup` and `PasswordSection` when refactoring `useAction()` for WT-10.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "WT-10 partial follow-up: stale useAction() errors persist across Setup steps and Settings password dialog close/reopen",
+   "tradeoffs": "None.",
+   "verification": "Verify in browser or component test that re-entering a setup code clears the error on step 0 and reopening the password dialog starts with no `<Problem>` alert."
+  },
+  {
+   "category": "Web frontend reliability / unbounded history fetch on initial-load recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In web/src/pages/channels.tsx:28-31,90-130, `useMessages()` initializes `next.current = 0`, `from.current = 0`, and `revision.current = 0`, updating them only after `await read(channel.channel_id, start)` succeeds in `useEffect`. If that initial load fails transiently (e.g., network offline or brief 503), all three refs stay `0`. When SSE reconnects (`useLive` `onopen` invokes `changed()` -> `follow()`) or a live event arrives, `follow()` calls `read(id, next.current)` -> `read(id, 0)`, sequentially paging through the entire channel history from seq 0 to `head_seq` (ignoring `WINDOW = 200`) and issuing parallel `thread_id` fetches for every incomplete thread. Worse, if the channel has ever been trimmed (`reading.revision !== 0`), `deleted` evaluates to `true` and `follow()` calls `read(id, from.current)` (`0`) a second time, fetching the entire history twice.",
+   "id": "WT2-08",
+   "impact": "A single transient error when opening a large channel causes automatic recovery to download and render the entire unbounded channel history (twice if retention has ever run), spiking browser memory, UI render time, and server read load instead of loading the recent 200-event window.",
+   "location": "web/src/pages/channels.tsx:28-31,90-130 (useMessages)",
+   "recommendation": "Track whether the initial windowed load succeeded (e.g., `const loaded = useRef(false)` reset when `id` changes, or initialize `from.current = start` / `next.current = start` before `await read(...)`). In `follow()`, if `!loaded.current`, perform the same windowed load from `Math.max(0, channel.head_seq - WINDOW)` and update `from`, `next`, `revision`, `range`, and `loaded`.",
+   "regression_risk": "low",
+   "reproduction": "1. Open a channel with `head_seq = 5000` (and `retention_revision >= 1`) while the first `GET /web/api/channels/{id}/messages?after_seq=4800` fails transiently (offline/503).\n2. Restore connectivity; EventSource fires `onopen` -> `follow()`.\n3. Observe requests starting at `after_seq=0` paging through all 5,000 events (and repeating from `after_seq=0` once `retention_revision !== 0` triggers `deleted`).",
+   "root_cause": "`follow()` assumes the `useEffect` initial load already succeeded and populated `next.current`, `from.current`, and `revision.current`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "useMessages follow() fetches full channel history from seq 0 (twice if trimmed) after a failed initial load",
+   "tradeoffs": "If a channel fails initial load and `detail.data.head_seq` was stale when connectivity returns, `ChannelView` already calls `detail.reload()` alongside `follow()`; seeding `from`/`next` with `Math.max(0, channel.head_seq - WINDOW)` ensures recovery stays bounded to `WINDOW` plus any newly arrived events.",
+   "verification": "Add a unit test (or mock-fetch test) simulating a rejected initial `useMessages` load followed by `follow()` on a channel with `head_seq = 1000` and `retention_revision = 1`, verifying requests start at `after_seq=800` and never request `after_seq=0`."
+  },
+  {
+   "category": "Documentation accuracy (BUILD-01 follow-up)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "docs/guide/operator-reference.html:926 states: `See the release candidate for the support matrix, residual risks, upgrade notes, migration gate (server schema 015 and local journal 19) and the release verification checklist.` While docs/release/RELEASE_CANDIDATE.md:10 and docs/release/RELEASE_DECISION.md:11 were updated in cycle 1 (BUILD-01) with `Since this record: the server schema is now 18 and the local journal schema 20`, operator-reference.html:926 was not updated and still cites 015 and 19 without qualification. (The illustrative `postquay doctor` SVG in docs/guide/index.html:1765 also still shows `journal: ok schema 19`.)",
+   "id": "WT2-09",
+   "impact": "Operators verifying schema versions during deployment, upgrade, or restore drills against the operator reference see outdated schema numbers (015 / 19) that disagree with `postquay doctor`, `docs/system.md`, and `deploy/pilot-check.sh` (18 / 20).",
+   "location": "docs/guide/operator-reference.html:926; docs/guide/index.html:1765",
+   "recommendation": "Update docs/guide/operator-reference.html:926 to reflect the current schemas (server schema 18 and local journal 20, noting the S11 candidate baseline if desired), and update the illustrative doctor SVG in docs/guide/index.html:1765 when guide captures are refreshed.",
+   "regression_risk": "low",
+   "reproduction": "1. Read docs/guide/operator-reference.html line 926 and compare with docs/system.md, deploy/pilot-check.sh, and docs/release/RELEASE_CANDIDATE.md line 10.",
+   "root_cause": "The BUILD-01 schema note update touched RELEASE_CANDIDATE.md and RELEASE_DECISION.md but missed the duplicate schema reference in docs/guide/operator-reference.html.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "docs/guide/operator-reference.html still cites stale schema versions (server 015 / local journal 19 instead of 18 / 20)",
+   "tradeoffs": "None; does not affect CLI command signatures verified by `tests/guide.rs`.",
+   "verification": "Verify the updated text in docs/guide/operator-reference.html matches docs/system.md and re-run `cargo test --locked --test guide`."
+  }
+ ],
+ "limitations": [
+  "The review environment is read-only with no network and shell execution is disallowed, so no Cargo tests, Vitest suites, `scripts/verify.py`, live server, Chrome/axe-core accessibility audits, or interactive PTY TUI sessions could be executed. All findings and fix verifications are based on thorough static code and test inspection.",
+  "Compiled bundle web/dist/app.js was not reverse-engineered; parity between web/src/ and web/dist/ relies on `scripts/verify.py`'s committed-asset drift check.",
+  "Live visual checks (browser zoom, responsive breakpoints, screen-reader announcement behavior, terminal color rendering across macOS/Linux emulators) could not be run interactively in this pass."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "Cycle 1 fixes across the web server and TUI are largely thorough and well-tested: PQ-015, PQ-020, PQ-023, PQ-025, PQ-027, PQ-036, PQ-037, PQ-038, PQ-039, PQ-059, PQ-060, PQ-074, WT-01 through WT-09 (for draw_coord_form), WT-11, WT-12, WT-13, PERF-03, and TEST-01 all address their stated root causes cleanly with meaningful regression tests.",
+  "Web security architecture is notably disciplined: strict per-request nonce CSP (`default-src 'none'; script-src 'self'; form-action 'none'; frame-ancestors 'none'`), clean separation between browser cookie sessions (`/web/api/*`) and bearer tokens (`/v1/*`), exact `Origin` checking on all mutations, weak-vs-strong session enforcement (`postquay web` read-only until password/passkey sign-in), Argon2id concurrency limiting with cancellation-safe permit ownership, per-account stream caps and pooled SQLite readers, and safe `Content-Disposition: attachment` + `nosniff` on attachment downloads.",
+  "Web frontend avoids raw HTML/Markdown injection entirely (message bodies render as plain text with `whitespace-pre-wrap`), implements clean keyboard focus management and WCAG AA contrast (`#696264` on `#e4e4e4` = 4.68:1), and uses explicit Radix Dialog/DropdownMenu primitives.",
+  "TUI state machine enforces immutable-ID pinning on confirmation forms, typed confirmation phrases for destructive operations, strict 30s staleness and reconciliation gates (now including local history apply, update, and rollback), and zero-content leakage in diagnostics and wake views.",
+  "Guide self-containment and CLI drift are enforced automatically by `tests/guide.rs` against live `postquay --help` output."
+ ],
+ "summary": "Specialist pass 7-web-tui (review cycle 2) verified all earlier web, TUI, and guide findings and reviewed web/src/, src/server/web/, src/tui.rs, src/ui.rs, src/model.rs, and docs/guide/ afresh. Almost all cycle 1 fixes are verified sound (including PQ-015, PQ-020, PQ-023, PQ-025, PQ-027, PQ-036\u2013PQ-039, PQ-059, PQ-060, PQ-074, WT-01\u2013WT-08, WT-11\u2013WT-13, PERF-03, and TEST-01), with no P0 or P1 defects found. Nine remaining actionable defects were confirmed (2 P2, 7 P3): (1) PQ-033's cross-tab session fix is incomplete because `web/src/lib/session.ts::tracked()` adopts another tab's CSRF token on HTTP 4xx/5xx failures and 200 multi-org responses (WT2-01, P2); (2) TUI `live_summary` hardcodes 5 inner rows and silently clips workspace bindings and truncation warnings on every remote channel (WT2-02, P2); (3) TUI `draw_roster` and `draw_form` share the old WT-09 modal height under-allocation bug (WT2-03, P3); (4) TUI successful `Leave` schedules a failing `CoordinationRead` on the departed channel that overwrites the success notice (WT2-04, P3); (5) `/web/api/*` JSON and SSE routes omit `Cache-Control: no-store` and `common_headers` when served without Caddy (WT2-05, P3); (6) `session.ts::current()` prefers `postquay-csrf` over `__Host-postquay-csrf` when both exist (WT2-06, P3); (7) WT-10 follow-up: stale errors persist across `Setup` steps and `Settings` password dialog reopen (WT2-07, P3); (8) `useMessages` `follow()` fetches full channel history from seq 0 (twice if trimmed) after a failed initial load (WT2-08, P3); and (9) `docs/guide/operator-reference.html:926` still cites stale server schema 015 / local journal 19 instead of 18 / 20 (WT2-09, P3)."
+}

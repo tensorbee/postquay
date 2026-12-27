@@ -17,4 +17,14 @@ allow = [
 [advisories]
 # These three are reported as unmaintained, not as unsafe. They come with
 # `keyring` 3, which stores the sign-in on Linux.
-ignore = ["RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372"]
+#
+# RUSTSEC-2026-0724: another program of the same person can break one D-Bus
+# connection. `keyring` opens a new one each time it reads or stores the sign-in,
+# so one attempt fails and the next works. The repaired `zbus` 6 needs `keyring`
+# 5, which has no finished release yet.
+ignore = [
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+    "RUSTSEC-2026-0724",
+]

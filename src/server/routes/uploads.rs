@@ -28,6 +28,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+async fn prepare_channel_dirs(data_dir: &FsPath, channel_id: &str) -> std::io::Result<()> {
+    let (data_dir, channel_id) = (data_dir.to_path_buf(), channel_id.to_owned());
+    tokio::task::spawn_blocking(move || uploads::prepare_channel_dirs(&data_dir, &channel_id))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+}
+
 /// Reserve one manifest entry: `POST /v1/channels/{channel_id}/uploads`.
 pub async fn create_upload(
     State(state): State<AppState>,
@@ -51,7 +58,10 @@ pub async fn create_upload(
         .parent()
         .map(FsPath::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let headroom = uploads::headroom(&data_dir);
+    let disk = data_dir.clone();
+    let headroom = tokio::task::spawn_blocking(move || uploads::headroom(&disk))
+        .await
+        .unwrap_or_default();
     if let Some(headroom) = headroom
         && uploads::headroom_alerts(headroom)
     {
@@ -156,7 +166,7 @@ pub async fn upload_chunk(
     if let Err(error) = takes_chunk(&status, offset) {
         return error.into_response();
     }
-    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
         tracing::error!(error = %error, "attachment directory could not be prepared");
         return AuthError::Internal.into_response();
     }
@@ -333,7 +343,7 @@ pub async fn complete_upload(
     // A zero-byte upload completes without ever sending a chunk, so the channel
     // directories may not exist yet; create them before the empty stage write
     // and the rename.
-    if let Err(error) = uploads::prepare_channel_dirs(&data_dir, &status.channel_id) {
+    if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
         tracing::error!(error = %error, "attachment directory could not be prepared");
         return AuthError::Internal.into_response();
     }

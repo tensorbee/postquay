@@ -646,6 +646,79 @@ pub fn spawn(
     Err(HandleError::Unsupported)
 }
 
+/// Signals while a launched program runs. The program is the one the person sees,
+/// so Ctrl-C is its business: this process must not end before it does, because
+/// the session is closed only then. A request to end is passed on to it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod signals {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    static EARLY: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn from_the_keyboard(_signal: i32) {}
+
+    extern "C" fn pass_on(signal: i32) {
+        match CHILD.load(Ordering::SeqCst) {
+            0 => EARLY.store(signal, Ordering::SeqCst),
+            child => unsafe {
+                libc::kill(child, signal);
+            },
+        }
+    }
+
+    /// Before the program starts. Its own handling goes back to the default when
+    /// it starts, and what the caller chose to ignore stays ignored.
+    pub fn prepare() {
+        for (signal, handler) in [
+            (libc::SIGINT, from_the_keyboard as extern "C" fn(i32)),
+            (libc::SIGQUIT, from_the_keyboard),
+            (libc::SIGTERM, pass_on),
+            (libc::SIGHUP, pass_on),
+        ] {
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut action) != 0
+                    || action.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
+                action = std::mem::zeroed();
+                action.sa_sigaction = handler as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn watch(child: i32) {
+        CHILD.store(child, Ordering::SeqCst);
+        let early = EARLY.swap(0, Ordering::SeqCst);
+        if early != 0 {
+            pass_on(early);
+        }
+    }
+}
+
+/// Run a program with the capability until it ends.
+pub fn run_to_end(
+    program: &str,
+    args: &[String],
+    capability: &str,
+    root: &str,
+) -> Result<io::Result<std::process::ExitStatus>, HandleError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::prepare();
+    let mut child = spawn(program, args, capability, root)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::watch(child.id() as i32);
+    let status = child.wait();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    signals::watch(0);
+    Ok(status)
+}
+
 fn new_capability() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }

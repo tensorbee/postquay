@@ -209,7 +209,7 @@ pub(super) fn connect(options: ConnectOptions) -> ExitCode {
 
 fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
     let client_failure = |error: ClientError| failure(error.to_error_body());
-    let interactive = !options.yes && is_interactive();
+    let interactive = !options.yes && !options.json && is_interactive();
 
     // What is being presented, and the organisation it belongs to.
     let (origin, field, secret, organisation, organisation_id) = match &options.link {
@@ -242,7 +242,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
                 organisation_id,
             )
         }
-        // A key does not say which organisation it belongs to.
+        // Only the server knows which organisation a key belongs to.
         None => {
             let origin = client::validate_origin(options.origin.as_deref().unwrap_or_default())
                 .map_err(client_failure)?;
@@ -257,26 +257,33 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
     };
 
     ensure_service(interactive)?;
-    let profile = match options.profile {
+    let by_link = options.link.is_some();
+    let known = match options.profile {
         Some(profile) if client::validate_profile_name(&profile) => {
             checked_profiles(&|entry| entry.name == profile)?;
-            profile
+            Some(profile)
         }
         Some(_) => return Err(client_failure(ClientError::InvalidProfile)),
-        None => free_profile(&organisation, &organisation_id, &origin)?,
+        None if by_link => Some(free_profile(&organisation, &organisation_id, &origin)?),
+        None => None,
     };
 
     // The credential store must be usable before the link is used up.
-    let preflight = data(service::login_preflight(&profile, &origin))?;
+    let preflight = |profile: &str| data(service::login_preflight(profile, &origin));
+    let known = match known {
+        Some(profile) => Some((preflight(&profile)?, profile)),
+        None => None,
+    };
     let mut body = Map::new();
     body.insert(field.into(), json!(secret.as_str()));
     // A script key already belongs to a computer; a link connects this one.
-    if options.link.is_some() {
+    if by_link {
         let mut device = Map::new();
         device.insert("hostname_label".into(), json!(client::suggested_hostname()));
         device.insert("platform".into(), json!(client::platform()));
-        if let Some(device_id) = preflight
-            .get("device_id")
+        if let Some(device_id) = known
+            .as_ref()
+            .and_then(|(answer, _)| answer.get("device_id"))
             .and_then(Value::as_str)
             .filter(|value| Uuid::parse_str(value).is_ok())
         {
@@ -289,6 +296,19 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
         return Err(failure(auth_server_error(&response.body)));
     }
     let credentials = client::http::parse_credentials(&response.body).map_err(client_failure)?;
+    let profile = match known {
+        Some((_, profile)) => profile,
+        // A key can be used again, so nothing is lost when this refuses.
+        None => {
+            let profile = free_profile(
+                credentials.organisation_name.as_deref().unwrap_or_default(),
+                credentials.organisation_id.as_deref().unwrap_or_default(),
+                &origin,
+            )?;
+            preflight(&profile)?;
+            profile
+        }
+    };
     let saved = service::login_complete(service::LoginCompletion {
         profile: &profile,
         origin: &origin,
@@ -307,7 +327,10 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
         Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => value,
         result => {
             // Nothing was saved, so end the credential the server just issued.
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
+            // Not for a key: that would sign out everything else that uses it.
+            if by_link {
+                let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
+            }
             return Err(service_result(result));
         }
     };

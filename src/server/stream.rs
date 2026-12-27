@@ -142,6 +142,11 @@ impl StreamHub {
         }
     }
 
+    /// Turns true when the server stops.
+    pub fn stopping(&self) -> watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+
     /// The server stops: every open socket says goodbye and ends.
     pub fn stop(&self) {
         self.stopping.send_replace(true);
@@ -487,7 +492,7 @@ async fn handle_socket(
     // Subscribe before computing `ready`, so a hint published while the read
     // runs is queued rather than lost between the snapshot and the stream.
     let mut receiver = hub.subscribe();
-    let mut stopping = hub.stopping.subscribe();
+    let mut stopping = hub.stopping();
 
     let mut reader = SocketReader::new(database);
     let prepared = tokio::task::spawn_blocking({

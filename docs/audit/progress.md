@@ -8,8 +8,8 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 |---|---|
 | Baseline commit | `6cfe5ac`; product code is the same as `main` at `93b0cc0` |
 | Cycle 1 passes | 8 of 8 finished, in [cycles/1](cycles/1). Server security (15 findings) and server messaging (17) by Astra on `b1be06b`: fixed, PQ-026 to PQ-056. The other six by Neon on `87531c3`: 75 findings under the reviewer's own ids in [findings.md](findings.md), all fixed, joined to another, or answered with a reason; one deferred (ARCH-01) |
-| Cycle 2 passes | On `b4218e0` by Neon, in [cycles/2](cycles/2). Local core, sync client, server messaging and server security are finished: 29 findings and one of our own, all fixed or answered. Operations, CLI and agents, web and TUI, and architecture are still to come |
-| Next | The other four passes of cycle 2 and their fixes, then a full review of the new commit. Two clean rounds in a row on the same commit are needed |
+| Cycle 2 passes | On `b4218e0` by Neon, 8 of 8 finished, in [cycles/2](cycles/2). 65 findings and three of our own, all fixed or answered with a reason; PQ-079 is deferred |
+| Next | The walkthrough, browser checks and measurements on the new commit, then a full review of it (cycle 3). Two clean rounds in a row on the same commit are needed |
 | Partial notes | The first cut-off passes left ten leads, all real: PQ-004, 005, 007 to 010 and 012 to 015 in [findings.md](findings.md). The passes cut off at 15:59 left L11 to L21: nine confirmed and fixed (PQ-062 to PQ-071), L13 partly explained, L14 is LC-002 |
 | Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059 |
 | Between cycles | The new logo, and PQ-075 and PQ-076, two slowdowns that came from cycle 1 fixes and were found by measuring again |

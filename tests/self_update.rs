@@ -449,6 +449,18 @@ fn doctor_reads_the_record_of_the_installed_release() {
         Some("0.1.0"),
         "{value}"
     );
+    // An update that stopped halfway shows here.
+    let updates = install_root(&directory).join("updates");
+    fs::create_dir_all(&updates).expect("updates");
+    for (pending, detail) in [
+        ("{\"phase\":\"replaced\"}", "update phase replaced"),
+        ("broken", "update phase unreadable"),
+    ] {
+        fs::write(updates.join("pending.json"), pending).expect("pending update");
+        let output = run_installed(&directory, &["doctor", "--json"]);
+        let text = envelope(&output).to_string();
+        assert!(text.contains(detail), "{text}");
+    }
 }
 
 #[test]
@@ -798,6 +810,153 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     let running = String::from_utf8_lossy(&running.stdout).into_owned();
     assert!(running.contains("current/postquay"), "{running}");
     stop_service(&directory, guard);
+
+    // The same when an earlier start had already finished the update.
+    let guard = ServiceGuard {
+        child: Command::new(&old)
+            .args(["service", "start"])
+            .env("POSTQUAY_HOME", state_dir(&directory))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the old program"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = run_installed(&directory, &["service", "status"]);
+        if envelope(&status)["data"]["state"].as_str() == Some("running") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the service never started");
+        sleep(Duration::from_millis(25));
+    }
+    let running = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &guard.child.id().to_string()])
+        .output()
+        .expect("run ps");
+    let running = String::from_utf8_lossy(&running.stdout).into_owned();
+    assert!(running.contains("current/postquay"), "{running}");
+    stop_service(&directory, guard);
+}
+
+/// The installer and `self update` can take turns. Both know which release is
+/// here, which one was here before and which numbers were already used.
+#[test]
+fn the_updater_knows_what_the_installer_did() {
+    let directory = temp_home();
+    let (key, public, mirror, binary) = prepare(&directory);
+    let root = install_root(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    ensure_journal(&directory);
+    promote_011(&mirror, &key, &binary);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    build_release(&mirror, "0.1.2", 3, &binary, &key, expires);
+    let output = install(&directory, &mirror, &public);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+    let output = run_installed(
+        &directory,
+        &["self", "update", "--version", "0.1.1", "--yes", "--json"],
+    );
+    assert_error(&output, "downgrade_refused", 2);
+    let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let current = || fs::read_link(root.join("current")).expect("current link");
+    assert_eq!(current(), PathBuf::from("releases/0.1.1"));
+
+    // The number of the release that was left still belongs to it.
+    build_release(&mirror, "0.1.9", 3, &binary, &key, expires);
+    let output = install(&directory, &mirror, &public);
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("release_replay"));
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&output, "release_replay", 6);
+    // And it can come back.
+    build_release(&mirror, "0.1.2", 3, &binary, &key, expires);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(current(), PathBuf::from("releases/0.1.2"));
+}
+
+/// The very first update stopped after the switch. The record does not name a
+/// previous release yet, but there is one.
+#[test]
+fn an_interrupted_update_can_be_rolled_back() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    let root = install_root(&directory);
+    let ready = directory.join("ready");
+    let slow = directory.join("slow-postquay");
+    let script = format!(
+        "#!/bin/sh\n[ -e '{}' ] || sleep 8\nexec '{}' \"$@\"\n",
+        ready.display(),
+        binary.display()
+    );
+    fs::write(&slow, script).expect("write the slow release");
+    set_executable(&slow);
+    promote_011(&mirror, &key, &slow);
+    let mut updater = Command::new(root.join("current/postquay"))
+        .args(["self", "update", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the updater");
+    let pending = root.join("updates/pending.json");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(&pending).is_ok_and(|text| text.contains("\"phase\":\"replaced\"")) {
+        assert!(Instant::now() < deadline, "the program was never replaced");
+        sleep(Duration::from_millis(5));
+    }
+    let _ = updater.kill();
+    let _ = updater.wait();
+    fs::write(&ready, "").expect("ready");
+    let current = || fs::read_link(root.join("current")).expect("current link");
+    assert_eq!(current(), PathBuf::from("releases/0.1.1"));
+
+    let output = Command::new(root.join("releases/0.1.0/postquay"))
+        .args(["self", "rollback", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .stdin(Stdio::null())
+        .output()
+        .expect("roll back");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(current(), PathBuf::from("releases/0.1.0"));
+}
+
+/// A rollback that finds no usable copy of the journal changes nothing, and that
+/// includes the service.
+#[test]
+fn a_rollback_without_its_copy_leaves_the_service_running() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let guard = start_service(&directory);
+    promote_011(&mirror, &key, &binary);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let path = install_root(&directory).join("updates/state.json");
+    let mut state = read_json(&path);
+    state["previous_schema_max"] = 1.into();
+    state["snapshot_id"] = "gone".into();
+    // Starting again writes to the journal, which is not what this is about.
+    state["journal_fingerprint"] = Value::Null;
+    fs::write(&path, state.to_string()).expect("update state");
+    let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
+    assert_error(&output, "rollback_unavailable", 3);
+    let state = || envelope(&run_installed(&directory, &["service", "state"]))["data"].clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state()["state"].as_str() != Some("running") {
+        assert!(Instant::now() < deadline, "the service stayed off");
+        sleep(Duration::from_millis(50));
+    }
+    let paused = state()["paused"].clone();
+    let _ = run_installed(&directory, &["service", "stop"]);
+    stop_service(&directory, guard);
+    assert_eq!(paused, false, "messages must flow again");
 }
 
 /// A release that does not work must not leave the computer without a service.

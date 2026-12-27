@@ -684,7 +684,7 @@ fn append_index(directory: &Path, entry: &Value) -> Result<(), ErrorBody> {
 /// or an unmanaged executable refuses with `uninstall_conflict` before any
 /// removal. `--purge-data` additionally erases the state directory after the
 /// exact `DELETE` phrase or `--yes`.
-pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBody> {
+pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<UninstallReport, ErrorBody> {
     let root = managed_install_root().ok_or_else(ErrorBody::uninstall_conflict)?;
     let record = read_install_record(&root).map_err(|_| ErrorBody::uninstall_conflict())?;
     if !same_path(&record.install_root, &root) {
@@ -739,7 +739,7 @@ pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBo
         None
     };
     if state.is_some() && !yes {
-        if !io::stdin().is_terminal() {
+        if !may_ask || !io::stdin().is_terminal() {
             return Err(ErrorBody::confirmation_required());
         }
         if !typed_confirmation("Type DELETE to erase local data: ", "DELETE") {
@@ -757,7 +757,9 @@ pub fn uninstall(yes: bool, purge_data: bool) -> Result<UninstallReport, ErrorBo
     if let Ok(value) = service::state()
         && value["data"]["state"].as_str() == Some("running")
     {
-        service::stop().map_err(|_| ErrorBody::uninstall_conflict())?;
+        // It still writes its journal while it ends, so wait until it is gone.
+        let running = service::state_dir().map_err(|_| ErrorBody::uninstall_conflict())?;
+        stop_service_and_wait(&running)?;
         stopped_service = true;
     }
     let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
@@ -1173,6 +1175,36 @@ impl UpdateState {
         }
     }
 
+    /// The release this one replaced, for example by a rollback. Going back to it
+    /// replays nothing.
+    fn was_previous(&self, manifest: &release::Manifest) -> bool {
+        self.previous_version.as_deref() == Some(manifest.version.as_str())
+            && self.previous_seq == manifest.release_seq
+    }
+
+    /// The installer replaces the program without touching this record. Take over
+    /// what it did, once `current` shows that it finished.
+    fn follow_installer(mut self, root: &Path, record: &InstallRecord) -> Self {
+        self.last_release_seq = self.last_release_seq.max(record.release_seq);
+        let installed = Path::new("releases").join(&record.release_version);
+        if self.current_version == record.release_version
+            || !fs::read_link(root.join("current")).is_ok_and(|link| link.ends_with(&installed))
+        {
+            return self;
+        }
+        let mut next = Self::from_record(record);
+        if next.previous_version.as_deref() == Some(self.current_version.as_str()) {
+            next.previous_seq = self.current_seq;
+            next.previous_schema_min = self.current_schema_min;
+            next.previous_schema_max = self.current_schema_max;
+            next.previous_protocol_major = self.current_protocol_major;
+        }
+        next.last_release_seq = self.last_release_seq;
+        next.trust_rotation_seq = self.trust_rotation_seq;
+        next.last_service_state = self.last_service_state;
+        next
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "format_version": UPDATE_FORMAT_VERSION,
@@ -1573,7 +1605,9 @@ pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
         compatible: true,
         current,
         downgrade: manifest.release_seq < state.last_release_seq,
-        replay: manifest.release_seq <= state.last_release_seq && !current,
+        replay: manifest.release_seq <= state.last_release_seq
+            && !current
+            && !state.was_previous(&manifest),
         expires_at: manifest.expires_at.clone(),
         notes: manifest.notes.clone(),
     })
@@ -1604,7 +1638,9 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     if manifest.release_seq < state.last_release_seq && !options.allow_downgrade {
         return Err(ErrorBody::downgrade_refused());
     }
-    if manifest.release_seq == state.last_release_seq && record.release_version != manifest.version
+    if manifest.release_seq == state.last_release_seq
+        && record.release_version != manifest.version
+        && !state.was_previous(&manifest)
     {
         return Err(ErrorBody::release_replay());
     }
@@ -2212,7 +2248,8 @@ fn finish_replacement(
 }
 
 /// The rollback impact preview. It performs the same availability and
-/// fingerprint checks as `rollback` and writes nothing.
+/// fingerprint checks as `rollback`. Like `rollback` it first finishes an
+/// interrupted update, so that both speak of the same two releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackPreview {
     pub current_version: String,
@@ -2241,7 +2278,14 @@ impl RollbackPreview {
 pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
     let root = managed_install_root().ok_or_else(update_unmanaged)?;
     let record = read_install_record(&root)?;
+    if record.managed_by.as_deref() == Some("package") {
+        return Err(ErrorBody::package_managed());
+    }
     let state_dir = service::state_dir().map_err(|_| invalid_record())?;
+    let lock = acquire_update_lock(&root)?;
+    recover_pending_locked(&root, &state_dir, true)?;
+    drop(lock);
+    let record = read_install_record(&root)?;
     let state = read_update_state(&root, &record)?;
     let previous = state
         .previous_version
@@ -2348,7 +2392,11 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             .as_deref()
             .ok_or_else(ErrorBody::rollback_unavailable)?;
         stop_for_rollback(&state_dir, &prior_state)?;
-        restore_snapshot(&state_dir, snapshot_id)?;
+        if let Err(error) = restore_snapshot(&state_dir, snapshot_id) {
+            // The journal is as it was, so the current program can go on.
+            let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            return Err(error);
+        }
         snapshot_restored = true;
     } else {
         stop_for_rollback(&state_dir, &prior_state)?;
@@ -2603,7 +2651,7 @@ fn read_update_state(root: &Path, record: &InstallRecord) -> Result<UpdateState,
             }
             let bytes = fs::read(&path).map_err(|_| invalid_record())?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
-            UpdateState::from_json(&value, record)
+            Ok(UpdateState::from_json(&value, record)?.follow_installer(root, record))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Ok(UpdateState::from_record(record))
@@ -2863,6 +2911,16 @@ fn may_migrate(state_dir: &Path, manifest: &release::Manifest) -> Result<bool, E
 /// The release `current` names, if this is a managed install.
 pub fn current_release() -> Option<PathBuf> {
     fs::read_link(managed_install_root()?.join("current")).ok()
+}
+
+/// True when this process runs another release than the one `current` names.
+pub fn is_superseded() -> bool {
+    let Some(root) = managed_install_root() else {
+        return false;
+    };
+    let current = fs::canonicalize(root.join("current").join(BIN_NAME));
+    let running = std::env::current_exe().and_then(fs::canonicalize);
+    matches!((current, running), (Ok(current), Ok(running)) if current != running)
 }
 
 /// Continue as the program that recovery has just made current. Without this
@@ -3342,7 +3400,8 @@ fn apply_rotation(
     Ok(store.rotation_seq)
 }
 
-fn snapshot_path(state_dir: &Path, snapshot_id: &str) -> Result<PathBuf, ErrorBody> {
+/// Where a snapshot is and the SHA-256 it had when it was made.
+fn find_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(PathBuf, String), ErrorBody> {
     let index = state_dir.join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX);
     let bytes = fs::read(&index).map_err(|_| ErrorBody::rollback_unavailable())?;
     let value: Value =
@@ -3364,21 +3423,36 @@ fn snapshot_path(state_dir: &Path, snapshot_id: &str) -> Result<PathBuf, ErrorBo
         .get("created_at")
         .and_then(Value::as_str)
         .ok_or_else(ErrorBody::rollback_unavailable)?;
+    let sha256 = entry
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(ErrorBody::rollback_unavailable)?;
     let stamp = created.replace(['-', ':'], "");
-    Ok(state_dir
+    let path = state_dir
         .join(SNAPSHOT_DIR)
-        .join(format!("journal-{schema}-{stamp}-{snapshot_id}.sqlite")))
+        .join(format!("journal-{schema}-{stamp}-{snapshot_id}.sqlite"));
+    Ok((path, sha256.to_owned()))
 }
 
 fn restore_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(), ErrorBody> {
-    let source = snapshot_path(state_dir, snapshot_id)?;
+    let (source, sha256) = find_snapshot(state_dir, snapshot_id)?;
     let journal = state_dir.join(crate::ipc::JOURNAL_FILE);
     let temp = state_dir.join(format!(".journal.restore-{}", Uuid::new_v4()));
-    fs::copy(&source, &temp).map_err(|_| ErrorBody::rollback_failed())?;
-    set_mode(&temp, 0o600)?;
-    let file = fs::File::open(&temp).map_err(|_| ErrorBody::rollback_failed())?;
-    file.sync_all().map_err(|_| ErrorBody::rollback_failed())?;
-    drop(file);
+    let copied = (|| {
+        fs::copy(&source, &temp).map_err(|_| ErrorBody::rollback_failed())?;
+        set_mode(&temp, 0o600)?;
+        let file = fs::File::open(&temp).map_err(|_| ErrorBody::rollback_failed())?;
+        file.sync_all().map_err(|_| ErrorBody::rollback_failed())?;
+        // The journal in use is replaced only by a copy that is still intact.
+        if release::sha256_file(&temp)? != sha256 {
+            return Err(ErrorBody::rollback_failed());
+        }
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = journal.as_os_str().to_os_string();
         sidecar.push(suffix);
@@ -3415,6 +3489,37 @@ mod update_tests {
             )
             .unwrap();
         connection
+    }
+
+    #[test]
+    fn only_an_intact_copy_replaces_the_journal() {
+        let directory = tempdir().unwrap();
+        let state = directory.path();
+        let journal = state.join(crate::ipc::JOURNAL_FILE);
+        fs::write(&journal, "in use").unwrap();
+        fs::create_dir(state.join(SNAPSHOT_DIR)).unwrap();
+        let copy = state
+            .join(SNAPSHOT_DIR)
+            .join("journal-1-20260101T000000Z-one.sqlite");
+        fs::write(&copy, "the copy").unwrap();
+        let index = json!({"snapshots": [{
+            "snapshot_id": "one",
+            "schema_version": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+            "sha256": release::sha256_file(&copy).unwrap(),
+        }]});
+        fs::write(
+            state.join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX),
+            index.to_string(),
+        )
+        .unwrap();
+        fs::write(&copy, "the c").unwrap();
+        assert!(restore_snapshot(state, "one").is_err());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "in use");
+        assert_eq!(fs::read_dir(state).unwrap().count(), 2, "nothing is left");
+        fs::write(&copy, "the copy").unwrap();
+        restore_snapshot(state, "one").unwrap();
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "the copy");
     }
 
     #[test]

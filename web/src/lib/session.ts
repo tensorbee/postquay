@@ -19,11 +19,10 @@ const OWN_CHANGE =
 const WITHOUT_SIGN_IN = /^\/(state|invite|sign-in|link|join|setup)(\/|$)/
 
 function current(): string {
-  const found = document.cookie
-    .split('; ')
-    .map((pair) => pair.split('='))
-    .find(([name]) => name === 'postquay-csrf' || name === '__Host-postquay-csrf')
-  return found?.[1] ?? ''
+  const found = new Map(document.cookie.split('; ').map((pair) => pair.split('=') as [string, string]))
+  // Only the server can set the first one. The plain one is for local use, and
+  // on a real address another site of the same domain could have left it.
+  return found.get('__Host-postquay-csrf') ?? found.get('postquay-csrf') ?? ''
 }
 
 /** Whether another tab changed who is signed in since this page was loaded. */
@@ -44,12 +43,14 @@ export function isStale(path: string): boolean {
 }
 
 /** Run one request, and keep the new token when it is this page that signs in. */
-export async function tracked<T>(method: string, path: string, send: () => Promise<T>) {
+export async function tracked(method: string, path: string, send: () => Promise<Response>) {
   if (method === 'GET' || !OWN_CHANGE.test(path)) return send()
   changing += 1
   try {
     const answer = await send()
-    if (held !== undefined) held = current()
+    // The server changes the sign-in only with this answer. After any other, a
+    // new token is another tab's.
+    if (held !== undefined && answer.status === 204) held = current()
     return answer
   } finally {
     changing -= 1

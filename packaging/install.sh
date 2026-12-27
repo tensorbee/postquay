@@ -544,6 +544,18 @@ check_release_order() {
     if [ -n "$seen_seq" ] && [ "$release_seq" -lt "$seen_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
       fail downgrade_refused 2 "the requested release_seq is lower than one already used here; pass --allow-downgrade"
     fi
+    # The number of a release that was rolled back belongs to that release.
+    if [ -n "$seen_seq" ] && [ "$release_seq" -eq "$seen_seq" ]; then
+      seen_version=
+      if [ "$(json_number "$INSTALL_ROOT/updates/state.json" current_release_seq)" = "$seen_seq" ]; then
+        seen_version=$(json_field "$INSTALL_ROOT/updates/state.json" current_version)
+      elif [ "$(json_number "$INSTALL_ROOT/updates/state.json" previous_release_seq)" = "$seen_seq" ]; then
+        seen_version=$(json_field "$INSTALL_ROOT/updates/state.json" previous_version)
+      fi
+      if [ -n "$seen_version" ] && [ "$manifest_version" != "$seen_version" ]; then
+        fail release_replay 6 "the requested release_seq replays a release that was used here"
+      fi
+    fi
   fi
   if [ "$release_seq" -lt "$installed_seq" ] && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
     fail downgrade_refused 2 "the requested release_seq is lower than the installed release; pass --allow-downgrade"

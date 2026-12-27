@@ -677,14 +677,14 @@ fn command_help(command: &str) -> String {
     shown
 }
 
-/// `postquay COMMAND --help` and `postquay COMMAND SUBCOMMAND --help`. What
+/// `--help` after a command of up to three words. What
 /// follows `run PROGRAM` belongs to that program.
 fn asked_for_help(args: &[String]) -> Option<String> {
     let (last, command) = args.split_last()?;
-    if (last != "--help" && last != "-h") || !(1..=2).contains(&command.len()) {
+    if (last != "--help" && last != "-h") || !(1..=3).contains(&command.len()) {
         return None;
     }
-    if command.len() == 2 && command[0] == "run" {
+    if command.len() >= 2 && command[0] == "run" {
         return None;
     }
     let command = command.join(" ");
@@ -822,6 +822,9 @@ fn route_terminal(args: &[String], live: bool) -> Route {
 }
 
 fn route_queue(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
         [operation, rest @ ..] if operation == "list" => {
             let mut channel: Option<String> = None;
@@ -1397,6 +1400,9 @@ fn route_service(args: &[String]) -> Route {
 }
 
 fn route_serve(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     let mut config: Option<String> = None;
     let mut check = false;
     let mut index = 0;
@@ -1446,6 +1452,63 @@ fn route_profile(args: &[String]) -> Route {
     }
 }
 
+/// Flags of the hand-written parsers that take a value.
+const FLAGS_WITH_VALUE: &[&str] = &[
+    "--accept-unresolved",
+    "--after-seq",
+    "--before",
+    "--binding",
+    "--channel",
+    "--coalesce",
+    "--config",
+    "--confirm",
+    "--cursor",
+    "--expires-in",
+    "--host",
+    "--interval",
+    "--launcher",
+    "--launcher-arg",
+    "--limit",
+    "--map",
+    "--max-batch",
+    "--max-runtime",
+    "--older-than",
+    "--out",
+    "--preview",
+    "--profile",
+    "--project",
+    "--rate-limit",
+    "--role",
+    "--scope",
+    "--share",
+    "--thread",
+    "--timeout",
+    "--ttl",
+];
+
+/// False when a flag is given twice or is followed by another flag instead of
+/// its value. Only `--launcher-arg` may repeat and take anything: it is passed on.
+fn flags_are_clear(args: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    let mut args = args.iter().take_while(|argument| *argument != "--");
+    while let Some(flag) = args.next() {
+        if !flag.starts_with("--") {
+            continue;
+        }
+        let passed_on = flag == "--launcher-arg";
+        if !passed_on && !seen.insert(flag) {
+            return false;
+        }
+        if FLAGS_WITH_VALUE.contains(&flag.as_str())
+            && args.next().is_some_and(|value| value.starts_with("--"))
+            && !passed_on
+        {
+            return false;
+        }
+    }
+    true
+}
+
 type ParsedArgs = (Vec<String>, HashMap<String, String>, HashSet<String>);
 
 /// Parse `--flag VALUE` pairs, `--switch` booleans and positional words. Any
@@ -1472,7 +1535,9 @@ fn parse_command_args(
                     return Err(ErrorBody::unsupported());
                 }
             } else if switch_flags.contains(&flag) {
-                switches.insert(flag.to_owned());
+                if !switches.insert(flag.to_owned()) {
+                    return Err(ErrorBody::unsupported());
+                }
             } else {
                 return Err(ErrorBody::unsupported());
             }
@@ -1786,6 +1851,9 @@ fn backup_arguments_error() -> ErrorBody {
 }
 
 fn route_history(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
         [policy, status, rest @ ..] if policy == "policy" && status == "status" => {
             let mut profile: Option<String> = None;
@@ -2312,6 +2380,9 @@ fn route_history(args: &[String]) -> Route {
 /// require `--json` so the result carries IDs, integers, state words and
 /// timestamps rather than labels.
 fn route_wake(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
         [status, rest @ ..] if status == "status" => {
             let mut binding: Option<String> = None;
@@ -2516,6 +2587,9 @@ fn route_wake(args: &[String]) -> Route {
 }
 
 fn route_job(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     match args {
         [status, job_id, rest @ ..] if status == "status" => {
             let mut profile: Option<String> = None;
@@ -2569,6 +2643,9 @@ fn job_command(command: JobCommand) -> ExitCode {
 /// operator commands, require `--json` and are refused inside an approved agent
 /// session before any parsing.
 fn route_skills(args: &[String]) -> Route {
+    if !flags_are_clear(args) {
+        return Route::Failure(ErrorBody::unsupported());
+    }
     let Some(command) = args.first() else {
         return Route::Failure(ErrorBody::missing_command());
     };
@@ -2849,6 +2926,9 @@ struct LegacyFlags {
 }
 
 fn parse_legacy_flags(args: &[String]) -> Result<LegacyFlags, ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::unsupported());
+    }
     let mut flags = LegacyFlags::default();
     let mut index = 0;
     while index < args.len() {
@@ -3083,7 +3163,7 @@ fn parse_launch(args: &[String]) -> Route {
     };
     let options = &args[..separator];
     let program_args = &args[separator + 1..];
-    if program_args.is_empty() {
+    if program_args.is_empty() || !flags_are_clear(options) {
         return Route::Failure(ErrorBody::invalid_session_launch());
     }
 
@@ -3383,6 +3463,9 @@ fn route_agent(args: &[String]) -> Route {
 /// Without `--limit` the request carries no limit and the daemon applies the
 /// pre-F-049 bound of 100; an explicit limit stays within 1..=100 (F-049).
 fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<String>), ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::invalid_payload());
+    }
     let mut open = false;
     let mut limit: Option<usize> = None;
     let mut cursor: Option<String> = None;
@@ -3433,6 +3516,9 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
 /// `--after-seq N` (default: the caller's current addressed head) and `--json`
 /// (F-049).
 fn parse_wait_args(args: &[String]) -> Result<(u64, Option<i64>), ErrorBody> {
+    if !flags_are_clear(args) {
+        return Err(ErrorBody::invalid_payload());
+    }
     let mut timeout_seconds = crate::contract::WAIT_DEFAULT_SECONDS;
     let mut after_seq: Option<i64> = None;
     let mut json = false;
@@ -3735,8 +3821,15 @@ fn failure(error: ErrorBody) -> ExitCode {
 fn for_a_person() -> bool {
     io::stdout().is_terminal()
         && session::read_handle().is_none()
-        && !std::env::args()
-            .take_while(|argument| argument != "--")
+        && !wants_json(&std::env::args().skip(1).collect::<Vec<_>>())
+}
+
+/// What follows `run` belongs to the program it names.
+fn wants_json(args: &[String]) -> bool {
+    args.first().is_some_and(|command| command != "run")
+        && args
+            .iter()
+            .take_while(|argument| *argument != "--")
             .any(|argument| argument == "--json")
 }
 
@@ -3944,12 +4037,7 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
             if let Some(path) = bundle.as_deref()
                 && let Err(error) = crate::doctor::write_bundle(path, &envelope)
             {
-                let code = error.exit_code();
-                println!(
-                    "{}",
-                    Envelope::failure(domain::request_id(), error.to_error_body())
-                );
-                return ExitCode::from(code);
+                return doctor_failure(&error);
             }
             if options.json {
                 println!("{envelope}");
@@ -3958,15 +4046,13 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
             }
             ExitCode::from(report.exit_code())
         }
-        Err(error) => {
-            let code = error.exit_code();
-            println!(
-                "{}",
-                Envelope::failure(domain::request_id(), error.to_error_body())
-            );
-            ExitCode::from(code)
-        }
+        Err(error) => doctor_failure(&error),
     }
+}
+
+fn doctor_failure(error: &crate::doctor::DoctorError) -> ExitCode {
+    print_failure(&Envelope::failure(domain::request_id(), error.to_error_body()).to_json());
+    ExitCode::from(error.exit_code())
 }
 
 /// `postquay --version` prints the compiled binary version. `--version --json`
@@ -4188,7 +4274,7 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
             preview.newer_writes
         );
     }
-    if !yes && typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none() {
+    if !yes && (json || typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none()) {
         return failure(ErrorBody::confirmation_required());
     }
     match self_update::rollback() {
@@ -4253,7 +4339,8 @@ fn self_update_status_command(json: bool) -> ExitCode {
 }
 
 fn uninstall_command(options: UninstallOptions) -> ExitCode {
-    match self_update::uninstall(options.yes, options.purge_data) {
+    // Whoever asks for JSON is not there to answer a question.
+    match self_update::uninstall(options.yes, options.purge_data, !options.json) {
         Ok(report) => {
             if options.json {
                 let envelope = Envelope::success(
@@ -4313,7 +4400,10 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
     if io::stderr().flush().is_err() {
         return Err(ErrorBody::invitation_required());
     }
-    let line = read_masked_line().map_err(|_| ErrorBody::invitation_required())?;
+    let line = read_masked_line().map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidInput => ErrorBody::input_too_large(),
+        _ => ErrorBody::invitation_required(),
+    })?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err(ErrorBody::invitation_required());
@@ -4327,7 +4417,16 @@ fn read_invitation(from_stdin: bool) -> Result<String, ErrorBody> {
 /// Read one line from a terminal without echo so an invitation secret never
 /// appears in the scrollback or logs.
 fn read_masked_line() -> io::Result<String> {
+    // The terminal goes back to normal however this ends.
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
     crossterm::terminal::enable_raw_mode()?;
+    let raw = RawMode;
+    let mut too_long = false;
     let mut line = String::new();
     let outcome = loop {
         match event::read()? {
@@ -4341,18 +4440,21 @@ fn read_masked_line() -> io::Result<String> {
                     KeyCode::Backspace => {
                         line.pop();
                     }
-                    KeyCode::Char(character) if line.len() <= MAX_INVITATION => {
+                    KeyCode::Char(character) if line.is_empty() && character.is_whitespace() => {}
+                    KeyCode::Char(character) if line.len() < MAX_INVITATION => {
                         line.push(character);
                     }
+                    KeyCode::Char(character) if !character.is_whitespace() => too_long = true,
                     _ => {}
                 }
             }
             _ => {}
         }
     };
-    let _ = crossterm::terminal::disable_raw_mode();
+    drop(raw);
     eprintln!();
     match outcome {
+        Ok(()) if too_long => Err(io::Error::new(io::ErrorKind::InvalidInput, "too long")),
         Ok(()) => Ok(line),
         Err(()) => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
     }
@@ -4970,21 +5072,12 @@ fn session_launch(
         eprintln!("{info}");
     }
 
-    let mut child = match session::spawn(&program, &args, capability, folder.unwrap_or(root)) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = service::session_revoke(session_id);
-            return match error {
-                HandleError::Unsupported => failure(ErrorBody::unsupported_platform()),
-                HandleError::Io(_) => failure(ErrorBody::session_launch_failed()),
-            };
-        }
-    };
-    let status = child.wait();
+    let ended = session::run_to_end(&program, &args, capability, folder.unwrap_or(root));
     let _ = service::session_revoke(session_id);
-    match status {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
-        Err(_) => failure(ErrorBody::session_launch_failed()),
+    match ended {
+        Ok(Ok(status)) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+        Err(HandleError::Unsupported) => failure(ErrorBody::unsupported_platform()),
+        Ok(Err(_)) | Err(HandleError::Io(_)) => failure(ErrorBody::session_launch_failed()),
     }
 }
 
@@ -5980,8 +6073,9 @@ All commands:
   postquay --help, -h           Show this help.
 
 Agent commands:
-  context, inbox, thread, attachment, claim, renew, release,
-  send, reply, resolve, receipt, wait
+  context, inbox, thread, attachment, claim, renew, release, effect,
+  send, reply, resolve, receipt, wait, coordination, transition,
+  transition-preview
 
 Agent commands require an operator-approved session. Launch a tool with
 `postquay session launch --binding BINDING_UUID -- PROGRAM`; the session
@@ -6024,8 +6118,7 @@ A set that predates the tombstone export has no authoritative log at all and
 still requires `--deletions`. Restore refuses `deletions_unavailable` without
 either input, `invalid_backup_arguments` when both are supplied, and
 `deletions_invalid` for a malformed record, and writes `pending-deletions.jsonl`
-for the server to apply before readiness. F-042 adds local journal schema 12 and
-no server migration.
+for the server to apply before readiness.
 `send --attach` and `reply --attach` accept workspace-relative paths on a local
 channel; the daemon snapshots them into a private spool on a dedicated file
 thread, records a portable-name/size/SHA-256 manifest and commits the message,
@@ -6041,8 +6134,7 @@ and before the publish; a barred send moves to `held_drafts` with its spool copy
 and progress intact. The spool copy is deleted only after the publish is
 accepted, the draft or queued row is discarded, the send finally fails or a
 queued row expires. `receipt OPERATION_ID` reports `uploading` with aggregate
-progress and then the settled state. The server schema is 7 (`uploads`, `blobs`,
-`message_attachments`) and the local journal is schema 9.
+progress and then the settled state.
 `agent attachment MESSAGE_ID FILE_ID` exposes the four verification states
 (`remote`, `hydrating`, `verified`, `corrupt`) from the journal, hydrates a
 remote attachment into `<state>/cache/attachments/` through the file pool,
@@ -6151,9 +6243,8 @@ TLS termination remains a future story; resumable attachment upload, status,
 completion, cancellation and streamed download are implemented.
 The profile hint client uses blocking `tungstenite` over rustls and the server
 enables Axum's `ws` feature; the daemon keeps one standard-library thread per
-profile and adds no async runtime. F-025 adds no migration. F-029 raises the
-server to schema 7 and the local journal to schema 9 for resumable attachment
-transport, and message bodies and attachment bytes stay unencrypted (S4-R7).
+profile and adds no async runtime. Message bodies and attachment bytes stay
+unencrypted (S4-R7).
 The
 server is tested on Linux and macOS; Windows is not supported yet.
 `postquay tui` reads bounded
@@ -6219,6 +6310,42 @@ mod tests {
         assert_eq!(service_exit_code("legacy_conflict"), 6);
         assert_eq!(service_exit_code("legacy_role_map_conflict"), 2);
         assert_eq!(service_exit_code("legacy_not_isolated"), 2);
+    }
+
+    #[test]
+    fn a_flag_is_given_once_and_never_taken_for_a_value() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for refused in [
+            "serve --config --check-config",
+            "skills install --host --json",
+            "agent wait --timeout 10 --timeout 20 --json",
+            "agent inbox --json --json",
+            "queue list --channel --json",
+            "wake status --json --json",
+            "channel create one --agent web --team-open --team-open",
+            "session launch --ttl 5 --ttl 6 -- true",
+        ] {
+            let session = refused.starts_with("agent");
+            let routed = route(&words(refused), session);
+            assert!(matches!(routed, Route::Failure(_)), "{refused}");
+        }
+        assert!(flags_are_clear(&words(
+            "configure --launcher-arg --json --launcher-arg --json --json"
+        )));
+        assert!(flags_are_clear(&words("--ttl 5 -- tool --ttl --ttl")));
+    }
+
+    #[test]
+    fn help_is_found_for_commands_of_three_words() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for command in ["server key create", "legacy cutover plan", "queue list"] {
+            let asked = asked_for_help(&words(&format!("{command} --help")));
+            assert_eq!(asked.as_deref(), Some(command));
+        }
+        assert_eq!(asked_for_help(&words("run claude chat --help")), None);
+        assert!(wants_json(&words("doctor --json")));
+        assert!(!wants_json(&words("run my-tool --json")));
+        assert!(!wants_json(&words("session launch -- tool --json")));
     }
 
     #[test]

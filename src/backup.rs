@@ -61,7 +61,7 @@ pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 pub const CIPHERTEXT_SUFFIX: &str = ".age";
 
 /// How often a running backup writes its lease again.
-const LEASE_RENEW_EVERY: Duration = Duration::from_secs(60);
+const LEASE_RENEW_SECONDS: i64 = 60;
 /// How long the live database may stay locked before the backup gives up.
 const BUSY_LIMIT: Duration = Duration::from_secs(30);
 /// Where a restore takes its deletion records from (F-042). A set's own
@@ -553,6 +553,7 @@ pub struct Lease {
     path: PathBuf,
     backup_id: String,
     created_at: i64,
+    renewed_at: std::cell::Cell<i64>,
 }
 
 impl Lease {
@@ -586,18 +587,25 @@ impl Lease {
             path,
             backup_id: backup_id.to_owned(),
             created_at: now,
+            renewed_at: std::cell::Cell::new(now),
         })
     }
 
     /// Rewrite the expiry as `now + 6 h` so a long copy never lets it lapse.
+    /// Writing waits for the disk, so calls within a minute do nothing.
     pub fn renew(&self, clock: &dyn Clock) -> Result<(), BackupError> {
         let now = epoch_seconds(clock.now());
+        if (0..LEASE_RENEW_SECONDS).contains(&(now - self.renewed_at.get())) {
+            return Ok(());
+        }
         write_lease_file(
             &self.path,
             &self.backup_id,
             self.created_at,
             now + LEASE_SECONDS,
-        )
+        )?;
+        self.renewed_at.set(now);
+        Ok(())
     }
 
     /// Remove the lease. Removal is best effort: a lease that cannot be removed
@@ -913,14 +921,9 @@ fn create_set(
     {
         let backup = rusqlite::backup::Backup::new(&source, &mut destination)
             .map_err(|_| BackupError::source_unavailable())?;
-        let mut renewed = std::time::Instant::now();
         let mut busy_since = None;
         loop {
-            // Writing the lease waits for the disk, and it lasts six hours.
-            if renewed.elapsed() >= LEASE_RENEW_EVERY {
-                lease.renew(clock)?;
-                renewed = std::time::Instant::now();
-            }
+            lease.renew(clock)?;
             match backup.step(BACKUP_PAGES_PER_STEP) {
                 Ok(rusqlite::backup::StepResult::Done) => break,
                 Ok(rusqlite::backup::StepResult::More) => busy_since = None,
@@ -2993,6 +2996,16 @@ mod tests {
                 0o600
             );
         }
+
+        // A renewal right after another one leaves the file alone.
+        clock.set(NOW + 59);
+        lease.renew(&clock).unwrap();
+        let body: LeaseBody =
+            serde_json::from_str(&std::fs::read_to_string(lease.path()).unwrap()).unwrap();
+        assert_eq!(
+            parse_rfc3339_seconds(&body.expires_at).unwrap(),
+            NOW + LEASE_SECONDS
+        );
 
         // Renewal moves the expiry forward.
         clock.set(NOW + 3_600);

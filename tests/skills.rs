@@ -909,8 +909,13 @@ fn an_install_waits_for_another_one_to_finish() {
     fs::create_dir(&state).expect("state folder");
     let held = fs::File::create(state.join("skills.lock")).expect("lock file");
     held.lock().expect("lock");
+    // It has begun to write but has not listed its files yet.
+    let skill = target(project.path(), ".agents/skills", SKILLS[0], FILES[0]);
+    fs::create_dir_all(skill.parent().expect("folder")).expect("skill folder");
+    fs::write(&skill, "half").expect("skill");
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(3));
+        fs::remove_file(skill).expect("remove");
         drop(held);
     });
     success(&run(

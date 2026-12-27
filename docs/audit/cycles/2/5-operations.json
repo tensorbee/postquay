@@ -1,0 +1,386 @@
+{
+ "checks_run": [
+  "Static code audit of operations, backup/restore, self-update, doctor, supervisor, legacy cutover/import/adapter, server check/migrate/shutdown/purge, packaging, deploy, scripts, CI workflows, build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json, docs/publishing.md, docs/installation.md, docs/digitalocean.md, and docs/release/. No commands, builds, tests, or live network/advisory scans were executed because the review environment is read-only and offline."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-001",
+   "note": "Verified fixed. src/server/shutdown.rs and src/server/mod.rs:514 create Signals::listen() before TcpListener::bind and before printing the readiness line, eliminating the pre-registration SIGTERM/SIGINT race."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-013",
+   "note": "Verified fixed. src/server/purge.rs skips RETIREMENTS during advance_deleting (line 845), excludes RETIREMENTS from live_rows (line 1277-1285), and deletes message_retirements in the same transaction that inserts channel_tombstones in verify() (line 1376). src/backup.rs:1866-1869 reads channel_tombstones and message_retirements under a single read-only transaction snapshot."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Partially fixed. deny.toml was added with an explicit license allowlist and 3 unmaintained keyring advisory ignores (RUSTSEC-2026-0370/0371/0372), and test-only rustls-webpki was updated to 0.103.13 in Cargo.lock. However, cargo deny is not invoked in .github/workflows/preview.yml, .github/workflows/release.yml, or scripts/verify.py (reported in OPS2-09). Live advisory databases could not be queried offline."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Verified fixed. scripts/release.py:42 sets DEFAULT_LOCAL_SCHEMA_MAX = 20 and src/release.rs:881 (the_release_script_names_the_current_schema) asserts parity with journal::SCHEMA_VERSION."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-030",
+   "note": "Verified fixed. src/backup.rs:1703-1738 (merge_deletions) rejects owner disagreement via deletion_owner, src/server/purge.rs:1653-1699 (check_deletion) validates org_id and thread_id against the database before deleting any rows, and src/backup.rs:4069-4099 (deletion_records_that_disagree_about_the_owner_are_refused) exercises all three mismatch modes."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-032",
+   "note": "Verified fixed. src/backup.rs:1244-1291 clears web_sessions, web_links, passkey_challenges, and approvals, revokes pending invites/invitations, and marks lifecycle_tickets, retention_previews, and transition_previews consumed inside the restore transaction; covered by restore_applies_revocations_ends_sessions_and_expires_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-061",
+   "note": "Verified fixed. packaging/install.sh:104-106 retries printf in info() and swallows write errors with || :, verified by tests/installer.rs:249 (an_install_finishes_when_its_progress_cannot_be_printed)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-069",
+   "note": "Verified fixed. deploy/README.md, deploy/rollback.md, deploy/provision.sh:137 (/var/lib/postquay-backups), docs/digitalocean.md, and src/backup.rs:1105-1109 align on backup/restore flags and paths, verified by tests/test_deploy.py:121 (test_every_documented_restore_can_run)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-070",
+   "note": "Verified fixed for pre-migration snapshot creation. src/self_update.rs:1966-1979 checks may_migrate(state_dir, manifest) and creates a snapshot after stopping the daemon; tested by tests/self_update.rs:733 (an_update_that_may_change_the_journal_copies_it_first). Separate snapshot restore verification gap reported in OPS2-06."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-071",
+   "note": "Incomplete fix (reported in OPS2-01). src/service.rs:256-264 only calls continue_as_current() if current_release() changed during recover_pending_before_start(). If the updater crashed at PHASE_REPLACED/PHASE_SERVICE_STARTED/PHASE_HEALTH_CHECKED, current already pointed to the new release before recovery, so an old binary invoking service start never re-execs; tests/self_update.rs:753 only tested recovery from staged."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-072",
+   "note": "Mostly fixed with one remaining rollback gap (folded into OPS2-06). run_update and finish_replacement call restart_prior_service on failure (tested by a_failed_update_starts_the_previous_service_again), but rollback() in src/self_update.rs:2365-2376 returns early without restarting the stopped prior service if restore_snapshot fails."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-073",
+   "note": "Verified fixed for update and rollback. src/self_update.rs:2808-2829 (stop_service_and_wait) polls ipc::acquire_lock(state_dir) up to 30s and refuses with service_still_running; tested by a_service_that_holds_its_lock_counts_as_running. A related gap in self_update::uninstall is reported separately as OPS2-07."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-01",
+   "note": "Incomplete fix (reported in OPS2-03). src/doctor.rs:297-302,350-353 now reads install.json and updates/state.json from managed_install_root(), tested by tests/self_update.rs:479. However, src/doctor.rs:24,1268-1314 still reads phase from updates/state.json instead of updates/pending.json, so doctor always reports update phase none even during interrupted or failed updates."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-02",
+   "note": "Verified fixed. src/self_update.rs:2923-2970 (doctor_check_bounds) reads report from value.get(\"data\"), verifies report[\"ok\"] == true, checks protocol_major and schema_version bounds, and rejects any check with status == \"fail\"; tested by the_new_version_must_report_that_it_is_healthy."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-03",
+   "note": "Verified fixed. src/self_update.rs:1605-1635 verifies manifest signature, expiry, and optional rotation before returning outcome \"current\"; tested by old_metadata_never_passes_for_being_up_to_date."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-04",
+   "note": "Verified fixed. src/self_update.rs:133-141 (login_executable) returns <install_root>/current/postquay for managed installs and src/supervisor.rs:64,148,266 uses it when installing login units; tested by a_login_item_follows_the_current_release."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-05",
+   "note": "Verified fixed. src/legacy/adapter.rs:1577-1579 replaces peer_role_of with peer_role(sender_role), mapping OWNER <-> INFRA symmetrically; tested by a_status_from_either_role_goes_to_the_other."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-06",
+   "note": "Partially fixed (reported in OPS2-02). packaging/install.sh:801-809 (preserve_path_edit) and line 1158 (--base-url validation) are fixed. However, check_release_order (lines 546-551) omits equal-seq replay against updates/state.json, and install.sh never updates updates/state.json when upgrading an existing install, causing replay/downgrade and rollback desynchronization with self_update."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-07",
+   "note": "Incomplete fix at the CLI boundary (reported in OPS2-04). src/self_update.rs:2284-2287 now re-reads install.json after recover_pending_locked(), fixing the direct library path. However, src/cli.rs:4165-4198 calls rollback_preview() before rollback() runs recovery, so CLI self rollback fails or previews the wrong versions when an interrupted update is pending."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-08",
+   "note": "Incomplete fix (reported in OPS2-05). src/backup.rs:907-929 adds BUSY_LIMIT (30s) and throttles lease.renew() to LEASE_RENEW_EVERY (60s) in the SQLite backup step loop, but the blob copy loop (line 964) and encryption loop (line 996) still invoke lease.renew() (3x fsync) unconditionally on every file."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-09",
+   "note": "Verified fixed. src/server/check.rs uses SCHEMA_VERSION (18) and deploy/pilot-check.sh:52 defaults EXPECTED_SCHEMA to \"18\". Minor stale text remains in deploy/pilot-check.sh:30 usage help (\"(default 7)\")."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-10",
+   "note": "Verified fixed. .github/workflows/preview.yml and release.yml pin GitHub Actions by full commit SHA, manylinux images by digest, and rustup-init by SHA-256; release.yml pins RUST_VERSION 1.98.1; DEFAULT_BASE_URL uses https://tensorbee.github.io/postquay. Minor remaining unpinned stable toolchain in preview.yml noted under OPS2-09."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-11",
+   "note": "Verified fixed. src/server/migrate.rs:731-733 checks that index events_work_transferred exists when version >= 18."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-12",
+   "note": "Verified resolved/validly deferred. tungstenite is deduplicated to 0.29.0 and thiserror 1.0 was removed. Cargo.toml:39-45 enables keyring with async-secret-service (not sync-secret-service), so dbus-secret-service/libdbus-sys in Cargo.lock is an unselected optional dependency; remaining duplicates (sha2, rand, aes, getrandom, syn) are driven by upstream crates such as secret-service and ssh-key."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed. scripts/verify.py:12-34 runs npm test, npm run build, and checks web/dist byte stability when web/node_modules is present, and .github/workflows/preview.yml:68-86 enforces npm ci, npm test, npm run build, and git diff --exit-code -- dist in CI."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Incomplete fix (reported in OPS2-09). .github/workflows/release.yml now gates build on preview.yml (needs: check) and pins RUST_VERSION, and RELEASE_CANDIDATE.md/RELEASE_DECISION.md include updated schema notes. However, release.yml:67 still omits SOURCE_DATE_EPOCH when invoking cargo build --release, and preview.yml still uses unpinned stable Rust."
+  },
+  {
+   "depth": "full",
+   "module": "src/backup.rs",
+   "note": "Read all 4099 lines (create, restore, deletions, lease management, encryption hooks, and unit tests). Found OPS2-05 (unthrottled per-blob and per-file lease renewal)."
+  },
+  {
+   "depth": "full",
+   "module": "src/self_update.rs",
+   "note": "Read all 3640 lines (install record, update state, pending recovery, update/rollback/uninstall/snapshot flows, and unit tests). Found OPS2-01, OPS2-02, OPS2-04, OPS2-06, OPS2-07."
+  },
+  {
+   "depth": "full",
+   "module": "src/doctor.rs",
+   "note": "Read all 1492 lines (all diagnostic checks, bundle export, redaction allowlist, and tests). Found OPS2-03 (phase read from updates/state.json instead of updates/pending.json)."
+  },
+  {
+   "depth": "full",
+   "module": "src/release.rs",
+   "note": "Read all 978 lines (manifest, trust store, rotation, Ed25519 signature verification, replay checks, and unit tests). Sound."
+  },
+  {
+   "depth": "full",
+   "module": "src/supervisor.rs",
+   "note": "Read all 1008 lines (macOS launchd and Linux systemd user-service install/uninstall/status and tests). Sound."
+  },
+  {
+   "depth": "full",
+   "module": "src/legacy/",
+   "note": "Read mod.rs, adapter.rs (3064 lines), import.rs (2148 lines), protocol.rs (558 lines), share.rs (329 lines), writer.rs (336 lines), cutover.rs production code (lines 1-2400 of 2581), and inventory.rs production code (lines 1-800 of 932). Found OPS2-08 in cutover.rs::build_export."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/check.rs, migrate.rs, fs.rs, shutdown.rs, purge.rs, mod.rs, uploads.rs",
+   "note": "Read check.rs (full), shutdown.rs (full), fs.rs (production lines 1-800), migrate.rs (production lines 1-800), mod.rs (lines 1-800), purge.rs (lines 1-2400 covering purge state machine, reconciliation, and deletion verification), uploads.rs (lines 1-160). Verified PQ-001, PQ-013, PQ-030, OPS-09, OPS-11."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs & src/cli.rs",
+   "note": "Targeted reads of startup/update recovery in src/service.rs (lines 1-800) and CLI self-update/rollback/uninstall dispatch in src/cli.rs (lines 1-2400, 3500-4800). Found OPS2-01 and OPS2-04. Other domains in service.rs/cli.rs were outside this pass."
+  },
+  {
+   "depth": "full",
+   "module": "packaging/install.sh",
+   "note": "Read all 1275 lines (argument parsing, download, verification, trust merge, install/upgrade, PATH editing, and fallback uninstall). Found OPS2-02."
+  },
+  {
+   "depth": "full",
+   "module": "deploy/",
+   "note": "Read Caddyfile.template, postquay.service, server.toml.template, firewall.nft, provision.sh, pilot-check.sh, rollback.md, and README.md completely. Sound apart from minor stale default text in pilot-check.sh:30."
+  },
+  {
+   "depth": "full",
+   "module": "scripts/ & .github/workflows/",
+   "note": "Read scripts/verify.py, scripts/release.py, scripts/sprint_workflow.py, scripts/sync_agent_skills.py, .github/workflows/preview.yml, and .github/workflows/release.yml completely. Found OPS2-09."
+  },
+  {
+   "depth": "full",
+   "module": "build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json",
+   "note": "Read all six files completely. Verified lockfile integrity fields, registries, licenses, and build-time target/asset embedding. Noted unenforced deny.toml in OPS2-09."
+  },
+  {
+   "depth": "full",
+   "module": "docs/publishing.md, docs/installation.md, docs/digitalocean.md, docs/release/",
+   "note": "Read publishing.md, installation.md, digitalocean.md, release/RELEASE_CANDIDATE.md, release/RELEASE_DECISION.md, hld/17-keys-and-web-app.md, and first 46 KiB of docs/system.md."
+  },
+  {
+   "depth": "full",
+   "module": "tests/ (operations suites)",
+   "note": "Read tests/self_update.rs, tests/installer.rs, tests/doctor.rs, tests/release.rs, tests/exit_s11.rs, tests/deploy.rs, tests/test_installer.py, tests/test_release.py, tests/test_pipe_install.py, and tests/test_deploy.py completely to verify regression test strength."
+  }
+ ],
+ "findings": [
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/service.rs:256-264 captures `let release = crate::self_update::current_release();`, calls `recover_pending_before_start(&state)`, and only calls `continue_as_current()` when `crate::self_update::current_release() != release`. In src/self_update.rs:1766-1790, recovery from PHASE_REPLACED, PHASE_SERVICE_STARTED, or PHASE_HEALTH_CHECKED runs after `activate_release()` has already moved the `current` symlink to the new release, so `current_release()` returns the same symlink target before and after recovery. tests/self_update.rs:753 only tested recovery from `staged` (before `current` moved), so it did not cover this path.",
+   "id": "OPS2-01",
+   "impact": "Incomplete fix for PQ-071: if an update crashes after activating `current` (phases `replaced`, `service_started`, or `health_checked`) and the old release binary invokes `service start` or `service run` (for example from a stale login unit, script, or pre-update path), recovery commits the new release in `install.json` and `updates/state.json` but the old binary continues serving the daemon instead of execing `current/postquay`. This can run stale code or fail on a migrated journal schema.",
+   "location": "src/service.rs:256-264 (run_foreground) and src/self_update.rs:2853-2874 (current_release, continue_as_current)",
+   "recommendation": "Replace the before/after `current_release()` diff check with an identity check comparing the canonicalized path of `std::env::current_exe()` against the canonicalized path of `<install_root>/current/postquay` after `recover_pending_before_start(&state)` completes. If they differ (and recovery ran or the managed `current` binary differs from the running executable), drop the lock and call `continue_as_current()`.",
+   "regression_risk": "low",
+   "reproduction": "1. Install managed release 0.1.0 and start a self-update to 0.1.1 that crashes in `PHASE_REPLACED` (after `install_root/current` points to `releases/0.1.1`, before `finish_replacement` commits).\n2. Run `<install_root>/releases/0.1.0/postquay service start`.\n3. `current_release()` returns `Some(\"releases/0.1.1\")` both before and after `recover_pending_before_start(&state)`, so `continue_as_current()` is skipped and the 0.1.0 binary continues running `run_daemon`.",
+   "root_cause": "The PQ-071 fix detects whether recovery switched releases by comparing `current` symlink targets before and after recovery, rather than comparing the currently executing binary against the active `current` binary.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-071 fix misses post-replacement update recovery when invoked from the old binary",
+   "tradeoffs": "Comparing canonicalized executable paths after recovery avoids any re-exec loop when `current/postquay` itself runs recovery, while ensuring an older executable always hands off to `current/postquay`.",
+   "verification": "Extend `tests/self_update.rs` with a regression test that places `updates/pending.json` in `PHASE_REPLACED` with `current` pointing to the new release, invokes the old release binary with `service start`, and asserts the running daemon reports the new version."
+  },
+  {
+   "category": "security-supply-chain",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "packaging/install.sh:841-885 (`write_install_record`) updates `install.json` (`release_version`, `release_seq`, `previous_release`) and switches `current`, but never updates `updates/state.json`. Meanwhile `src/self_update.rs:1600-1610` (`update`), `src/self_update.rs:2284-2300` (`rollback`), and `src/self_update.rs:2500-2525` (`update_status`) read `last_release_seq`, `current_version`, and `previous_version` from `updates/state.json` via `read_update_state()`. Additionally, `packaging/install.sh:546-551` (`check_release_order`, added in OPS-06) only checks `[ \"$release_seq\" -lt \"$seen_seq\" ]` against `updates/state.json` and omits the equal-sequence replay check when `installed_seq < seen_seq`.",
+   "id": "OPS2-02",
+   "impact": "Related to OPS-06: once `self update` has created `updates/state.json`, any subsequent upgrade via `packaging/install.sh` leaves `updates/state.json` stale. As a result: (1) `postquay self update` enforces downgrade/replay protection against stale `state.last_release_seq` instead of `max(state.last_release_seq, record.release_seq)`, permitting silent downgrade back to the pre-installer release without `--allow-downgrade`; (2) `postquay self rollback` rolls back to the older `state.previous_version` rather than the version replaced by `install.sh`, and overwrites `install.json` `previous_release` with the wrong version; (3) after a rollback from seq N to seq M < N, `install.sh` fails to reject a different release claiming `release_seq == N` as `release_replay`.",
+   "location": "packaging/install.sh:546-559 (check_release_order), packaging/install.sh:841-885 (write_install_record), and src/self_update.rs:1597-1610, 2284-2300",
+   "recommendation": "1. In `src/self_update.rs` (`read_update_state`), reconcile `UpdateState` with `install.json` whenever `record.release_version != state.current_version` or `record.release_seq > state.last_release_seq` (advance `last_release_seq = max(state.last_release_seq, record.release_seq)`, sync `current_version`/`current_seq`/`previous_version` from `install.json`, and invalidate stale `journal_fingerprint`/`snapshot_id`).\n2. In `packaging/install.sh`, update or reconcile `updates/state.json` when it exists and extend `check_release_order` to also reject `[ \"$release_seq\" -eq \"$seen_seq\" ] && [ \"$manifest_version\" != \"$installed_version\" ]` as `release_replay`.",
+   "regression_risk": "low",
+   "reproduction": "1. Install 0.1.0 (seq 1) with `packaging/install.sh`.\n2. Run `postquay self update --yes` to 0.1.1 (seq 2); `updates/state.json` records `current_version: \"0.1.1\"`, `previous_version: \"0.1.0\"`, `last_release_seq: 2`.\n3. Upgrade to 0.1.2 (seq 3) via `packaging/install.sh`; `install.json` now records `release_version: \"0.1.2\"`, `previous_release: \"0.1.1\"`, `release_seq: 3`, while `updates/state.json` remains at `current_version: \"0.1.1\"`, `previous_version: \"0.1.0\"`, `last_release_seq: 2`.\n4. Run `postquay self update --yes` against a signed 0.1.1 (seq 2) feed: `manifest.release_seq (2) < state.last_release_seq (2)` is false, allowing downgrade from 0.1.2 to 0.1.1 without `--allow-downgrade`.\n5. Or run `postquay self rollback --yes`: it rolls back to `0.1.0` instead of `0.1.1`.",
+   "root_cause": "`install.json` and `updates/state.json` both store active release, previous release, and sequence state, but `install.sh` only updates `install.json` while `self_update` trusts `updates/state.json` when present without reconciling against `install.json`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "packaging/install.sh leaves updates/state.json stale, breaking rollback targets and downgrade/replay floors",
+   "tradeoffs": "Reconciling in `read_update_state()` handles both future and already-desynchronized installs without adding heavy JSON manipulation to POSIX `sh`, while updating `last_release_seq` and adding the equal-seq check in `install.sh` keeps the shell installer fail-closed.",
+   "verification": "Add an integration test covering `install.sh` (0.1.0, seq 1) -> `self update` (0.1.1, seq 2) -> `install.sh` (0.1.2, seq 3) -> verify `self update` refuses 0.1.1 without `--allow-downgrade`, `self rollback` targets `0.1.1`, and `install.sh` refuses a different version at `release_seq == last_release_seq` after rollback."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/doctor.rs:24 defines `UPDATE_RECORD = \"updates/state.json\"`, line 350-353 passes `install_root.join(UPDATE_RECORD)` to `updates_check`, and `read_update_record` (lines 1292-1314) reads both `phase` and `last_outcome` from that file. In src/self_update.rs:1182-1202 (`UpdateState::to_json`), `updates/state.json` contains `last_outcome` and never writes a `phase` key; `phase` is written exclusively to `updates/pending.json` (`UPDATE_PENDING`, `PendingUpdate::to_json` at src/self_update.rs:1286-1304), which `src/doctor.rs` never reads.",
+   "id": "OPS2-03",
+   "impact": "Incomplete fix for OPS-01: `postquay doctor` always reports `update phase none` even when a self-update is interrupted or failed (`staged`, `replaced`, `failed`) in `updates/pending.json`, and does not warn when `updates/pending.json` is corrupt/unreadable. Operators and `self_update` health diagnostics get misleading update-state telemetry.",
+   "location": "src/doctor.rs:24, 350-353, 1236-1314 (UPDATE_RECORD, updates_check, read_update_record)",
+   "recommendation": "Read `last_outcome` from `<install_root>/updates/state.json` and read `phase` from `<install_root>/updates/pending.json` (matching `self_update::update_status()` at src/self_update.rs:2504-2525). Warn with an explicit code if `updates/pending.json` exists and cannot be parsed or is a symlink, and consider warning when `phase` is an incomplete/interrupted or `failed` phase.",
+   "regression_risk": "low",
+   "reproduction": "1. Create a managed install and leave `<install_root>/updates/pending.json` with `\"phase\": \"replaced\"` (or `\"phase\": \"failed\"`) and valid `<install_root>/updates/state.json`.\n2. Run `postquay doctor --json`.\n3. Inspect the `updates` check detail: it reports `update phase none; last outcome ...` instead of `update phase replaced` (or `failed`).",
+   "root_cause": "OPS-01 fixed the directory lookup (`managed_install_root()` instead of `state_dir`), but `doctor.rs` still assumes a single combined update file carrying both `phase` and `last_outcome`, whereas `self_update.rs` splits them into `updates/pending.json` and `updates/state.json`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "OPS-01 fix still blinds `postquay doctor` to pending/interrupted updates in updates/pending.json",
+   "tradeoffs": "Reading one additional small allowlisted JSON file (`updates/pending.json`) adds negligible I/O and keeps doctor's content-free allowlist intact.",
+   "verification": "Add a test in `tests/self_update.rs` or `tests/doctor.rs` that writes a real `updates/pending.json` (`phase: \"replaced\"` and `phase: \"failed\"`) plus `updates/state.json`, runs `postquay doctor --json`, and asserts the `updates` check reports the pending phase and warns on an unreadable `pending.json`."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/cli.rs:4165-4198 (`self_rollback_command`) calls `self_update::rollback_preview()` (src/self_update.rs:2236-2276) before calling `self_update::rollback()`. Unlike `rollback()` (which calls `recover_pending_locked` and re-reads `install.json` per OPS-07 at src/self_update.rs:2284-2287), `rollback_preview()` does not recover or check `updates/pending.json`.",
+   "id": "OPS2-04",
+   "impact": "Incomplete fix for OPS-07 at the CLI boundary: (1) if a user's first self-update (`0.1.0 -> 0.1.1`) crashes after `PHASE_REPLACED`, `install.json` still has `previous_release: null` and `updates/state.json` does not exist yet, so running `postquay self rollback --yes` fails inside `rollback_preview()` with `rollback_unavailable` and never reaches `self_update::rollback()`'s recovery path; (2) if an earlier `previous_release` existed (`0.1.0` -> `0.1.1` -> interrupted `0.1.2`), `self rollback` previews and asks the operator to confirm `0.1.1 -> 0.1.0`, then `rollback()` recovers `0.1.2` and executes `0.1.2 -> 0.1.1` instead.",
+   "location": "src/cli.rs:4165-4198 (self_rollback_command) and src/self_update.rs:2236-2276 (rollback_preview)",
+   "recommendation": "Either recover an interrupted update before computing the rollback preview (under the update lock), or detect a non-terminal `updates/pending.json` in `rollback_preview()` and report that recovery is required / run recovery before asking the operator to confirm the resulting `current -> previous` version pair.",
+   "regression_risk": "low",
+   "reproduction": "1. Install 0.1.0 (`previous_release: null`, no `updates/state.json`).\n2. Start `self update` to 0.1.1 and simulate crash at `PHASE_REPLACED` (`current -> releases/0.1.1`, `updates/pending.json` has `phase: \"replaced\"`).\n3. Run `postquay self rollback --yes`.\n4. `self_rollback_command` calls `rollback_preview()`, which returns `rollback_unavailable` before `self_update::rollback()` can run `recover_pending_locked()`.",
+   "root_cause": "OPS-07 added post-recovery `InstallRecord` re-reading inside `self_update::rollback()`, but the CLI wrapper still executes an unrecovered `rollback_preview()` beforehand as a hard gate.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "OPS-07 CLI gap: `postquay self rollback` runs unrecovered preview before `rollback()`, refusing or mis-previewing interrupted updates",
+   "tradeoffs": "Running recovery before preview means even an unconfirmed `self rollback` invocation would complete an interrupted update (or, alternatively, refusing with a clear message to run `self update` / `service start` first keeps `rollback_preview()` strictly read-only). Explicitly recovering or printing pending-update state avoids silent version mismatch.",
+   "verification": "Add a CLI integration test in `tests/self_update.rs` invoking `postquay self rollback --yes` after a `PHASE_REPLACED` crash on both a first update (`0.1.0 -> 0.1.1`) and a second update (`0.1.0 -> 0.1.1 -> 0.1.2`), asserting the previewed and rolled-back versions match."
+  },
+  {
+   "category": "performance-reliability",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/backup.rs:907-912 throttles `lease.renew(clock)?` to `LEASE_RENEW_EVERY` (60s) inside the SQLite backup loop with the comment \"Writing the lease waits for the disk, and it lasts six hours.\" However, the blob copy loop (`src/backup.rs:950-965`, line 964) and the optional encryption loop (`src/backup.rs:985-1000`, line 996) still call `lease.renew(clock)?;` unconditionally on every single iteration. Each `lease.renew()` calls `write_lease_file` (`src/backup.rs:647-670`), which performs 3 synchronous fsync calls (file `sync_all`, parent `sync_dir`, rename, parent `sync_dir`).",
+   "id": "OPS2-05",
+   "impact": "Incomplete fix for OPS-08: backing up a server with N attachment blobs executes 3N synchronous fsyncs on the live server's maintenance directory (and 6N+12 when `--encrypt-to` is enabled), creating severe disk I/O stalls and extending backup duration and SQLite write latency on realistic servers.",
+   "location": "src/backup.rs:964 and src/backup.rs:996 (create_set)",
+   "recommendation": "Carry the `renewed = std::time::Instant::now()` timer (or store `last_renewed` on `BackupLease`) across the SQLite backup, blob copy, and encryption loops so `lease.renew(clock)?` only writes to disk when `elapsed() >= LEASE_RENEW_EVERY` (60s).",
+   "regression_risk": "low",
+   "reproduction": "1. Populate a server data directory with 5,000 small committed attachment blobs.\n2. Run `postquay backup create` (optionally with `--encrypt-to`).\n3. Trace `create_set`: line 964 calls `lease.renew(clock)?` once per blob (5,000 rewrites / 15,000 fsyncs) and line 996 calls it again once per stored file during encryption (another 15,000+ fsyncs) despite the 6-hour lease TTL.",
+   "root_cause": "The OPS-08 throttling fix added `LEASE_RENEW_EVERY` only to the SQLite backup page-step loop and left the two subsequent per-file loops calling `lease.renew()` unconditionally.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "OPS-08 fix incomplete: `backup create` still executes 3 fsyncs per blob and per encrypted file to renew the 6-hour lease",
+   "tradeoffs": "Tracking last renewal time inside `BackupLease` eliminates redundant fsyncs with zero risk of premature expiry, since `LEASE_RENEW_EVERY` (60s) is 360x shorter than the 6-hour lease lifetime.",
+   "verification": "Add a unit test in `src/backup.rs` counting lease file writes/mtime updates across a multi-blob encrypted backup with a fixed/short-elapsed clock, verifying the lease is not rewritten on every blob/file."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1. `src/self_update.rs:3331-3375` (`snapshot_path` and `restore_snapshot`): `snapshot()` writes each snapshot's SHA-256 into `snapshots/index.json`, but `snapshot_path()` never reads `sha256` and `restore_snapshot()` copies and renames the snapshot file directly over `journal.sqlite` without verifying its SHA-256 digest or running SQLite `PRAGMA integrity_check`.\n2. `src/self_update.rs:2365-2376` (`rollback`): when a schema mismatch requires snapshot restoration, `stop_for_rollback(&state_dir, &prior_state)?` stops (and pauses) the running daemon on line 2370, then `restore_snapshot(&state_dir, snapshot_id)?` runs on line 2371; if `restore_snapshot` fails (e.g. missing or corrupt snapshot), `rollback()` returns `Err` immediately without calling `restart_prior_service`, leaving the previously active daemon stopped and paused (remaining gap in PQ-072).",
+   "id": "OPS2-06",
+   "impact": "A bit-rotted, truncated, or tampered pre-update snapshot can overwrite a healthy `journal.sqlite` during rollback or failed-update recovery (deleting `-wal`/`-shm` first, destroying the live journal). Separately, if snapshot lookup/copy fails during `self rollback`, the live daemon is left stopped and paused even though `journal.sqlite` and `current` were untouched.",
+   "location": "src/self_update.rs:3331-3375 (snapshot_path, restore_snapshot) and src/self_update.rs:2365-2376 (rollback)",
+   "recommendation": "1. In `snapshot_path()` / `restore_snapshot()`, read the expected `sha256` from `snapshots/index.json`, refuse non-regular/symlink snapshot files, verify the copied temporary file's SHA-256 matches the index digest, and run `PRAGMA integrity_check` read-only on the temp copy before deleting `-wal`/`-shm` and renaming it over `journal.sqlite`.\n2. In `rollback()`, if `restore_snapshot` fails before modifying `journal.sqlite`, call `restart_prior_service(&prior_state, prior_state == \"paused\", true)` before returning the error.",
+   "regression_risk": "low",
+   "reproduction": "1. Corrupt or truncate a snapshot file listed in `snapshots/index.json`, then trigger a schema-downgrade rollback: `restore_snapshot()` overwrites `journal.sqlite` with the corrupt bytes without checking the recorded `sha256`.\n2. Delete a snapshot file while keeping its `snapshots/index.json` entry, keep the daemon running, and run `postquay self rollback --yes` across a schema change: `stop_for_rollback()` stops and pauses the daemon, `restore_snapshot()` fails on `fs::copy`, and `rollback()` exits with the daemon left stopped and paused.",
+   "root_cause": "`snapshots/index.json` records `sha256` for verification, but `restore_snapshot()` never consumes it; and `rollback()` only placed `restart_prior_service` around `activate_release` and `health`, not around `restore_snapshot`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`self_update::restore_snapshot` skips recorded SHA-256/integrity checks and `rollback()` leaves the service stopped on snapshot error",
+   "tradeoffs": "Hashing and integrity-checking the temporary snapshot file adds milliseconds only during rare schema-changing rollbacks, and prevents irreversible journal corruption.",
+   "verification": "Add unit/integration tests in `src/self_update.rs` and `tests/self_update.rs` proving: (a) a tampered snapshot is refused before `journal.sqlite` is touched; (b) a missing snapshot during `rollback()` leaves the prior running service restarted and unpaused."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/self_update.rs:759-764 (`uninstall`) checks only `value[\"data\"][\"state\"].as_str() == Some(\"running\")` (ignoring `\"paused\"`, which is also an active daemon process holding `daemon.lock` and `journal.sqlite`), calls `service::stop()?`, and never calls `stop_service_and_wait(&state)` before unlinking binaries and executing `fs::remove_dir_all(&state)` (lines 794-801) when `--purge-data` is set.",
+   "id": "OPS2-07",
+   "impact": "Running `postquay self uninstall` while the service is `paused` leaves the daemon running from a deleted executable. Running `postquay self uninstall --purge-data` while the service is `running` or `paused` races `fs::remove_dir_all(&state)` against the shutting-down daemon's WAL checkpoint and socket/lock cleanup, causing spurious `uninstall_conflict` failures or leaving residual files/processes behind.",
+   "location": "src/self_update.rs:759-801 (uninstall)",
+   "recommendation": "In `uninstall()`, treat both `\"running\"` and `\"paused\"` as active daemon states, call `stop_service_and_wait(&state_dir)` (reusing the PQ-073 lock-wait helper) before removing owned files or purging `state`, and fail cleanly if the daemon still holds its lock after the timeout.",
+   "regression_risk": "low",
+   "reproduction": "1. Start the daemon and pause it (`postquay service pause`), then run `postquay self uninstall --yes`: `state` is `\"paused\"`, so `service::stop()` is skipped and the daemon stays alive after its executable is removed.\n2. Start the daemon under load and run `postquay self uninstall --yes --purge-data`: `service::stop()` returns as soon as the IPC stop request is acknowledged while the daemon is still checkpointing SQLite and cleaning up its socket, racing with `fs::remove_dir_all(&state)`.",
+   "root_cause": "`uninstall()` only checks for the `\"running\"` state string and omits the lock-based exit wait (`stop_service_and_wait`) that PQ-073 added for `update` and `rollback`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`self_update::uninstall` misses paused daemons and purges the state directory without waiting for daemon exit",
+   "tradeoffs": "Waiting up to `STOP_TIMEOUT` for lock release can slightly delay uninstall when a daemon is draining, but guarantees no orphan process or directory-removal race.",
+   "verification": "Add tests in `tests/self_update.rs` running `self uninstall --yes` against a paused daemon (verifying it stops) and `self uninstall --yes --purge-data` against a daemon holding its lock (verifying uninstall waits for release or refuses cleanly)."
+  },
+  {
+   "category": "functional-correctness",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/legacy/cutover.rs:1657-1659`, `available` is initialized with `share_ids \u222a basic_ids` BEFORE the second loop (`lines 1661-1731`) quarantines messages whose `recipient_role(...)` is `None` (`REASON_UNMAPPED_SENDER`). Later, the topological sort loop (`src/legacy/cutover.rs:1803-1821`) allocates `ordered_ids` and inserts each emitted message ID into it (line 1817), but never reads `ordered_ids` \u2014 instead checking `available.contains(parent)` and `available.contains(thread_id)` on lines 1808-1812.",
+   "id": "OPS2-08",
+   "impact": "During legacy cutover rollback export (`legacy rollback` / `build_export`): (1) any reply whose parent or thread root was quarantined for an unmapped recipient is still treated as having an available parent/thread and is exported into the legacy bundle as an orphan referencing a missing message; (2) because `available` already contains every candidate before ordering begins, the topological sort degrades to raw `(created_at, id)` order, emitting replies before their parents under clock skew and emitting cyclic parent chains instead of quarantining them as `missing_parent`.",
+   "location": "src/legacy/cutover.rs:1657-1827 (build_export)",
+   "recommendation": "In the topological sort loop (`lines 1803-1827`), check `share_ids.contains(id) || ordered_ids.contains(id)` instead of `available.contains(id)` for both `parent_ready` and `thread_ready`. This ensures a message is emitted only after its parent and thread root exist in either the legacy share or the already-emitted set, automatically quarantining descendants of recipient-quarantined messages, enforcing parent-first order under clock skew, and quarantining cycles.",
+   "regression_risk": "low",
+   "reproduction": "1. In a cutover channel, publish root message M1 from a mapped sender to an unmapped recipient (so M1 passes the first pass into `basic_ids`, then is quarantined in the second pass by `recipient_role == None`).\n2. Publish reply M2 (from a mapped sender to a mapped recipient) with `parent_id = M1, thread_id = M1`.\n3. Run `build_export`: M2 sees `available.contains(M1) == true` and is exported without M1.\n4. Similarly, insert parent P (`created_at = T+5s`) and child C (`parent_id = P, created_at = T`): `build_export` emits C before P.",
+   "root_cause": "`ordered_ids` was created and updated in the Kahn ordering loop, but the readiness predicate mistakenly queried the pre-populated `available` set instead of `share_ids \u222a ordered_ids`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`legacy::cutover::build_export` checks pre-populated `available` instead of `ordered_ids`, exporting orphan replies and breaking parent-first order",
+   "tradeoffs": "Checking `share_ids \u222a ordered_ids` makes the loop O(N^2) in the worst case over pending cutover messages, which is negligible for rollback bundles and matches the existing loop structure.",
+   "verification": "Add unit tests in `src/legacy/cutover.rs` covering (a) a reply to a message quarantined for an unmapped recipient (must also be quarantined as `missing_parent`), and (b) a reply with an earlier `created_at` than its parent (must be emitted after its parent)."
+  },
+  {
+   "category": "build-supply-chain",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "1. `.github/workflows/release.yml:67` runs `cargo \"+$RUST_VERSION\" build --release --locked --target \"${{ matrix.target }}\"` without setting `SOURCE_DATE_EPOCH` (unlike `scripts/release.py:130`, which sets it only when `release.py` itself builds).\n2. `.github/workflows/preview.yml:25,52` (invoked by `release.yml`'s `check` job) installs unpinned `stable` Rust instead of the pinned `1.98.1` toolchain used in `release.yml`.\n3. `deny.toml` (added for PQ-019) is never executed by `.github/workflows/preview.yml`, `.github/workflows/release.yml`, or `scripts/verify.py`.",
+   "id": "OPS2-09",
+   "impact": "Incomplete fixes for BUILD-01 and PQ-019: release builds in GitHub Actions lack `SOURCE_DATE_EPOCH` determinism, `preview.yml` CI verification runs on a moving `stable` toolchain that can drift from the pinned release compiler, and `deny.toml`'s license/advisory policy is unenforced in CI so regressions in dependencies or licenses can merge undetected.",
+   "location": ".github/workflows/release.yml:67, .github/workflows/preview.yml:25, 52, and deny.toml",
+   "recommendation": "1. Set `SOURCE_DATE_EPOCH` (from `git log -1 --format=%ct`) in `.github/workflows/release.yml`'s `build` job before `cargo build --release`.\n2. Pin the same `RUST_VERSION` (`1.98.1`, or read from `rust-toolchain.toml`) in `.github/workflows/preview.yml`.\n3. Add a `cargo deny check` job/step (using a SHA-pinned action or version-pinned binary) to `.github/workflows/preview.yml` so `deny.toml` is enforced on every PR and release.",
+   "regression_risk": "low",
+   "reproduction": "Inspect `.github/workflows/release.yml:67` (no `SOURCE_DATE_EPOCH` env var), `.github/workflows/preview.yml:25,52` (`rustup toolchain install stable`), and search `.github/workflows/` and `scripts/verify.py` for `deny`: zero invocations exist.",
+   "root_cause": "BUILD-01 added the `check` gate and pinned `RUST_VERSION` in `release.yml`, and PQ-019 added `deny.toml`, but the build-reproducibility env var, preview toolchain pin, and CI `cargo deny` invocation were left unwired.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "BUILD-01 / PQ-019 CI gaps: release workflow omits SOURCE_DATE_EPOCH, preview uses unpinned Rust, and deny.toml is never run in CI",
+   "tradeoffs": "Running `cargo deny check` in CI requires network access to fetch the RustSec advisory DB (or `--offline` cache), which is standard on GitHub-hosted runners and does not affect offline developer runs of `scripts/verify.py`.",
+   "verification": "Verify `SOURCE_DATE_EPOCH` is exported in `release.yml`, both workflows reference the same pinned Rust version, and `preview.yml` runs `cargo deny check` cleanly on a test run."
+  }
+ ],
+ "limitations": [
+  "The sandbox is read-only and offline: no `cargo test`, `cargo build`, `cargo audit`, `cargo deny`, `npm test`, `npm audit`, `shellcheck`, `systemd-analyze`, or `python3 scripts/verify.py` commands could be executed. All findings are based on static source inspection.",
+  "Vulnerability advisory databases (RustSec and npm/GHSA) were unavailable offline, so dependency security could only be audited statically from Cargo.toml, Cargo.lock, deny.toml, web/package.json, and web/package-lock.json; this is not a clean vulnerability scan.",
+  "Live deployment targets (DigitalOcean Droplet provisioning, Caddy ACME TLS, nftables, off-host backup/restore drill, full-disk 85% guard, and native macOS ARM64/x86_64 installers/launchd) were not executed and remain operator-run external verification gaps as documented in docs/release/RELEASE_DECISION.md."
+ ],
+ "release_blockers": [
+  "No P0 or P1 code defects remain in the operations and supply-chain area from this pass; however, the documented external verification gates in docs/release/RELEASE_DECISION.md (live Droplet pilot/TLS/restore/full-disk drill and native macOS verification) remain unexecuted, and the P2 recovery/operational defects (particularly OPS2-02 install.sh/state.json desync, OPS2-05 backup per-blob fsync amplification, and OPS2-07 uninstall --purge-data shutdown race) should be fixed before broad release."
+ ],
+ "strengths": [
+  "Most cycle-1 findings in this area were cleanly and thoroughly fixed with strong regression tests: server shutdown signal registration (PQ-001), atomic purge retirement/tombstone deletion (PQ-013), deletion-log owner verification (PQ-030), restore-time session/invite/ticket invalidation (PQ-032), install.sh print resilience and URL/key handling (PQ-061, OPS-06), documented backup/restore parity (PQ-069), pre-migration snapshots (PQ-070), doctor JSON envelope validation (OPS-02), signature-before-current check (OPS-03), current-symlink login units (OPS-04), symmetric legacy peer roles (OPS-05), schema-18 checks (OPS-09, OPS-11), and web build verification in scripts/verify.py and CI (TEST-01).",
+  "Cryptographic release verification (src/release.rs), trust-store rotation/revocation handling, and backup/restore integrity verification (double-checking stored checksums, decrypted plaintext digests, SQLite application_id/user_version/integrity_check, and mandatory independent deletion logs) are cleanly designed and well tested.",
+  "Deployment artifacts in deploy/ (systemd hardening with ProtectSystem=strict/UMask=0077/NoNewPrivileges, Caddy streaming and header/URI log redaction, default-drop nftables, and non-fetching provision.sh) follow least-privilege defaults and are backed by static contract tests.",
+  "Both Cargo.lock and web/package-lock.json resolve exclusively from official registries with full checksums/integrity hashes, minimal runtime web dependencies, and clean permissive licensing."
+ ],
+ "summary": "Cycle 2 specialist review (pass 5-operations) verified all 26 prior operations/supply-chain findings and conducted a fresh end-to-end audit of backup/restore, self-update, doctor, supervisor, legacy cutover/import/adapter, server operational checks/migrations/shutdown/purge, packaging, deploy, scripts, CI workflows, build scripts, and lockfiles. Seventeen earlier fixes are fully verified and sound (PQ-001, PQ-013, PQ-021, PQ-030, PQ-032, PQ-061, PQ-069, PQ-070, PQ-073, OPS-02, OPS-03, OPS-04, OPS-05, OPS-09, OPS-10, OPS-11, OPS-12, TEST-01; with PQ-019, PQ-071, PQ-072, OPS-01, OPS-06, OPS-07, OPS-08, BUILD-01 having concrete remaining gaps). Nine confirmed defects (8 P2, 1 P3) are reported: incomplete PQ-071 post-replacement re-exec in service start; install.sh leaving updates/state.json stale (breaking rollback targets and downgrade/replay floors); doctor reading update phase from updates/state.json instead of updates/pending.json; CLI self rollback running unrecovered rollback_preview() before rollback(); backup::create_set still performing 3x fsync lease renewals per blob and per encrypted file; self_update::restore_snapshot skipping recorded SHA-256/integrity checks and rollback leaving the daemon stopped on snapshot failure; self_update::uninstall missing paused daemons and racing --purge-data with daemon shutdown; legacy::cutover::build_export querying pre-populated available IDs instead of ordered_ids; and CI supply-chain gaps (missing SOURCE_DATE_EPOCH in release.yml, unpinned stable Rust in preview.yml, and deny.toml never executed in CI)."
+}

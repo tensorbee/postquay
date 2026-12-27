@@ -1226,29 +1226,24 @@ pub fn run(
     let project_root = canonical_project(project)?;
     let selection = selection(host)?;
     let manifest = load_manifest(&project_root)?;
+    if action == Action::Plan {
+        return plan(&project_root, &selection, &manifest);
+    }
+    // A refusal here leaves an untouched project untouched. Once another command
+    // has begun to write, its files are not yet in the manifest: wait for it.
+    if let Err(conflict) = preflight(&project_root, &selection, &manifest, action, force)
+        && !project_root.join(MANIFEST_DIR).is_dir()
+    {
+        return Err(conflict);
+    }
+    let state_dir = ensure_state_dir(&project_root)?;
+    let _lock = lock_manifest(&state_dir)?;
+    let manifest = load_manifest(&project_root)?;
+    preflight(&project_root, &selection, &manifest, action, force)?;
     match action {
-        Action::Plan => plan(&project_root, &selection, &manifest),
-        Action::Install => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            install(&project_root, &selection, manifest, force)
-        }
-        Action::Update => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            update(&project_root, &selection, manifest, force)
-        }
-        Action::Uninstall => {
-            preflight(&project_root, &selection, &manifest, action, force)?;
-            let state_dir = ensure_state_dir(&project_root)?;
-            let _lock = lock_manifest(&state_dir)?;
-            let manifest = load_manifest(&project_root)?;
-            uninstall(&project_root, &selection, manifest)
-        }
+        Action::Update => update(&project_root, &selection, manifest, force),
+        Action::Uninstall => uninstall(&project_root, &selection, manifest),
+        Action::Install | Action::Plan => install(&project_root, &selection, manifest, force),
     }
 }
 

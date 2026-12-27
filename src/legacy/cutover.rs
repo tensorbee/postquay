@@ -1803,15 +1803,14 @@ pub fn build_export(
         .collect();
     let mut ordered: Vec<ExportMessage> = Vec::new();
     let mut ordered_ids: HashSet<String> = HashSet::new();
+    // A message goes out only after its parent and its thread did. That leaves
+    // out replies to a message that was itself left out.
     loop {
+        let sent = |id: &str| share_ids.contains(id) || ordered_ids.contains(id);
         let ready = pending.iter().find_map(|((created_at, id), candidate)| {
-            let parent_ready = candidate
-                .parent_id
-                .as_deref()
-                .map(|parent| available.contains(parent))
-                .unwrap_or(true);
+            let parent_ready = candidate.parent_id.as_deref().map(sent).unwrap_or(true);
             let thread_ready = candidate.thread_id == candidate.message.message_id
-                || available.contains(candidate.thread_id.as_str());
+                || sent(candidate.thread_id.as_str());
             (parent_ready && thread_ready).then(|| (created_at.clone(), id.clone()))
         });
         let Some(key) = ready else {
@@ -2561,6 +2560,98 @@ mod tests {
         assert!(
             fs::read_dir(&out).expect("out").next().is_none(),
             "a failed write leaves no bundle entry"
+        );
+    }
+
+    #[test]
+    fn a_reply_leaves_after_its_parent_or_not_at_all() {
+        let id = |number: u8| format!("33333333-3333-4333-8333-33333333333{number}");
+        let connection = Connection::open_in_memory().expect("journal");
+        connection
+            .execute_batch(
+                "CREATE TABLE legacy_import_messages (legacy_message_id TEXT, sender_role TEXT,
+                     legacy_created_at TEXT, manifest_digest TEXT, channel_id TEXT);
+                 CREATE TABLE events (event_id TEXT, kind TEXT, channel_id TEXT, created_at TEXT);
+                 CREATE TABLE legacy_quarantine (item_id TEXT, item_kind TEXT, reason TEXT,
+                     cutover_id TEXT);
+                 CREATE TABLE memberships (agent_id TEXT, display_name TEXT, channel_id TEXT);
+                 CREATE TABLE message_attachments (message_id TEXT, name TEXT, size_bytes INTEGER,
+                     sha256 TEXT, spool_id TEXT, channel_id TEXT, attachment_index INTEGER);
+                 CREATE TABLE messages (message_id TEXT, thread_id TEXT, parent_id TEXT, kind TEXT,
+                     subject TEXT, body TEXT, requires_response INTEGER, created_at TEXT,
+                     evicted_at TEXT, actor_agent_name TEXT, sender_agent_id TEXT,
+                     recipient_agent_id TEXT, channel_id TEXT, manifest_digest TEXT);
+                 INSERT INTO memberships VALUES
+                     ('o', 'owner', 'c'), ('i', 'infra', 'c'), ('x', 'someone', 'c');",
+            )
+            .expect("schema");
+        // The first asks somebody the share does not know, so it stays here. The
+        // clock of the one who wrote the fourth is behind the third's.
+        for (number, parent, from, to, minute) in [
+            (1, None, "owner", "x", 1),
+            (2, Some(1), "infra", "o", 2),
+            (3, None, "owner", "i", 9),
+            (4, Some(3), "infra", "o", 3),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO messages VALUES (?1, ?2, ?3, ?4, 's', 'b', 0, ?5, NULL, ?6, ?7,
+                         ?8, 'c', '')",
+                    params![
+                        id(number),
+                        id(parent.unwrap_or(number)),
+                        parent.map(id),
+                        if parent.is_some() {
+                            "answer"
+                        } else {
+                            "question"
+                        },
+                        format!("2026-01-01T00:0{minute}:00.000Z"),
+                        from,
+                        &from[..1],
+                        to
+                    ],
+                )
+                .expect("message");
+        }
+        let row = CutoverRow {
+            cutover_id: String::new(),
+            channel_id: "c".into(),
+            legacy_channel_id: CHANNEL.into(),
+            share_root: PathBuf::new(),
+            role: ROLE_OWNER.into(),
+            role_map: role_map(),
+            state: String::new(),
+            plan_at: String::new(),
+            plan_message_count: 0,
+            plan_ordered_digest: String::new(),
+            freeze_at: None,
+            freeze_message_count: None,
+            freeze_ordered_digest: None,
+            delta_batch_id: None,
+            parity_at: None,
+            parity_report_json: None,
+            activated_at: None,
+            rolled_back_at: None,
+            rollback_export_dir: None,
+            rollback_report_json: None,
+            rollback_reason: None,
+            updated_at: String::new(),
+        };
+        let plan = build_export(&connection, &row, &scan(Vec::new()), Path::new("")).expect("plan");
+        let sent: Vec<_> = plan.messages.iter().map(|m| m.message_id.clone()).collect();
+        assert_eq!(sent, [id(3), id(4)]);
+        let held: Vec<_> = plan
+            .quarantined
+            .iter()
+            .map(|item| (item.item_id.clone(), item.reason))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (id(1), REASON_UNMAPPED_SENDER),
+                (id(2), REASON_MISSING_PARENT)
+            ]
         );
     }
 

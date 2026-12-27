@@ -188,16 +188,18 @@ async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
     let secure = address(state, &runtime).await.starts_with("https://");
     Ok(match runtime.writer.run(work).await {
         Ok(Ok(session)) => {
+            let Some(session) = session.into() else {
+                // Whoever was signed in stays so. The page can tell this apart.
+                return Ok(json_reply(json!({ "signed_in": false })));
+            };
             let mut response = done();
-            if let Some(session) = session.into() {
-                set_cookies(
-                    &mut response,
-                    &session.session,
-                    &session.csrf,
-                    session.seconds,
-                    secure,
-                );
-            }
+            set_cookies(
+                &mut response,
+                &session.session,
+                &session.csrf,
+                session.seconds,
+                secure,
+            );
             response
         }
         Ok(Err(error)) => {
@@ -1352,6 +1354,7 @@ struct Live {
     state: AppState,
     session: WebSession,
     receiver: tokio::sync::broadcast::Receiver<stream::Hint>,
+    stopping: tokio::sync::watch::Receiver<bool>,
     checked: Instant,
     /// Channels this person could not see when last asked.
     hidden: HashSet<String>,
@@ -1369,6 +1372,7 @@ async fn live(
     let mut live = Live {
         _open: open,
         receiver: state.stream().subscribe(),
+        stopping: state.stream().stopping(),
         state,
         session,
         checked: Instant::now(),
@@ -1404,8 +1408,12 @@ async fn live(
 /// The next thing to tell the page, or `None` when the connection must end.
 async fn next_event(live: &mut Live) -> Option<Event> {
     loop {
-        // Waking each second lets a server shutdown finish promptly.
-        let hint = tokio::time::timeout(Duration::from_secs(1), live.receiver.recv()).await;
+        // A quiet feed wakes only to ask whether the sign-in is still good.
+        let quiet = stream::REAUTH_INTERVAL.saturating_sub(live.checked.elapsed());
+        let hint = tokio::select! {
+            _ = live.stopping.wait_for(|stopping| *stopping) => return None,
+            hint = tokio::time::timeout(quiet, live.receiver.recv()) => hint,
+        };
         if live.state.readiness() != Readiness::Ready {
             return None;
         }

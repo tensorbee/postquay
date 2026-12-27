@@ -955,12 +955,22 @@ struct CachedSession {
     last_seen: Instant,
 }
 
-#[derive(Default)]
+/// Shared by the threads of a profile. The server keeps one session per agent
+/// and computer, so a second record would end the session of the first.
+#[derive(Default, Clone)]
 struct SessionCache {
+    /// Held while a session is checked or started, so that only one thread does.
+    starting: Arc<Mutex<()>>,
     /// One cached session per (remote channel, agent). Two local agents of the
     /// same profile in one remote channel keep independent sessions, and a
     /// session for another agent is never silently replaced.
-    sessions: HashMap<(String, String), CachedSession>,
+    sessions: Arc<Mutex<HashMap<(String, String), CachedSession>>>,
+}
+
+impl SessionCache {
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), CachedSession>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn session_key(channel_id: &str, agent_id: &str) -> (String, String) {
@@ -974,6 +984,9 @@ struct WorkerHandle {
     /// Downloads have a thread of their own. One may take minutes, and new
     /// messages and other commands must not wait for it.
     downloads: Sender<WorkerJob>,
+    /// So have uploads: the server may check a large file for minutes. Reading a
+    /// long conversation back takes many requests and goes here too.
+    uploads: Sender<WorkerJob>,
     sign_in: SharedToken,
 }
 
@@ -988,6 +1001,12 @@ impl WorkerHandle {
     fn queue(&self, request: &WorkerRequest) -> &Sender<WorkerJob> {
         match request {
             WorkerRequest::DownloadAttachment { .. } => &self.downloads,
+            WorkerRequest::ReserveUpload { .. }
+            | WorkerRequest::UploadChunk { .. }
+            | WorkerRequest::UploadStatus { .. }
+            | WorkerRequest::CompleteUpload { .. }
+            | WorkerRequest::CancelUpload { .. }
+            | WorkerRequest::HistoryRetrieve { .. } => &self.uploads,
             _ => &self.sender,
         }
     }
@@ -1051,7 +1070,10 @@ impl WorkerRegistry {
         let initial_token = initial_token.map(Zeroizing::new);
         let shared = SignIn::new(initial_token.clone());
         let sign_in = Arc::clone(&shared);
-        let Some(downloads) = self.start_downloads(&identity, &shared) else {
+        let sessions = SessionCache::default();
+        let transfers = |kind| self.start_transfers(kind, &identity, &shared, &sessions);
+        let (Some(downloads), Some(uploads)) = (transfers("downloads"), transfers("uploads"))
+        else {
             return false;
         };
         let spawned = thread::Builder::new()
@@ -1067,6 +1089,7 @@ impl WorkerRegistry {
                     events,
                     initial_token,
                     shared,
+                    sessions,
                     receiver,
                 );
             });
@@ -1079,17 +1102,20 @@ impl WorkerRegistry {
                 identity,
                 sender,
                 downloads,
+                uploads,
                 sign_in,
             },
         );
         true
     }
 
-    /// The profile's download thread. It ends when its queue is dropped.
-    fn start_downloads(
+    /// A thread for the profile's slow transfers. It ends when its queue is dropped.
+    fn start_transfers(
         &self,
+        kind: &str,
         identity: &WorkerIdentity,
         shared: &SharedToken,
+        sessions: &SessionCache,
     ) -> Option<Sender<WorkerJob>> {
         let (sender, receiver) = mpsc::channel::<WorkerJob>();
         let store = Arc::clone(&self.store);
@@ -1099,11 +1125,11 @@ impl WorkerRegistry {
         let events = self.events.clone();
         let identity = identity.clone();
         let shared = Arc::clone(shared);
+        let mut sessions = sessions.clone();
         thread::Builder::new()
-            .name(format!("postquay-downloads-{}", identity.name))
+            .name(format!("postquay-{kind}-{}", identity.name))
             .spawn(move || {
                 let mut cache = TokenCache::new(None, shared);
-                let mut sessions = SessionCache::default();
                 for WorkerJob { request, reply } in receiver {
                     let report = guard(|| {
                         run_job(
@@ -1198,10 +1224,10 @@ fn run_worker(
     events: Sender<WorkerEvent>,
     initial_token: Option<Zeroizing<String>>,
     shared: SharedToken,
+    mut sessions: SessionCache,
     receiver: Receiver<WorkerJob>,
 ) {
     let mut cache = TokenCache::new(initial_token, shared);
-    let mut sessions = SessionCache::default();
     let mut stream: Option<Box<dyn StreamTransport>> = None;
     let mut backoff = ws::StreamBackoff::new(Instant::now());
     let mut last_ping = Instant::now();
@@ -3513,17 +3539,20 @@ fn ensure_session(
     agent_id: &str,
 ) -> Result<String, WorkerFailure> {
     let key = session_key(channel_id, agent_id);
-    if let Some(existing) = sessions.sessions.get(&key) {
+    let starting = Arc::clone(&sessions.starting);
+    let _starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+    let existing = sessions.known().get(&key).cloned();
+    if let Some(existing) = existing {
         if existing.last_seen.elapsed() < SESSION_RENEW_AFTER {
-            return Ok(existing.session_id.clone());
+            return Ok(existing.session_id);
         }
-        let session_id = existing.session_id.clone();
+        let session_id = existing.session_id;
         let response = call_with_token(cache, identity, store, remote, |token| {
             remote.heartbeat_session(&identity.origin, token, &session_id)
         })?;
         match response.status {
             200 => {
-                if let Some(entry) = sessions.sessions.get_mut(&key) {
+                if let Some(entry) = sessions.known().get_mut(&key) {
                     entry.last_seen = Instant::now();
                 }
                 return Ok(session_id);
@@ -3531,7 +3560,7 @@ fn ensure_session(
             404 | 409 => {
                 // The server already ended or does not know this session; there
                 // is nothing left to end before a fresh one is created.
-                sessions.sessions.remove(&key);
+                sessions.known().remove(&key);
             }
             _ => return Err(remote_failure(&response)),
         }
@@ -3549,7 +3578,7 @@ fn ensure_session(
         return Err(remote_failure(&response));
     }
     let session_id = body_string(&response.body, "session_id")?;
-    sessions.sessions.insert(
+    sessions.known().insert(
         key,
         CachedSession {
             session_id: session_id.clone(),
@@ -3571,7 +3600,7 @@ fn renew_session(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<String, WorkerFailure> {
-    sessions.sessions.remove(&session_key(channel_id, agent_id));
+    sessions.known().remove(&session_key(channel_id, agent_id));
     ensure_session(
         cache, sessions, identity, store, remote, channel_id, agent_id,
     )
@@ -3589,13 +3618,14 @@ fn end_session(
     channel_id: &str,
 ) -> Result<(), WorkerFailure> {
     let keys: Vec<(String, String)> = sessions
-        .sessions
+        .known()
         .keys()
         .filter(|(channel, _)| channel == channel_id)
         .cloned()
         .collect();
     for key in keys {
-        let Some(entry) = sessions.sessions.get(&key).cloned() else {
+        let entry = sessions.known().get(&key).cloned();
+        let Some(entry) = entry else {
             continue;
         };
         let response = call_with_token(cache, identity, store, remote, |token| {
@@ -3603,7 +3633,7 @@ fn end_session(
         })?;
         match response.status {
             200 | 204 | 404 | 409 => {
-                sessions.sessions.remove(&key);
+                sessions.known().remove(&key);
             }
             // Keep the entry on a transport or server error so a later stop or
             // heartbeat can end it instead of forgetting it.
@@ -4996,6 +5026,7 @@ mod tests {
                 events_tx,
                 initial_token.map(Zeroizing::new),
                 SharedToken::default(),
+                SessionCache::default(),
                 job_rx,
             );
         });
@@ -5412,6 +5443,7 @@ mod tests {
             identity: identity(),
             sender: mpsc::channel().0,
             downloads: mpsc::channel().0,
+            uploads: mpsc::channel().0,
             sign_in: Arc::clone(&sign_in),
         });
         assert!(sign_in.while_current(|| ()).is_err());
@@ -5444,13 +5476,15 @@ mod tests {
     }
 
     #[test]
-    fn downloads_do_not_queue_with_the_other_work_of_a_profile() {
+    fn transfers_do_not_queue_with_the_other_work_of_a_profile() {
         let (sender, work) = mpsc::channel();
         let (downloads, files) = mpsc::channel();
+        let (uploads, sent) = mpsc::channel();
         let handle = WorkerHandle {
             identity: identity(),
             sender,
             downloads,
+            uploads,
             sign_in: SharedToken::default(),
         };
         for request in [
@@ -5467,6 +5501,11 @@ mod tests {
                 expected_sha256: String::new(),
                 offset: 0,
             },
+            WorkerRequest::CompleteUpload {
+                channel_id: String::new(),
+                agent_id: String::new(),
+                upload_id: String::new(),
+            },
         ] {
             let (reply, _) = mpsc::channel();
             let queue = handle.queue(&request);
@@ -5478,6 +5517,7 @@ mod tests {
         ));
         assert!(work.try_recv().is_err());
         assert!(files.try_recv().is_ok());
+        assert!(sent.try_recv().is_ok());
     }
 
     #[test]
@@ -6584,6 +6624,40 @@ mod tests {
     }
 
     #[test]
+    fn two_threads_of_a_profile_start_one_session() {
+        // The server keeps one: a second would end the session of the first.
+        let remote = ScriptedRemote {
+            session: Some(|_| {
+                thread::sleep(Duration::from_millis(100));
+                session_response()
+            }),
+            ..ScriptedRemote::default()
+        };
+        let sessions = SessionCache::default();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let mut sessions = sessions.clone();
+                let remote = &remote;
+                scope.spawn(move || {
+                    let (mut cache, _) = cached_state();
+                    let store = crate::client::credential::MemoryStore::new();
+                    ensure_session(
+                        &mut cache,
+                        &mut sessions,
+                        &identity(),
+                        &store,
+                        remote,
+                        "chan",
+                        "alpha",
+                    )
+                    .expect("session");
+                });
+            }
+        });
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn ending_a_channel_ends_every_agent_session_and_leaves_other_channels() {
         let remote = ScriptedRemote::default();
         let mut sessions = SessionCache::default();
@@ -6593,7 +6667,7 @@ mod tests {
             ("chan", "beta", "00000000-0000-4000-8000-0000000000b2"),
             ("other", "alpha", "00000000-0000-4000-8000-0000000000b3"),
         ] {
-            sessions.sessions.insert(
+            sessions.known().insert(
                 session_key(channel, agent),
                 CachedSession {
                     session_id: session.to_owned(),
@@ -6615,15 +6689,11 @@ mod tests {
         )
         .expect("end");
         assert_eq!(remote.ends.load(Ordering::SeqCst), 2);
-        assert!(
-            !sessions
-                .sessions
-                .contains_key(&session_key("chan", "alpha"))
-        );
-        assert!(!sessions.sessions.contains_key(&session_key("chan", "beta")));
+        assert!(!sessions.known().contains_key(&session_key("chan", "alpha")));
+        assert!(!sessions.known().contains_key(&session_key("chan", "beta")));
         assert!(
             sessions
-                .sessions
+                .known()
                 .contains_key(&session_key("other", "alpha"))
         );
     }

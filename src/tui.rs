@@ -3461,9 +3461,8 @@ impl LiveState {
                 self.view = LiveView::Channels;
                 self.show_help = false;
                 if let Some(channel_id) = outcome.channel_id.clone() {
-                    self.hidden_channels.insert(channel_id);
+                    self.hide_channel(channel_id);
                 }
-                self.schedule_coordination_read();
             }
             OperatorAction::LifecycleStatus { .. } => {
                 self.lifecycle_loading = false;
@@ -3857,15 +3856,20 @@ impl LiveState {
                 self.lifecycle_job = None;
                 self.detach = None;
                 if let Some(channel_id) = outcome.channel_id.clone() {
-                    self.hidden_channels.insert(channel_id.clone());
-                    if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
-                        self.selected_channel = None;
-                        self.selected_thread = None;
-                    }
+                    self.hide_channel(channel_id);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Take a channel that is gone off the screen at once.
+    fn hide_channel(&mut self, channel_id: String) {
+        if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
+            self.selected_channel = None;
+            self.selected_thread = None;
+        }
+        self.hidden_channels.insert(channel_id);
     }
 
     fn schedule_coordination_read(&mut self) {
@@ -8190,6 +8194,95 @@ mod tests {
         let screen = text(&render(&state, 100, 30, true));
         assert!(screen.contains("other"), "{screen}");
         assert!(!screen.contains("remote"), "{screen}");
+    }
+
+    #[test]
+    fn a_channel_that_was_left_goes_and_the_notice_stays() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![
+            remote_channel(false),
+            channel("c2", "other", vec![]),
+        ]));
+        state.apply_action(
+            &OperatorAction::Leave {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                preview_id: "preview".into(),
+                proposal_id: None,
+            },
+            ActionOutcome {
+                ok: true,
+                message: "Left remote.".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: None,
+            },
+        );
+        assert_eq!(state.selected_channel, None);
+        assert!(
+            state.pending_action.is_none(),
+            "nothing asks about it again"
+        );
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("Left remote."), "{screen}");
+    }
+
+    /// Everything a window says is on it, however often its lines wrap.
+    #[test]
+    fn windows_and_the_channel_summary_make_room_for_wrapped_lines() {
+        let mut crowded = remote_channel(false);
+        crowded.bindings = vec![BindingView {
+            id: "b1".into(),
+            agent: "builder".into(),
+            root: "/synthetic/workspace".into(),
+            root_truncated: false,
+            enabled: true,
+        }];
+        crowded.binding_count = 3;
+        crowded.truncated = true;
+        crowded.roster = (0..4)
+            .map(|index| RosterView {
+                agent_id: format!("agent-{index}"),
+                agent: format!("agent-with-a-long-name-{index}"),
+                kind: "agent".into(),
+                account_id: "account".into(),
+                username: "synthetic-person".into(),
+                hostname: "a-computer-with-quite-a-long-name.example.test".into(),
+                device_id: "device".into(),
+                session_id: None,
+                tool: Some("synthetic-tool".into()),
+                status: "active".into(),
+                last_seen: Some("2026-01-01T00:00:00Z".into()),
+            })
+            .collect();
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![crowded]));
+        for (width, height) in [(110, 34), (150, 40)] {
+            let screen = text(&render(&state, width, height, true));
+            for shown in ["History truncated", "@builder", "+2 more bindings"] {
+                assert!(screen.contains(shown), "{shown} at {width}: {screen}");
+            }
+        }
+        state.show_roster = true;
+        for width in [64, 100] {
+            let screen = text(&render(&state, width, 24, true));
+            assert!(screen.contains("name-3"), "{width}: {screen}");
+            assert!(screen.contains("I or Esc close"), "{width}: {screen}");
+        }
+        state.show_roster = false;
+        state.form = Some(FormState {
+            kind: FormKind::Bind,
+            first: "/synthetic".repeat(18),
+            second: "builder".into(),
+            field: FormField::First,
+            channel_id: Some("c1".into()),
+            channel: Some("remote".into()),
+            profile: None,
+            error: "This folder cannot be used because another agent is already set up in it."
+                .into(),
+        });
+        let screen = text(&render(&state, 64, 24, true));
+        assert!(screen.contains("Esc cancel"), "{screen}");
     }
 
     #[test]

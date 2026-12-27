@@ -40,7 +40,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
@@ -253,8 +253,9 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
     // committed here; a `staged` one resumes the replacement.
     let release = crate::self_update::current_release();
     crate::self_update::recover_pending_before_start(&state).map_err(ServiceError::Update)?;
-    if crate::self_update::current_release() != release {
-        // Recovery switched the program. The new one takes the lock itself.
+    if crate::self_update::current_release() != release || crate::self_update::is_superseded() {
+        // Recovery switched the program, or an earlier attempt did and an old
+        // login item started this one. The new one takes the lock itself.
         drop(lock);
         crate::self_update::continue_as_current().map_err(ServiceError::Update)?;
         return Ok(());
@@ -372,7 +373,7 @@ fn run_daemon(
         workers.ensure(WorkerIdentity::from_runtime(profile), None);
     }
 
-    let (connection_tx, connection_rx) = mpsc::channel::<Connection>();
+    let (connection_tx, connection_rx) = mpsc::channel::<Call>();
     let accept = AcceptLoop::start(state.clone(), connection_tx)?;
     if explicit_start && let Err(error) = lifecycle.set_manual_stop(false) {
         accept.stop(&state);
@@ -555,6 +556,7 @@ fn run_daemon(
     drop(legacy_runtime);
     drop(wake_supervisor);
     accept.stop(&state);
+    ANSWERING.finish(LAST_ANSWERS);
     workers.stop_all();
     result
 }
@@ -605,7 +607,7 @@ fn daemon_loop(
     workers: &mut WorkerRegistry,
     preflight: &mut HashMap<String, Preflight>,
     accept: &AcceptLoop,
-    connection_rx: &Receiver<Connection>,
+    connection_rx: &Receiver<Call>,
     pending: &mut Vec<PendingRemote>,
     sync_runtime: &mut SyncRuntime,
     events: &Receiver<WorkerEvent>,
@@ -672,11 +674,10 @@ fn daemon_loop(
             if done {
                 let entry = pending_imports.remove(import_index);
                 active_imports.remove(&entry.channel_id);
-                if let Some(mut connection) = entry.connection
+                if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
             } else if !pending_imports[import_index].timed_out
                 && Instant::now() >= pending_imports[import_index].deadline
@@ -692,11 +693,10 @@ fn daemon_loop(
                         "The legacy import did not finish in time; re-run it; the next run resumes.",
                     ),
                 );
-                if let Some(mut connection) = pending_imports[import_index].connection.take()
+                if let Some(connection) = pending_imports[import_index].connection.take()
                     && let Some(outcome) = pending_imports[import_index].outcome.take()
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
             } else {
                 import_index += 1;
@@ -711,11 +711,10 @@ fn daemon_loop(
             if done {
                 let entry = pending_cutovers.remove(cutover_index);
                 active_imports.remove(&entry.channel_id);
-                if let Some(mut connection) = entry.connection
+                if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
             } else if !pending_cutovers[cutover_index].timed_out
                 && Instant::now() >= pending_cutovers[cutover_index].deadline
@@ -726,11 +725,10 @@ fn daemon_loop(
                     true,
                     "The legacy cutover step did not finish in time; re-run it; the next run continues from the persisted state.",
                 ));
-                if let Some(mut connection) = pending_cutovers[cutover_index].connection.take()
+                if let Some(connection) = pending_cutovers[cutover_index].connection.take()
                     && let Some(outcome) = pending_cutovers[cutover_index].outcome.take()
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
             } else {
                 cutover_index += 1;
@@ -754,11 +752,10 @@ fn daemon_loop(
                     // adapter now, exactly as an immediate send does.
                     legacy_publish_after_commit(journal, Some(legacy), spool_dir, outcome);
                 }
-                if let Some(mut connection) = entry.connection
+                if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
                 if let Some(upload) = entry.upload {
                     pending_uploads.push(*upload);
@@ -767,7 +764,7 @@ fn daemon_loop(
                 && Instant::now() >= pending_attachments[attach_index].deadline
             {
                 pending_attachments[attach_index].timed_out = true;
-                if let Some(mut connection) = pending_attachments[attach_index].connection.take() {
+                if let Some(connection) = pending_attachments[attach_index].connection.take() {
                     let error = ErrorBody::new(
                         "remote_unavailable",
                         true,
@@ -775,8 +772,7 @@ fn daemon_loop(
                     );
                     let envelope =
                         failure(pending_attachments[attach_index].request_id.clone(), error);
-                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(envelope));
                 }
             } else {
                 attach_index += 1;
@@ -839,11 +835,10 @@ fn daemon_loop(
                         Some(wake),
                     );
                 }
-                if let Some(mut connection) = entry.connection
+                if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
                 {
-                    let _ = connection.send(limit_response(outcome).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(outcome));
                 }
             } else if !pending_hydrations[hydration_index].timed_out
                 && Instant::now() >= pending_hydrations[hydration_index].deadline
@@ -863,9 +858,8 @@ fn daemon_loop(
             match pending_waits[wait_index].poll(journal, sessions) {
                 WaitPoll::Done(envelope) => {
                     let entry = pending_waits.remove(wait_index);
-                    if let Some(mut connection) = entry.connection {
-                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                        let _ = connection.flush();
+                    if let Some(connection) = entry.connection {
+                        answer(connection, limit_response(envelope));
                     }
                 }
                 WaitPoll::Pending => wait_index += 1,
@@ -893,16 +887,14 @@ fn daemon_loop(
                     lifecycle.preferences().paused,
                     Some(wake),
                 );
-                if let Some(mut connection) = entry.connection {
-                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                    let _ = connection.flush();
+                if let Some(connection) = entry.connection {
+                    answer(connection, limit_response(envelope));
                 }
             } else if Instant::now() >= pending[index].deadline
                 && let Some(late) = keep_for_a_late_result(journal, &mut pending[index])
             {
-                if let Some((mut connection, envelope)) = late {
-                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                    let _ = connection.flush();
+                if let Some((connection, envelope)) = late {
+                    answer(connection, limit_response(envelope));
                 }
                 index += 1;
             } else if Instant::now() >= pending[index].deadline {
@@ -929,11 +921,10 @@ fn daemon_loop(
                     }
                     kind => settle_unanswered(journal, sync_runtime, kind, &entry.deferred.replies),
                 }
-                if let Some(mut connection) = entry.connection {
+                if let Some(connection) = entry.connection {
                     let error = remote_timeout(&entry.deferred.kind);
                     let envelope = failure(entry.deferred.request_id.clone(), error);
-                    let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                    let _ = connection.flush();
+                    answer(connection, limit_response(envelope));
                 }
             } else {
                 index += 1;
@@ -1070,10 +1061,9 @@ fn daemon_loop(
             pending_imports.len().max(pending_cutovers.len()) >= MAX_PENDING_ATTACHMENTS;
         sync_runtime.being_sent = operations_being_sent(pending, &pending_uploads);
         for entry in pending_checksums.extract_if(.., |entry| Instant::now() >= entry.deadline) {
-            if let Some(mut connection) = entry.connection {
+            if let Some(connection) = entry.connection {
                 let envelope = failure(entry.request_id, files_unread());
-                let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                let _ = connection.flush();
+                answer(connection, limit_response(envelope));
             }
         }
         let mut ready = None;
@@ -1091,17 +1081,20 @@ fn daemon_loop(
                 ..
             }) => {
                 sync_runtime.checksums = done;
-                Ok((connection, Some(value)))
+                Ok(Call {
+                    connection,
+                    request: Ok(value),
+                })
             }
-            _ => connection_rx
-                .recv_timeout(wait)
-                .map(|connection| (connection, None)),
+            _ => connection_rx.recv_timeout(wait),
         };
         match next {
-            Ok((mut connection, again)) => {
-                let result = handle_connection(
-                    again,
-                    &mut connection,
+            Ok(Call {
+                connection,
+                request,
+            }) => {
+                let result = handle_request(
+                    request,
                     journal,
                     lifecycle,
                     sessions,
@@ -1122,17 +1115,14 @@ fn daemon_loop(
                     DispatchResult::DeferredChecksums(mut checksums) => {
                         if pending_checksums.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(checksums.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             checksums.connection = Some(connection);
                             pending_checksums.push(*checksums);
                         }
                     }
                     DispatchResult::Reply(envelope, stop) => {
-                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                        let _ = connection.flush();
+                        answer(connection, limit_response(envelope));
                         if stop {
                             break;
                         }
@@ -1150,9 +1140,7 @@ fn daemon_loop(
                     DispatchResult::DeferredAttach(attach) => {
                         if pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(attach.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             let mut attach = *attach;
                             attach.connection = Some(connection);
@@ -1162,9 +1150,7 @@ fn daemon_loop(
                     DispatchResult::DeferredHydration(hydration) => {
                         if pending_hydrations.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(hydration.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             let mut hydration = *hydration;
                             hydration.connection = Some(connection);
@@ -1174,9 +1160,7 @@ fn daemon_loop(
                     DispatchResult::DeferredWait(wait) => {
                         if pending_waits.len() >= crate::contract::MAX_PENDING_WAITS {
                             let envelope = failure(wait.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             let mut wait = *wait;
                             wait.connection = Some(connection);
@@ -1186,9 +1170,7 @@ fn daemon_loop(
                     DispatchResult::DeferredImport(import) => {
                         if pending_imports.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(import.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             let mut import = *import;
                             import.connection = Some(connection);
@@ -1199,9 +1181,7 @@ fn daemon_loop(
                     DispatchResult::DeferredCutover(cutover) => {
                         if pending_cutovers.len() >= MAX_PENDING_ATTACHMENTS {
                             let envelope = failure(cutover.request_id.clone(), service_busy());
-                            let _ =
-                                connection.send(limit_response(envelope).to_string().as_bytes());
-                            let _ = connection.flush();
+                            answer(connection, limit_response(envelope));
                         } else {
                             let mut cutover = *cutover;
                             cutover.connection = Some(connection);
@@ -1210,8 +1190,7 @@ fn daemon_loop(
                         }
                     }
                     DispatchResult::ReplyThenBackground(envelope, stop, background) => {
-                        let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-                        let _ = connection.flush();
+                        answer(connection, limit_response(envelope));
                         for deferred in background {
                             if pending.len() < MAX_PENDING_REMOTE {
                                 pending.push(PendingRemote {
@@ -1292,17 +1271,126 @@ fn daemon_loop(
             .map(|(request_id, connection)| (request_id, connection, stopped())),
     );
     for (request_id, connection, error) in answers {
-        let Some(mut connection) = connection else {
+        let Some(connection) = connection else {
             continue;
         };
-        let _ = connection.send(failure(request_id, error).to_string().as_bytes());
-        let _ = connection.flush();
+        answer(connection, failure(request_id, error));
     }
     Ok(())
 }
 
-/// The accepting thread only binds, verifies peers and forwards connections.
-/// The service thread owns the journal and answers every request.
+/// One local command: what it asks, and where its answer goes.
+struct Call {
+    connection: Connection,
+    request: Result<Value, ErrorBody>,
+}
+
+/// Clients that may be slow at the same time without anyone else noticing.
+const MAX_SLOW_CLIENTS: usize = 32;
+/// How long a stopping service lets clients take their answers.
+const LAST_ANSWERS: Duration = Duration::from_secs(3);
+
+/// Runs work that waits for one client on a thread of its own. Beyond the
+/// limit the caller does it, which slows new clients down but loses none.
+struct Attendants {
+    busy: Mutex<usize>,
+    changed: Condvar,
+}
+
+/// Counts one busy thread for as long as it lives, also if it panics.
+struct Attending(&'static Attendants);
+
+impl Drop for Attending {
+    fn drop(&mut self) {
+        *self.0.count() -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+impl Attendants {
+    const fn new() -> Self {
+        Self {
+            busy: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn count(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.busy
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn attend(&'static self, name: &str, work: impl FnOnce() + Send + 'static) {
+        let mut busy = self.count();
+        if *busy >= MAX_SLOW_CLIENTS {
+            drop(busy);
+            return work();
+        }
+        *busy += 1;
+        drop(busy);
+        let attending = Attending(self);
+        // The work is kept here until a thread has it, in case none can start.
+        let work = Arc::new(Mutex::new(Some(work)));
+        let given = Arc::clone(&work);
+        let take = |work: &Mutex<Option<_>>| {
+            work.lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+        };
+        let started = thread::Builder::new().name(name.into()).spawn(move || {
+            let _attending = attending;
+            if let Some(work) = take(&given) {
+                work();
+            }
+        });
+        if started.is_err()
+            && let Some(work) = take(&work)
+        {
+            work();
+        }
+    }
+
+    fn finish(&self, within: Duration) {
+        let deadline = Instant::now() + within;
+        let mut busy = self.count();
+        while *busy > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            busy = self
+                .changed
+                .wait_timeout(busy, left)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
+        }
+    }
+}
+
+static READING: Attendants = Attendants::new();
+static ANSWERING: Attendants = Attendants::new();
+
+/// Send one answer. A client that takes it slowly keeps nobody else waiting.
+fn answer(mut connection: Connection, envelope: Envelope) {
+    ANSWERING.attend("postquay-ipc-answer", move || {
+        let _ = connection.send(envelope.to_string().as_bytes());
+        let _ = connection.flush();
+    });
+}
+
+fn read_request(connection: &mut Connection) -> Result<Value, ErrorBody> {
+    let buffer = connection
+        .recv(REQUEST_LIMIT)
+        .map_err(|error| match error {
+            ipc::Error::InvalidState(_) => request_too_large(),
+            _ => invalid_request(),
+        })?;
+    serde_json::from_slice(&buffer).map_err(|_| invalid_request())
+}
+
+/// The accepting thread binds, verifies peers and has each request read. The
+/// service thread owns the journal and decides every answer.
 struct AcceptLoop {
     handle: thread::JoinHandle<()>,
     shutdown: Arc<AtomicBool>,
@@ -1310,7 +1398,7 @@ struct AcceptLoop {
 }
 
 impl AcceptLoop {
-    fn start(state: PathBuf, connections: mpsc::Sender<Connection>) -> Result<Self, ServiceError> {
+    fn start(state: PathBuf, connections: mpsc::Sender<Call>) -> Result<Self, ServiceError> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
@@ -1334,10 +1422,15 @@ impl AcceptLoop {
                         break;
                     }
                     match listener.accept() {
-                        Ok(connection) => {
-                            if connections.send(connection).is_err() {
-                                break;
-                            }
+                        Ok(mut connection) => {
+                            let connections = connections.clone();
+                            READING.attend("postquay-ipc-read", move || {
+                                let request = read_request(&mut connection);
+                                let _ = connections.send(Call {
+                                    connection,
+                                    request,
+                                });
+                            });
                         }
                         Err(ipc::Error::PeerRejected | ipc::Error::Disconnected) => continue,
                         Err(error) => {
@@ -2781,6 +2874,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "queue_resubmit"
         | "legacy_import"
         | "legacy_cutover_plan"
+        | "legacy_cutover_activate"
         | "legacy_cutover_freeze"
         | "legacy_cutover_import_delta"
         | "legacy_cutover_parity"
@@ -3738,10 +3832,9 @@ impl PendingHydration {
     /// never starts a second download of the same file.
     fn answer_timeout(&mut self) {
         self.timed_out = true;
-        if let Some(mut connection) = self.connection.take() {
+        if let Some(connection) = self.connection.take() {
             let envelope = failure(self.request_id.clone(), ErrorBody::remote_unavailable());
-            let _ = connection.send(limit_response(envelope).to_string().as_bytes());
-            let _ = connection.flush();
+            answer(connection, limit_response(envelope));
         }
     }
 
@@ -5739,9 +5832,8 @@ enum DispatchResult {
 }
 
 #[allow(clippy::too_many_arguments)] // The injected runtime state is passed explicitly; grouping hides the daemon wiring.
-fn handle_connection(
-    again: Option<Value>,
-    connection: &mut Connection,
+fn handle_request(
+    request: Result<Value, ErrorBody>,
     journal: &mut Journal,
     lifecycle: &mut Lifecycle,
     sessions: &mut Sessions,
@@ -5757,33 +5849,9 @@ fn handle_connection(
     legacy: Option<&crate::legacy::LegacyRuntime>,
     active_imports: &HashSet<String>,
 ) -> DispatchResult {
-    let value = if let Some(value) = again {
-        value
-    } else {
-        let buffer = match connection.recv(REQUEST_LIMIT) {
-            Ok(buffer) => buffer,
-            Err(ipc::Error::InvalidState(_)) => {
-                return DispatchResult::Reply(
-                    failure(domain::request_id(), request_too_large()),
-                    false,
-                );
-            }
-            Err(_) => {
-                return DispatchResult::Reply(
-                    failure(domain::request_id(), invalid_request()),
-                    false,
-                );
-            }
-        };
-        match serde_json::from_slice(&buffer) {
-            Ok(value) => value,
-            Err(_) => {
-                return DispatchResult::Reply(
-                    failure(domain::request_id(), invalid_request()),
-                    false,
-                );
-            }
-        }
+    let value = match request {
+        Ok(value) => value,
+        Err(error) => return DispatchResult::Reply(failure(domain::request_id(), error), false),
     };
     dispatch_async(
         &value,
@@ -20221,6 +20289,43 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_slow_client_keeps_nobody_else_waiting() {
+        let state = tempfile::tempdir().expect("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(state.path(), private).expect("private");
+        }
+        let (calls, received) = mpsc::channel();
+        let accept = AcceptLoop::start(state.path().to_path_buf(), calls).expect("accept");
+        // These connect and say nothing.
+        let silent: Vec<_> = (0..3)
+            .map(|_| ipc::connect(state.path()).expect("connect"))
+            .collect();
+        let mut client = ipc::connect(state.path()).expect("connect");
+        client.send(b"{\"command\":\"status\"}").expect("send");
+        client.finish_send().expect("finish");
+        let call = received.recv_timeout(Duration::from_millis(1500));
+        let call = call.expect("the request that arrived is served");
+        assert_eq!(call.request.expect("request")["command"], "status");
+        // This one takes its answer only after a while.
+        let long = Value::String("x".repeat(900_000));
+        let started = Instant::now();
+        answer(
+            call.connection,
+            Envelope::success("request".to_owned(), json!({}), long),
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(300));
+        let taken = client.recv(RESPONSE_LIMIT).expect("the whole answer");
+        assert!(taken.len() > 900_000);
+        let _ = client.acknowledge();
+        drop(silent);
+        accept.stop(state.path());
+    }
+
     /// One pending hydration for an in-memory journal row. The worker is never
     /// started; the test feeds the report directly.
     fn pending_hydration(
@@ -26434,6 +26539,12 @@ mod tests {
                 "coordination_duty_create",
                 "coordination_override",
                 "legacy_import",
+                "legacy_cutover_plan",
+                "legacy_cutover_freeze",
+                "legacy_cutover_import_delta",
+                "legacy_cutover_parity",
+                "legacy_cutover_activate",
+                "legacy_cutover_rollback_export",
             ] {
                 let budget = client_read_timeout(command);
                 assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");

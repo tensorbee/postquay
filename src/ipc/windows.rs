@@ -34,9 +34,9 @@ pub struct Connection {
 }
 
 // SAFETY: a `Connection` only owns a pipe handle, a role flag and a read
-// budget. Handles may be used from another thread once the accepting thread
-// hands the connection to the service thread; the service thread performs every
-// read, write and close.
+// budget. Handles may be used from any thread, and only one thread has the
+// connection at a time: it is moved from the one that reads the request to the
+// service thread, and from there to the one that sends the answer.
 unsafe impl Send for Connection {}
 
 impl Drop for Connection {

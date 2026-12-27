@@ -1,0 +1,371 @@
+{
+ "checks_run": [
+  "Static code and documentation audit only (read-only sandbox with no network; cargo build, cargo test, and live CLI/daemon/TUI execution could not be run)."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-003",
+   "note": "Incomplete fix. src/skills.rs:365-397 now waits up to 30 s on .postquay/skills.lock and tests/skills.rs:884-898 verifies lock contention, but skills::run() (src/skills.rs:1224-1255) still runs preflight() BEFORE lock_manifest(). Concurrent installs sharing a root (e.g. --host codex and --host antigravity, both .agents/skills) still race and fail with skill_conflict; concurrent_installs_keep_both_roots only tests disjoint roots (codex vs claude-code). Reported as CLI2-001."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-008",
+   "note": "Verified fixed. contract::REPLY_FIELDS (src/contract.rs:206-218), messages::ReplyPayload (src/messages.rs:44-55), service::reply (src/service.rs:7958-7976), PendingUpload::poll (src/service.rs:4377-4402), and submit_publish (src/service.rs:17816-17860) all propagate lease_id and fencing. Regression test in tests/claims.rs:730-748 exercises reply under an active claim."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-058",
+   "note": "Incomplete fix. explain() and 1-2 word command --help were added (src/cli.rs:647-691, 3745-3773), but (1) asked_for_help() rejects 3-word commands like legacy cutover plan --help and server key create --help with unsupported_command, (2) doctor_command() (src/cli.rs:3947-3971) bypasses failure() and prints raw JSON on stdout even on a TTY without --json, and (3) for_a_person() (src/cli.rs:3737-3743) treats postquay run PROGRAM --json as JSON mode. Reported as CLI2-004."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed. docs/guide/index.html (lines 1618-1635, 1665-1670, 1705) now accurately documents passwords and passkeys for web sign-in and approvals."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-001",
+   "note": "Verified fixed. src/cli.rs:705-759 blocks device, agent rename, and agent assign when has_session is true (tested by an_agent_session_cannot_change_computers_or_owners), and daemon IPC (src/service.rs:6075-6102) rejects any session field on non-agent commands with operator_forbidden."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-002",
+   "note": "Verified fixed (together with LC-007 and LC-008). src/bindings.rs:1767-1806 fixes the swapped (origin, binding_count) tuple and filters remote bindings to this computer's agent; src/service.rs:15308-15341 counts local bindings by local_channel_id; covered by bindings::tests::only_this_computers_agent_stands_for_a_remote_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC-007",
+   "note": "Verified fixed. Covered by the same src/bindings.rs:1767-1806 and src/service.rs:15308-15341 remote roster binding-count fix as CLI-002."
+  },
+  {
+   "depth": "full",
+   "module": "LC-008",
+   "note": "Verified fixed. Covered by the same src/bindings.rs:1767-1806 tuple fix as CLI-002."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-003",
+   "note": "Mostly fixed, minor remaining inaccuracies. join-preview, action: \"join\", and operation_id were removed from skills/postquay-coordinator/SKILL.md and tests/guide.rs checks mentioned commands against CLI help. However, SKILL.md:24 still tells agents to use \"action acknowledge\" without naming postquay agent transition acknowledge EVENT_ID --json (sending action:\"acknowledge\" to transition --stdin fails with invalid_request), and prompts/README.md:49 still instructs an agent to join a channel. Reported in CLI2-008."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-004",
+   "note": "Verified fixed. src/skills.rs:527-542 derives managed_roots() from the manifest across preflight(), update(), and uninstall(), tested in tests/skills.rs:1032-1046."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-005",
+   "note": "Incomplete fix. self_update_command() (src/cli.rs:4076-4120) now refuses confirmation_required in --json mode without prompting, but four sibling --json commands still prompt interactively on a TTY: self_rollback_command (src/cli.rs:4165-4191), uninstall --purge-data --json (src/cli.rs:4241-4265, src/self_update.rs:724-731), connect --json (src/cli/onboard.rs:176-200), and server setup --json (src/cli/server_admin.rs:314-319, 513-536). Reported as CLI2-003."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-006",
+   "note": "Verified fixed. src/cli.rs:5130 delegates service_exit_code() directly to domain::exit_code_for(), unified with ErrorBody::exit_code() and tested by every_error_exits_the_same_way_wherever_it_was_found."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-007",
+   "note": "Verified fixed. src/cli/onboard.rs:750-760 passes the caller's current folder into session_launch, which spawns in folder.unwrap_or(root) (src/cli.rs:4973); covered by tests/onboard.rs:233-236."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-008",
+   "note": "Verified fixed. src/cli.rs:2306-2371 and 2513-2548 validate UUIDs before IPC and return invalid_payload."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-009",
+   "note": "Incomplete fix. parse_command_args() now rejects duplicate value flags and --prefixed values, and for_a_person() stops at --. However, parse_command_args() (src/cli.rs:1510-1512) still accepts duplicate switches, and 10 other hand-rolled parsers (route_queue, route_serve, route_history, route_wake, route_job, route_skills, parse_legacy_flags, parse_launch, parse_inbox_args, parse_wait_args) still overwrite duplicate flags and/or swallow a following --flag token as a value. Reported as CLI2-006."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-010",
+   "note": "Incomplete fix. checked_profiles() (src/cli/onboard.rs:334-360) fixed the 5-second stall by polling only auth-broken profiles, but the multi-organisation bug in connect --key-stdin is still live: src/cli/onboard.rs:230-250 passes empty organisation/organisation_id to free_profile() (lines 365-399), which matches any existing profile on the same origin and refuses profile_exists for Org B before exchanging the key (or reuses a logged-out Org A profile name). No regression test exists for CLI-010. Reported as CLI2-002."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-011",
+   "note": "Partially fixed. src/cli.rs:4330 changed < to <= MAX_INVITATION so 513 bytes trigger input_too_large, but read_masked_line() (src/cli.rs:4316-4340) still leaks terminal raw mode if event::read()? returns Err, and leading whitespace counts toward the 513-byte buffer before line.trim(). Reported as CLI2-007."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-012",
+   "note": "Mostly fixed, minor remaining drift. server approve link parsing (src/cli/server_admin.rs:344-354) matches workers.rs:2775 and docs/coordination.md removed join-preview. Remaining doc/help inaccuracies: docs/agents.md:94,115 claims features.wake: true (actual contract is an object) and legacy_not_isolated exit 6 (actual code is 2); src/cli.rs help() omits 4 agent verbs from Agent commands summary and cites outdated schema versions 7/9/12. Reported in CLI2-008."
+  },
+  {
+   "depth": "full",
+   "module": "src/main.rs",
+   "note": "Read all 54 lines. Confirmed no SIGINT/SIGTERM handling around cli::run or session_launch."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli.rs",
+   "note": "Read all 7,429 lines: routing, flag parsers, help(), banner(), for_a_person(), failure(), session_launch(), agent/channel/history/wake/skills/legacy/self/doctor commands, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/onboard.rs",
+   "note": "Read all 816 lines: connect, here, web, run_agent, free_profile, checked_profiles, ensure_service, and tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/server_admin.rs",
+   "note": "Read all 655 lines: server setup, invite, people, reset, remove, key create/list/revoke, approve, and TTY prompting."
+  },
+  {
+   "depth": "full",
+   "module": "src/skills.rs",
+   "note": "Read all 1,485 lines: manifest, locking, managed_roots, preflight, plan, install, update, uninstall, diffing, path validation."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read all 471 lines: COMMANDS, features(), limits(), field allowlists, and contract tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs",
+   "note": "Read lines 1-1600 covering ErrorBody, exit_code_for(), and Envelope serialization."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs",
+   "note": "Read all 2,258 lines including remote roster binding_count projection and binding resolution."
+  },
+  {
+   "depth": "full",
+   "module": "src/session.rs",
+   "note": "Read lines 1-800 covering session handle passing (memfd/shm FD 3), spawn(), read_handle(), and Grant enforcement."
+  },
+  {
+   "depth": "full",
+   "module": "src/client/mod.rs",
+   "note": "Read all 410 lines covering ClientError and profile name validation."
+  },
+  {
+   "depth": "full",
+   "module": "src/service.rs",
+   "note": "Partial deep audit (lines 1-18500): client_read_timeout(), IPC dispatch, operator_forbidden check, reply/publish/upload lease_id propagation, remote roster, login_complete, transition_apply_command, and legacy cutover deferred commands. Remaining daemon sections beyond line 18500 not read."
+  },
+  {
+   "depth": "full",
+   "module": "src/workers.rs",
+   "note": "Partial audit (lines 1-1600, 2500-3299): worker loop, approval_url formatting, coordination/transition settlement."
+  },
+  {
+   "depth": "full",
+   "module": "src/self_update.rs",
+   "note": "Partial audit (lines 1-800): version_json, update/rollback/uninstall flows and TTY confirmation prompt."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs",
+   "note": "Partial audit (lines 1-800): ReplyPayload lease_id/fencing deserialization and staging."
+  },
+  {
+   "depth": "full",
+   "module": "src/wake.rs",
+   "note": "Partial audit (lines 1-1600): wake status/configure validation and launcher spawning."
+  },
+  {
+   "depth": "full",
+   "module": "src/doctor.rs",
+   "note": "Partial audit (lines 1-800): doctor options, envelope construction, and write_bundle."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/{approvals,db,people,error,transitions}.rs",
+   "note": "Partial audit verifying approval links, multi-org script key exchange, and transition endpoints referenced by CLI/admin commands."
+  },
+  {
+   "depth": "full",
+   "module": "skills/, prompts/README.md, README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/",
+   "note": "Read all bundled skill files (SKILL.md and openai.yaml), prompts/README.md, README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/index.html (all text sections), docs/guide/operator-reference.html, docs/hld/17-keys-and-web-app.md, and docs/release/RELEASE_{CANDIDATE,DECISION}.md."
+  },
+  {
+   "depth": "full",
+   "module": "tests/{skills,onboard,cli,guide,agent_contract,claims,exit_s09}.rs",
+   "note": "Read CLI, onboarding, skills, guide, agent contract, claims (lines 1-800), and exit_s09 (lines 1-800) tests to verify regression coverage of earlier fixes."
+  }
+ ],
+ "findings": [
+  {
+   "category": "agent-integration",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/cli.rs:4973-4989 (session_launch) spawns the child via session::spawn() and blocks in child.wait(), followed by service::session_revoke(session_id) on line 4984. Neither src/main.rs:49-51 nor session_launch() installs a SIGINT or SIGTERM handler (unlike terminal::run() in TUI/demo). session::spawn() (src/session.rs) does not change the child's process group or signal mask.",
+   "id": "CLI2-005",
+   "impact": "Pressing Ctrl-C inside any interactive coding agent launched with `postquay run claude`, `postquay run codex`, or `postquay run bash` (which catches SIGINT to interrupt generation/input rather than exiting) immediately terminates the `postquay` wrapper via SIG_DFL. The coding agent is orphaned on the TTY while still holding FD 3, and `service::session_revoke(session_id)` is never called\u2014leaving the approved session capability valid in the daemon for up to its full TTL (default 8 hours) even after the user believes the wrapper exited or when a CI/supervisor sends SIGTERM to `postquay`.",
+   "location": "src/cli.rs:4973-4989 (session_launch), src/main.rs:49-51",
+   "recommendation": "While waiting on the child in `session_launch()`, ignore `SIGINT` in the `postquay` wrapper (standard POSIX shell/wrapper behavior for foreground interactive children, so Ctrl-C goes solely to the foreground child and `postquay` stays alive until the child exits and then revokes the session). On `SIGTERM`/`SIGHUP`, forward the signal to the child, wait briefly for exit (or terminate), and ensure `service::session_revoke(session_id)` runs via an RAII guard before exiting.",
+   "regression_risk": "low",
+   "reproduction": "1. Run `postquay run sh -c 'trap \"echo caught\" INT; sleep 10'` (or `postquay run claude` / `postquay run codex`) in an interactive terminal.\n2. Press Ctrl-C.\n3. Observe `postquay` exits immediately with signal 2 while the child keeps running on the TTY and `service::session_revoke(session_id)` is skipped; the session remains valid in the daemon until TTL expiry (default 8 h).\n4. Alternatively, send `SIGTERM` to the `postquay` PID while the child is running; `postquay` terminates without calling `session_revoke`.",
+   "root_cause": "`session_launch()` relies on straight-line execution after `child.wait()` to call `service::session_revoke(session_id)` without masking `SIGINT` or catching `SIGTERM`/`SIGHUP` in the wrapper process.",
+   "severity": "P1",
+   "status": "confirmed",
+   "title": "`postquay run` / `session launch` lacks SIGINT/SIGTERM handling, orphaning interactive agents and leaking live sessions",
+   "tradeoffs": "Ignoring `SIGINT` in the wrapper while waiting on the child ensures Ctrl-C controls the child agent cleanly; if a child ignores `SIGINT` permanently, the user can still stop it via `SIGTERM` or `SIGQUIT`, and the wrapper's `SIGTERM` handler forwards termination and revokes the session.",
+   "verification": "Add an integration test that spawns `postquay session launch` wrapping a child that traps `SIGINT`, sends `SIGINT` to the process group, asserts `postquay` remains alive until the child exits and revokes the session afterward; add a second test sending `SIGTERM` to `postquay` and verifying the session is revoked in the daemon immediately."
+  },
+  {
+   "category": "concurrency",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/skills.rs:1219-1255 (`skills::run`): lines 1228, 1236, and 1244 call `preflight(&project_root, &selection, &manifest, action, force)?` BEFORE `ensure_state_dir` and `lock_manifest(&state_dir)?` (lines 1229-1230, 1237-1238, 1245-1246). `install()`/`update()`/`uninstall()` reload the manifest after locking, but `preflight()` is never re-run under the lock; instead `preflight()` inspects the live filesystem against the stale pre-lock manifest. Meanwhile `tests/skills.rs::concurrent_installs_keep_both_roots` only runs `--host codex` (.agents/skills) concurrently with `--host claude-code` (.claude/skills), which do not share a directory.",
+   "id": "CLI2-001",
+   "impact": "Incomplete fix for PQ-003. Two concurrent `postquay skills install` (or `update`) invocations targeting hosts that share a root (such as `codex`, `antigravity`, and `opencode`, which all write `.agents/skills`) race: process B runs unlocked `preflight()` while process A has written files into `.agents/skills` but not yet atomically updated `.postquay/skills.json`. Process B classifies A's files as `unmanaged` and aborts with `skill_conflict` (exit 6), even though the lock was specifically introduced to serialize concurrent skill installs. Similarly, `uninstall` runs unlocked `preflight()` against a stale manifest before acquiring the lock.",
+   "location": "src/skills.rs:1219-1255 (skills::run)",
+   "recommendation": "Acquire `lock_manifest()` (after `ensure_state_dir`) BEFORE loading the manifest and running `preflight()` for mutating actions (`Install`, `Update`, `Uninstall`). Keep `Plan` lock-free and side-effect-free (it must not create `.postquay`). If `Install`/`Update`/`Uninstall` fail preflight on a brand-new project with no `.postquay`, clean up an empty `.postquay` or acquire the lock only inside an existing helper after cheap lexical validation (`canonical_project`, `selection`).",
+   "regression_risk": "low",
+   "reproduction": "1. In an empty project directory, launch `postquay skills install --host codex --json` and `postquay skills install --host antigravity --json` concurrently.\n2. When process B executes `load_manifest()` + `preflight()` (`src/skills.rs:1224-1228`) after process A writes `.agents/skills/postquay/SKILL.md` but before process A writes `.postquay/skills.json`, process B sees `unmanaged` files and fails with `skill_conflict` (exit 6) instead of waiting on `skills.lock` and succeeding cleanly.",
+   "root_cause": "`PQ-003` added blocking wait to `lock_manifest()` (`src/skills.rs:365-397`), but left `load_manifest()` and `preflight()` outside the lock in `skills::run()`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-003 incomplete: `skills::run()` runs unlocked `preflight()` before `lock_manifest()`, racing on shared roots",
+   "tradeoffs": "Creating `.postquay` before `preflight()` on `install`/`update` means a refused `install` (e.g., `host_required` or `skill_conflict`) might create `.postquay/skills.lock` unless `selection`/`project` checks run first or an empty `.postquay` is removed on refusal when no manifest exists. Keeping `plan` unlocked preserves the contract that `plan` writes nothing.",
+   "verification": "Update `tests/skills.rs` with a concurrent test installing `--host codex` and `--host antigravity` (shared `.agents/skills` root) simultaneously\u2014or holding `skills.lock` while files are staged\u2014and verify both succeed and `.postquay/skills.json` records both hosts. Also verify a failed `install` on an empty project still leaves no stray files if required by existing tests."
+  },
+  {
+   "category": "cli-contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/cli/onboard.rs:230-250 (`connect_key_stdin`): calls `free_profile(&profiles, options.profile.as_deref(), &origin, \"\", \"\")` before exchanging the script key. In `free_profile()` (src/cli/onboard.rs:365-399), `same` checks `profile.origin == origin && (organisation_id.is_empty() || profile.organisation_id == organisation_id)`. Because `organisation_id` is `\"\"`, `same` matches ANY profile on the same server origin regardless of organisation. If that profile is signed in, `free_profile` returns `profile_exists` (exit 2) unless `--profile` is explicitly passed; if that profile is logged out, `free_profile` reuses its name and `login_complete` (`src/service.rs:7620-7640`) sees a different `organisation_id` and silently assigns `<orgA>-2`.",
+   "id": "CLI2-002",
+   "impact": "Incomplete fix for CLI-010. On a multi-organisation Postquay server (one origin hosting Org A and Org B), an operator or CI script that already has a signed-in profile for Org A cannot run `postquay connect --key-stdin --origin https://server` with a script key for Org B without manually guessing a `--profile` name\u2014it fails immediately with `profile_exists` before even contacting `/v1/auth/exchange`. If Org A is logged out, the Org B script key inherits a misleading `<orgA>-2` profile name. No regression test was added for CLI-010.",
+   "location": "src/cli/onboard.rs:230-250 (connect_key_stdin), src/cli/onboard.rs:365-399 (free_profile)",
+   "recommendation": "For `connect --key-stdin`, do not pre-resolve the profile name with empty `organisation_id` against existing profiles before knowing the key's organisation. When `--profile` is omitted, either pass a server-returned organisation slug after exchanging the key (or let the daemon/service `login_complete` choose a free profile name from the exchanged session's verified `organisation_slug` and `organisation_id`), only checking `profile_exists` when the server's verified `(origin, organisation_id)` actually matches an existing signed-in profile.",
+   "regression_risk": "low",
+   "reproduction": "1. Connect a machine to Org A on `https://postquay.example` (creates signed-in profile `org-a`).\n2. Obtain a script key for Org B on the same origin `https://postquay.example`.\n3. Run `printf '%s\\n' \"$KEY\" | postquay connect --key-stdin --origin https://postquay.example --json`.\n4. `connect_key_stdin()` calls `free_profile(..., origin, \"\", \"\")`, which matches `org-a` because `organisation_id.is_empty()` is true, and returns `profile_exists` without ever exchanging the script key.",
+   "root_cause": "`CLI-010` fixed the 5-second wait in `checked_profiles()`, but left `connect_key_stdin()` calling `free_profile()` with empty `organisation` and `organisation_id` prior to key exchange.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "CLI-010 incomplete: `connect --key-stdin` still conflates organisations on the same server origin",
+   "tradeoffs": "Choosing the default profile name after key exchange (or inside `login_complete` when profile is `None`) requires ensuring `profile_exists` still refuses duplicate connections to the same `(origin, organisation_id)` before persisting, and revoking/logging out the newly minted session if a duplicate is detected.",
+   "verification": "Add an onboarding integration test in `tests/onboard.rs` against a test server with two organisations (Org A and Org B) on the same origin: connect Org A, then connect Org B via `connect --key-stdin --origin URL --json` without `--profile` and verify it succeeds under a distinct profile name; then repeat for Org A and verify duplicate connection is still handled cleanly."
+  },
+  {
+   "category": "cli-contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "docs/agents.md:113 states \"No prompts or coloured text in JSON mode.\" CLI-005 fixed `self_update_command` (`src/cli.rs:4076-4120`), but four sibling commands that take an explicit `--json` flag still prompt interactively on stdin/stderr when stdout/stdin is a TTY:\n1. `self_rollback_command` (`src/cli.rs:4165-4191`): skips the preview text when `json` is true, but line 4186 still calls `typed_confirmation(\"Type ROLLBACK to confirm: \", \"ROLLBACK\")` when `!yes`.\n2. `uninstall_command` (`src/cli.rs:4241-4265`) calls `self_update::uninstall(options.yes, options.purge_data)` without passing `options.json`; `src/self_update.rs:724-731` prompts `\"Type DELETE to erase local data: \"` on a TTY when `purge_data && !yes`.\n3. `onboard::connect` (`src/cli/onboard.rs:176-200`) computes `interactive = !options.yes && is_interactive()` without checking `options.json`, passing `interactive = true` to `ensure_service()`, which prompts `\"Start Postquay when you log in? [Y/n]\"` on a TTY.\n4. `server_admin::setup` (`src/cli/server_admin.rs:314-319, 513-536`) calls `answer()` which checks `io::stdin().is_terminal()` without checking `options.json`, prompting for organisation/name/address on a TTY even with `--json`.",
+   "id": "CLI2-003",
+   "impact": "Incomplete fix for CLI-005. Automation, IDE terminals, PTY-based wrappers, or agent/operator scripts invoking `self rollback --json`, `uninstall --purge-data --json`, `connect LINK --json`, or `server setup --json` on a PTY hang waiting for interactive confirmation or emit human prompts instead of returning a machine-readable JSON refusal (`confirmation_required` / `invalid_request`) or skipping optional interactive setup.",
+   "location": "src/cli.rs:4165-4191 (self_rollback_command), src/cli.rs:4241-4265 & src/self_update.rs:724-731 (uninstall), src/cli/onboard.rs:176-200 (connect), src/cli/server_admin.rs:314-319, 513-536 (setup/answer)",
+   "recommendation": "Make `--json` strictly non-interactive everywhere it is an opt-in output mode:\n- In `self_rollback_command`: when `!yes && json`, return `failure(ErrorBody::confirmation_required())` immediately (matching `self_update_command`).\n- In `uninstall_command` / `self_update::uninstall`: pass `json` (or `allow_prompt = !options.json`) and return `ErrorBody::confirmation_required()` when `purge_data && !yes && json`.\n- In `onboard::connect`: set `interactive = !options.yes && !options.json && is_interactive()`.\n- In `server_admin::answer`: accept `json: bool` and refuse missing required fields without prompting when `json` is true.",
+   "regression_risk": "low",
+   "reproduction": "Run any of the following attached to a PTY (without `--yes`):\n1. `postquay self rollback --json` -> prints `Type ROLLBACK to confirm: ` and blocks on stdin.\n2. `postquay uninstall --purge-data --json` -> prints `Type DELETE to erase local data: ` and blocks on stdin.\n3. `postquay connect <LINK> --json` (when login startup not yet installed) -> prints `Start Postquay when you log in? [Y/n]` and blocks on stdin.\n4. `postquay server setup --json` -> prompts `Organisation name:` on stderr and blocks on stdin.",
+   "root_cause": "`CLI-005` fixed `self_update_command` in isolation instead of auditing all optional-`--json` command handlers for interactive TTY prompts.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "CLI-005 incomplete: four sibling `--json` commands still block on interactive TTY prompts",
+   "tradeoffs": "Operators running `--json` on a TTY must pass `--yes` (for `rollback`/`uninstall --purge-data`) or explicit flags (for `server setup`), which matches the already-fixed `self update --json` contract and `docs/agents.md:113`.",
+   "verification": "Add PTY or unit tests verifying that `self rollback --json`, `uninstall --purge-data --json`, `connect ... --json`, and `server setup --json` never prompt and return structured JSON envelopes (`confirmation_required` / missing-arg error or non-interactive completion)."
+  },
+  {
+   "category": "cli-ux",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "Three remaining gaps in the PQ-058 human-CLI/help fix:\n1. `asked_for_help()` (`src/cli.rs:681-691`) requires `(1..=2).contains(&command.len())`. Because `help()` documents 3-word commands (`legacy cutover plan`, `legacy cutover freeze`, `legacy cutover import-delta`, `legacy cutover parity`, `legacy cutover activate`, `legacy cutover rollback-export`, `legacy cutover status`, `history policy status`, `self update status`, `coordination duty create`, `server key create`, `server key list`, `server key revoke`), appending `--help` or `-h` to any of them returns `None` and fails with `unsupported_command` (exit 2).\n2. `doctor_command()` (`src/cli.rs:3947-3971`) prints raw `Envelope::failure(...)` JSON directly to stdout on `Err(error)` or `write_bundle` failure, bypassing `failure()`/`print_failure()` even when run by a human on a TTY without `--json`.\n3. `for_a_person()` (`src/cli.rs:3737-3743`) checks `!std::env::args().take_while(|a| a != \"--\").any(|a| a == \"--json\")`. Because `postquay run PROGRAM [ARGS]` takes `PROGRAM` and its args without requiring `--` (`src/cli.rs:5343`), running `postquay run my-tool --json` on a TTY when the folder is unbound (or the daemon is stopped) causes `for_a_person()` to return `false`, printing raw JSON on stdout instead of a plain-English refusal on stderr.",
+   "id": "CLI2-004",
+   "impact": "Incomplete fix for PQ-058. Operators asking for `--help` on any 3-word subcommand receive an error instead of usage; `postquay doctor` prints raw JSON to stdout on failure instead of human-readable text on stderr; and `postquay run <tool> --json` breaks human error formatting when refusing before spawn.",
+   "location": "src/cli.rs:681-691 (asked_for_help), src/cli.rs:3947-3971 (doctor_command), src/cli.rs:3737-3743 (for_a_person)",
+   "recommendation": "1. Expand `asked_for_help()` to allow `1..=3` words (keeping the `command[0] == \"run\"` exclusion for `command.len() >= 2` so `postquay run claude --help` still forwards `--help` to `claude`).\n2. In `doctor_command()`, route both error branches through `failure(error.to_error_body())` (or respect `options.json`) instead of unconditionally printing raw JSON to stdout.\n3. In `for_a_person()`, treat `postquay run <PROGRAM> ...` as a human command (stop scanning for `--json` once `run` + `<PROGRAM>` is seen, since `run` itself does not accept `--json`).",
+   "regression_risk": "low",
+   "reproduction": "1. Run `postquay server key create --help` or `postquay legacy cutover plan --help` -> exits 2 with `unsupported_command`.\n2. On a TTY, run `postquay doctor --bundle /existing/file` -> prints raw JSON `{\"version\":1,\"ok\":false,...}` to stdout instead of a plain-English error on stderr.\n3. On a TTY in an unbound folder, run `postquay run my-agent --json` -> prints raw JSON refusal on stdout instead of plain English on stderr.",
+   "root_cause": "`PQ-058` hardcoded `1..=2` in `asked_for_help()`, missed the custom `println!` error paths in `doctor_command()`, and scanned argv globally in `for_a_person()` without accounting for `postquay run PROGRAM [ARGS]`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "PQ-058 incomplete: 3-word `--help` fails, `doctor` prints raw JSON on failure, and `run PROGRAM --json` breaks human errors",
+   "tradeoffs": "None; all three fixes align behavior with the existing `PQ-058` design. Note that `doctor_command` should still print JSON when `options.json` is true (which `failure()` already does because `--json` is in argv).",
+   "verification": "Add unit tests in `src/cli.rs` covering 3-word `--help` (`server key create --help`, `legacy cutover plan --help`, `self update status --help`, `history policy status --help`), `postquay run tool --help` still routing to `Route::Run`, `doctor --bundle` failure formatting without `--json`, and `for_a_person` with `run tool --json`."
+  },
+  {
+   "category": "cli-contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`src/service.rs:2853-2909` (`client_read_timeout`) maps `legacy_cutover_plan`, `legacy_cutover_freeze`, `legacy_cutover_import_delta`, `legacy_cutover_parity`, and `legacy_cutover_rollback_export` to `ipc::DEFERRED_READ_TIMEOUT` (80 s), but omits `legacy_cutover_activate`. Yet `src/service.rs:6977-7045` (`legacy_cutover_activate_command`) spawns a background thread to scan the legacy share and returns `DispatchResult::DeferredCutover` with `deadline: Instant::now() + IMPORT_TIMEOUT` (60 s), exactly like the other five cutover commands. As a result, `legacy_cutover_activate` falls through to the `_ => ipc::ANSWER_TIMEOUT` (2 s) default.",
+   "id": "CLI2-009",
+   "impact": "Whenever `postquay legacy cutover activate --channel NAME --json` runs against a legacy share (e.g., NFS/SMB mount or large message directory) whose share scan takes longer than 2 seconds, the CLI times out with `ClientTimeout` (`remote_unavailable`, exit 4) while the daemon continues executing and activates the cutover in the background\u2014leaving the operator with a spurious failure on an irreversible state transition (`parity_ok -> active`).",
+   "location": "src/service.rs:2853-2909 (client_read_timeout), src/service.rs:6977-7045 (legacy_cutover_activate_command)",
+   "recommendation": "Add `\"legacy_cutover_activate\"` to the `ipc::DEFERRED_READ_TIMEOUT` match arm in `service::client_read_timeout()` (`src/service.rs:2853-2909`), and add a unit test asserting every `DeferredCutover` command name maps to `ipc::DEFERRED_READ_TIMEOUT`.",
+   "regression_risk": "low",
+   "reproduction": "1. Attach a legacy share whose `scan_share` takes >2 s (e.g., slow network filesystem or large legacy message count) and complete `plan`, `freeze`, `import-delta`, and `parity`.\n2. Run `postquay legacy cutover activate --channel NAME --json`.\n3. After 2 s, the CLI IPC client returns `ServiceError::ClientTimeout(\"legacy_cutover_activate\")` -> `remote_unavailable` (exit 4), while the daemon finishes scanning and transitions the cutover to `active`.",
+   "root_cause": "`\"legacy_cutover_activate\"` was accidentally omitted from the manual string match list in `client_read_timeout()` when adding the deferred cutover commands.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "`legacy_cutover_activate` omitted from `service::client_read_timeout()`, causing 2 s IPC timeouts during share scan",
+   "tradeoffs": "None; brings `legacy_cutover_activate` into parity with every other deferred cutover command and its own 60 s daemon deadline.",
+   "verification": "Add a unit test in `src/service.rs` asserting `client_read_timeout(&json!({\"command\": \"legacy_cutover_activate\"})) == ipc::DEFERRED_READ_TIMEOUT` alongside the other five `legacy_cutover_*` commands."
+  },
+  {
+   "category": "cli-contracts",
+   "confidence": "high",
+   "effort": "medium",
+   "evidence": "Incomplete fix for CLI-009:\n1. `parse_command_args()` (`src/cli.rs:1510-1512`) rejects duplicate value flags (`flags.insert(...)`), but for boolean switch flags (`switches.insert(flag)`) it ignores the return value, silently accepting duplicate switches (e.g. `--yes --yes`, `--json --json`).\n2. Ten hand-rolled parsers outside `parse_command_args()` were not updated in CLI-009: `route_queue`, `route_serve`, `route_history`, `route_wake`, `route_job`, `route_skills`, `parse_legacy_flags`, `parse_launch`, `parse_inbox_args`, and `parse_wait_args` (`src/cli.rs`). For example: `route_skills` accepts `postquay skills install --host --json` by consuming `--json` as the value of `--host` (and overwrites duplicate `--host`/`--project`), `route_serve` swallows `--check-config` as the `--config` path on `postquay serve --config --check-config`, `route_history` overwrites duplicate `--channel`/`--before`/`--scope` and consumes following `--flag` tokens as values, and `parse_wait_args`/`parse_inbox_args` silently overwrite duplicate `--timeout`/`--after-seq`/`--limit`/`--cursor`.",
+   "id": "CLI2-006",
+   "impact": "Incomplete fix for CLI-009. Typos or scripts that omit a flag value before another flag (`--host --json`, `--config --check-config`, `--channel --scope local`) produce confusing mis-parsed values or silent last-flag-wins overrides instead of deterministic usage errors (`invalid_payload` / `unsupported_argument`).",
+   "location": "src/cli.rs:1500-1560 (parse_command_args) and hand-rolled parsers (route_queue, route_serve, route_history, route_wake, route_job, route_skills, parse_legacy_flags, parse_launch, parse_inbox_args, parse_wait_args)",
+   "recommendation": "Reject duplicate switches in `parse_command_args()` (`if !switches.insert(flag) { return Err(...); }`), and apply the same duplicate-flag and `--`-prefixed-missing-value guards consistently across the remaining hand-rolled parsers (or migrate them onto `parse_command_args()`, allowing negative/dashed values only where genuinely valid such as `--launcher-arg` or `--label`).",
+   "regression_risk": "low",
+   "reproduction": "1. Run `postquay serve --config --check-config`: `--check-config` is consumed as the `--config` file path rather than flagged as a missing value.\n2. Run `postquay skills install --host --json`: `--json` is consumed as the `--host` value, returning `json_required` instead of missing-value / `unsupported_host`.\n3. Run `postquay agent wait --timeout 10 --timeout 20 --json`: silently overwrites `10` with `20`.",
+   "root_cause": "CLI-009 hardened `parse_command_args()` (partially) while leaving ~10 separate manual `while index < args.len()` parsers unchanged.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "CLI-009 incomplete: duplicate switches and 10 hand-rolled parsers still overwrite duplicates or swallow following flags",
+   "tradeoffs": "Be careful not to reject valid `--`-prefixed values for flags that legitimately carry arbitrary arguments (`--launcher-arg` in `wake configure`, `--label` in `device set-label`, `--confirm` if ever needed); every other path/ID/enum/number flag can safely reject `--`-prefixed values or use `--flag=value`.",
+   "verification": "Add unit tests in `src/cli.rs` covering duplicate flags and missing values before another flag across `serve`, `skills`, `history`, `wake`, `legacy`, `queue`, `job`, `session launch`, `agent inbox`, and `agent wait`."
+  },
+  {
+   "category": "cli-ux",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/cli.rs:4316-4345` (`read_masked_line`):\n1. `crossterm::terminal::enable_raw_mode()?;` is called on line 4317, followed by `match event::read()?` on line 4320, with `disable_raw_mode()` only after the loop on line 4339. If `event::read()` returns an `io::Error` (e.g. PTY hangup/EIO), `?` returns early and `disable_raw_mode()` is never called.\n2. On line 4330, `KeyCode::Char(character) if line.len() <= MAX_INVITATION => line.push(character);` counts leading whitespace before `read_invitation()` calls `line.trim()` on line 4307. Pasting 10 leading spaces followed by a 520-byte token buffers 513 bytes (10 spaces + 503 chars), drops the remaining 17 chars, and after `line.trim()` yields 503 bytes (`<= 512`), passing the length check silently truncated instead of returning `input_too_large`.",
+   "id": "CLI2-007",
+   "impact": "Partially incomplete fix for CLI-011. An I/O error during masked invitation entry leaves the user's terminal stuck in raw mode (broken echo/line editing/Ctrl-C until `reset`), and pasting an oversized invitation with leading whitespace can still be silently truncated to a wrong token instead of cleanly rejected with `input_too_large`.",
+   "location": "src/cli.rs:4295-4345 (read_invitation, read_masked_line)",
+   "recommendation": "Wrap `enable_raw_mode()` in a small RAII guard struct whose `Drop` calls `let _ = crossterm::terminal::disable_raw_mode();` (just as `terminal.rs` does for TUI/demo). In `read_masked_line()`, track an `overflowed: bool` flag whenever a character is typed/pasted past `MAX_INVITATION` (or check `line.len() > MAX_INVITATION` before trimming), returning `input_too_large` rather than silently dropping excess characters.",
+   "regression_risk": "low",
+   "reproduction": "1. Trigger `channel join --profile NAME` on a TTY; paste 5 spaces followed by a 515-character string and press Enter -> `read_masked_line` buffers 513 bytes (5 spaces + 508 chars), trims to 508 bytes, and submits a silently truncated invitation instead of returning `input_too_large`.\n2. If `event::read()` returns `Err` inside `read_masked_line()`, `?` exits the function without calling `disable_raw_mode()`.",
+   "root_cause": "`CLI-011` changed `<` to `<= MAX_INVITATION` to capture a 513th byte, but did not track overflow independently of `trim()` or add a `Drop` guard for raw mode.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "CLI-011 incomplete: `read_masked_line()` leaks terminal raw mode on I/O error and truncates whitespace-padded overlong invitations",
+   "tradeoffs": "None; both changes are a few lines with zero behavioral downside.",
+   "verification": "Add unit tests for the masked-input state machine verifying (a) overflow after leading whitespace returns `input_too_large` rather than truncating, and (b) raw-mode guard restores terminal mode on error exit."
+  },
+  {
+   "category": "documentation-and-skills",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "Remaining factual mismatches between code, agent documentation, bundled skills, prompts, and CLI `--help` after CLI-003 and CLI-012:\n1. `docs/agents.md:94` and `docs/agents.md:115` state that `agent context` carries `features.wake: true`, whereas `src/contract.rs:167` actually returns an object `{\"enabled\": bool, \"verified\": bool, \"host\": string|null, \"mode\": \"local\"|\"host\"}`.\n2. `docs/agents.md:115` states `legacy_not_isolated` is exit code `6`, whereas `src/domain.rs:1419` (and unit test `src/cli.rs:6218`) maps `legacy_not_isolated` to exit code `2`.\n3. `skills/postquay-coordinator/SKILL.md:24` tells agents to `\"acknowledge the specific event once through action acknowledge\"` without naming the CLI form `postquay agent transition acknowledge EVENT_ID --json`; two paragraphs earlier it describes `postquay agent transition --stdin --json`, which rejects `{\"action\":\"acknowledge\",...}` with `invalid_request` (`src/service.rs:14368-14402`).\n4. `prompts/README.md:49` (\"Join a channel\") still gives a prompt instructing an agent to join a channel using the approved profile, contradicting `skills/postquay-coordinator/SKILL.md:30` (\"Joining a channel is the user's step, not an agent's\") and `operator_forbidden` enforcement on `channel join`.\n5. `src/cli.rs:5989-5991` (`Agent commands:` summary in `help()`) omits `effect`, `coordination`, `transition`, and `transition-preview` (despite documenting them immediately above and in `contract::COMMANDS`), and `src/cli.rs:6028, 6044, 6136` still cite outdated schemas (\"server schema is 7\", \"local journal is schema 9\" / \"schema 12\") rather than current schemas (local 19, server 015, per `docs/agents.md:90`).",
+   "id": "CLI2-008",
+   "impact": "Partial leftovers from CLI-003 and CLI-012. Agent integrations checking `context.features.wake === true` or exit code 6 for `legacy_not_isolated` break against the actual daemon/CLI; coordinator agents following `SKILL.md:24` send `action: \"acknowledge\"` to `transition --stdin` and get `invalid_request`; users copying the `prompts/README.md` join prompt ask an agent to run a forbidden operator command; and operators reading `postquay --help` see an incomplete agent command summary and stale schema numbers.",
+   "location": "docs/agents.md:94,115; skills/postquay-coordinator/SKILL.md:24; prompts/README.md:49; src/cli.rs:5989-5991, 6028, 6044, 6136",
+   "recommendation": "1. Update `docs/agents.md:94,115` to document the actual `features.wake` object shape (`{enabled, verified, host, mode}`) and correct `legacy_not_isolated` to exit code `2`.\n2. Update `skills/postquay-coordinator/SKILL.md:24` to explicitly name `postquay agent transition acknowledge EVENT_ID --json`.\n3. Update `prompts/README.md:49` so it directs the human operator to run `postquay channel join` / `postquay here` (or instructs the agent to ask the user to join) instead of asking the agent to join a channel.\n4. Update `src/cli.rs::help()` to include `effect`, `coordination`, `transition`, and `transition-preview` in the `Agent commands:` list and remove or update the stale schema 7/9/12 prose.",
+   "regression_risk": "low",
+   "reproduction": "1. Inspect `src/contract.rs:167` vs `docs/agents.md:94,115` (`features.wake`).\n2. Inspect `src/domain.rs:1419` vs `docs/agents.md:115` (`legacy_not_isolated`).\n3. Send `{\"action\":\"acknowledge\",\"event_id\":\"...\"}` to `postquay agent transition --stdin --json` following `skills/postquay-coordinator/SKILL.md:24` -> rejected with `invalid_request`.\n4. Read `prompts/README.md:49` and `src/cli.rs:5989-5991`.",
+   "root_cause": "Documentation and help text evolved incrementally across stories (F-029, F-042, F-051, F-054) without contract tests checking `features` JSON types, exit-code tables in `docs/agents.md`, or the `Agent commands:` summary against `contract::COMMANDS`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "CLI-003/CLI-012 leftovers: factual drift in `docs/agents.md`, coordinator skill, `prompts/README.md`, and CLI `--help`",
+   "tradeoffs": "None; pure accuracy alignment.",
+   "verification": "Extend `tests/guide.rs` to assert that (a) every command in `contract::COMMANDS` appears in the `Agent commands:` section of `help()`, and (b) `docs/agents.md` does not claim `features.wake: true` or list `legacy_not_isolated` as exit 6."
+  }
+ ],
+ "limitations": [
+  "Read-only sandbox with no network prevented building the crate, running `cargo test`, or executing live CLI/daemon/PTY workflows; all findings are proven via static code inspection across the full execution paths and test files.",
+  "Daemon internals in src/service.rs beyond line 18500 and server internals outside approvals/db/people/error/transitions were not read, as they belong to other specialist passes."
+ ],
+ "release_blockers": [
+  "CLI2-005 (P1): `postquay run` / `postquay session launch` lacks SIGINT/SIGTERM handling \u2014 pressing Ctrl-C inside an interactive coding agent (`claude`, `codex`, etc.) kills the `postquay` wrapper immediately, orphans the agent on the TTY, and skips `session_revoke`, leaving the live session capability valid for up to its full TTL (default 8 h)."
+ ],
+ "strengths": [
+  "Strong session capability boundary: FD 3 sealed memfd (Linux) / unlinked read-only shm (macOS) keeps capabilities out of argv, env, and logs, and CLI-001's dual CLI + daemon `operator_forbidden` enforcement is now solid across all operator routes.",
+  "Unified exit-code mapping (CLI-006): `service_exit_code()` now delegates directly to `domain::exit_code_for()`, eliminating drift between client-local and daemon error exit codes, backed by `every_error_exits_the_same_way_wherever_it_was_found`.",
+  "Clean, single-source agent contract table in `src/contract.rs` driving capability discovery (`context`), stdin allowlists, and payload field validation, plus verified `PQ-008` lease/fencing propagation on `reply` including attachment uploads.",
+  "Thoughtful project-local skill ownership and path-escape hardening in `src/skills.rs` (including `CLI-004` `managed_roots()` fix and atomic temp-file-plus-rename writes).",
+  "High-quality operator onboarding and help guides (`docs/guide/index.html`, `docs/guide/operator-reference.html`, `README.md`, `CLI-007` working-directory preservation, and `PQ-059` password/passkey accuracy)."
+ ],
+ "summary": "Repeat specialist review (pass 6-cli-agents, cycle 2) of Postquay's CLI, onboarding, skills, agent contract, prompts, and documentation. Of the 16 earlier findings in scope (PQ-003, PQ-008, PQ-058, PQ-059, CLI-001 through CLI-012, plus LC-007/LC-008), 8 are completely fixed (PQ-008, PQ-059, CLI-001, CLI-002/LC-007/LC-008, CLI-004, CLI-006, CLI-007, CLI-008) and 8 have concrete incomplete or partial fixes that still need action (PQ-003 unlocked preflight race on shared skill roots; CLI-010 multi-org conflation in `connect --key-stdin`; CLI-005 four sibling `--json` commands still prompting on TTY; PQ-058 3-word `--help`, `doctor` raw JSON failure, and `run PROGRAM --json`; CLI-009 duplicate switches and 10 unhardened hand-rolled parsers; CLI-011 raw-mode leak on `event::read()?` error and whitespace-before-trim cap; CLI-003/CLI-012 remaining doc/skill/help inaccuracies). Fresh review identified 2 new defects: a P1 signal-handling and session-revocation leak in `postquay run` / `session launch` (Ctrl-C kills the wrapper, orphans interactive agents, and skips `session_revoke` for up to 8 h) and a P2 missing entry for `legacy_cutover_activate` in `service::client_read_timeout()` causing 2 s IPC timeouts on share scans."
+}

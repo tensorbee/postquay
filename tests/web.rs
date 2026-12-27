@@ -720,6 +720,11 @@ fn an_open_page_only_hears_about_visible_channels() {
         })
         .expect("data");
     assert!(heard.contains(&mine) && !heard.contains(&secret), "{heard}");
+    // An open page does not hold up a server that stops.
+    let started = std::time::Instant::now();
+    let (status, stderr) = server.stop_gracefully();
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 /// Answers for one person are not kept by a browser or a proxy, whatever stands

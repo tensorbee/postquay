@@ -87,6 +87,29 @@ test.each([
   expect(heard).not.toHaveBeenCalled()
 })
 
+test.each([
+  [401, { error: { code: 'wrong_password' } }],
+  [500, null],
+  [200, { organisations: [] }],
+  [200, { signed_in: false }],
+])('an answer of %s that changes no sign-in never adopts the one of another tab', async (status, body) => {
+  fetched.mockImplementationOnce(async () => {
+    signIn('robin')
+    return reply(status, body)
+  })
+  await lib.api('POST', '/sign-in/password', {}).catch(() => undefined)
+  expect(lib.token()).toBe('alex')
+  expect(lib.changedElsewhere()).toBe(true)
+})
+
+test('the token only the server can set comes first', async () => {
+  browser.cookie = 'postquay-csrf=planted; __Host-postquay-csrf=alex'
+  expect(lib.changedElsewhere()).toBe(false)
+  browser.cookie = 'postquay-csrf=local'
+  await lib.identify(() => Promise.resolve({ me: {} }))
+  expect(lib.token()).toBe('local')
+})
+
 test('who is signed in is asked again when it changes during the question', async () => {
   const ask = vi.fn(async () => {
     const me = { name: ask.mock.calls.length === 1 ? 'alex' : 'robin' }

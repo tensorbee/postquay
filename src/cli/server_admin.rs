@@ -369,12 +369,17 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
         if !people::needs_setup(&connection).map_err(server_error)? {
             return Err(server_error(AuthError::AlreadySetUp));
         }
-        let organisation = answer(options.organisation, "What is your organisation called?")?;
-        let person = answer(name.clone(), "What is your name?")?;
+        let organisation = answer(
+            json,
+            options.organisation,
+            "What is your organisation called?",
+        )?;
+        let person = answer(json, name.clone(), "What is your name?")?;
         let origin = match (&config.public_origin, origin) {
             (Some(origin), _) => origin.clone(),
             (None, Some(origin)) => origin.clone(),
             (None, None) => answer(
+                json,
                 None,
                 "What address will people use? For example https://chat.example.com",
             )?,
@@ -600,7 +605,7 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
     }
 }
 
-fn answer(given: Option<String>, question: &str) -> Result<String, ExitCode> {
+fn answer(json: bool, given: Option<String>, question: &str) -> Result<String, ExitCode> {
     if let Some(value) = given {
         return Ok(value);
     }
@@ -608,10 +613,10 @@ fn answer(given: Option<String>, question: &str) -> Result<String, ExitCode> {
         failure(ErrorBody::new(
             "confirmation_required",
             false,
-            "Without a terminal, pass --organisation, --name and --address.",
+            "Without a terminal or with --json, pass --organisation, --name and --address.",
         ))
     };
-    if !io::stdin().is_terminal() {
+    if json || !io::stdin().is_terminal() {
         return Err(refused());
     }
     loop {

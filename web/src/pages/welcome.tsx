@@ -21,8 +21,13 @@ export function Setup({ state }: { state: ServerState }) {
   const [organisation, setOrganisation] = useState('')
   const [name, setName] = useState('')
   const [address, setAddress] = useState(state.address_is_set ? state.address : location.origin)
-  const { busy, error, run } = useAction()
+  const { busy, error, run, clear } = useAction()
   const [step, setStep] = useState(code ? 0 : -1)
+  /** A problem belongs to the question it was about. */
+  const goTo = (next: number) => {
+    clear()
+    setStep(next)
+  }
   const questions = [
     {
       label: 'What is your organisation called?',
@@ -60,7 +65,7 @@ export function Setup({ state }: { state: ServerState }) {
           onSubmit={(event) => {
             event.preventDefault()
             setCode(code.trim().split('#').pop() ?? '')
-            setStep(0)
+            goTo(0)
           }}
         >
           <Field
@@ -85,7 +90,7 @@ export function Setup({ state }: { state: ServerState }) {
         onSubmit={(event) => {
           event.preventDefault()
           if (!last) {
-            setStep(step + 1)
+            goTo(step + 1)
             return
           }
           void run(async () => {
@@ -120,7 +125,7 @@ export function Setup({ state }: { state: ServerState }) {
             {last ? 'Finish setup' : 'Next'}
           </Button>
           {step > 0 ? (
-            <Button variant="quiet" onClick={() => setStep(step - 1)}>
+            <Button variant="quiet" onClick={() => goTo(step - 1)}>
               Back
             </Button>
           ) : null}

@@ -30,6 +30,8 @@ function useMessages(channel: ChannelDetail | undefined) {
   const next = useRef(0)
   const from = useRef(0)
   const revision = useRef(0)
+  /** Whether the newest messages of this channel were loaded once. */
+  const loaded = useRef(false)
   const id = channel?.channel_id
 
   // One reading at a time, so two answers can never arrive in the wrong order.
@@ -87,21 +89,28 @@ function useMessages(channel: ChannelDetail | undefined) {
     [readPages],
   )
 
+  const load = useCallback(
+    async (channelId: string, wanted: () => boolean = () => true) => {
+      const start = from.current
+      whole.current.clear()
+      const reading = await read(channelId, start)
+      if (!wanted()) return
+      loaded.current = true
+      revision.current = reading.revision
+      next.current = reading.after
+      setMessages(mergeMessages([], reading.found))
+      setRange({ from: start, floor: reading.floor })
+    },
+    [read],
+  )
+
   useEffect(() => {
     if (!channel) return
     let current = true
-    const start = Math.max(0, channel.head_seq - WINDOW)
+    loaded.current = false
+    from.current = Math.max(0, channel.head_seq - WINDOW)
     setMessages([])
-    void inTurn(async () => {
-      whole.current.clear()
-      const { found, after, floor, revision: current_revision } = await read(channel.channel_id, start)
-      if (!current) return
-      revision.current = current_revision
-      next.current = after
-      from.current = start
-      setMessages(mergeMessages([], found))
-      setRange({ from: start, floor })
-    })
+    void inTurn(() => load(channel.channel_id, () => current))
     return () => {
       current = false
     }
@@ -112,6 +121,8 @@ function useMessages(channel: ChannelDetail | undefined) {
   const follow = useCallback(async () => {
     if (!id) return
     await inTurn(async () => {
+      // The first reading failed, so there is nothing to follow yet.
+      if (!loaded.current) return load(id)
       let reading = await read(id, next.current)
       // The text of messages already on the page may be gone, so read them again.
       const deleted = reading.revision !== revision.current
@@ -124,7 +135,7 @@ function useMessages(channel: ChannelDetail | undefined) {
       next.current = after
       setMessages((before) => (deleted ? found : mergeMessages(before, found)))
     })
-  }, [id, read, inTurn])
+  }, [id, read, load, inTurn])
 
   const earlier = useCallback(async () => {
     if (!id) return

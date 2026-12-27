@@ -54,7 +54,11 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install "$RUST_VERSION" --profile minimal
-      - run: cargo "+$RUST_VERSION" build --release --locked --target ${{ matrix.target }}
+      - name: Build
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          cargo "+$RUST_VERSION" build --release --locked --target ${{ matrix.target }}
       - name: Check the version
         env:
           BINARY: target/${{ matrix.target }}/release/postquay
