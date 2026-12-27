@@ -1176,15 +1176,13 @@ pub fn sent_message_id(
         .ok_or_else(unknown_receipt)
 }
 
+const OPERATION_IN_USE: &str = "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
+     OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)";
+
 /// Whether any send on this computer, in any channel, has used this ID.
 fn operation_in_use(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
     connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
-                 OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)",
-            params![operation_id],
-            |row| row.get(0),
-        )
+        .query_row(OPERATION_IN_USE, params![operation_id], |row| row.get(0))
         .map_err(|_| journal_error())
 }
 
@@ -3900,6 +3898,24 @@ mod tests {
                 .unwrap_err()
                 .code,
             "message_too_large"
+        );
+    }
+
+    /// Sending must not get slower with every message sent before.
+    #[test]
+    fn an_operation_id_is_checked_without_reading_every_send() {
+        let journal = crate::journal::Journal::open_in_memory().unwrap();
+        let plan: Vec<String> = journal
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {OPERATION_IN_USE}"))
+            .unwrap()
+            .query_map(params!["operation"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN outbox")),
+            "{plan:?}"
         );
     }
 

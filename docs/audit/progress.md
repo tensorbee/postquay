@@ -11,6 +11,7 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 | Next | A full review of the new commit by Neon in eight passes, with the old findings and what was done about each. Two clean rounds in a row on the same commit are needed |
 | Partial notes | The first cut-off passes left ten leads, all real: PQ-004, 005, 007 to 010 and 012 to 015 in [findings.md](findings.md). The passes cut off at 15:59 left L11 to L21: nine confirmed and fixed (PQ-062 to PQ-071), L13 partly explained, L14 is LC-002 |
 | Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059 |
+| Between cycles | The new logo, and PQ-075 and PQ-076, two slowdowns that came from cycle 1 fixes and were found by measuring again |
 | Clean passes in a row | 0 of 2 |
 
 Rules: work on the local branch `audit`, commit often, and do not push it without the owner's permission. Never start the client by hand on the owner's Mac, because it would use the real login keychain. Run it in a Linux container.

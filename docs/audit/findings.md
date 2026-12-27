@@ -79,6 +79,7 @@ Status is one of: open, in progress, fixed pending review, independently verifie
 | PQ-073 | P3 | The program was replaced even when the old service had not stopped within ten seconds | own check | fixed pending review | refused after 30 seconds; `a_service_that_holds_its_lock_counts_as_running` |
 | PQ-074 | P4 | One password test depended on how busy the computer was | full test run | fixed pending review | the test now decides when the work ends |
 | PQ-075 | P2 | The fix for LC-013 and PERF-01 made listing an inbox of 2,600 messages take about 120 ms instead of 5 ms. Only the query plan had been checked, not the time | own measurements | fixed pending review | the search direction now follows how much mail the agent has (`addressed_from`); snapshots go through events, newest first. `an_inbox_stays_cheap_in_a_busy_channel` counts SQLite steps for an agent with much mail and one with little; it failed with each of the three single forms |
+| PQ-076 | P3 | The check that an operation ID is new read every earlier send, so sending got slower as the history grew (0.1 ms for 2,800 sends) | own measurements | fixed pending review | an index on the outbox; `an_operation_id_is_checked_without_reading_every_send` failed without it |
 
 ## Leads from the cut-off reviews
 

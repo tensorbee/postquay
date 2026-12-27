@@ -516,7 +516,7 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 ];
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
-const V20_INDEXES: &[&str] = &["events_by_message"];
+const V20_INDEXES: &[&str] = &["events_by_message", "outbox_by_operation"];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
