@@ -2,7 +2,7 @@
 //!
 //! A computer's saved credential proves which computer is calling, not that a
 //! person is present: any program running as that user could use it. Archiving,
-//! purging, trimming and standing retention therefore need a passkey as well.
+//! purging, trimming and standing retention therefore need a passkey or password as well.
 //!
 //! The first attempt is checked in full and then refused with an approval ID.
 //! The refusal stores what was asked and a digest of it. A person approves that
@@ -218,6 +218,25 @@ fn select(
         .map_err(|_| AuthError::Internal)
 }
 
+/// How somebody proved that a person is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Passkey,
+    Password,
+    /// The operator, on the server itself.
+    Server,
+}
+
+impl Method {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Passkey => "passkey",
+            Self::Password => "password",
+            Self::Server => "server",
+        }
+    }
+}
+
 /// Approve one waiting request. `account_id` is the person who just used their
 /// passkey; `None` is the operator on the server itself.
 pub fn approve(
@@ -229,7 +248,12 @@ pub fn approve(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
-    let view = approve_in(&transaction, approval_id, account_id, now)?;
+    let method = if account_id.is_some() {
+        Method::Passkey
+    } else {
+        Method::Server
+    };
+    let view = approve_in(&transaction, approval_id, account_id, method, now)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(view)
 }
@@ -238,6 +262,7 @@ pub(crate) fn approve_in(
     transaction: &Transaction<'_>,
     approval_id: &str,
     account_id: Option<&str>,
+    method: Method,
     now: SystemTime,
 ) -> Result<ApprovalView, AuthError> {
     let request = view(transaction, approval_id)?;
@@ -256,16 +281,7 @@ pub(crate) fn approve_in(
         .execute(
             "UPDATE approvals SET approved_at = ?1, expires_at = ?2, method = ?3
              WHERE approval_id = ?4",
-            params![
-                now_text,
-                expires_at,
-                if account_id.is_some() {
-                    "passkey"
-                } else {
-                    "server"
-                },
-                approval_id
-            ],
+            params![now_text, expires_at, method.as_str(), approval_id],
         )
         .map_err(|_| AuthError::Internal)?;
     // The preview must outlive the time it takes to approve and repeat the

@@ -5314,7 +5314,7 @@ Run a server for your team:
   postquay server invite NAME [--admin] [--restore | --new]
                                 Add a person, or make a new link for one.
   postquay server people        List everyone.
-  postquay server reset NAME    Make a link that replaces a lost passkey.
+  postquay server reset NAME    Make a link that replaces a lost password or passkey.
   postquay server remove NAME   End a person's access at once.
   postquay server key create --user NAME [--label TEXT] [--expires DAYSd]
                                 Create a key for a script; it is shown once.
@@ -6100,10 +6100,10 @@ the writer are up, and exposes public health routes plus the auth routes
 (/v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the web app, the
 authenticated GET /v1/session, and organisation-scoped channel, invitation and
 membership routes. The server issues its own sign-ins: a one-use link connects a
-computer, a passkey opens the web app and a key signs in a script. Links, keys and
-tokens are random and only their hashes are stored server-side. Archiving, purging,
+computer, a password or passkey opens the web app and a key signs in a script. Links,
+keys and tokens are random, and only hashes of them and of passwords are stored. Archiving, purging,
 trimming and granting a retention policy answer `approval_required` with a link: a
-person approves it with a passkey, or the operator does with `server approve`, and
+person approves it with a password or passkey, or the operator does with `server approve`, and
 the same command then succeeds once.
 Refresh secrets live in the OS credential store, never in a plaintext file.
 TLS termination remains a future story; resumable attachment upload, status,

@@ -395,7 +395,7 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
         return print(
             format!(
                 "{organisation} is ready, and {person} is its administrator.\n\n\
-                 Open this link to create your passkey and connect a computer:\n\n  {link}\n\n\
+                 Open this link to choose how you sign in and connect a computer:\n\n  {link}\n\n\
                  It works once and lasts 7 days."
             ),
             json!({
@@ -469,7 +469,7 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
             let link = server.link(&code);
             print(
                 format!(
-                    "{} can create a new passkey with this link. It works once and lasts 1 day.\n\n  {link}",
+                    "{} can choose a new password or passkey with this link. It works once and lasts 1 day.\n\n  {link}",
                     person.name
                 ),
                 json!({ "name": person.name, "link": link }),

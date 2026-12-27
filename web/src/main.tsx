@@ -57,7 +57,7 @@ function App() {
   const join = /^\/join\/([^/]+)$/.exec(path)?.[1]
   if (join) return <Join code={join} state={state} onSignedIn={refresh} />
   // A command-line session may look around, but `/sign-in` always offers the
-  // passkey that lets a person change things.
+  // password or passkey that lets a person change things.
   if (!state.me || path === '/sign-in') return <SignIn state={state} onSignedIn={refresh} />
   return <SignedIn me={state.me} state={state} path={path} onChanged={refresh} />
 }
@@ -114,7 +114,7 @@ function SignedIn({
           ) : null}
           {me.can_change ? null : (
             <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3">
-              You can look around. To change anything, sign in with your passkey.
+              You can look around. To change anything, sign in with your password or passkey.
               <Link className="font-semibold underline" href={`/sign-in?next=${path}`}>
                 Sign in
               </Link>
@@ -124,7 +124,7 @@ function SignedIn({
       }
     >
       {approval ? (
-        <Approve key={approval} id={approval} me={me} />
+        <Approve key={approval} id={approval} me={me} state={state} />
       ) : channel ? (
         <Channels channelId={channel} />
       ) : (

@@ -239,7 +239,7 @@ Provisioning complete. Next operator steps:
   3. From an authorised workstation run:
        deploy/pilot-check.sh --domain $DOMAIN --host root@<this-host>
   4. Create your organisation and the first administrator. This prints a link
-     that connects your computer and adds your passkey:
+     that connects your computer and sets your password:
        runuser -u postquay -- postquay server setup
   5. Record the live pilot results in the runbook. The automated test suite
      never contacts this host or a real domain.

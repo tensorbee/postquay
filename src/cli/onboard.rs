@@ -226,7 +226,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
                     "invite_consumed",
                     false,
                     if adds_passkey {
-                        "This link can only create a passkey now. Open it in your browser."
+                        "This link can only set up signing in now. Open it in your browser."
                     } else {
                         "This link was already used. Choose Connect a computer in the web app, or ask for a new link."
                     },

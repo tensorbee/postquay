@@ -1,0 +1,363 @@
+//! Passwords for the web app.
+//!
+//! A password is kept only as an Argon2id hash with its own salt. Working one
+//! out is slow on purpose and takes 19 MB, so it runs away from the writer and
+//! at most two at a time. Guessing is limited for each source address and, more
+//! slowly, for each person, whichever addresses the guesses come from.
+
+use super::super::limiter::Limiter;
+use crate::server::error::AuthError;
+use crate::server::people;
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
+
+const MIN_CHARACTERS: usize = 12;
+const MAX_BYTES: usize = 1024;
+const MIN_DIFFERENT: usize = 5;
+const AT_ONCE: usize = 2;
+const PERSON_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// More people than this with one display name must type their short name.
+const MAX_CANDIDATES: i64 = 3;
+
+/// Words that make a long password easy to guess when little else is in it.
+const COMMON: &[&str] = &[
+    "password",
+    "passw0rd",
+    "postquay",
+    "qwertyuiop",
+    "qwerty",
+    "asdfghjkl",
+    "letmein",
+    "welcome",
+    "iloveyou",
+    "administrator",
+    "admin",
+    "changeme",
+    "abcdefghijkl",
+    "abcdef",
+    "1234567890",
+    "0987654321",
+    "123456",
+];
+/// What must remain once the common words and the person's own names are gone.
+const MIN_REMAINING: usize = 6;
+
+/// One saved password that a typed name could mean.
+#[derive(Clone)]
+pub struct Saved {
+    pub org_id: String,
+    pub org_name: String,
+    pub account_id: String,
+    pub hash: String,
+}
+
+/// Shared by every request that checks or makes a hash.
+pub struct Gate {
+    permits: Semaphore,
+    people: Limiter<String>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            permits: Semaphore::new(AT_ONCE),
+            people: Limiter::new(PERSON_WINDOW),
+        }
+    }
+}
+
+/// The same typed password gives the same bytes on every keyboard and system.
+fn normal(password: &str) -> Zeroizing<String> {
+    Zeroizing::new(password.nfkc().collect())
+}
+
+/// Refuse a password that is short, or long only because it repeats itself, a
+/// common word or the person's own name. There are no rules about symbols.
+pub fn check_new(password: &str, names: &[&str]) -> Result<(), AuthError> {
+    let password = normal(password);
+    let different: BTreeSet<char> = password.chars().collect();
+    if password.chars().count() < MIN_CHARACTERS
+        || password.len() > MAX_BYTES
+        || different.len() < MIN_DIFFERENT
+    {
+        return Err(AuthError::WeakPassword);
+    }
+    // Letters and digits only, so "sam.lee" and "SamLee" are the same name.
+    let plain = |text: &str| -> Zeroizing<String> {
+        Zeroizing::new(
+            text.to_lowercase()
+                .chars()
+                .filter(|character| character.is_alphanumeric())
+                .collect(),
+        )
+    };
+    let whole = plain(&password);
+    let mut rest = whole.clone();
+    let words = names.iter().flat_map(|name| name.split_whitespace());
+    let words = COMMON.iter().chain(names).copied().chain(words);
+    for word in words.map(plain).filter(|word| word.chars().count() >= 3) {
+        rest = Zeroizing::new(rest.replace(word.as_str(), ""));
+    }
+    if rest != whole && rest.chars().count() < MIN_REMAINING {
+        return Err(AuthError::WeakPassword);
+    }
+    Ok(())
+}
+
+fn hash_now(password: &str) -> Result<String, AuthError> {
+    Argon2::default()
+        .hash_password(normal(password).as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|_| AuthError::Internal)
+}
+
+fn matches_now(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(normal(password).as_bytes(), &hash)
+            .is_ok()
+    })
+}
+
+/// Checked when no such person exists, so the answer takes as long either way.
+fn nobody() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| hash_now("nobody has this password").unwrap_or_default())
+}
+
+impl Gate {
+    /// The person has a new password, so guesses at the old one do not count.
+    pub fn forget(&self, account_id: &str) {
+        self.people.forget(&account_id.to_owned());
+    }
+
+    /// Make the hash to save for a new password.
+    pub async fn hash(&self, password: Zeroizing<String>) -> Result<String, AuthError> {
+        let _permit = self.permits.acquire().await;
+        tokio::task::spawn_blocking(move || hash_now(&password))
+            .await
+            .map_err(|_| AuthError::Internal)?
+    }
+
+    /// The saved entries this password opens. `typed` names the person when no
+    /// entry does. `blocked` is asked again after waiting for a turn, so many
+    /// guesses sent at once cannot all pass the limit together.
+    pub async fn check(
+        &self,
+        typed: &str,
+        saved: Vec<Saved>,
+        password: Zeroizing<String>,
+        blocked: impl Fn() -> bool,
+    ) -> Result<Vec<Saved>, AuthError> {
+        let person = saved.first().map_or_else(
+            || {
+                let name: String = typed.trim().chars().take(64).collect();
+                format!("name:{}", name.to_lowercase())
+            },
+            |entry| entry.account_id.clone(),
+        );
+        let _permit = self.permits.acquire().await;
+        if blocked() || self.people.is_blocked(&person) {
+            return Err(AuthError::TooManyAttempts);
+        }
+        // Counted first: a client that hangs up cannot take its guess back.
+        self.people.failed(person.clone());
+        let found = tokio::task::spawn_blocking(move || {
+            if password.len() > MAX_BYTES {
+                return Vec::new();
+            }
+            if saved.is_empty() {
+                matches_now(&password, nobody());
+            }
+            saved
+                .into_iter()
+                .filter(|entry| matches_now(&password, &entry.hash))
+                .collect()
+        })
+        .await
+        .map_err(|_| AuthError::Internal)?;
+        if found.is_empty() {
+            return Err(AuthError::WrongPassword);
+        }
+        self.people.forget(&person);
+        Ok(found)
+    }
+}
+
+/// Every saved password the typed name could mean: the short name first, or a
+/// display name when no short name fits. Someone who is no longer an active
+/// member is not found.
+pub fn find(connection: &Connection, typed: &str) -> Result<Vec<Saved>, AuthError> {
+    let typed = typed.trim();
+    let handle = people::handle_for(typed);
+    for (condition, name) in [
+        ("a.subject = ?1", typed),
+        ("a.subject = ?1", handle.as_str()),
+        ("a.username = ?1 COLLATE NOCASE", typed),
+    ] {
+        let found = select(connection, condition, &[&name])?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The password of somebody who is already signed in.
+pub fn of(
+    connection: &Connection,
+    org_id: &str,
+    account_id: &str,
+) -> Result<Option<Saved>, AuthError> {
+    Ok(select(
+        connection,
+        "p.org_id = ?1 AND p.account_id = ?2",
+        &[&org_id, &account_id],
+    )?
+    .pop())
+}
+
+fn select(
+    connection: &Connection,
+    condition: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Saved>, AuthError> {
+    let read = || -> rusqlite::Result<Vec<Saved>> {
+        connection
+            .prepare(&format!(
+                "SELECT p.org_id, o.name, p.account_id, p.hash
+                 FROM passwords p
+                 JOIN accounts a ON a.account_id = p.account_id
+                 JOIN organisations o ON o.org_id = p.org_id
+                 JOIN org_memberships m ON m.org_id = p.org_id AND m.account_id = p.account_id
+                      AND m.state = 'active'
+                 WHERE {condition} ORDER BY o.name, p.org_id LIMIT {MAX_CANDIDATES}"
+            ))?
+            .query_map(values, |row| {
+                Ok(Saved {
+                    org_id: row.get(0)?,
+                    org_name: row.get(1)?,
+                    account_id: row.get(2)?,
+                    hash: row.get(3)?,
+                })
+            })?
+            .collect()
+    };
+    read().map_err(|_| AuthError::Internal)
+}
+
+/// Whether this hash is still the saved one, inside the caller's transaction.
+/// It may have been replaced while the slow check ran.
+pub(super) fn is_current(connection: &Connection, saved: &Saved) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM passwords
+                           WHERE org_id = ?1 AND account_id = ?2 AND hash = ?3)",
+            params![saved.org_id, saved.account_id, saved.hash],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(password: &str) -> Saved {
+        Saved {
+            org_id: "org".to_owned(),
+            org_name: "Acme".to_owned(),
+            account_id: "sam".to_owned(),
+            hash: hash_now(password).expect("hash"),
+        }
+    }
+
+    fn typed(password: &str) -> Zeroizing<String> {
+        Zeroizing::new(password.to_owned())
+    }
+
+    #[test]
+    fn a_new_password_must_be_long_and_not_obvious() {
+        for weak in [
+            "short",
+            "eleven char",
+            "aaaaaaaaaaaaaaaa",
+            "abababababababab",
+            "password1234",
+            "Password123456",
+            "sam-lee-2026",
+            "SamLee-2026!!",
+            "lee.sam.12345",
+            "postquay admin",
+        ] {
+            assert_eq!(
+                check_new(weak, &["sam-lee", "Sam Lee"]),
+                Err(AuthError::WeakPassword),
+                "{weak}"
+            );
+        }
+        assert!(
+            check_new(&"long words ".repeat(100), &[]).is_err(),
+            "too long"
+        );
+        for good in [
+            "correct horse battery",
+            "zu7-Kiefer-blau",
+            "}~#;:/?<>[]=+",
+            "пароль из трёх слов",
+        ] {
+            assert_eq!(check_new(good, &["sam-lee"]), Ok(()), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_hash_is_salted_slow_and_the_same_for_every_keyboard() {
+        let (one, two) = (
+            hash_now("caf\u{e9} au lait 9").unwrap(),
+            hash_now("caf\u{e9} au lait 9").unwrap(),
+        );
+        assert_ne!(one, two, "each has its own salt");
+        assert!(one.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{one}");
+        assert!(matches_now("cafe\u{301} au lait 9", &one));
+        assert!(!matches_now("cafe au lait 9", &one));
+        assert!(!matches_now("caf\u{e9} au lait 9", "not a hash"));
+    }
+
+    #[tokio::test]
+    async fn guesses_at_one_person_stop_and_a_right_answer_clears_them() {
+        let gate = Gate::default();
+        let entry = vec![saved("correct horse battery")];
+        let attempt = |password| gate.check("sam", entry.clone(), typed(password), || false);
+        for _ in 0..9 {
+            assert_eq!(attempt("wrong").await.err(), Some(AuthError::WrongPassword));
+        }
+        assert_eq!(attempt("correct horse battery").await.unwrap().len(), 1);
+        for _ in 0..10 {
+            assert_eq!(attempt("wrong").await.err(), Some(AuthError::WrongPassword));
+        }
+        assert_eq!(
+            attempt("correct horse battery").await.err(),
+            Some(AuthError::TooManyAttempts)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_is_answered_like_a_known_one() {
+        let gate = Gate::default();
+        let attempt = || gate.check("Nobody Here", Vec::new(), typed("anything"), || false);
+        for _ in 0..10 {
+            assert_eq!(attempt().await.err(), Some(AuthError::WrongPassword));
+        }
+        assert_eq!(attempt().await.err(), Some(AuthError::TooManyAttempts));
+        let refused = gate.check("sam", Vec::new(), typed("anything"), || true);
+        assert_eq!(refused.await.err(), Some(AuthError::TooManyAttempts));
+    }
+}

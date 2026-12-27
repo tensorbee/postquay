@@ -1,6 +1,7 @@
 //! JSON routes for the web application.
 
 use super::passkeys::{self, Site};
+use super::passwords::{self, Saved};
 use super::sessions::{self, ChallengePurpose, NewSession, Registrant, WebSession};
 use super::{address, set_cookies};
 use crate::server::context::{AuthContext, OrgKind, OrgRole};
@@ -39,8 +40,10 @@ pub fn open_routes() -> Router<AppState> {
         .route("/web/api/link", post(open_link))
         .route("/web/api/join/start", post(join_start))
         .route("/web/api/join", post(join_finish))
+        .route("/web/api/join/password", post(join_password))
         .route("/web/api/sign-in/start", post(sign_in_start))
         .route("/web/api/sign-in", post(sign_in))
+        .route("/web/api/sign-in/password", post(sign_in_password))
 }
 
 pub fn session_routes() -> Router<AppState> {
@@ -58,6 +61,8 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/computers/{device_id}", delete(remove_computer))
         .route("/web/api/keys", get(list_keys).post(add_key))
         .route("/web/api/keys/{key_id}", delete(remove_key))
+        .route("/web/api/password", post(change_password))
+        .route("/web/api/password/confirm", post(confirm_password))
         .route("/web/api/passkeys", get(list_passkeys).post(add_passkey))
         .route("/web/api/passkeys/start", post(start_passkey))
         .route("/web/api/passkeys/{passkey_id}", delete(remove_passkey))
@@ -142,7 +147,7 @@ async fn site(state: &AppState) -> Result<Site, AuthError> {
     Site::new(&address(state, &runtime).await).ok_or(AuthError::PasskeyRejected)
 }
 
-/// Count a wrong code or passkey against its source and refuse a noisy one.
+/// Count a wrong code, passkey or password against its source and refuse a noisy one.
 struct Guard {
     source: std::net::IpAddr,
 }
@@ -154,7 +159,7 @@ impl Guard {
         headers: &HeaderMap,
     ) -> Result<Self, AuthError> {
         let source = limiter::source(extensions, headers);
-        if state.limiter().is_blocked(source) {
+        if state.limiter().is_blocked(&source) {
             return Err(AuthError::TooManyAttempts);
         }
         Ok(Self { source })
@@ -163,7 +168,10 @@ impl Guard {
     fn note(&self, state: &AppState, error: &AuthError) {
         if matches!(
             error,
-            AuthError::InviteNotFound | AuthError::PasskeyRejected | AuthError::InvalidToken
+            AuthError::InviteNotFound
+                | AuthError::PasskeyRejected
+                | AuthError::WrongPassword
+                | AuthError::InvalidToken
         ) {
             state.limiter().failed(self.source);
         }
@@ -209,12 +217,24 @@ async fn state(State(state): State<AppState>, headers: HeaderMap) -> Reply {
     let me = match super::read_session(&state, &headers).await {
         Ok(session) => {
             let context = session.context.clone();
-            let name = runtime
-                .read(move |connection| people::display_name(connection, &context.account_id))
+            let (name, handle, has_password, has_passkey) = runtime
+                .read(move |connection| {
+                    let org_id = &context.org.org_id;
+                    let account_id = &context.account_id;
+                    Ok((
+                        people::display_name(connection, account_id)?,
+                        people::handle(connection, account_id)?,
+                        passwords::of(connection, org_id, account_id)?.is_some(),
+                        !sessions::list_passkeys(connection, &context)?.is_empty(),
+                    ))
+                })
                 .await?;
             json!({
                 "account_id": session.context.account_id,
                 "name": name,
+                "handle": handle,
+                "has_password": has_password,
+                "has_passkey": has_passkey,
                 "organisation": session.context.org.name,
                 "admin": session.context.org.role.is_admin(),
                 "can_change": session.strong,
@@ -408,6 +428,187 @@ async fn sign_in(
     .await
 }
 
+/// Check a typed password before a write uses it. Wrong ones count against the
+/// sender and against the person.
+async fn check_password(
+    state: &AppState,
+    guard: &Guard,
+    typed: &str,
+    saved: Vec<Saved>,
+    password: Zeroizing<String>,
+) -> Result<Vec<Saved>, AuthError> {
+    let blocked = || state.limiter().is_blocked(&guard.source);
+    let checked = state
+        .passwords()
+        .check(typed, saved, password, blocked)
+        .await;
+    if let Err(error) = &checked {
+        guard.note(state, error);
+    }
+    checked
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinPassword {
+    code: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+/// Choose a password on a link's page.
+async fn join_password(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<JoinPassword>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(JoinPassword { code, password }) = body.ok_or(AuthError::InvalidPayload)?;
+    let now = state.clock().now();
+    let wanted = code.clone();
+    let invite = runtime(&state)?
+        .read(move |connection| people::view_invite(connection, &wanted, now))
+        .await
+        .inspect_err(|error| guard.note(&state, error))?;
+    if !invite.adds_passkey {
+        return Err(AuthError::InviteConsumed);
+    }
+    passwords::check_new(&password, &[&invite.handle, &invite.name, &invite.org_name])?;
+    let hash = state.passwords().hash(password).await?;
+    let reply = begin_session(&state, guard, move |connection, now| {
+        sessions::join_with_password(connection, code, &hash, now)
+    })
+    .await?;
+    if reply.status().is_success() {
+        // Guesses at the old password no longer keep its owner out.
+        state.passwords().forget(&invite.account_id);
+    }
+    Ok(reply)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamePassword {
+    name: String,
+    password: Zeroizing<String>,
+    /// The answer when the same password opens several organisations.
+    #[serde(default)]
+    organisation_id: Option<String>,
+}
+
+async fn sign_in_password(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<NamePassword>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let name = body.name.clone();
+    let saved = runtime(&state)?
+        .read(move |connection| passwords::find(connection, &name))
+        .await?;
+    let mut opened = check_password(&state, &guard, &body.name, saved, body.password).await?;
+    if let Some(wanted) = body.organisation_id {
+        opened.retain(|entry| entry.org_id == wanted);
+    } else if opened.len() > 1 {
+        return Ok(json_reply(json!({
+            "organisations": opened.iter()
+                .map(|entry| json!({ "organisation_id": entry.org_id, "name": entry.org_name }))
+                .collect::<Vec<_>>(),
+        })));
+    }
+    let checked = opened.pop().ok_or(AuthError::WrongPassword)?;
+    begin_session(&state, guard, move |connection, now| {
+        sessions::sign_in_with_password(connection, &checked, now)
+    })
+    .await
+}
+
+/// Check the password of the person who is already signed in.
+async fn check_own_password(
+    state: &AppState,
+    guard: &Guard,
+    context: &AuthContext,
+    password: Zeroizing<String>,
+) -> Result<Saved, AuthError> {
+    let (org_id, account_id) = (context.org.org_id.clone(), context.account_id.clone());
+    let saved = runtime(state)?
+        .read(move |connection| passwords::of(connection, &org_id, &account_id))
+        .await?
+        .ok_or(AuthError::WrongPassword)?;
+    check_password(state, guard, "", vec![saved], password)
+        .await?
+        .pop()
+        .ok_or(AuthError::WrongPassword)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangePassword {
+    #[serde(default)]
+    current: Option<Zeroizing<String>>,
+    password: Zeroizing<String>,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<ChangePassword>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    let account_id = session.context.account_id.clone();
+    let (handle, name) = runtime(&state)?
+        .read(move |connection| {
+            Ok((
+                people::handle(connection, &account_id)?,
+                people::display_name(connection, &account_id)?,
+            ))
+        })
+        .await?;
+    passwords::check_new(&body.password, &[&handle, &name, &session.context.org.name])?;
+    let checked = match body.current {
+        Some(current) => Some(check_own_password(&state, &guard, &session.context, current).await?),
+        None => None,
+    };
+    let hash = state.passwords().hash(body.password).await?;
+    Ok(write(
+        &state,
+        move |connection, now| {
+            sessions::change_password(connection, &session, checked.as_ref(), &hash, now)
+        },
+        |()| done(),
+    )
+    .await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Password {
+    password: Zeroizing<String>,
+}
+
+/// Prove that the person is still here. The browser gets a new session, which
+/// is recent enough to add a passkey.
+async fn confirm_password(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Password>>,
+) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let password = body.ok_or(AuthError::InvalidPayload)?.0.password;
+    let checked = check_own_password(&state, &guard, &context, password).await?;
+    begin_session(&state, guard, move |connection, now| {
+        sessions::sign_in_with_password(connection, &checked, now)
+    })
+    .await
+}
+
 async fn sign_out(
     State(state): State<AppState>,
     Extension(session): Extension<WebSession>,
@@ -537,7 +738,9 @@ async fn list_people(
                                WHERE g.org_id = m.org_id AND g.account_id = m.account_id
                                  AND g.state = 'active' AND COALESCE(d.platform, '') <> 'web'),
                         EXISTS(SELECT 1 FROM passkeys p
-                               WHERE p.account_id = m.account_id AND p.org_id = m.org_id),
+                               WHERE p.account_id = m.account_id AND p.org_id = m.org_id)
+                        OR EXISTS(SELECT 1 FROM passwords w
+                               WHERE w.account_id = m.account_id AND w.org_id = m.org_id),
                         m.kind
                  FROM org_memberships m JOIN accounts a ON a.account_id = m.account_id
                  WHERE m.org_id = ?1 AND m.state <> 'removed'
@@ -551,7 +754,7 @@ async fn list_people(
                         "role": row.get::<_, String>(3)?,
                         "state": row.get::<_, String>(4)?,
                         "has_computer": row.get::<_, bool>(5)?,
-                        "has_passkey": row.get::<_, bool>(6)?,
+                        "can_sign_in": row.get::<_, bool>(6)?,
                         "workload": row.get::<_, String>(7)? == "workload",
                     }))
                 },
@@ -633,9 +836,9 @@ struct LinkPurpose {
 }
 
 /// A new join link, for someone who never joined or lost every way in, or a
-/// passkey reset. Someone who can already get in connects computers themselves:
+/// sign-in reset. Someone who can already get in connects computers themselves:
 /// a join link made for them would let its maker act as them unnoticed. A reset
-/// is noticed, because it ends the old passkeys and their browsers, so it needs
+/// is noticed, because it ends the old ways in and their browsers, so it needs
 /// one to end. The server operator can still make either link for anybody.
 async fn person_link(
     State(state): State<AppState>,
@@ -1087,15 +1290,47 @@ async fn start_approval(
     .await)
 }
 
+/// A password, or a passkey's signed answer.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Approval {
+    Password { password: Zeroizing<String> },
+    Passkey(Value),
+}
+
 async fn approve(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     Path(approval_id): Path<String>,
-    body: Option<Json<Value>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Option<Json<Approval>>,
 ) -> Reply {
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    let context = session.context.clone();
     own_approval(&state, &context, &approval_id).await?;
+    let answer = match body.ok_or(AuthError::InvalidPayload)?.0 {
+        Approval::Password { password } => {
+            let checked = check_own_password(&state, &guard, &context, password).await?;
+            return Ok(write(
+                &state,
+                move |connection, now| {
+                    sessions::approve_with_password(
+                        connection,
+                        &session,
+                        &approval_id,
+                        &checked,
+                        now,
+                    )
+                },
+                |view| json_reply(approval_json(&view)),
+            )
+            .await);
+        }
+        Approval::Passkey(answer) => answer,
+    };
     let site = site(&state).await?;
-    let assertion = passkeys::read_assertion(&body.ok_or(AuthError::InvalidPayload)?.0, &site)?;
+    let assertion = passkeys::read_assertion(&answer, &site)?;
     Ok(write(
         &state,
         move |connection, now| {

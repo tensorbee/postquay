@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -30,6 +30,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (14, include_str!("schema/014_retention_jobs.sql")),
     (15, include_str!("schema/015_retention_policy.sql")),
     (16, include_str!("schema/016_keys.sql")),
+    (17, include_str!("schema/017_passwords.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -694,6 +695,14 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         }
         if !column_exists(connection, "refresh_credentials", "key_id")? {
             missing.push("column refresh_credentials.key_id".to_owned());
+        }
+    }
+    if version >= 17 {
+        if !object_exists(connection, "table", "passwords")? {
+            missing.push("table passwords".to_owned());
+        }
+        if !object_exists(connection, "index", "passwords_by_account")? {
+            missing.push("index passwords_by_account".to_owned());
         }
     }
     if !missing.is_empty() {
@@ -2369,6 +2378,64 @@ mod tests {
         assert!(!object_exists(&connection, "table", "partial_policy").expect("lookup"));
         assert!(!object_exists(&connection, "table", "retention_policies").expect("lookup"));
         assert!(!object_exists(&connection, "index", "retention_policies_by_due").expect("lookup"));
+    }
+
+    #[test]
+    fn adding_passwords_keeps_every_approval_and_activity_entry() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys");
+        for (version, sql) in &MIGRATIONS[..16] {
+            apply_one(&mut connection, *version, sql).expect("schema");
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO organisations (org_id, name, created_at)
+                 VALUES ('00000000-0000-4000-8000-000000000010', 'Synthetic', '2026-01-01');
+                 INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-000000000040', 'local', 'sam', 'Sam',
+                         '2026-01-01', '2026-01-01');
+                 INSERT INTO approvals (approval_id, org_id, account_id, channel_id, action,
+                                        ticket_id, digest, summary_json, created_at, expires_at,
+                                        method, approved_at, used_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1',
+                         '00000000-0000-4000-8000-000000000010',
+                         '00000000-0000-4000-8000-000000000040',
+                         '00000000-0000-4000-8000-000000000020', 'purge', 'ticket', 'digest',
+                         '{}', 'c', 'e', 'passkey', 'a', 'u');
+                 INSERT INTO org_audit (audit_id, org_id, actor_account_id, action,
+                                        target_account_id, target_device_id, created_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000d1',
+                         '00000000-0000-4000-8000-000000000010',
+                         '00000000-0000-4000-8000-000000000040', 'passkey_add', 'person',
+                         'device', 'when');",
+            )
+            .expect("version 16 rows");
+        let read = |connection: &Connection| -> (String, String) {
+            connection
+                .query_row(
+                    "SELECT (SELECT concat_ws('|', approval_id, org_id, account_id, channel_id,
+                                action, ticket_id, digest, summary_json, created_at, expires_at,
+                                method, approved_at, used_at) FROM approvals),
+                            (SELECT concat_ws('|', audit_id, org_id, actor_account_id, action,
+                                target_account_id, target_device_id, created_at) FROM org_audit)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("one row in each")
+        };
+        let before = read(&connection);
+        assert_eq!(run(&mut connection).expect("upgrade"), SCHEMA_VERSION);
+        assert_eq!(read(&connection), before);
+        connection
+            .execute("UPDATE approvals SET method = 'password'", [])
+            .expect("a password may approve");
+        assert!(
+            connection
+                .execute("UPDATE approvals SET method = 'other'", [])
+                .is_err()
+        );
     }
 
     #[test]

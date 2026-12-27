@@ -3,9 +3,10 @@
 //! The browser holds a random session cookie the page cannot read, and a
 //! second random value the page repeats in a header on every change. Both are
 //! stored only as hashes. A session opened from the command line can look but
-//! not change anything: only a passkey proves that a person is present.
+//! not change anything: only a passkey or password proves that a person is present.
 
 use super::passkeys::{Assertion, NewPasskey, Site};
+use super::passwords::{self, Saved};
 use crate::server::approvals::{self, ApprovalView};
 use crate::server::auth::tokens::{self, hash_secret};
 use crate::server::context::AuthContext;
@@ -24,12 +25,12 @@ use zeroize::Zeroizing;
 
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 const LINK_LIFETIME: Duration = Duration::from_secs(60);
-const PASSKEY_SESSION: Duration = Duration::from_secs(7 * 86_400);
+const PERSON_SESSION: Duration = Duration::from_secs(7 * 86_400);
 const LINK_SESSION: Duration = Duration::from_secs(12 * 3_600);
 const BROWSER_PLATFORM: &str = "web";
 pub const MAX_PASSKEY_LABEL: usize = 64;
 const MAX_PASSKEYS: i64 = 20;
-/// Adding a passkey needs a passkey used this recently, so a browser somebody
+/// Adding a way in needs a sign-in this recent, so a browser somebody
 /// left open cannot be given a permanent way in.
 const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
 
@@ -37,7 +38,7 @@ const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSession {
     pub context: AuthContext,
-    /// True only after a passkey.
+    /// True only after a passkey or password.
     pub strong: bool,
     pub session_hash: [u8; 32],
     pub started_at: String,
@@ -100,19 +101,28 @@ fn hash_from(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<[u8; 32]
     row.get(index)
 }
 
+/// What opened a browser session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened<'a> {
+    /// A link from `postquay web`. The session may only look.
+    Link,
+    Password,
+    Passkey(&'a str),
+}
+
 fn new_session(
     transaction: &Transaction<'_>,
     org_id: &str,
     account_id: &str,
     device_id: &str,
-    passkey_id: Option<&str>,
+    opened: Opened<'_>,
     now: SystemTime,
 ) -> Result<NewSession, AuthError> {
     let (session, csrf) = (random(), random());
-    let lifetime = if passkey_id.is_some() {
-        PASSKEY_SESSION
-    } else {
-        LINK_SESSION
+    let (lifetime, passkey_id) = match opened {
+        Opened::Link => (LINK_SESSION, None),
+        Opened::Password => (PERSON_SESSION, None),
+        Opened::Passkey(passkey_id) => (PERSON_SESSION, Some(passkey_id)),
     };
     let now_text = rfc3339_utc(now);
     internal(transaction.execute(
@@ -123,13 +133,14 @@ fn new_session(
         "INSERT INTO web_sessions
              (session_hash, csrf_hash, org_id, account_id, device_id, strong, passkey_id,
               created_at, last_seen_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6 IS NOT NULL, ?6, ?7, ?7, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
         params![
             hash_secret(&session).as_slice(),
             hash_secret(&csrf).as_slice(),
             org_id,
             account_id,
             device_id,
+            opened != Opened::Link,
             passkey_id,
             now_text,
             rfc3339_utc(now + lifetime)
@@ -307,11 +318,11 @@ fn spend_challenge(
     }
 }
 
-/// Who a passkey is being added for.
+/// Who a passkey or password is being added for.
 pub enum Registrant {
-    /// An unused link. Its code is checked again when the passkey arrives.
+    /// An unused link. Its code is checked again when the answer arrives.
     Invite(Zeroizing<String>),
-    /// Someone who signed in with a passkey a moment ago.
+    /// Someone who signed in a moment ago.
     Person {
         org_id: String,
         account_id: String,
@@ -410,8 +421,241 @@ pub fn start_registration(
     })
 }
 
+/// Remove every way this person signs in and end the browsers they opened.
+fn forget_ways_in(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    for table in ["passkeys", "passwords"] {
+        internal(transaction.execute(
+            &format!("DELETE FROM {table} WHERE account_id = ?1 AND org_id = ?2"),
+            params![account_id, org_id],
+        ))?;
+    }
+    end_browsers(transaction, org_id, account_id, None, now_text)
+}
+
+/// End every browser this person signed in to, except `keep`.
+fn end_browsers(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    keep: Option<&[u8; 32]>,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    internal(transaction.execute(
+        "UPDATE web_sessions SET revoked_at = ?1
+         WHERE account_id = ?2 AND org_id = ?3 AND strong = 1 AND revoked_at IS NULL
+           AND session_hash IS NOT ?4",
+        params![now_text, account_id, org_id, keep.map(<[u8; 32]>::as_slice)],
+    ))?;
+    Ok(())
+}
+
+/// Note that a link has been used to create a way in.
+fn spend_invite(
+    transaction: &Transaction<'_>,
+    person: &Registering,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let Some(invite_id) = &person.invite_id else {
+        return Ok(());
+    };
+    internal(transaction.execute(
+        "UPDATE invites SET passkey_at = ?1 WHERE invite_id = ?2",
+        params![now_text, invite_id],
+    ))?;
+    people::end_other_join_links(
+        transaction,
+        &person.org_id,
+        &person.account_id,
+        invite_id,
+        now_text,
+    )
+}
+
+fn save_password(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    hash: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    internal(transaction.execute(
+        "INSERT INTO passwords (org_id, account_id, hash, changed_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(org_id, account_id)
+             DO UPDATE SET hash = excluded.hash, changed_at = excluded.changed_at",
+        params![org_id, account_id, hash, now_text],
+    ))?;
+    Ok(())
+}
+
+/// Save the password chosen on a link's page and sign this browser in. A reset
+/// link replaces every earlier passkey and password.
+pub fn join_with_password(
+    connection: &mut Connection,
+    code: Zeroizing<String>,
+    hash: &str,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let now_text = rfc3339_utc(now);
+    let transaction = begin(connection)?;
+    let person = registrant(&transaction, &Registrant::Invite(code), now)?;
+    // Replacing a password always ends the browsers the old one opened.
+    if person.replaces {
+        forget_ways_in(&transaction, &person.org_id, &person.account_id, &now_text)?;
+    } else if passwords::of(&transaction, &person.org_id, &person.account_id)?.is_some() {
+        end_browsers(
+            &transaction,
+            &person.org_id,
+            &person.account_id,
+            None,
+            &now_text,
+        )?;
+    }
+    save_password(
+        &transaction,
+        &person.org_id,
+        &person.account_id,
+        hash,
+        &now_text,
+    )?;
+    spend_invite(&transaction, &person, &now_text)?;
+    tenancy::write_audit(
+        &transaction,
+        &person.org_id,
+        Some(&person.account_id),
+        if person.replaces {
+            "passkey_reset"
+        } else {
+            "password_set"
+        },
+        Some(&person.account_id),
+        None,
+        &now_text,
+    )?;
+    let session = open_for_password(&transaction, &person.org_id, &person.account_id, now)?;
+    internal(transaction.commit())?;
+    Ok(session)
+}
+
+fn open_for_password(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let device_id = browser_device(transaction, org_id, account_id, &rfc3339_utc(now))?;
+    new_session(
+        transaction,
+        org_id,
+        account_id,
+        &device_id,
+        Opened::Password,
+        now,
+    )
+}
+
+/// Open a browser session for a password that was just checked.
+pub fn sign_in_with_password(
+    connection: &mut Connection,
+    checked: &Saved,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let transaction = begin(connection)?;
+    if !passwords::is_current(&transaction, checked)? {
+        return Err(AuthError::WrongPassword);
+    }
+    // Refuses anyone who is no longer an active member.
+    people::org_context(&transaction, &checked.org_id, &checked.account_id)?;
+    let session = open_for_password(&transaction, &checked.org_id, &checked.account_id, now)?;
+    internal(transaction.commit())?;
+    Ok(session)
+}
+
+/// Set or change the signed-in person's password and sign out their other
+/// browsers. `checked` is the current password, needed when there is one;
+/// otherwise the sign-in must be recent.
+pub fn change_password(
+    connection: &mut Connection,
+    session: &WebSession,
+    checked: Option<&Saved>,
+    hash: &str,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let (org_id, account_id) = (&session.context.org.org_id, &session.context.account_id);
+    let now_text = rfc3339_utc(now);
+    let transaction = begin(connection)?;
+    // The session may have ended while the slow check ran.
+    lookup_hash(&transaction, &session.session_hash, now)?;
+    let had_one = passwords::of(&transaction, org_id, account_id)?.is_some();
+    if had_one {
+        let checked = checked.ok_or(AuthError::WrongPassword)?;
+        if checked.account_id != *account_id
+            || checked.org_id != *org_id
+            || !passwords::is_current(&transaction, checked)?
+        {
+            return Err(AuthError::WrongPassword);
+        }
+    } else if session.started_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
+        return Err(AuthError::PasskeyRequired);
+    }
+    save_password(&transaction, org_id, account_id, hash, &now_text)?;
+    end_browsers(
+        &transaction,
+        org_id,
+        account_id,
+        Some(&session.session_hash),
+        &now_text,
+    )?;
+    tenancy::write_audit(
+        &transaction,
+        org_id,
+        Some(account_id),
+        if had_one {
+            "password_change"
+        } else {
+            "password_set"
+        },
+        Some(account_id),
+        None,
+        &now_text,
+    )?;
+    internal(transaction.commit())
+}
+
+/// Approve one deletion with a password that was just checked.
+pub fn approve_with_password(
+    connection: &mut Connection,
+    session: &WebSession,
+    approval_id: &str,
+    checked: &Saved,
+    now: SystemTime,
+) -> Result<ApprovalView, AuthError> {
+    let context = &session.context;
+    let transaction = begin(connection)?;
+    lookup_hash(&transaction, &session.session_hash, now)?;
+    if checked.account_id != context.account_id
+        || checked.org_id != context.org.org_id
+        || !passwords::is_current(&transaction, checked)?
+    {
+        return Err(AuthError::WrongPassword);
+    }
+    let view = approvals::approve_in(
+        &transaction,
+        approval_id,
+        Some(&context.account_id),
+        approvals::Method::Password,
+        now,
+    )?;
+    internal(transaction.commit())?;
+    Ok(view)
+}
+
 /// Save a passkey and sign this browser in. A reset link replaces every earlier
-/// passkey and ends every browser session that used one.
+/// passkey and password and ends every browser session they opened.
 pub fn finish_registration(
     connection: &mut Connection,
     who: &Registrant,
@@ -432,15 +676,7 @@ pub fn finish_registration(
         now,
     )?;
     if person.replaces {
-        internal(transaction.execute(
-            "DELETE FROM passkeys WHERE account_id = ?1 AND org_id = ?2",
-            params![person.account_id, person.org_id],
-        ))?;
-        internal(transaction.execute(
-            "UPDATE web_sessions SET revoked_at = ?1
-             WHERE account_id = ?2 AND org_id = ?3 AND strong = 1 AND revoked_at IS NULL",
-            params![now_text, person.account_id, person.org_id],
-        ))?;
+        forget_ways_in(&transaction, &person.org_id, &person.account_id, &now_text)?;
     }
     let count: i64 = internal(transaction.query_row(
         "SELECT COUNT(*) FROM passkeys
@@ -473,19 +709,7 @@ pub fn finish_registration(
     if added != 1 {
         return Err(AuthError::PasskeyRejected);
     }
-    if let Some(invite_id) = &person.invite_id {
-        internal(transaction.execute(
-            "UPDATE invites SET passkey_at = ?1 WHERE invite_id = ?2",
-            params![now_text, invite_id],
-        ))?;
-        super::super::people::end_other_join_links(
-            &transaction,
-            &person.org_id,
-            &person.account_id,
-            invite_id,
-            &now_text,
-        )?;
-    }
+    spend_invite(&transaction, &person, &now_text)?;
     tenancy::write_audit(
         &transaction,
         &person.org_id,
@@ -505,7 +729,7 @@ pub fn finish_registration(
         &person.org_id,
         &person.account_id,
         &device_id,
-        Some(&passkey_id),
+        Opened::Passkey(&passkey_id),
         now,
     )?;
     internal(transaction.commit())?;
@@ -586,7 +810,7 @@ pub fn sign_in(
         &signed.org_id,
         &signed.account_id,
         &device_id,
-        Some(&signed.passkey_id),
+        Opened::Passkey(&signed.passkey_id),
         now,
     )?;
     internal(transaction.commit())?;
@@ -615,7 +839,13 @@ pub fn approve(
     if signed.account_id != context.account_id || signed.org_id != context.org.org_id {
         return Err(AuthError::PasskeyRejected);
     }
-    let view = approvals::approve_in(&transaction, approval_id, Some(&context.account_id), now)?;
+    let view = approvals::approve_in(
+        &transaction,
+        approval_id,
+        Some(&context.account_id),
+        approvals::Method::Passkey,
+        now,
+    )?;
     internal(transaction.commit())?;
     Ok(view)
 }
@@ -651,7 +881,7 @@ pub fn create_link(
 }
 
 /// Spend the code and open a view-only session. A browser that is already signed
-/// in with this person's passkey keeps that session and gets nothing new.
+/// in as this person keeps that session and gets nothing new.
 pub fn redeem_link(
     connection: &mut Connection,
     code: &str,
@@ -686,7 +916,7 @@ pub fn redeem_link(
             &org_id,
             &account_id,
             &device_id,
-            None,
+            Opened::Link,
             now,
         )?)
     };
@@ -714,8 +944,9 @@ pub fn list_passkeys(
     internal(rows.collect())
 }
 
-/// Remove one of the person's own passkeys and end every browser it opened. The last one stays, because without
-/// it only the server operator could let them back in.
+/// Remove one of the person's own passkeys and end every browser it
+/// opened. The last way in stays, because without it only the server operator
+/// could let them back in.
 pub fn remove_passkey(
     connection: &mut Connection,
     context: &AuthContext,
@@ -727,7 +958,9 @@ pub fn remove_passkey(
     if !passkeys.iter().any(|entry| entry.passkey_id == passkey_id) {
         return Err(AuthError::NotFound);
     }
-    if passkeys.len() == 1 {
+    if passkeys.len() == 1
+        && passwords::of(&transaction, &context.org.org_id, &context.account_id)?.is_none()
+    {
         return Err(AuthError::PasskeyRequired);
     }
     let now_text = rfc3339_utc(now);
@@ -997,5 +1230,159 @@ mod tests {
                 .strong
         );
         assert!(redeem_link(&mut connection, &code, None, at(73)).is_err());
+    }
+
+    fn saved(connection: &Connection, outcome: &SetupOutcome) -> Saved {
+        passwords::of(connection, &outcome.org_id, &outcome.account_id)
+            .expect("read")
+            .expect("a password")
+    }
+
+    fn joined(connection: &mut Connection, outcome: &SetupOutcome) -> NewSession {
+        join_with_password(connection, outcome.code.clone(), "first", at(1)).expect("join")
+    }
+
+    #[test]
+    fn a_link_sets_one_password_that_signs_in_by_name() {
+        let (mut connection, outcome) = set_up();
+        let session = joined(&mut connection, &outcome);
+        let seen = lookup(&connection, &session.session, at(2)).expect("session");
+        assert!(seen.strong, "it may change things");
+        // The link made a way in once, so it makes no other.
+        assert_eq!(
+            join_with_password(&mut connection, outcome.code.clone(), "other", at(3)).err(),
+            Some(AuthError::InviteConsumed)
+        );
+        let who = Registrant::Invite(outcome.code.clone());
+        assert!(add(&mut connection, &who, &SoftPasskey::new(7), at(3)).is_err());
+
+        for typed in ["sam", " Sam ", "SAM"] {
+            let found = passwords::find(&connection, typed).expect("find");
+            assert_eq!(found.len(), 1, "{typed}");
+            assert_eq!(found[0].account_id, outcome.account_id);
+        }
+        assert!(passwords::find(&connection, "maya").unwrap().is_empty());
+        let checked = saved(&connection, &outcome);
+        assert!(sign_in_with_password(&mut connection, &checked, at(4)).is_ok());
+        let old = Saved {
+            hash: "replaced".to_owned(),
+            ..checked
+        };
+        assert_eq!(
+            sign_in_with_password(&mut connection, &old, at(4)).err(),
+            Some(AuthError::WrongPassword),
+            "a password replaced while it was being checked opens nothing"
+        );
+    }
+
+    #[test]
+    fn a_reset_link_replaces_passwords_and_passkeys_alike() {
+        let (mut connection, outcome) = set_up();
+        let first = joined(&mut connection, &outcome);
+        let code = reset_code(&mut connection, &outcome);
+        let passkey = SoftPasskey::new(7);
+        add(&mut connection, &Registrant::Invite(code), &passkey, at(32)).expect("replace");
+        assert!(lookup(&connection, &first.session, at(33)).is_err());
+        assert!(passwords::find(&connection, "sam").unwrap().is_empty());
+
+        let code = reset_code(&mut connection, &outcome);
+        join_with_password(&mut connection, code, "second", at(34)).expect("replace");
+        assert!(enter(&mut connection, &passkey).is_err());
+        assert_eq!(saved(&connection, &outcome).hash, "second");
+    }
+
+    #[test]
+    fn changing_a_password_needs_the_old_one_and_signs_out_other_browsers() {
+        let (mut connection, outcome) = set_up();
+        let here = joined(&mut connection, &outcome);
+        let first = saved(&connection, &outcome);
+        let there = sign_in_with_password(&mut connection, &first, at(2)).expect("sign in");
+        let session = lookup(&connection, &here.session, at(3)).expect("session");
+        assert_eq!(
+            change_password(&mut connection, &session, None, "second", at(3)),
+            Err(AuthError::WrongPassword)
+        );
+        assert!(lookup(&connection, &there.session, at(3)).is_ok());
+        change_password(&mut connection, &session, Some(&first), "second", at(3)).expect("change");
+        assert!(lookup(&connection, &here.session, at(4)).is_ok());
+        assert!(lookup(&connection, &there.session, at(4)).is_err());
+        assert_eq!(
+            change_password(&mut connection, &session, Some(&first), "third", at(5)),
+            Err(AuthError::WrongPassword),
+            "the old password no longer proves anything"
+        );
+        sign_out(&mut connection, &session.session_hash, at(6)).expect("sign out");
+        let second = saved(&connection, &outcome);
+        assert_eq!(
+            change_password(&mut connection, &session, Some(&second), "third", at(7)),
+            Err(AuthError::SignInRequired)
+        );
+    }
+
+    #[test]
+    fn a_first_password_needs_a_recent_passkey_and_then_the_passkey_may_go() {
+        let (mut connection, outcome) = set_up();
+        let who = Registrant::Invite(outcome.code.clone());
+        let opened = add(&mut connection, &who, &SoftPasskey::new(7), at(1)).expect("add");
+        let session = lookup(&connection, &opened.session, at(2)).expect("session");
+        assert_eq!(
+            change_password(&mut connection, &session, None, "first", at(700)),
+            Err(AuthError::PasskeyRequired)
+        );
+        change_password(&mut connection, &session, None, "first", at(60)).expect("set");
+        let context = session.context;
+        let only = list_passkeys(&connection, &context).expect("list")[0]
+            .passkey_id
+            .clone();
+        remove_passkey(&mut connection, &context, &only, at(61)).expect("the password remains");
+        assert!(lookup(&connection, &opened.session, at(62)).is_err());
+        let checked = saved(&connection, &outcome);
+        assert!(sign_in_with_password(&mut connection, &checked, at(62)).is_ok());
+    }
+
+    #[test]
+    fn a_removed_or_turned_off_person_has_no_password() {
+        let (mut connection, outcome) = set_up();
+        joined(&mut connection, &outcome);
+        let checked = saved(&connection, &outcome);
+        connection
+            .execute("UPDATE org_memberships SET state = 'disabled'", [])
+            .expect("turn off");
+        assert!(passwords::find(&connection, "sam").unwrap().is_empty());
+        assert!(sign_in_with_password(&mut connection, &checked, at(5)).is_err());
+    }
+
+    #[test]
+    fn a_password_approves_only_its_owners_request() {
+        let (mut connection, outcome) = set_up();
+        let opened = joined(&mut connection, &outcome);
+        let session = lookup(&connection, &opened.session, at(2)).expect("session");
+        connection
+            .execute(
+                "INSERT INTO approvals (approval_id, org_id, account_id, channel_id, action,
+                                        digest, summary_json, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?1, 'archive', 'digest', '{}', ?4, ?5)",
+                params![
+                    "00000000-0000-4000-8000-0000000000c1",
+                    outcome.org_id,
+                    outcome.account_id,
+                    rfc3339_utc(at(2)),
+                    rfc3339_utc(at(900))
+                ],
+            )
+            .expect("request");
+        let id = "00000000-0000-4000-8000-0000000000c1";
+        let mine = saved(&connection, &outcome);
+        let other = Saved {
+            account_id: "somebody else".to_owned(),
+            ..mine.clone()
+        };
+        assert!(approve_with_password(&mut connection, &session, id, &other, at(3)).is_err());
+        let view = approve_with_password(&mut connection, &session, id, &mine, at(3));
+        assert!(view.expect("approve").approved);
+        let method: String = connection
+            .query_row("SELECT method FROM approvals", [], |row| row.get(0))
+            .expect("method");
+        assert_eq!(method, "password");
     }
 }

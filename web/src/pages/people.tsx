@@ -14,7 +14,7 @@ interface Person {
   role: 'admin' | 'member'
   state: 'active' | 'disabled'
   has_computer: boolean
-  has_passkey: boolean
+  can_sign_in: boolean
   workload: boolean
 }
 
@@ -29,7 +29,7 @@ function detail(person: Person): string {
     person.workload ? 'Workload' : person.role === 'admin' ? 'Administrator' : 'Member',
   ]
   if (person.state === 'disabled') parts.push('turned off')
-  else if (!person.has_computer && !person.has_passkey) parts.push('has not joined yet')
+  else if (!person.has_computer && !person.can_sign_in) parts.push('has not joined yet')
   else if (!person.has_computer) parts.push('no computer connected')
   return parts.join(', ')
 }
@@ -58,7 +58,7 @@ export function People({ me }: { me: Me }) {
         title: `Send this link to ${person.name}`,
         description:
           purpose === 'passkey'
-            ? 'It creates a new passkey and removes the old ones. It works once and lasts 1 day.'
+            ? 'They choose a new password or passkey, and the old ones stop working. It works once and lasts 1 day.'
             : 'It works once and lasts 7 days. Any earlier link stops working.',
         link: made.link,
       })
@@ -111,13 +111,13 @@ export function People({ me }: { me: Me }) {
               action={
                 manage ? (
                   <Menu label={`Change ${person.name}`}>
-                    {person.workload || !(person.has_computer || person.has_passkey) ? (
+                    {person.workload || !(person.has_computer || person.can_sign_in) ? (
                       <MenuItem onSelect={() => link(person, 'person')}>
                         Make a new join link
                       </MenuItem>
                     ) : null}
-                    {person.workload || person.has_passkey ? (
-                      <MenuItem onSelect={() => link(person, 'passkey')}>Reset passkey</MenuItem>
+                    {person.workload || person.can_sign_in ? (
+                      <MenuItem onSelect={() => link(person, 'passkey')}>Reset sign-in</MenuItem>
                     ) : null}
                     <MenuItem
                       onSelect={() =>
@@ -222,7 +222,7 @@ export function People({ me }: { me: Me }) {
         open={open?.kind === 'remove'}
         onClose={() => setOpen(undefined)}
         title={open?.kind === 'remove' ? `Remove ${open.person.name}?` : ''}
-        description="Their computers, keys and passkeys stop working now. Their messages stay."
+        description="Their computers, keys, password and passkeys stop working now. Their messages stay."
       >
         <Problem>{error}</Problem>
         <div className="flex gap-3">

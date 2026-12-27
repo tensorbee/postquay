@@ -7,6 +7,7 @@
 
 mod api;
 pub mod passkeys;
+pub mod passwords;
 pub mod sessions;
 
 use crate::server::error::AuthError;
@@ -301,7 +302,7 @@ async fn require_origin(State(state): State<AppState>, request: Request, next: N
 }
 
 /// Attach the signed-in person. Every change also needs the page's own token
-/// and a passkey session; a session opened from the command line only looks.
+/// and a passkey or password session; a session opened from the command line only looks.
 async fn require_session(
     State(state): State<AppState>,
     mut request: Request,

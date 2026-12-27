@@ -29,8 +29,12 @@ pub enum AuthError {
     SignInRequired,
     /// The passkey response did not verify.
     PasskeyRejected,
-    /// This browser session was opened from the command line; the action needs
-    /// one that signed in with a passkey.
+    /// The name and password do not match. It never says which was wrong.
+    WrongPassword,
+    /// A new password is too short or too easy to guess.
+    WeakPassword,
+    /// This browser session was opened from the command line, or too long ago;
+    /// the action needs one that just used a passkey or password.
     PasskeyRequired,
     /// The device organisation grant was revoked; effective on the next request.
     DeviceRevoked,
@@ -317,6 +321,8 @@ impl AuthError {
             Self::SignInRequired => "sign_in_required",
             Self::PasskeyRejected => "passkey_rejected",
             Self::PasskeyRequired => "passkey_required",
+            Self::WrongPassword => "wrong_password",
+            Self::WeakPassword => "weak_password",
             Self::LifecycleConflict { .. } => "lifecycle_conflict",
             Self::PurgeBlocked { .. } => "purge_blocked",
             Self::RetentionBlocked { .. } => "retention_blocked",
@@ -336,6 +342,7 @@ impl AuthError {
             | Self::InvalidRecipient
             | Self::InvalidParent
             | Self::InvalidKind
+            | Self::WeakPassword
             | Self::MessageTooLarge => StatusCode::BAD_REQUEST,
             Self::InvalidToken
             | Self::TokenExpired
@@ -343,6 +350,7 @@ impl AuthError {
             | Self::GrantRevoked
             | Self::SignInRequired
             | Self::PasskeyRejected
+            | Self::WrongPassword
             | Self::DeviceRevoked => StatusCode::UNAUTHORIZED,
             Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
             Self::ApprovalRequired(_)
@@ -441,7 +449,11 @@ impl AuthError {
             Self::TooManyAttempts => "Too many attempts. Wait a minute and try again.",
             Self::SignInRequired => "Sign in to continue.",
             Self::PasskeyRejected => "The passkey could not be verified. Try again.",
-            Self::PasskeyRequired => "Sign in with your passkey to do this.",
+            Self::PasskeyRequired => "Sign in again to do this.",
+            Self::WrongPassword => "The name or password is not right.",
+            Self::WeakPassword => {
+                "Use at least 12 characters, and not your name or a common password."
+            }
             Self::DeviceRevoked => "The device's organisation grant has been revoked.",
             Self::AccountDisabled => {
                 "The account's organisation membership is disabled or removed."
@@ -975,6 +987,8 @@ mod tests {
             AuthError::SignInRequired,
             AuthError::PasskeyRejected,
             AuthError::PasskeyRequired,
+            AuthError::WrongPassword,
+            AuthError::WeakPassword,
             AuthError::LifecycleConflict {
                 phase: "archived".to_owned(),
             },

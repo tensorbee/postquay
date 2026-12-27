@@ -19,7 +19,11 @@ const MESSAGES: Record<string, string> = {
   member_ambiguous:
     'Several people with that name were removed. Whoever runs the server can bring one back with postquay server invite.',
   last_admin: 'There must be at least one administrator.',
-  passkey_required: 'Sign in with your passkey to make changes.',
+  passkey_required: 'Sign in again to do this.',
+  wrong_password: 'That name or password is not right.',
+  weak_password:
+    'Choose a password of at least 12 characters that is not your name or a common one.',
+  too_many_attempts: 'Too many wrong tries. Wait 15 minutes, then try again.',
   forbidden: 'You are not allowed to do that.',
   invalid_payload: 'Something in the form is not right. Check it and try again.',
   not_found: 'That no longer exists.',
@@ -114,6 +118,10 @@ export function useAction() {
 export interface Me {
   account_id: string
   name: string
+  /** The short name that goes with the password. */
+  handle: string
+  has_password: boolean
+  has_passkey: boolean
   organisation: string
   admin: boolean
   can_change: boolean
@@ -131,9 +139,11 @@ export interface ServerState {
 export interface Invite {
   organisation: string
   name: string
+  handle: string
   purpose: 'person' | 'computer' | 'passkey'
   expires_at: string
   connects: boolean
+  /** It can still set up a passkey or password. */
   adds_passkey: boolean
 }
 

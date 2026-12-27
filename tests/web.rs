@@ -439,3 +439,179 @@ fn inviting_says_who_the_link_is_for() {
     assert!(handles.contains(&("maya", "removed")), "{handles:?}");
     assert!(handles.contains(&("maya-2", "active")), "{handles:?}");
 }
+
+/// Send one request that needs no session, as the server's own page does.
+fn open_post(server: &TestServer, path: &str, body: Value) -> Reply {
+    let origin = format!("http://{}", server.address);
+    send(
+        agent()
+            .post(&format!("{origin}/web/api{path}"))
+            .set("origin", &origin),
+        Some(body),
+    )
+}
+
+fn password_browser(server: &TestServer, reply: &Reply) -> Browser {
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let value = |name: &str| {
+        reply
+            .cookies
+            .iter()
+            .find_map(|cookie| cookie.strip_prefix(&format!("{name}=")))
+            .and_then(|cookie| cookie.split(';').next())
+            .expect("cookie")
+            .to_owned()
+    };
+    Browser {
+        origin: format!("http://{}", server.address),
+        session: value("postquay"),
+        csrf: value("postquay-csrf"),
+    }
+}
+
+/// The whole life of a password: chosen from a link, used to sign in and change
+/// things, changed, and replaced by an administrator's link.
+#[test]
+fn a_person_signs_in_with_a_name_and_password_alone() {
+    let server = start();
+    let (first, second) = ("correct horse battery", "seven green bicycles");
+    let made = operator(server.address, &["invite", "maya", "--admin"]);
+    let code = made["link"].as_str().expect("link");
+    let code = code.rsplit('/').next().expect("code").to_owned();
+    let join = |code: &str, password: &str| {
+        open_post(
+            &server,
+            "/join/password",
+            json!({"code": code, "password": password}),
+        )
+    };
+    let weak = join(&code, "maya12345678");
+    assert_eq!(code_of(&weak), Some("weak_password"), "{}", weak.body);
+    let browser = password_browser(&server, &join(&code, first));
+    assert_eq!(code_of(&join(&code, second)), Some("invite_consumed"));
+
+    let state = browser.get("/web/api/state").body;
+    assert_eq!(state["me"]["can_change"].as_bool(), Some(true));
+    assert_eq!(state["me"]["has_password"].as_bool(), Some(true));
+    assert_eq!(state["me"]["has_passkey"].as_bool(), Some(false));
+    assert_eq!(state["me"]["handle"].as_str(), Some("maya"));
+    let made = browser.post("/web/api/people", json!({"name": "Ravi"}));
+    assert_eq!(made.status, 200, "{}", made.body);
+
+    let enter = |name: &str, password: &str| {
+        open_post(
+            &server,
+            "/sign-in/password",
+            json!({"name": name, "password": password}),
+        )
+    };
+    let (wrong, unknown) = (enter("maya", second), enter("nobody", first));
+    assert_eq!((wrong.status, unknown.status), (401, 401));
+    assert_eq!(
+        wrong.body, unknown.body,
+        "neither says whether the name exists"
+    );
+    let other = password_browser(&server, &enter("Maya", first));
+
+    let change = |body: Value| browser.post("/web/api/password", body);
+    let refused = change(json!({"password": second}));
+    assert_eq!(code_of(&refused), Some("wrong_password"));
+    let confirm = |password: &str| {
+        browser
+            .post("/web/api/password/confirm", json!({"password": password}))
+            .status
+    };
+    assert_eq!((confirm(second), confirm(first)), (401, 204));
+    let changed = change(json!({"current": first, "password": second}));
+    assert_eq!(changed.status, 204, "{}", changed.body);
+    assert_eq!(browser.get("/web/api/people").status, 200);
+    assert_eq!(other.get("/web/api/people").status, 401);
+    assert_eq!(enter("maya", first).status, 401);
+
+    let people = browser.get("/web/api/people").body;
+    let maya = people["people"]
+        .as_array()
+        .expect("people")
+        .iter()
+        .find(|person| person["handle"] == "maya")
+        .expect("maya");
+    assert_eq!(maya["can_sign_in"].as_bool(), Some(true));
+    let path = format!(
+        "/web/api/people/{}/link",
+        maya["account_id"].as_str().expect("id")
+    );
+    let link = browser.post(&path, json!({"purpose": "passkey"})).body;
+    let code = link["link"].as_str().expect("link").rsplit('/').next();
+    password_browser(&server, &join(code.expect("code"), "third time is fine"));
+    assert_eq!(browser.get("/web/api/people").status, 401);
+    assert_eq!(enter("maya", second).status, 401);
+
+    let directory = server.directory.as_ref().expect("directory");
+    // Neither the terminal log nor the database holds a password.
+    for entry in std::fs::read_dir(directory.path())
+        .expect("files")
+        .flatten()
+    {
+        let bytes = std::fs::read(entry.path()).unwrap_or_default();
+        for password in [first, second, "third time is fine"] {
+            assert!(
+                !bytes
+                    .windows(password.len())
+                    .any(|part| part == password.as_bytes()),
+                "{:?} holds a password",
+                entry.path()
+            );
+        }
+    }
+}
+
+#[test]
+fn guessing_a_password_is_slowed_down() {
+    let server = start();
+    let code = invite(server.address, "maya", None);
+    let right = "correct horse battery";
+    let reply = open_post(
+        &server,
+        "/join/password",
+        json!({"code": code, "password": right}),
+    );
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let enter = |password: &str| {
+        let body = json!({"name": "maya", "password": password});
+        open_post(&server, "/sign-in/password", body).status
+    };
+    let guesses: Vec<u16> = (0..11).map(|_| enter("a wrong guess")).collect();
+    assert_eq!(guesses[..10], [401; 10]);
+    assert_eq!(guesses[10], 429);
+    assert_eq!(enter(right), 429, "the right one waits as well");
+}
+
+/// Guesses from many places block one person, and a reset link lets them back
+/// in at once.
+#[test]
+fn a_reset_link_ends_the_wait_after_too_many_guesses() {
+    let server = start();
+    let choose = |code: &str, password: &str| {
+        let body = json!({"code": code, "password": password});
+        open_post(&server, "/join/password", body).status
+    };
+    let code = invite(server.address, "maya", None);
+    assert_eq!(choose(&code, "correct horse battery"), 204);
+    // A proxy on this machine names the real source, so each guess has its own.
+    let enter = |source: u8, password: &str| {
+        let origin = format!("http://{}", server.address);
+        let request = agent()
+            .post(&format!("{origin}/web/api/sign-in/password"))
+            .set("x-forwarded-for", &format!("192.0.2.{source}"))
+            .set("origin", &origin);
+        send(request, Some(json!({"name": "maya", "password": password}))).status
+    };
+    for source in 1..=10 {
+        assert_eq!(enter(source, "a wrong guess"), 401);
+    }
+    assert_eq!(enter(11, "correct horse battery"), 429);
+    let made = operator(server.address, &["reset", "maya"]);
+    let code = made["link"].as_str().expect("link").rsplit('/').next();
+    assert_eq!(choose(code.expect("code"), "seven green bicycles"), 204);
+    assert_eq!(enter(12, "seven green bicycles"), 204);
+}

@@ -211,6 +211,8 @@ struct StateInner {
     trim_notify: Arc<Notify>,
     /// Wrong codes and keys per source address.
     limiter: limiter::Limiter,
+    /// Checks passwords, a few at a time.
+    passwords: web::passwords::Gate,
     /// Present only while the server waits to be set up in a browser.
     setup: Mutex<Option<web::SetupCode>>,
 }
@@ -231,6 +233,7 @@ impl AppState {
                 purge_notify: Arc::new(Notify::new()),
                 trim_notify: Arc::new(Notify::new()),
                 limiter: limiter::Limiter::default(),
+                passwords: web::passwords::Gate::default(),
                 setup: Mutex::new(None),
             }),
         }
@@ -314,6 +317,10 @@ impl AppState {
 
     pub fn limiter(&self) -> &limiter::Limiter {
         &self.inner.limiter
+    }
+
+    pub fn passwords(&self) -> &web::passwords::Gate {
+        &self.inner.passwords
     }
 
     pub fn set_setup_code(&self, code: web::SetupCode) {

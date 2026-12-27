@@ -7,45 +7,73 @@
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-const WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILURES: u32 = 10;
-const MAX_SOURCES: usize = 4096;
+const MAX_KEYS: usize = 4096;
 
-#[derive(Default)]
-pub struct Limiter {
-    failures: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+/// Counts failures for each key and blocks it after ten within the window.
+pub struct Limiter<K = IpAddr> {
+    window: Duration,
+    failures: Mutex<HashMap<K, (Instant, u32)>>,
 }
 
-impl Limiter {
-    pub fn is_blocked(&self, source: IpAddr) -> bool {
-        self.blocked_at(source, Instant::now())
+impl Default for Limiter {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(60))
+    }
+}
+
+impl<K: Eq + Hash + Clone> Limiter<K> {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            failures: Mutex::default(),
+        }
     }
 
-    pub fn failed(&self, source: IpAddr) {
-        self.failed_at(source, Instant::now());
+    pub fn is_blocked(&self, key: &K) -> bool {
+        self.blocked_at(key, Instant::now())
     }
 
-    fn blocked_at(&self, source: IpAddr, now: Instant) -> bool {
-        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        failures.get(&source).is_some_and(|(started, count)| {
-            now.duration_since(*started) < WINDOW && *count >= MAX_FAILURES
+    pub fn failed(&self, key: K) {
+        self.failed_at(key, Instant::now());
+    }
+
+    /// The owner got in, so earlier mistakes no longer count.
+    pub fn forget(&self, key: &K) {
+        self.lock().remove(key);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<K, (Instant, u32)>> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn blocked_at(&self, key: &K, now: Instant) -> bool {
+        self.lock().get(key).is_some_and(|(started, count)| {
+            now.duration_since(*started) < self.window && *count >= MAX_FAILURES
         })
     }
 
-    fn failed_at(&self, source: IpAddr, now: Instant) {
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        if failures.len() >= MAX_SOURCES {
-            failures.retain(|_, (started, _)| now.duration_since(*started) < WINDOW);
+    fn failed_at(&self, key: K, now: Instant) {
+        let mut failures = self.lock();
+        if failures.len() >= MAX_KEYS && !failures.contains_key(&key) {
+            failures.retain(|_, (started, _)| now.duration_since(*started) < self.window);
+            // Still full: forget the oldest, so a new key is always counted.
+            if failures.len() >= MAX_KEYS
+                && let Some(oldest) = failures
+                    .iter()
+                    .min_by_key(|(_, (started, _))| *started)
+                    .map(|(key, _)| key.clone())
+            {
+                failures.remove(&oldest);
+            }
         }
-        if failures.len() >= MAX_SOURCES && !failures.contains_key(&source) {
-            return;
-        }
-        let entry = failures.entry(source).or_insert((now, 0));
-        if now.duration_since(entry.0) >= WINDOW {
+        let entry = failures.entry(key).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
         entry.1 += 1;
@@ -82,12 +110,29 @@ mod tests {
         let limiter = Limiter::default();
         let start = Instant::now();
         for _ in 0..MAX_FAILURES {
-            assert!(!limiter.blocked_at(ONE, start));
+            assert!(!limiter.blocked_at(&ONE, start));
             limiter.failed_at(ONE, start);
         }
-        assert!(limiter.blocked_at(ONE, start));
-        assert!(!limiter.blocked_at(TWO, start));
-        assert!(!limiter.blocked_at(ONE, start + WINDOW));
+        assert!(limiter.blocked_at(&ONE, start));
+        assert!(!limiter.blocked_at(&TWO, start));
+        assert!(!limiter.blocked_at(&ONE, start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_full_table_still_counts_somebody_new() {
+        let limiter = Limiter::<usize>::new(Duration::from_secs(60));
+        let start = Instant::now();
+        for key in 0..MAX_KEYS {
+            limiter.failed_at(key, start + Duration::from_millis(key as u64));
+        }
+        let now = start + Duration::from_secs(10);
+        for _ in 0..MAX_FAILURES {
+            limiter.failed_at(MAX_KEYS, now);
+        }
+        assert!(limiter.blocked_at(&MAX_KEYS, now));
+        assert_eq!(limiter.lock().len(), MAX_KEYS);
+        limiter.forget(&MAX_KEYS);
+        assert!(!limiter.blocked_at(&MAX_KEYS, now));
     }
 
     #[test]

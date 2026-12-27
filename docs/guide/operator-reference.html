@@ -221,9 +221,9 @@ postquay server people
 postquay server reset maya-ortiz
 postquay server remove maya-ortiz</pre>
 
-<p><code>invite</code> prints a link that works once and lasts 7 days. Making a new link cancels the unused one before it. <code>reset</code> replaces a lost passkey. <code>remove</code> ends all of a person's computers, keys and browsers at once and keeps their messages.</p>
+<p><code>invite</code> prints a link that works once and lasts 7 days. Making a new link cancels the unused one before it. <code>reset</code> replaces a forgotten password or lost passkey. <code>remove</code> ends all of a person's computers, keys and browsers at once and keeps their messages.</p>
 
-<p>A join link connects one computer and creates one passkey, within 15 minutes of each other. If someone misses that, <code>reset</code> prints a passkey link. If you invite a name that was removed, add <code>--restore</code> to bring that person back with their history, or <code>--new</code> for a different person.</p>
+<p>A join link connects one computer and sets up one password or passkey, within 15 minutes of each other. If someone misses that, <code>reset</code> prints a link for just the password or passkey. If you invite a name that was removed, add <code>--restore</code> to bring that person back with their history, or <code>--new</code> for a different person.</p>
 
 <p>A script uses a key with a fixed end date. It is shown once:</p>
 
@@ -231,11 +231,11 @@ postquay server remove maya-ortiz</pre>
 postquay server key list
 postquay server key revoke KEY_ID</pre>
 
-<p>Archiving, purging, trimming and standing retention policies need a person's approval. The command prints a link to open and approve with a passkey. If nobody can use a passkey, approve it on the server:</p>
+<p>Archiving, purging, trimming and standing retention policies need a person's approval. The command prints a link to open and approve with a password or passkey. If nobody can sign in, approve it on the server:</p>
 
 <pre class="cmd">postquay server approve LINK</pre>
 
-<p>Passkeys need HTTPS and a domain name, or <code>localhost</code>. Never put a key or link code in a script's command line; <code>postquay connect --key-stdin --origin URL</code> reads the key from standard input.</p>
+<p>Passwords are stored only as Argon2id hashes. After ten wrong tries for one person, password sign-in for that person stops for up to 15 minutes; a reset link lets them back in at once. Passkeys need HTTPS and a domain name, or <code>localhost</code>. Never put a key or link code in a script's command line; <code>postquay connect --key-stdin --origin URL</code> reads the key from standard input.</p>
 
 <p class="note"><strong>Upgrading a server that used OpenID.</strong> Take a backup. Delete <code>issuer</code>, <code>client_id</code> and the other OpenID keys from <code>[auth]</code>, start the new version, then run <code>postquay server people</code> and invite each person by the name in the first column. Accounts and messages do not change. Everyone connects again once.</p>
 
@@ -250,7 +250,7 @@ postquay backup deletions --config /etc/postquay/server.toml --out /var/lib/post
 
 <pre class="cmd">postquay backup restore --config /etc/postquay/server.toml --set /var/lib/postquay-backups/backup-20261226T120000Z-00000000-0000-4000-8000-000000000000 --deletions /var/lib/postquay-backups/deletions.jsonl</pre>
 
-<p>A restore signs every browser out and cancels unused links and approvals. People, computers, keys and passkeys return as they were when the backup was made. If you removed any since then, remove them again before you start the server for everyone.</p>
+<p>A restore signs every browser out and cancels unused links and approvals. People, computers, keys, passwords and passkeys return as they were when the backup was made. If you removed any since then, remove them again before you start the server for everyone.</p>
 
 <p>Restore verifies the manifest format and completeness, the stored and plaintext digests, the versioned revocation/audit/deletion logs, the SQLite application ID, schema and integrity, and every blob size and SHA-256. It builds the tree in a sibling temporary directory and renames it into an absent or empty data directory only after every check passes. It applies the exported revocations, ends sessions and expires interrupted uploads, and never binds or serves. An encrypted set needs <code>--decrypt-with IDENTITY</code>; the optional <code>--encrypt-to RECIPIENT</code> uses an operator-installed <code>age</code> from <code>PATH</code>. The explicit <code>--no-independent-deletions</code> accepts a history only as complete as the set and prints a warning.</p>
 

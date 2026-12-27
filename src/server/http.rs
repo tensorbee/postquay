@@ -826,7 +826,7 @@ async fn exchange(
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
     let source = limiter::source(&extensions, &headers);
-    if state.limiter().is_blocked(source) {
+    if state.limiter().is_blocked(&source) {
         return AuthError::TooManyAttempts.into_response();
     }
     let body = match parse_exchange(&value) {
@@ -869,7 +869,7 @@ pub(crate) async fn invite_view(
         return AuthError::Internal.into_response();
     };
     let source = limiter::source(&extensions, &headers);
-    if state.limiter().is_blocked(source) {
+    if state.limiter().is_blocked(&source) {
         return AuthError::TooManyAttempts.into_response();
     }
     let code = match &payload {
@@ -893,6 +893,7 @@ pub(crate) async fn invite_view(
             "organisation": invite.org_name,
             "organisation_id": invite.org_id,
             "name": invite.name,
+            "handle": invite.handle,
             "purpose": invite.purpose.as_str(),
             "expires_at": invite.expires_at,
             "connects": invite.connects,

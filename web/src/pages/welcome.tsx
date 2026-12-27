@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy } from '@/components/copy'
+import { NotPrivate, PasswordField, PasswordForm } from '@/components/password'
 import { Welcome } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Field, Problem } from '@/components/ui/field'
@@ -41,7 +42,7 @@ export function Setup({ state }: { state: ServerState }) {
       label: 'What address will people use?',
       value: address,
       set: setAddress,
-      hint: 'Links and passkeys belong to this address, so use the final one.',
+      hint: 'Links and passkeys work only at this address, so use the final one.',
       maxLength: 200,
     },
   ].slice(0, state.address_is_set ? 2 : 3)
@@ -126,26 +127,28 @@ export function Setup({ state }: { state: ServerState }) {
   )
 }
 
-function CannotUsePasskeys({ state }: { state: ServerState }) {
-  const elsewhere = location.origin !== state.address
+/** The server accepts changes only from its own saved address. */
+function ElsewhereNotice({ state }: { state: ServerState }) {
   return (
     <Problem>
-      {elsewhere ? (
-        <>
-          Open this page at{' '}
-          <a className="font-semibold underline" href={state.address + location.pathname}>
-            {state.address}
-          </a>
-          . Passkeys work only there.
-        </>
-      ) : (
-        'Passkeys need an https:// address with a name, not a number. You can still connect a computer.'
-      )}
+      Open this page at{' '}
+      <a className="font-semibold underline" href={state.address + location.pathname}>
+        {state.address}
+      </a>
+      . Signing in works only there.
     </Problem>
   )
 }
 
-/** An invite link. It can connect a computer and create a passkey, each once. */
+function isElsewhere(state: ServerState): boolean {
+  return state.address_is_set && location.origin !== state.address
+}
+
+function passkeysHere(state: ServerState): boolean {
+  return state.passkeys_work && location.origin === state.address
+}
+
+/** An invite link. It can connect a computer and set up signing in, each once. */
 export function Join({
   code,
   state,
@@ -172,11 +175,14 @@ export function Join({
   }
   if (!invite) return null
   const link = `${state.address}/join/${code}`
-  const passkeysHere = state.passkeys_work && location.origin === state.address
+  const signedIn = async () => {
+    await onSignedIn()
+    go('/', true)
+  }
   const titles = {
     person: `${invite.name}, join ${invite.organisation}`,
     computer: 'Connect another computer',
-    passkey: 'Create a new passkey',
+    passkey: 'Choose a new way to sign in',
   }
   return (
     <Welcome title={titles[invite.purpose]}>
@@ -204,47 +210,62 @@ export function Join({
       {invite.purpose !== 'computer' ? (
         <section className="grid gap-3">
           {invite.purpose === 'person' ? (
-            <h2 className="text-xl font-bold">Create your passkey</h2>
+            <h2 className="text-xl font-bold">Choose a password</h2>
           ) : null}
           {invite.adds_passkey ? (
             <>
               <p>
-                You sign in here with your fingerprint, face or device PIN. There is no password.
+                You sign in to this web app as <strong>{invite.handle}</strong>.
                 {invite.purpose === 'passkey'
-                  ? ' Your old passkeys stop working.'
+                  ? ' Your old password and passkeys stop working.'
                   : ' Do this and connect your computer within 15 minutes of each other.'}
               </p>
-              <Problem>{error}</Problem>
-              {passkeysHere ? (
-                <Button
-                  className="justify-self-start"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      const options = await api<CreateOptions>('POST', '/join/start', { code })
-                      await api('POST', '/join', {
-                        code,
-                        label: deviceName(),
-                        passkey: await createPasskey(options),
-                      })
-                      await onSignedIn()
-                      go('/', true)
-                    })
-                  }
-                >
-                  Create passkey
-                </Button>
+              {isElsewhere(state) ? (
+                <ElsewhereNotice state={state} />
               ) : (
-                <CannotUsePasskeys state={state} />
+                <PasswordForm
+                  kind="new"
+                  label="Password"
+                  handle={invite.handle}
+                  action="Save password"
+                  onSubmit={async (password) => {
+                    await api('POST', '/join/password', { code, password })
+                    await signedIn()
+                  }}
+                />
               )}
+              <Problem>{error}</Problem>
+              {passkeysHere(state) ? (
+                <>
+                  <p>Or use your fingerprint, face or device PIN, with no password to remember.</p>
+                  <Button
+                    className="justify-self-start"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        const options = await api<CreateOptions>('POST', '/join/start', { code })
+                        await api('POST', '/join', {
+                          code,
+                          label: deviceName(),
+                          passkey: await createPasskey(options),
+                        })
+                        await signedIn()
+                      })
+                    }
+                  >
+                    Create a passkey instead
+                  </Button>
+                </>
+              ) : null}
             </>
           ) : (
             <p>
-              This link can no longer create a passkey. If you have one,{' '}
+              This link can no longer set up signing in. If you already did,{' '}
               <a className="font-semibold underline" href="/sign-in">
                 sign in
               </a>
-              . If not, ask whoever runs the server for a passkey link.
+              . If not, ask an administrator for a new link.
             </p>
           )}
         </section>
@@ -252,6 +273,11 @@ export function Join({
       <p className="text-sm text-quiet">This link stops working on {day(invite.expires_at)}.</p>
     </Welcome>
   )
+}
+
+interface Organisation {
+  organisation_id: string
+  name: string
 }
 
 export function SignIn({
@@ -282,14 +308,73 @@ export function SignIn({
       next()
     }).finally(() => setOpening(false))
   })
-  const passkeysHere = state.passkeys_work && location.origin === state.address
+  const [name, setName] = useState('')
+  const [password, setPassword] = useState('')
+  const [organisations, setOrganisations] = useState<Organisation[]>([])
+  const enter = (organisation_id?: string) =>
+    void run(async () => {
+      const answer = await api<{ organisations: Organisation[] } | undefined>(
+        'POST',
+        '/sign-in/password',
+        { name, password, organisation_id },
+      )
+      if (answer) {
+        setOrganisations(answer.organisations)
+        return
+      }
+      await onSignedIn()
+      next()
+    })
   return (
     <Welcome title={opening ? 'Opening' : 'Sign in'}>
-      <Problem>{error}</Problem>
-      {opening ? null : (
+      {opening ? null : isElsewhere(state) ? (
+        <ElsewhereNotice state={state} />
+      ) : organisations.length ? (
         <>
-          {passkeysHere ? (
+          <p>Your password opens more than one organisation. Which one?</p>
+          <Problem>{error}</Problem>
+          <div className="flex flex-wrap gap-3">
+            {organisations.map((entry) => (
+              <Button
+                key={entry.organisation_id}
+                variant="outline"
+                disabled={busy}
+                onClick={() => enter(entry.organisation_id)}
+              >
+                {entry.name}
+              </Button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <>
+          <form
+            className="grid gap-5"
+            onSubmit={(event) => {
+              event.preventDefault()
+              enter()
+            }}
+          >
+            <Field
+              label="Name"
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              maxLength={64}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              required
+            />
+            <PasswordField kind="current" value={password} onChange={setPassword} />
+            <NotPrivate />
+            <Problem>{error}</Problem>
+            <Button type="submit" disabled={busy} className="justify-self-start">
+              Sign in
+            </Button>
+          </form>
+          {passkeysHere(state) ? (
             <Button
+              variant="outline"
               className="justify-self-start"
               disabled={busy}
               onClick={() =>
@@ -306,13 +391,11 @@ export function SignIn({
             >
               Sign in with passkey
             </Button>
-          ) : (
-            <CannotUsePasskeys state={state} />
-          )}
+          ) : null}
           <p className="text-quiet">
             On a connected computer you can also run{' '}
-            <code className="font-mono text-ink">postquay web</code>. If you lost your passkey, ask
-            an administrator for a reset link.
+            <code className="font-mono text-ink">postquay web</code>. If you forgot your password,
+            ask an administrator for a reset link.
           </p>
         </>
       )}

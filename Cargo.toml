@@ -31,10 +31,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 ring = "0.17"
+argon2 = { version = "0.6", features = ["zeroize"] }
 rand = "0.8"
 base64 = "0.22"
 url = "2"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
 keyring = { version = "3", features = [
     "apple-native",
     "windows-native",
@@ -65,6 +66,12 @@ windows-sys = { version = "0.61", features = [
 
 # Tests hash and unpack whole binaries; these are far too slow unoptimised.
 [profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
 opt-level = 3
 
 [profile.dev.package.flate2]

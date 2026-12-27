@@ -41,7 +41,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Handshake read and write budget after the TCP connection is established.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The short read timeout that makes the blocking socket behave like a poll.
-pub const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+/// The worker waits between polls for its jobs, so a job never waits for this.
+pub const POLL_TIMEOUT: Duration = Duration::from_millis(1);
 /// A write budget so a stuck peer cannot pin the worker on a send.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The close code for a lapsed device grant, revoked token or organisation

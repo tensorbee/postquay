@@ -695,13 +695,15 @@ fn revoke_account(
             params![account_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    // A person added again later starts with a new passkey.
-    transaction
-        .execute(
-            "DELETE FROM passkeys WHERE account_id = ?1 AND org_id = ?2",
-            params![account_id, org_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
+    // A person added again later chooses a new passkey or password.
+    for table in ["passkeys", "passwords"] {
+        transaction
+            .execute(
+                &format!("DELETE FROM {table} WHERE account_id = ?1 AND org_id = ?2"),
+                params![account_id, org_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
     Ok(())
 }
 

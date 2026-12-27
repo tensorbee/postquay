@@ -2,11 +2,12 @@ import { Link } from '@/components/link'
 import { Page } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Problem } from '@/components/ui/field'
-import { api, useAction, useData, type Approval, type Me } from '@/lib/api'
+import { PasswordForm } from '@/components/password'
+import { api, useAction, useData, type Approval, type Me, type ServerState } from '@/lib/api'
 import { describe } from '@/lib/approvals'
 import { signWithPasskey } from '@/lib/passkeys'
 
-export function Approve({ id, me }: { id: string; me: Me }) {
+export function Approve({ id, me, state }: { id: string; me: Me; state: ServerState }) {
   const approval = useData<Approval>(`/approvals/${id}`)
   const { busy, error, run } = useAction()
   if (!approval.data) {
@@ -46,27 +47,44 @@ export function Approve({ id, me }: { id: string; me: Me }) {
       </p>
       <Problem>{error}</Problem>
       {me.can_change ? (
-        <Button
-          className="justify-self-start"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              const options = await api<{ challenge: string; site: string }>(
-                'POST',
-                `/approvals/${id}/start`,
-              )
-              await api('POST', `/approvals/${id}`, await signWithPasskey(options))
-              await approval.reload()
-            })
-          }
-        >
-          Approve with passkey
-        </Button>
+        <>
+          {me.has_password ? (
+            <PasswordForm
+              kind="current"
+              handle={me.handle}
+              label="Your password"
+              action="Approve"
+              onSubmit={async (password) => {
+                await api('POST', `/approvals/${id}`, { password })
+                await approval.reload()
+              }}
+            />
+          ) : null}
+          {me.has_passkey && state.passkeys_work ? (
+            <Button
+              className="justify-self-start"
+              variant={me.has_password ? 'outline' : undefined}
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  const options = await api<{ challenge: string; site: string }>(
+                    'POST',
+                    `/approvals/${id}/start`,
+                  )
+                  await api('POST', `/approvals/${id}`, await signWithPasskey(options))
+                  await approval.reload()
+                })
+              }
+            >
+              Approve with passkey
+            </Button>
+          ) : null}
+        </>
       ) : (
         <Problem>
-          Only a passkey can approve this.{' '}
+          Only you can approve this, not a program on your computer.{' '}
           <Link className="font-semibold underline" href={`/sign-in?next=/approve/${id}`}>
-            Sign in with your passkey
+            Sign in
           </Link>
         </Problem>
       )}

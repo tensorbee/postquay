@@ -31,7 +31,7 @@ const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH: usize = 24;
 
 const DAY: Duration = Duration::from_secs(86_400);
-/// A link connects one computer and creates one passkey. Once it has done one of
+/// A link connects one computer and creates one passkey or password. Once it has done one of
 /// them, the other must follow soon. Whoever still has the link later, such as a
 /// program reading the shell history or the administrator who made it, cannot
 /// use the other half to act as the person.
@@ -39,11 +39,12 @@ const SECOND_USE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvitePurpose {
-    /// A new or returning person: connect one computer and create a passkey.
+    /// A new or returning person: connect one computer and create a
+    /// passkey or password.
     Person,
     /// One more computer for someone who already has an account.
     Computer,
-    /// A replacement passkey, and nothing else.
+    /// A new passkey or password in place of every old one, and nothing else.
     Passkey,
 }
 
@@ -105,7 +106,7 @@ pub struct InviteView {
     pub expires_at: String,
     /// It can still connect a computer.
     pub connects: bool,
-    /// It can still create a passkey.
+    /// It can still create a passkey or password.
     pub adds_passkey: bool,
 }
 
@@ -401,7 +402,7 @@ pub fn add_person(
 }
 
 /// Whether an administrator may make this link for somebody in the web app. A
-/// join link for a person who joined, or a reset for one without a passkey,
+/// join link for a person who joined, or a reset for one without a way in,
 /// would let the administrator act as them without them noticing.
 pub fn may_make_link(
     connection: &Connection,
@@ -414,7 +415,7 @@ pub fn may_make_link(
     }
     match purpose {
         InvitePurpose::Person => Ok(!has_joined(connection, org_id, account_id)?),
-        InvitePurpose::Passkey => has_passkey(connection, org_id, account_id),
+        InvitePurpose::Passkey => can_sign_in(connection, org_id, account_id),
         InvitePurpose::Computer => Ok(false),
     }
 }
@@ -732,6 +733,15 @@ pub fn display_name(connection: &Connection, account_id: &str) -> Result<String,
     ))
 }
 
+/// The short name this person signs in with.
+pub fn handle(connection: &Connection, account_id: &str) -> Result<String, AuthError> {
+    internal(connection.query_row(
+        "SELECT subject FROM accounts WHERE account_id = ?1",
+        params![account_id],
+        |row| row.get(0),
+    ))
+}
+
 /// Trade a script key for short-lived tokens. They never outlive the key.
 pub fn exchange_key(
     connection: &mut Connection,
@@ -848,14 +858,15 @@ pub fn earlier_people(connection: &Connection, org_id: &str) -> Result<i64, Auth
     ))
 }
 
-/// True when this person has a passkey here.
-pub fn has_passkey(
+/// True when this person has a passkey or password here.
+pub fn can_sign_in(
     connection: &Connection,
     org_id: &str,
     account_id: &str,
 ) -> Result<bool, AuthError> {
     internal(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM passkeys WHERE org_id = ?1 AND account_id = ?2)",
+        "SELECT EXISTS(SELECT 1 FROM passkeys WHERE org_id = ?1 AND account_id = ?2)
+             OR EXISTS(SELECT 1 FROM passwords WHERE org_id = ?1 AND account_id = ?2)",
         params![org_id, account_id],
         |row| row.get(0),
     ))
@@ -875,7 +886,7 @@ pub fn has_joined(
         params![org_id, account_id],
         |row| row.get(0),
     ))?;
-    Ok(has_computer || has_passkey(connection, org_id, account_id)?)
+    Ok(has_computer || can_sign_in(connection, org_id, account_id)?)
 }
 
 /// A workload has nobody behind it, so an administrator looks after its links

@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { Page, Row, Rows, Section } from '@/components/layout'
+import { AccountName, PasswordField, PasswordForm } from '@/components/password'
 import { Button } from '@/components/ui/button'
+import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
 import { api, ApiError, useAction, useData, type Me, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
@@ -21,16 +23,14 @@ interface Activity {
   at: string
 }
 
-/** Adding a passkey needs one that was used in the last few minutes. */
-async function startPasskey(): Promise<CreateOptions> {
-  try {
-    return await api<CreateOptions>('POST', '/passkeys/start')
-  } catch (cause) {
-    if (!(cause instanceof ApiError) || cause.code !== 'passkey_required') throw cause
-  }
+function signInAgain(cause: unknown): boolean {
+  return cause instanceof ApiError && cause.code === 'passkey_required'
+}
+
+/** Prove with a passkey that the person is still here. */
+async function usePasskey() {
   const options = await api<{ challenge: string; site: string }>('POST', '/sign-in/start')
   await api('POST', '/sign-in', await signWithPasskey(options))
-  return api<CreateOptions>('POST', '/passkeys/start')
 }
 
 export function Settings({
@@ -48,6 +48,27 @@ export function Settings({
   const keys = useAction()
   const organisation = useAction()
   const leave = useAction()
+  const [asking, setAsking] = useState(false)
+  /** Adding a passkey needs a sign-in from the last few minutes. */
+  const addPasskey = async () => {
+    let options: CreateOptions
+    try {
+      options = await api<CreateOptions>('POST', '/passkeys/start')
+    } catch (cause) {
+      if (!signInAgain(cause)) throw cause
+      if (me.has_password) {
+        setAsking(true)
+        return
+      }
+      await usePasskey()
+      options = await api<CreateOptions>('POST', '/passkeys/start')
+    }
+    await api('POST', '/passkeys', {
+      label: deviceName(),
+      passkey: await createPasskey(options),
+    })
+    await Promise.all([passkeys.reload(), onChanged()])
+  }
   return (
     <Page
       title="Settings"
@@ -67,24 +88,16 @@ export function Settings({
       }
     >
       <Problem>{leave.error}</Problem>
+      <PasswordSection me={me} onChanged={onChanged} />
       <Section
         title="Your passkeys"
-        description="Add one on each device you sign in from."
+        description="A passkey signs you in with your fingerprint, face or device PIN. Add one on each device."
         action={
-          me.can_change ? (
+          me.can_change && state.passkeys_work ? (
             <Button
               variant="outline"
               disabled={keys.busy}
-              onClick={() =>
-                void keys.run(async () => {
-                  const options = await startPasskey()
-                  await api('POST', '/passkeys', {
-                    label: deviceName(),
-                    passkey: await createPasskey(options),
-                  })
-                  await passkeys.reload()
-                })
-              }
+              onClick={() => void keys.run(addPasskey)}
             >
               Add passkey
             </Button>
@@ -92,6 +105,26 @@ export function Settings({
         }
       >
         <Problem>{keys.error ?? passkeys.error}</Problem>
+        {state.passkeys_work ? null : (
+          <p className="text-quiet">Passkeys need an https:// address with a name, not a number.</p>
+        )}
+        <Dialog
+          open={asking}
+          onClose={() => setAsking(false)}
+          title="Confirm it is you"
+          description="You signed in a while ago. Enter your password to add a passkey."
+        >
+          <PasswordForm
+            kind="current"
+            handle={me.handle}
+            action="Continue"
+            onSubmit={async (password) => {
+              await api('POST', '/password/confirm', { password })
+              setAsking(false)
+              void keys.run(addPasskey)
+            }}
+          />
+        </Dialog>
         {passkeys.data?.passkeys.length ? (
           <Rows>
             {passkeys.data.passkeys.map((passkey) => (
@@ -100,7 +133,7 @@ export function Settings({
                 title={passkey.label}
                 detail={`Added ${day(passkey.created_at)}, ${passkey.last_used_at ? `last used ${ago(passkey.last_used_at)}` : 'not used yet'}`}
                 action={
-                  me.can_change && passkeys.data!.passkeys.length > 1 ? (
+                  me.can_change && (me.has_password || passkeys.data!.passkeys.length > 1) ? (
                     <Button
                       variant="outline"
                       size="small"
@@ -109,7 +142,7 @@ export function Settings({
                       onClick={() =>
                         void keys.run(async () => {
                           await api('DELETE', `/passkeys/${passkey.passkey_id}`)
-                          await passkeys.reload()
+                          await Promise.all([passkeys.reload(), onChanged()])
                         })
                       }
                     >
@@ -182,11 +215,92 @@ function sentence({ action, person, computer }: Activity): string {
     key_create: `made a script key for ${who}`,
     passkey_add: 'added a passkey',
     passkey_remove: 'removed a passkey',
-    passkey_reset: 'replaced their passkeys',
+    passkey_reset: `reset how ${who} signs in`,
+    password_set: 'chose a password',
+    password_change: 'changed their password',
     action_approve: `approved a deletion for ${who}`,
     organisation_rename: 'renamed the organisation',
   }
   return sentences[action] ?? action
+}
+
+function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<void> }) {
+  const [open, setOpen] = useState(false)
+  const [current, setCurrent] = useState('')
+  const [password, setPassword] = useState('')
+  const [saved, setSaved] = useState(false)
+  const { busy, error, run } = useAction()
+  const verb = me.has_password ? 'Change password' : 'Set a password'
+  const save = async () => {
+    const send = () =>
+      api('POST', '/password', me.has_password ? { current, password } : { password })
+    try {
+      await send()
+    } catch (cause) {
+      if (me.has_password || !signInAgain(cause)) throw cause
+      await usePasskey()
+      await send()
+    }
+    setOpen(false)
+    setSaved(true)
+    await onChanged()
+  }
+  return (
+    <Section
+      title="Your password"
+      description={
+        me.has_password
+          ? `You sign in as ${me.handle}.`
+          : `You have no password. With one, you can sign in as ${me.handle} on any device.`
+      }
+      action={
+        me.can_change ? (
+          <Button
+            variant="outline"
+            onClick={() => {
+              setCurrent('')
+              setPassword('')
+              setSaved(false)
+              setOpen(true)
+            }}
+          >
+            {verb}
+          </Button>
+        ) : null
+      }
+    >
+      <p role="status">{saved ? 'Password saved. Your other browsers were signed out.' : ''}</p>
+      <Dialog
+        open={open}
+        onClose={() => setOpen(false)}
+        title={verb}
+        description="This signs out your other browsers. Your computers stay connected."
+      >
+        <form
+          className="grid gap-5"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void run(save)
+          }}
+        >
+          <AccountName handle={me.handle} />
+          {me.has_password ? (
+            <PasswordField
+              kind="current"
+              label="Current password"
+              value={current}
+              onChange={setCurrent}
+            />
+          ) : null}
+          <PasswordField kind="new" value={password} onChange={setPassword} />
+          <Problem>{error}</Problem>
+          <Button type="submit" disabled={busy} className="justify-self-start">
+            Save password
+          </Button>
+        </form>
+      </Dialog>
+    </Section>
+  )
 }
 
 function ActivityLog({ everyone }: { everyone: boolean }) {
