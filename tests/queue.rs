@@ -154,6 +154,11 @@ fn session_run_stdin(home: &Path, cwd: &Path, binding: &str, args: &[&str], inpu
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child.wait_with_output().expect("wait for session")
 }
@@ -178,6 +183,11 @@ fn spawn_session_stdin(
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
+        .or_else(|error| match error.kind() {
+            // The command refused its arguments without reading its input.
+            std::io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(error),
+        })
         .expect("write stdin");
     child
 }

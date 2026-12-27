@@ -119,6 +119,8 @@ Before a commit, run `python3 scripts/verify.py`, which needs `textual==7.5.0` f
 
 ## License
 
+Copyright © 2026 TENSORBEE Limited.
+
 You may use Postquay under either the [Apache License 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), whichever you prefer.
 
 Unless you say otherwise, anything you contribute is offered under both licences, with no extra terms.

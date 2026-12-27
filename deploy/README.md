@@ -234,6 +234,8 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
 - The service writes only `/var/lib/postquay`; `/etc/postquay` is read-only to
   it. The unit runs unprivileged with `NoNewPrivileges`, `ProtectSystem=strict`,
   `ProtectHome` and `PrivateTmp`.
+- Join links carry a one-time code in the path. With a different proxy or a CDN,
+  keep `/join/` addresses out of its logs too.
 - Caddy access logs delete the request URI and request headers; the server logs
   only the method, matched route template, status and latency. File names never
   appear in URLs because routes use opaque IDs.

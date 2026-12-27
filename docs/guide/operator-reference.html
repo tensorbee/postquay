@@ -171,6 +171,7 @@ postquay serve --config /etc/postquay/server.toml</pre>
 postquay serve --config ./server.toml</pre>
 
 <p class="note">TLS termination is deliberately outside the server process. In production Caddy terminates HTTPS and proxies to the loopback listener. Do not expose <code>127.0.0.1:8787</code> directly.</p>
+<p class="note">Join links contain a one-time code in their address. The supplied Caddyfile keeps addresses out of its log. If you use another proxy, or a service such as Cloudflare in front of the server, turn off address logging for <code>/join/</code>. Anyone who reads an unused link in a log could use it first.</p>
 
 <h3>2.2 DigitalOcean package</h3>
 
