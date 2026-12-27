@@ -631,6 +631,32 @@ fn serve_sigterm_exits_cleanly() {
     assert_eq!(status.code(), Some(0), "SIGTERM clean exit: {stderr}");
 }
 
+/// The ready line promises an ordered stop, however soon the signal follows.
+#[cfg(unix)]
+#[test]
+fn a_signal_right_after_the_ready_line_still_exits_cleanly() {
+    use std::io::BufRead;
+    for _ in 0..40 {
+        let directory = private_tempdir();
+        let config = write_config(directory.path(), "127.0.0.1:0");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("ready line");
+        assert!(line.contains("\"ready\":true"), "{line}");
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        assert_eq!(child.wait().expect("exit").code(), Some(0));
+    }
+}
+
 fn run_check_config(config: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["serve", "--config"])

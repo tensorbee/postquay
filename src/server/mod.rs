@@ -481,6 +481,7 @@ async fn serve_async(
     config: config::ValidatedConfig,
     database: std::path::PathBuf,
 ) -> Result<(), ServeError> {
+    let mut signals = shutdown::Signals::listen();
     // Bind first so an ephemeral port is known before migrations run.
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -703,7 +704,7 @@ async fn serve_async(
     let mut completed = None;
     let mut shutdown_started = None;
     let signal = tokio::select! {
-        signal = shutdown::wait_for_signal() => Some(signal),
+        signal = signals.recv() => Some(signal),
         result = &mut server_task => {
             completed = Some(result);
             None

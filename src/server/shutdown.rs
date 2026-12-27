@@ -19,27 +19,57 @@ impl Signal {
     }
 }
 
-pub async fn wait_for_signal() -> Signal {
+/// Listens for stop signals from the moment it is created. Create it before
+/// the server says it is ready: until then a signal ends the process at once,
+/// without the ordered shutdown.
+pub struct Signals {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = terminate.recv() => Signal::Terminate,
-                    _ = tokio::signal::ctrl_c() => Signal::Interrupt,
-                }
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "SIGTERM handler unavailable; waiting for Ctrl-C");
-                let _ = tokio::signal::ctrl_c().await;
-                Signal::Interrupt
-            }
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    #[cfg(unix)]
+    pub fn listen() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        let open = |kind, name| {
+            signal(kind)
+                .inspect_err(|error| tracing::warn!(%error, "{name} handler unavailable"))
+                .ok()
+        };
+        Self {
+            terminate: open(SignalKind::terminate(), "SIGTERM"),
+            interrupt: open(SignalKind::interrupt(), "Ctrl-C"),
         }
     }
+
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        Signal::Interrupt
+    pub fn listen() -> Self {
+        Self {}
+    }
+
+    pub async fn recv(&mut self) -> Signal {
+        #[cfg(unix)]
+        {
+            async fn next(signal: &mut Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = next(&mut self.terminate) => Signal::Terminate,
+                () = next(&mut self.interrupt) => Signal::Interrupt,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            Signal::Interrupt
+        }
     }
 }
 
