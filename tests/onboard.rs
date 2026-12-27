@@ -111,6 +111,11 @@ impl Computer {
             .take()
             .expect("stdin")
             .write_all(input.as_bytes())
+            .or_else(|error| match error.kind() {
+                // The command refused its arguments without reading its input.
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(error),
+            })
             .expect("write stdin");
         child.wait_with_output().expect("wait")
     }
