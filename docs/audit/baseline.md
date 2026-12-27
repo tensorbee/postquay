@@ -51,3 +51,32 @@ Measured again on `b0d3b61`, twice for each version, taking turns, with 2,600 me
 | Server memory | 18 to 19 MB | 19 MB |
 
 These runs found two faults in the cycle 1 fixes. Listing an inbox had gone back to 117 to 123 ms (PQ-075); the table shows it after the fix. Each send read every earlier operation ID (PQ-076); that was fixed after these runs, and explains at most 0.1 ms of the slower local send.
+
+## After review cycle 2
+
+Measured on `5f0e889`, twice for each version, taking turns, with 2,600 messages in the channel and little else running. [bench.py](bench.py) now counts wake-ups thread by thread, so the server's figure is usable. Threads that end during the 20 seconds are not counted.
+
+| What | Before (`6cfe5ac`) | After (`5f0e889`) |
+|---|---|---|
+| List an inbox, median | 238 to 240 ms | 5.6 to 6.0 ms |
+| Message reaches the other computer after sending, median | 221 to 226 ms | 87 ms |
+| Send on this computer, median | 1.2 to 1.3 ms | 1.5 ms |
+| Send on this computer with a full history, median | 1.2 to 1.9 ms | 1.5 to 1.6 ms |
+| Start a program with `postquay run`, median | 2.3 to 2.4 ms | 3.0 to 3.1 ms |
+| Eight senders at once | 1,337 to 1,616 a second | 1,748 to 1,981 a second |
+| Send to a server, median | 12.5 to 12.8 ms | 12.7 to 13.0 ms |
+| Send to a server, slowest 5% | 15.5 to 16.0 ms | 15.4 to 16.9 ms |
+| Idle service, processor | 3.65 to 5.5% | 0.15 to 0.3% |
+| Idle service, wake-ups a second | 116 to 118 | 9.8 |
+| Idle service connected to a server, processor | 3.6 to 5.65% | 0.3 to 0.4% |
+| Idle service connected to a server, wake-ups a second | 125 to 126 | 29 |
+| Idle server with two computers, processor | 2.05 to 5.8% | 0 to 0.1% |
+| Idle server with two computers, wake-ups a second | 84 to 224 | 1.4 to 1.9 |
+| Restart after being killed | 18 to 33 ms | 18 to 35 ms |
+| Messages kept after being killed, of 2,800 | 2,800 | 2,800 |
+| Disk for each 1,000-byte message | 3.7 to 3.8 KB | 3.9 KB |
+| Program size | 27.35 MB | 28.36 MB |
+| Service memory, idle | 12 to 16 MB | 12 to 16 MB |
+| Server memory | 18 MB | 18 to 19 MB |
+
+Some things cost a little more than before the audit: about 0.2 to 0.3 ms for a single local send, about 0.7 ms to start a program, about 0.15 KB of disk for each message and 1 MB of program size.
