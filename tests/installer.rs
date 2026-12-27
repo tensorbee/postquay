@@ -274,6 +274,35 @@ fn run_install_args(home: &Path, args: &[String]) -> Output {
     run_install(home, &refs)
 }
 
+/// On macOS a late helper process can interrupt one progress line. Printing is
+/// not worth stopping an install for, so it must finish with no output at all.
+#[test]
+fn an_install_finishes_when_its_progress_cannot_be_printed() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let fake = fake_binary(&directory, &directory.join("uninstall-called"));
+    let expires = "2099-01-01T00:00:00Z";
+    build_release(&mirror, target(), "0.1.0", 1, &fake, &key, expires);
+    let mut args = mirror_args(&mirror, &public);
+    args.extend(["--yes".to_owned(), "--no-path".to_owned()]);
+    let installer = base_command(&directory);
+    let mut command = Command::new("sh");
+    command.args(["-c", "exec \"$@\" 1</dev/null", "sh"]);
+    command
+        .arg(installer.get_program())
+        .args(installer.get_args());
+    for (name, value) in installer.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command.args(&args).output().expect("run the installer");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(directory.join(".local/bin/postquay").exists());
+}
+
 #[test]
 fn clean_install_reports_version_and_doctor() {
     let directory = temp_home();

@@ -149,19 +149,10 @@ pub fn create(
         return Err(AuthError::DutyExists);
     }
 
-    if let Some(holder) = input.holder_agent_id.as_deref() {
-        let active: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channel_memberships m
-                 JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
-                 WHERE m.channel_id = ?1 AND m.agent_id = ?2 AND m.state = 'active')",
-                params![channel.channel_id, holder],
-                |row| row.get(0),
-            )
-            .map_err(|_| AuthError::Internal)?;
-        if !active {
-            return Err(AuthError::SuccessorRevoked);
-        }
+    if let Some(holder) = input.holder_agent_id.as_deref()
+        && !crate::server::membership::can_take_work(&transaction, &channel.channel_id, holder)?
+    {
+        return Err(AuthError::SuccessorRevoked);
     }
 
     let duty_id = Uuid::new_v4().to_string();

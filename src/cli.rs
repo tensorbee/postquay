@@ -452,6 +452,7 @@ enum Route {
         json: bool,
     },
     Uninstall(UninstallOptions),
+    CommandHelp(String),
     Failure(ErrorBody),
 }
 
@@ -628,8 +629,66 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SelfRollback { yes, json } => self_rollback_command(yes, json),
         Route::SelfUpdateStatus { json } => self_update_status_command(json),
         Route::Uninstall(options) => uninstall_command(options),
+        Route::CommandHelp(command) => {
+            print!("{}", command_help(&command));
+            ExitCode::SUCCESS
+        }
+        Route::Failure(error) if error.code == "missing_command" && for_a_person() => {
+            // A command without its subcommand shows what it offers.
+            let shown = args.first().map(|first| command_help(first));
+            match shown.filter(|text| !text.is_empty()) {
+                Some(text) => print!("{text}"),
+                None => println!(
+                    "{}{}postquay --help lists every command.",
+                    banner(),
+                    short_help()
+                ),
+            }
+            ExitCode::from(error.exit_code())
+        }
         Route::Failure(error) => failure(error),
     }
+}
+
+/// What to do first. The whole list would push it off the screen.
+fn short_help() -> &'static str {
+    let help = help();
+    help.split_once("All commands:")
+        .map_or(help, |(short, _)| short)
+}
+
+/// The part of the help that is about one command. Empty when it has none.
+fn command_help(command: &str) -> String {
+    let usage = format!("  postquay {command}");
+    let mut shown = String::new();
+    let mut inside = false;
+    for line in help().lines() {
+        if line.starts_with("  postquay ") {
+            let rest = line.strip_prefix(usage.as_str());
+            inside = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        } else if !line.starts_with("   ") {
+            inside = false;
+        }
+        if inside {
+            shown.push_str(line);
+            shown.push('\n');
+        }
+    }
+    shown
+}
+
+/// `postquay COMMAND --help` and `postquay COMMAND SUBCOMMAND --help`. What
+/// follows `run PROGRAM` belongs to that program.
+fn asked_for_help(args: &[String]) -> Option<String> {
+    let (last, command) = args.split_last()?;
+    if (last != "--help" && last != "-h") || !(1..=2).contains(&command.len()) {
+        return None;
+    }
+    if command.len() == 2 && command[0] == "run" {
+        return None;
+    }
+    let command = command.join(" ");
+    (!command_help(&command).is_empty()).then_some(command)
 }
 
 /// The logo above `--help`, for a person at a wide enough terminal
@@ -694,6 +753,9 @@ fn route(args: &[String], has_session: bool) -> Route {
                 ) =>
         {
             Route::Failure(ErrorBody::operator_forbidden())
+        }
+        [_, ..] if asked_for_help(args).is_some() => {
+            Route::CommandHelp(asked_for_help(args).unwrap_or_default())
         }
         [first, rest @ ..] if first == "demo" => route_terminal(rest, false),
         [first, rest @ ..] if first == "tui" => route_terminal(rest, true),
@@ -3649,9 +3711,45 @@ fn exact(args: &[String], expected: &[&str]) -> bool {
 
 fn failure(error: ErrorBody) -> ExitCode {
     let code = error.exit_code();
-    let envelope = Envelope::failure(domain::request_id(), error);
-    println!("{envelope}");
+    print_failure(&Envelope::failure(domain::request_id(), error).to_json());
     ExitCode::from(code)
+}
+
+/// Whether a person reads this output. Programs, agents and `--json` always
+/// get the one-line envelope on standard output.
+fn for_a_person() -> bool {
+    io::stdout().is_terminal()
+        && session::read_handle().is_none()
+        && !std::env::args().any(|argument| argument == "--json")
+}
+
+fn print_failure(envelope: &serde_json::Value) {
+    if for_a_person() {
+        eprintln!("{}", explain(envelope));
+    } else {
+        println!("{envelope}");
+    }
+}
+
+/// One refusal in plain words, with its code for looking it up.
+fn explain(envelope: &serde_json::Value) -> String {
+    let error = &envelope["error"];
+    let text = |name: &str| error[name].as_str().unwrap_or_default();
+    let mut lines = vec![format!("{} ({})", text("description"), text("code"))];
+    if let Some(operation) = error["operation_id"].as_str() {
+        lines.push(format!("Operation: {operation}"));
+    }
+    if let Some(details) = error["details"].as_object() {
+        // The approval address has a message of its own.
+        let shown = details.iter().filter(|(name, _)| *name != "approval_url");
+        lines.extend(shown.map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            format!("{}: {value}", name.replace('_', " "))
+        }));
+    }
+    lines.join("\n")
 }
 
 fn service_command(command: ServiceCommand) -> ExitCode {
@@ -4985,10 +5083,15 @@ fn service_result(result: Result<serde_json::Value, service::ServiceError>) -> E
 }
 
 fn print_service_value(value: &serde_json::Value) -> ExitCode {
-    println!("{value}");
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        if for_a_person() {
+            println!("{value:#}");
+        } else {
+            println!("{value}");
+        }
         return ExitCode::SUCCESS;
     }
+    print_failure(value);
     let code = value
         .get("error")
         .and_then(|error| error.get("code"))
@@ -5066,6 +5169,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "consent_required"
         | "duty_exists"
         | "successor_revoked"
+        | "successor_cannot_answer"
         | "coordinator_vacant"
         | "lifecycle_conflict"
         | "legacy_writer_conflict"
@@ -5165,7 +5269,7 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
-            "The local service is not running.",
+            "The local service is not running. Start it with `postquay service start`, or run `postquay here` in your project folder.",
         ),
         service::ServiceError::PeerRejected => ErrorBody::new(
             "peer_rejected",
@@ -7301,5 +7405,46 @@ mod tests {
             Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
             _ => panic!("expected operator_forbidden"),
         }
+    }
+
+    #[test]
+    fn every_command_explains_itself() {
+        let ask = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            route(&args, false)
+        };
+        for line in [
+            "here --help",
+            "server -h",
+            "channel leave --help",
+            "self update --help",
+        ] {
+            let Route::CommandHelp(command) = ask(line) else {
+                panic!("{line} has no help");
+            };
+            let shown = command_help(&command);
+            for usage in shown.lines().filter(|line| line.starts_with("  postquay")) {
+                assert!(
+                    usage.starts_with(&format!("  postquay {command}")),
+                    "{usage}"
+                );
+            }
+        }
+        assert!(!command_help("server").contains("postquay serve ["));
+        assert!(short_help().contains("postquay here") && short_help().lines().count() < 40);
+        assert!(matches!(ask("run claude --help"), Route::Run { .. }));
+        assert!(matches!(ask("nothing --help"), Route::Failure(_)));
+    }
+
+    #[test]
+    fn a_refusal_reads_as_a_sentence_for_a_person() {
+        let error = ErrorBody::new("pending_work", false, "Work is waiting.")
+            .with_operation_id("op-1")
+            .with_details(json!({"queued": 2, "approval_url": "https://a.test"}));
+        let envelope = Envelope::failure(domain::request_id(), error).to_json();
+        assert_eq!(
+            explain(&envelope),
+            "Work is waiting. (pending_work)\nOperation: op-1\nqueued: 2"
+        );
     }
 }

@@ -54,7 +54,8 @@ pub struct ApprovalView {
 
 /// Spend the approval for exactly this action, or refuse with a new request.
 /// Call it after every other check, so only an action that would otherwise
-/// succeed ever asks a person to approve it.
+/// succeed ever asks a person to approve it. The answer is the summary the
+/// person saw, for a value that would otherwise be worked out again.
 #[allow(clippy::too_many_arguments)] // Each value is shown to or checked for the person.
 pub(crate) fn require(
     transaction: &Transaction<'_>,
@@ -65,17 +66,18 @@ pub(crate) fn require(
     digest: &str,
     summary: Value,
     now: SystemTime,
-) -> Result<(), AuthError> {
+) -> Result<Value, AuthError> {
     let now_text = rfc3339_utc(now);
-    let spent = transaction
-        .execute(
+    let spent: Option<String> = transaction
+        .query_row(
             "UPDATE approvals SET used_at = ?1
              WHERE approval_id = (
                  SELECT approval_id FROM approvals
                  WHERE account_id = ?2 AND org_id = ?3 AND channel_id = ?4 AND action = ?5
                    AND digest = ?6 AND approved_at IS NOT NULL AND used_at IS NULL
                    AND expires_at > ?1
-                 ORDER BY approved_at LIMIT 1)",
+                 ORDER BY approved_at LIMIT 1)
+             RETURNING summary_json",
             params![
                 now_text,
                 context.account_id,
@@ -84,10 +86,12 @@ pub(crate) fn require(
                 action,
                 digest
             ],
+            |row| row.get(0),
         )
+        .optional()
         .map_err(|_| AuthError::Internal)?;
-    if spent == 1 {
-        return Ok(());
+    if let Some(summary) = spent {
+        return serde_json::from_str(&summary).map_err(|_| AuthError::Internal);
     }
     // Repeating the command while waiting returns the same link.
     let waiting: Option<String> = transaction
@@ -367,11 +371,11 @@ mod tests {
             at(seconds),
         );
         match &result {
-            Ok(()) => transaction.commit().expect("commit"),
+            Ok(_) => transaction.commit().expect("commit"),
             Err(_) => drop(transaction),
         }
         match record(connection, result, at(seconds)) {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(AuthError::ApprovalRequired(request)) => Err(request.approval_id),
             Err(error) => panic!("{error:?}"),
         }

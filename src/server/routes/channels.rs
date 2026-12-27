@@ -235,6 +235,11 @@ pub async fn events(
             crate::server::sync::DEFAULT_RETAINED_FROM_SEQ,
             thread_id.as_deref(),
         )?;
+        let event_ids: Vec<String> = page
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
         // S6-R7: the read connection decides whether this page carries an
         // undelivered notice; only then does the route submit one writer
         // transaction. A page with no such receipt submits no write.
@@ -242,22 +247,21 @@ pub async fn events(
             &connection,
             &reader_context,
             &reader_channel,
-            page.next_after_seq,
+            &event_ids,
         )
         .unwrap_or(false);
-        Ok::<_, AuthError>((page, needs_delivery))
+        Ok::<_, AuthError>((page, needs_delivery.then_some(event_ids)))
     })
     .await;
     match result {
-        Ok(Ok((page, needs_delivery))) => {
-            if needs_delivery {
+        Ok(Ok((page, delivered))) => {
+            if let Some(event_ids) = delivered {
                 // Marking is best effort: the page is returned even if the
                 // writer is unavailable or the short transaction fails.
-                if let Ok(receiver) = runtime.writer.try_mark_notices_delivered(
-                    context,
-                    channel_id,
-                    page.next_after_seq,
-                ) {
+                if let Ok(receiver) = runtime
+                    .writer
+                    .try_mark_notices_delivered(context, channel_id, event_ids)
+                {
                     let _ = receiver.await;
                 }
             }

@@ -71,6 +71,13 @@ pub const CLOSE_POLICY: u16 = 1008;
 pub const CLOSE_TOKEN_EXPIRED: u16 = 4001;
 /// Close code for a subscriber that fell behind the bounded broadcast.
 pub const CLOSE_LAGGED: u16 = 1013;
+/// Close code when the server itself could not check the caller. The client
+/// reconnects: nothing is known to be wrong with its sign-in.
+pub const CLOSE_UNAVAILABLE: u16 = 1011;
+
+/// How long one frame may take to leave. A peer that stops reading would
+/// otherwise hold the socket open past its own expiry and every recheck.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One content-free change hint. It is not a durable record and never carries
 /// a message body or subject. `org_id` routes the hint inside the server and is
@@ -81,6 +88,9 @@ pub struct Hint {
     pub head_seq: i64,
     pub generation: i64,
     pub org_id: String,
+    /// Somebody joined or left the channel, so each socket reads again which
+    /// channels it may see. Never serialized into a frame.
+    pub members_changed: bool,
 }
 
 /// One channel in a `ready` frame sent on connect.
@@ -115,7 +125,28 @@ impl StreamHub {
             head_seq,
             generation,
             org_id: org_id.to_owned(),
+            members_changed: false,
         });
+    }
+
+    /// Publish a hint after a channel gained or lost a member. Without it, an
+    /// open socket would not know about a new channel until its next recheck,
+    /// and the first messages there would arrive half a minute late.
+    pub fn publish_members_changed(&self, connection: &Connection, org_id: &str, channel_id: &str) {
+        let head: rusqlite::Result<(i64, i64)> = connection.query_row(
+            "SELECT head_seq, generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        if let Ok((head_seq, generation)) = head {
+            let _ = self.sender.send(Hint {
+                channel_id: channel_id.to_owned(),
+                head_seq,
+                generation,
+                org_id: org_id.to_owned(),
+                members_changed: true,
+            });
+        }
     }
 }
 
@@ -410,22 +441,15 @@ async fn handle_socket(
     let (mut reader, prepared) = match prepared {
         Ok(value) => value,
         Err(_) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
+            let _ = close(&mut socket, CLOSE_UNAVAILABLE, "stream_unavailable").await;
             return;
         }
     };
     let channels = match prepared {
         Ok(SocketState::Active(channels)) => channels,
-        Ok(SocketState::TokenExpired) => {
-            let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
-            return;
-        }
-        Ok(SocketState::Lapsed) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-            return;
-        }
-        Err(_) => {
-            let _ = close(&mut socket, CLOSE_POLICY, "stream_unavailable").await;
+        state => {
+            let (code, reason) = close_reason(&state);
+            let _ = close(&mut socket, code, reason).await;
             return;
         }
     };
@@ -468,35 +492,16 @@ async fn handle_socket(
                 break;
             }
             _ = reauth.tick() => {
-                let context = context.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let result = reader.state(&token_hash, SystemTime::now(), &context);
-                    (reader, result)
-                })
-                .await
-                {
-                    Ok((returned, Ok(SocketState::Active(channels)))) => {
-                        reader = returned;
-                        visible = channels
-                            .iter()
-                            .map(|channel| channel.channel_id.clone())
-                            .collect();
-                    }
-                    Ok((_, Ok(SocketState::TokenExpired))) => {
-                        let _ = close(&mut socket, CLOSE_TOKEN_EXPIRED, "token_expired").await;
-                        break;
-                    }
-                    Ok((_, Ok(SocketState::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
-                        let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
-                        break;
-                    }
+                match refresh(&mut socket, reader, token_hash, &context).await {
+                    Some(fresh) => (reader, visible) = fresh,
+                    None => break,
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if send(&mut socket, Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
@@ -507,6 +512,12 @@ async fn handle_socket(
             hint = receiver.recv() => {
                 match hint {
                     Ok(hint) => {
+                        if hint.members_changed && hint.org_id == context.org.org_id {
+                            match refresh(&mut socket, reader, token_hash, &context).await {
+                                Some(fresh) => (reader, visible) = fresh,
+                                None => break,
+                            }
+                        }
                         // Drop another organisation's hint and any channel this
                         // socket does not see before opening or querying a
                         // database connection.
@@ -540,8 +551,13 @@ async fn handle_socket(
                                     .await;
                                 break;
                             }
-                            Ok((_, Ok(Recheck::Lapsed))) | Ok((_, Err(_))) | Err(_) => {
+                            Ok((_, Ok(Recheck::Lapsed))) => {
                                 let _ = close(&mut socket, CLOSE_POLICY, "membership_lapsed").await;
+                                break;
+                            }
+                            Ok((_, Err(_))) | Err(_) => {
+                                let _ = close(&mut socket, CLOSE_UNAVAILABLE, "stream_unavailable")
+                                    .await;
                                 break;
                             }
                         }
@@ -560,21 +576,71 @@ async fn handle_socket(
     }
 }
 
+/// Why a socket that may not go on is closed. Only a real loss of access tells
+/// the computer to stop; a fault of the server's own lets it reconnect.
+fn close_reason(state: &Result<SocketState, AuthError>) -> (u16, &'static str) {
+    match state {
+        Ok(SocketState::TokenExpired) => (CLOSE_TOKEN_EXPIRED, "token_expired"),
+        Ok(SocketState::Lapsed) => (CLOSE_POLICY, "membership_lapsed"),
+        Ok(SocketState::Active(_)) | Err(_) => (CLOSE_UNAVAILABLE, "stream_unavailable"),
+    }
+}
+
+/// Check the socket's authorisation again and read which channels it may see
+/// now. `None` means the socket has been closed.
+async fn refresh(
+    socket: &mut WebSocket,
+    mut reader: SocketReader,
+    token_hash: [u8; 32],
+    context: &AuthContext,
+) -> Option<(SocketReader, HashSet<String>)> {
+    let context = context.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let result = reader.state(&token_hash, SystemTime::now(), &context);
+        (reader, result)
+    })
+    .await;
+    let (code, reason) = match checked {
+        Ok((reader, Ok(SocketState::Active(channels)))) => {
+            let visible = channels.into_iter().map(|channel| channel.channel_id);
+            return Some((reader, visible.collect()));
+        }
+        Ok((_, state)) => close_reason(&state),
+        Err(_) => close_reason(&Err(AuthError::Internal)),
+    };
+    let _ = close(socket, code, reason).await;
+    None
+}
+
 async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), ()> {
-    socket
-        .send(Message::Text(value.to_string().into()))
-        .await
-        .map_err(|_| ())
+    send(socket, Message::Text(value.to_string().into())).await
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> Result<(), ()> {
-    socket
-        .send(Message::Close(Some(CloseFrame {
-            code: CloseCode::from(code),
-            reason: reason.into(),
-        })))
-        .await
-        .map_err(|_| ())
+    let frame = CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.into(),
+    };
+    send(socket, Message::Close(Some(frame))).await
+}
+
+/// Send one frame, or fail once `SEND_TIMEOUT` has passed. The caller drops the
+/// socket on failure, which also releases its database reader.
+async fn send<S>(socket: &mut S, message: Message) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    send_within(socket, message, SEND_TIMEOUT).await
+}
+
+async fn send_within<S>(socket: &mut S, message: Message, limit: Duration) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(limit, futures_util::SinkExt::send(socket, message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
 }
 
 #[cfg(test)]
@@ -711,6 +777,7 @@ mod tests {
             head_seq: 7,
             generation: 2,
             org_id: "00000000-0000-4000-8000-0000000000ff".to_owned(),
+            members_changed: false,
         };
         let frame = hint_frame(&hint);
         let object = frame.as_object().expect("object");
@@ -960,18 +1027,21 @@ mod tests {
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-b".to_owned(),
+                members_changed: false,
             },
             Hint {
                 channel_id: "channel-other".to_owned(),
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-a".to_owned(),
+                members_changed: false,
             },
             Hint {
                 channel_id: "channel-own".to_owned(),
                 head_seq: 3,
                 generation: 1,
                 org_id: "org-a".to_owned(),
+                members_changed: false,
             },
         ];
         let mut db_checks = 0;
@@ -1050,5 +1120,52 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["type"].as_str(), Some("ready"));
         assert_eq!(frames[0]["channels"].as_array().expect("channels").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_cannot_hold_a_send_open() {
+        struct Stuck;
+        impl futures_util::Sink<Message> for Stuck {
+            type Error = ();
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+            fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), ()> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), ()>> {
+                std::task::Poll::Pending
+            }
+        }
+        let limit = Duration::from_millis(20);
+        let mut stuck = Stuck;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_within(&mut stuck, Message::Text("x".into()), limit),
+        );
+        assert_eq!(sent.await, Ok(Err(())));
+    }
+
+    #[test]
+    fn a_fault_of_the_servers_own_never_asks_for_a_new_sign_in() {
+        use crate::client::ws::{StreamFailure, close_failure};
+        let failure = |state| close_failure(Some(close_reason(&state).0)).failure;
+        assert_eq!(failure(Err(AuthError::Internal)), StreamFailure::Transport);
+        let lapsed = failure(Ok(SocketState::Lapsed));
+        assert!(matches!(lapsed, StreamFailure::Auth { .. }));
+        let expired = failure(Ok(SocketState::TokenExpired));
+        assert_eq!(expired, StreamFailure::TokenExpired);
     }
 }

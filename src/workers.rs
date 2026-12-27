@@ -160,6 +160,8 @@ pub enum WorkerRequest {
     },
     FetchOperation {
         channel_id: String,
+        agent_id: String,
+        message_id: String,
         operation_id: String,
     },
     /// Read one account-keyed transfer or leave receipt for the operator
@@ -497,6 +499,10 @@ pub struct QueueReconcileEntry {
     /// publishes.
     pub channel_id: String,
     pub operation_id: String,
+    /// The sender and message the receipt must name. An operation ID alone does
+    /// not say which message was delivered.
+    pub agent_id: String,
+    pub message_id: String,
     /// The consent recorded on the row. A missing receipt fails a row without
     /// it instead of replaying (S4-R4).
     pub allow_queue: bool,
@@ -1645,8 +1651,19 @@ fn run_job(
         }
         WorkerRequest::FetchOperation {
             channel_id,
+            agent_id,
+            message_id,
             operation_id,
-        } => match fetch_operation(cache, identity, store, remote, &channel_id, &operation_id) {
+        } => match fetch_operation(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &agent_id,
+            &message_id,
+            &operation_id,
+        ) {
             Ok(Some((message_id, seq))) => WorkerReport {
                 outcome: WorkerOutcome::OperationFound {
                     channel_id,
@@ -3067,7 +3084,12 @@ fn coordination_transition(
     let session_id = ensure_session(
         cache, sessions, identity, store, remote, channel_id, agent_id,
     )?;
-    let state = coordination_read(cache, identity, store, remote, channel_id)?;
+    let state = match (action, event_id) {
+        ("acknowledge", Some(event_id)) => remote_body(cache, identity, store, remote, |token| {
+            remote.coordination_read_for_event(&identity.origin, token, channel_id, event_id)
+        })?,
+        _ => coordination_read(cache, identity, store, remote, channel_id)?,
+    };
     let revision = state
         .pointer("/coordinator/revision")
         .and_then(Value::as_i64)
@@ -3622,6 +3644,8 @@ fn reconcile_publish(
         store,
         remote,
         &request.channel_id,
+        &request.agent_id,
+        &request.message_id,
         &request.operation_id,
     ) {
         Ok(Some((message_id, seq))) => return Ok((message_id, seq, true)),
@@ -4062,22 +4086,31 @@ fn download_attachment(
     })
 }
 
+/// Look up whether one exact message was committed. A receipt for another
+/// message settles nothing: the caller keeps its row and its payload.
+#[allow(clippy::too_many_arguments)] // The IDs that identify one message are explicit.
 fn fetch_operation(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     remote: &dyn RemoteApi,
-    _channel_id: &str,
+    channel_id: &str,
+    agent_id: &str,
+    message_id: &str,
     operation_id: &str,
 ) -> Result<Option<(String, i64)>, WorkerFailure> {
     let response = call_with_token(cache, identity, store, remote, |token| {
-        remote.fetch_operation(&identity.origin, token, operation_id)
+        remote.fetch_message_receipt(&identity.origin, token, channel_id, agent_id, operation_id)
     })?;
     match response.status {
-        200 => Ok(Some((
-            body_string(&response.body, "message_id")?,
-            body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?,
-        ))),
+        200 => {
+            let found = body_string(&response.body, "message_id")?;
+            if found != message_id {
+                return Err(WorkerFailure::InvalidResponse);
+            }
+            let seq = body_i64(&response.body, "seq").ok_or(WorkerFailure::InvalidResponse)?;
+            Ok(Some((found, seq)))
+        }
         404 => Ok(None),
         _ => Err(remote_failure(&response)),
     }
@@ -4270,7 +4303,16 @@ fn queue_reconcile(
             continue;
         }
 
-        match fetch_operation(cache, identity, store, remote, &channel_id, &operation_id) {
+        match fetch_operation(
+            cache,
+            identity,
+            store,
+            remote,
+            &channel_id,
+            &entry.agent_id,
+            &entry.message_id,
+            &operation_id,
+        ) {
             Ok(Some((message_id, seq))) => outcomes.push(QueueOutcome::Accepted {
                 operation_id,
                 message_id,
@@ -6395,6 +6437,8 @@ mod tests {
     ) -> QueueReconcileEntry {
         QueueReconcileEntry {
             channel_id: publish_request().channel_id,
+            agent_id: publish_request().agent_id,
+            message_id: publish_request().message_id,
             operation_id: operation_id.to_owned(),
             allow_queue,
             replay,
@@ -6501,12 +6545,16 @@ mod tests {
             let entries = vec![
                 QueueReconcileEntry {
                     channel_id: channel.clone(),
+                    agent_id: publish_request().agent_id,
+                    message_id: publish_request().message_id,
                     operation_id: first.to_owned(),
                     allow_queue: true,
                     replay: Some(replay_request(first)),
                 },
                 QueueReconcileEntry {
                     channel_id: second_channel,
+                    agent_id: publish_request().agent_id,
+                    message_id: publish_request().message_id,
                     operation_id: second.to_owned(),
                     allow_queue: true,
                     replay: Some(replay_request(second)),
@@ -6582,12 +6630,16 @@ mod tests {
         let entries = vec![
             QueueReconcileEntry {
                 channel_id: channel.clone(),
+                agent_id: publish_request().agent_id,
+                message_id: publish_request().message_id,
                 operation_id: first.to_owned(),
                 allow_queue: true,
                 replay: Some(replay_request(first)),
             },
             QueueReconcileEntry {
                 channel_id: channel.clone(),
+                agent_id: publish_request().agent_id,
+                message_id: publish_request().message_id,
                 operation_id: second.to_owned(),
                 allow_queue: true,
                 replay: Some(replay_request(second)),

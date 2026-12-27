@@ -1116,6 +1116,35 @@ mod acceptance {
                 "{host} reuses a work item"
             );
 
+            // An agent can take its own question back only once another agent
+            // has answered it, so the requester answers before the offer.
+            let takeover_answer = format!("Synthetic {host} takeover answer.");
+            allowed_bodies.insert(takeover_answer.clone());
+            let answered = run_step(
+                &requester_home,
+                &requester_dir,
+                &requester_binding,
+                &requester_driver.path,
+                "reply",
+                &[&work_id],
+                Some(
+                    json!({
+                        "operation_id": Uuid::new_v4().to_string(),
+                        "parent_id": work_id,
+                        "kind": "answer",
+                        "body": takeover_answer,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                ),
+            );
+            captured.push(format!("{}\n{}", answered.envelope, answered.stderr));
+            assert!(
+                answered.ok(),
+                "{host} takeover answer: {}",
+                answered.envelope
+            );
+
             // The requester commits a standalone status as the handover
             // reference, previews and offers the work to the handler.
             let status_subject = format!("status-{host}");

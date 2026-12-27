@@ -737,6 +737,12 @@ pub fn archive(
             phase: "archived".to_owned(),
         });
     }
+    crate::server::transitions::close_open_proposals(
+        &transaction,
+        context,
+        &channel.channel_id,
+        &now_text,
+    )?;
     let generation = channel.generation + 1;
     transaction
         .execute(
@@ -885,6 +891,12 @@ pub fn restore(
             phase: "open".to_owned(),
         });
     }
+    crate::server::transitions::close_open_proposals(
+        &transaction,
+        context,
+        &channel.channel_id,
+        &now_text,
+    )?;
     let generation = channel.generation + 1;
     transaction
         .execute(
@@ -1342,7 +1354,7 @@ fn require_channel_admin_read(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<(), AuthError> {
-    if context.org.role.is_admin() {
+    if crate::server::membership::is_org_admin(connection, context)? {
         return Ok(());
     }
     let membership =

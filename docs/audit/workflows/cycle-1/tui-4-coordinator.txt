@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ C · COORDINATOR ───────────────────────────────────────────────────────────────────────────────╮
+ │ Channel  checkout   Holder  vacant                                                             │
+ │ Revision  0   Lease  none   Self-request  allowed                                              │
+ │ Actions  request · grant                                                                       │
+ │ Eligible members                                                                               │
+ │ › api  fd963941-8e2b-4188-b4df-d7566c8a01e8  active  (you)                                     │
+ │   web  e9aaaddf-5411-488b-b3d4-25bb2fca1a76  active                                            │
+ │ Fresh · read 0s ago                                                                            │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ↑↓ Member   E Request   X Release   G Grant   R Re-read   Esc Close   Q Detach
+  Read-only policy · request/release/grant follow a fresh read
+  Read coordination for checkout.

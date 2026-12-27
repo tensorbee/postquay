@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ H · HANDOVER ──────────────────────────────────────────────────────────────────────────────────╮
+ │ Channel  checkout   Holder  vacant                                                             │
+ │ Revision  0   Lease  none   Self-request  allowed                                              │
+ │ Pending proposals                                                                              │
+ │   none                                                                                         │
+ │ Notice receipts                                                                                │
+ │   none                                                                                         │
+ │ Outstanding uncertain effects (read-only)                                                      │
+ │   none                                                                                         │
+ │ Fresh · read 0s ago                                                                            │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ↑↓ Proposal   A Accept   D Decline   C Cancel   I Receipt   R Re-read   Esc Close
+  Receipts and uncertain effects are read-only · no acknowledgement here
+  Read coordination for checkout.

@@ -715,6 +715,11 @@ fn verify_and_rename(
     if hashed != expected_size || sha256 != expected_sha {
         return Err(VerifyFailure::Digest);
     }
+    // The grace period for a file without a record counts from here.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(stage)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
     file.sync_all().map_err(|_| VerifyFailure::Io)?;
     drop(file);
     std::fs::rename(stage, blob).map_err(|_| VerifyFailure::Io)?;

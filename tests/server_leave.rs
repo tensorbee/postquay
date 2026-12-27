@@ -1225,13 +1225,17 @@ fn a_concurrent_revision_advance_refuses_the_leave() {
     let world = world();
     let server = &world.server;
     let channel_id = &world.channel_id;
-    let work_id = question(
+    // Both other agents ask for this work, so a fourth one asked the question.
+    let (asker_token, _, asker_agent) = join(
         server,
-        &world.third_token,
+        &world.admin_token,
         channel_id,
-        &world.third_session,
-        "infra",
+        "subject-d",
+        "asker",
+        "host-d",
     );
+    let asker_session = create_session(server, &asker_token, channel_id, &asker_agent);
+    let work_id = question(server, &asker_token, channel_id, &asker_session, "infra");
     let duty_id = create_duty(
         server,
         &world.admin_token,
@@ -1548,7 +1552,7 @@ fn no_server_migration_is_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 17, "a new server migration must update this check");
+    assert_eq!(version, 18, "a new server migration must update this check");
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",

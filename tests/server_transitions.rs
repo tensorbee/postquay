@@ -420,9 +420,9 @@ fn absent_predecessor_pending_consent_leaves_ownership_intact() {
     // A question addressed to the admin makes the admin the work holder.
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     assert_eq!(
@@ -560,9 +560,9 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
 
@@ -691,9 +691,9 @@ fn an_accept_is_refused_when_the_proposal_revision_changed() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     let (status, previewed) = preview(
@@ -925,13 +925,17 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
     assert_eq!(status, 201, "{granted}");
 
     // A request proposal for the occupied role still needs the holder's side.
-    let work_id = question(
+    // Both other agents are offered this work, so a fourth one asked.
+    let (asker_token, _, asker_agent) = join(
         server,
-        &world.member_token,
+        &world.admin_token,
         channel_id,
-        &world.member_session,
-        "infra",
+        "subject-d",
+        "asker",
+        "host-d",
     );
+    let asker_session = create_session(server, &asker_token, channel_id, &asker_agent);
+    let work_id = question(server, &asker_token, channel_id, &asker_session, "infra");
     let (status, previewed) = preview(
         server,
         &world.member_token,
@@ -1267,9 +1271,9 @@ fn a_completing_accept_without_a_handover_reference_moves_nothing() {
     let channel_id = &world.channel_id;
     let work_id = question(
         server,
-        &world.member_token,
+        &world.third_token,
         channel_id,
-        &world.member_session,
+        &world.third_session,
         "infra",
     );
     let (status, previewed) = preview(

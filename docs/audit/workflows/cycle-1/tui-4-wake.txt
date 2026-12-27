@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 1s ago   profile: acme · online · stream: connected
+ ╭ W · WAKE ──────────────────────────────────────────────────────────────────────────────────────╮
+ │ W · WAKE   checkout   local notification by default · host wake is opt-in                      │
+ │ 1 bindings                                                                                     │
+ │ ▸ binding 2c88269… · agent fd96394…   local · disabled · unconfigured · unverified             │
+ │     counts  received 1 · notified 1 · wake 0 · session 0 · claimed 0 · handled 0               │
+ │     bounds  coalesce 60s · 6 wakes/hour · max runtime 300s                                     │
+ │ D disables the selected binding and cancels its pending wakes · W opens from the channel list. │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ↑↓ Binding   D Disable   R Re-read   Esc Close
+  Counts, states and failure classes only · no message content
+  1 channels · live daemon

@@ -80,6 +80,7 @@ pub async fn receipt(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     Path(operation_id): Path<String>,
+    axum::extract::Query(scope): axum::extract::Query<messages::ReceiptScope>,
 ) -> Response {
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
@@ -88,7 +89,7 @@ pub async fn receipt(
     let result = tokio::task::spawn_blocking(move || {
         let connection =
             crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
-        match messages::receipt(&connection, &context, &operation_id) {
+        match messages::receipt(&connection, &context, &operation_id, &scope) {
             Ok(receipt) => Ok(Some(Json(json!({
                 "operation_id": receipt.operation_id,
                 "channel_id": receipt.channel_id,
@@ -96,7 +97,9 @@ pub async fn receipt(
                 "seq": receipt.seq,
                 "created_at": receipt.created_at,
             })))),
-            Err(AuthError::NotFound) => {
+            // A named sender asks about one message; no other kind of receipt
+            // can answer that.
+            Err(AuthError::NotFound) if scope.agent_id.is_none() => {
                 // F-033/S6-R2: the operation lookup tries the message receipts
                 // first, then the caller's account-keyed mutation receipts.
                 crate::server::claims::mutation_receipt(&connection, &context, &operation_id).map(

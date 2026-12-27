@@ -126,7 +126,10 @@ fn prepare_send(
             bound_text(body, MAX_BODY)?;
             let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(true);
             if !requires_response {
-                return Err(invalid_payload());
+                return Err(wrong_field(
+                    "requires_response",
+                    "is always true for a question",
+                ));
             }
             let recipient_id = recipient_id(connection, context, recipient)?;
             let digest = sha256(
@@ -155,16 +158,16 @@ fn prepare_send(
         }
         threads::STATUS => {
             if optional_string(fields, "to")?.is_some() {
-                return Err(invalid_payload());
+                return Err(wrong_field("to", "is not used for a status"));
             }
             let subject = optional_string(fields, "subject")?.unwrap_or_default();
             if subject.chars().count() > threads::MAX_STATUS_MARKER {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is too long for a status"));
             }
             let body = string(fields, "body")?;
             bound_text(body, MAX_BODY)?;
             if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-                return Err(invalid_payload());
+                return Err(wrong_field("requires_response", "is only for a question"));
             }
             let digest = sha256(
                 json!({
@@ -190,7 +193,7 @@ fn prepare_send(
                 evidence_verified_at: None,
             })
         }
-        _ => Err(invalid_payload()),
+        _ => Err(wrong_field("kind", "needs a message to reply to")),
     }
 }
 
@@ -232,25 +235,25 @@ fn prepare_reply(
         kind,
         threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::STATUS
     ) {
-        return Err(invalid_payload());
+        return Err(wrong_field("kind", "cannot be used for a reply"));
     }
     let subject = optional_string(fields, "subject")?.unwrap_or_default();
     match kind {
         threads::STATUS => {
             if subject.chars().count() > threads::MAX_STATUS_MARKER {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is too long for a status"));
             }
         }
         _ => {
             if !subject.is_empty() {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is only for a question or a status"));
             }
         }
     }
     let body = string(fields, "body")?;
     bound_text(body, MAX_BODY)?;
     if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-        return Err(invalid_payload());
+        return Err(wrong_field("requires_response", "is only for a question"));
     }
     let (thread_id, recipient_id) = validate_local_reply(
         connection,
@@ -319,7 +322,7 @@ pub fn resolve(
     let body = optional_string(fields, "body")?.unwrap_or_default();
     bound_text(body, MAX_BODY)?;
     if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-        return Err(invalid_payload());
+        return Err(wrong_field("requires_response", "is only for a question"));
     }
     let (thread_id, recipient_id) = validate_local_reply(
         connection,
@@ -425,7 +428,10 @@ pub fn send_remote_with_attachments(
             // accepted for a uniform request shape and validated, then ignored.
             let requires_response = optional_bool(fields, "requires_response")?.unwrap_or(true);
             if !requires_response {
-                return Err(invalid_payload());
+                return Err(wrong_field(
+                    "requires_response",
+                    "is always true for a question",
+                ));
             }
             if !crate::names::is_valid_short_name(recipient) || recipient == context.agent {
                 return Err(unknown_recipient());
@@ -448,16 +454,16 @@ pub fn send_remote_with_attachments(
         }
         threads::STATUS => {
             if optional_string(fields, "to")?.is_some() {
-                return Err(invalid_payload());
+                return Err(wrong_field("to", "is not used for a status"));
             }
             let subject = optional_string(fields, "subject")?.unwrap_or_default();
             if subject.chars().count() > threads::MAX_STATUS_MARKER {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is too long for a status"));
             }
             let body = string(fields, "body")?;
             bound_text(body, MAX_BODY)?;
             if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-                return Err(invalid_payload());
+                return Err(wrong_field("requires_response", "is only for a question"));
             }
             stage_remote(
                 connection,
@@ -475,7 +481,7 @@ pub fn send_remote_with_attachments(
                 &[],
             )
         }
-        _ => Err(invalid_payload()),
+        _ => Err(wrong_field("kind", "needs a message to reply to")),
     }
 }
 
@@ -508,25 +514,25 @@ pub fn reply_remote_with_attachments(
         kind,
         threads::CLARIFICATION | threads::ACK | threads::ANSWER | threads::STATUS
     ) {
-        return Err(invalid_payload());
+        return Err(wrong_field("kind", "cannot be used for a reply"));
     }
     let subject = optional_string(fields, "subject")?.unwrap_or_default();
     match kind {
         threads::STATUS => {
             if subject.chars().count() > threads::MAX_STATUS_MARKER {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is too long for a status"));
             }
         }
         _ => {
             if !subject.is_empty() {
-                return Err(invalid_payload());
+                return Err(wrong_field("subject", "is only for a question or a status"));
             }
         }
     }
     let body = string(fields, "body")?;
     bound_text(body, MAX_BODY)?;
     if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-        return Err(invalid_payload());
+        return Err(wrong_field("requires_response", "is only for a question"));
     }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
     let lease_id = optional_string(fields, "lease_id")?;
@@ -534,7 +540,12 @@ pub fn reply_remote_with_attachments(
     match (&lease_id, fencing) {
         (None, None) => {}
         (Some(lease_id), Some(fencing)) if Uuid::parse_str(lease_id).is_ok() && fencing >= 1 => {}
-        _ => return Err(invalid_payload()),
+        _ => {
+            return Err(wrong_field(
+                "lease_id",
+                "and `fencing` must be given together, as the claim returned them",
+            ));
+        }
     }
     stage_remote(
         connection,
@@ -568,7 +579,7 @@ pub fn resolve_remote(
     let body = optional_string(fields, "body")?.unwrap_or_default();
     bound_text(body, MAX_BODY)?;
     if optional_bool(fields, "requires_response")?.unwrap_or(false) {
-        return Err(invalid_payload());
+        return Err(wrong_field("requires_response", "is only for a question"));
     }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
     stage_remote(
@@ -700,6 +711,12 @@ fn stage_remote(
             evidence: evidence.to_vec(),
             payload: stored_payload.unwrap_or(payload),
         });
+    }
+
+    // Commands such as resubmit and discard name a send by this ID alone, and so
+    // does the queue. It may therefore stand for one send on this computer.
+    if operation_in_use(&transaction, operation_id)? {
+        return Err(operation_conflict());
     }
 
     let message_id = Uuid::new_v4().to_string();
@@ -1138,6 +1155,36 @@ pub fn outbox_state(
             |row| row.get(0),
         )
         .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The message one of this agent's own operations sent.
+pub fn sent_message_id(
+    connection: &Connection,
+    context: &Context,
+    operation_id: &str,
+) -> Result<String, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT message_id FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+            params![&context.channel_id, &context.agent_id, operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?
+        .ok_or_else(unknown_receipt)
+}
+
+/// Whether any send on this computer, in any channel, has used this ID.
+fn operation_in_use(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
+                 OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)",
+            params![operation_id],
+            |row| row.get(0),
+        )
         .map_err(|_| journal_error())
 }
 
@@ -3031,6 +3078,12 @@ fn publish(
         return receipt_for_operation(connection, context, &message.operation_id);
     }
 
+    // Commands such as resubmit and discard name a send by this ID alone, and so
+    // does the queue. It may therefore stand for one send on this computer.
+    if operation_in_use(&transaction, &message.operation_id)? {
+        return Err(operation_conflict());
+    }
+
     let message_id = Uuid::new_v4().to_string();
     let thread_id = message
         .thread_id
@@ -3577,14 +3630,15 @@ fn operation_id_from(fields: &Map<String, Value>, name: &str) -> Result<String, 
     let value = string(fields, name)?;
     Uuid::parse_str(value)
         .map(|uuid| uuid.to_string())
-        .map_err(|_| invalid_payload())
+        .map_err(|_| wrong_field(name, "must be a UUID"))
 }
 
 fn string<'a>(fields: &'a Map<String, Value>, name: &str) -> Result<&'a str, ErrorBody> {
-    fields
-        .get(name)
-        .and_then(Value::as_str)
-        .ok_or_else(invalid_payload)
+    match fields.get(name) {
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(wrong_field(name, "must be text")),
+        None => Err(wrong_field(name, "is missing")),
+    }
 }
 
 fn optional_string<'a>(
@@ -3594,7 +3648,7 @@ fn optional_string<'a>(
     match fields.get(name) {
         None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value)),
-        Some(_) => Err(invalid_payload()),
+        Some(_) => Err(wrong_field(name, "must be text")),
     }
 }
 
@@ -3602,15 +3656,18 @@ fn optional_bool(fields: &Map<String, Value>, name: &str) -> Result<Option<bool>
     match fields.get(name) {
         None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(invalid_payload()),
+        Some(_) => Err(wrong_field(name, "must be true or false")),
     }
 }
 
 fn optional_i64(fields: &Map<String, Value>, name: &str) -> Result<Option<i64>, ErrorBody> {
     match fields.get(name) {
         None => Ok(None),
-        Some(Value::Number(value)) => value.as_i64().map(Some).ok_or_else(invalid_payload),
-        Some(_) => Err(invalid_payload()),
+        Some(Value::Number(value)) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| wrong_field(name, "must be a whole number")),
+        Some(_) => Err(wrong_field(name, "must be a whole number")),
     }
 }
 
@@ -3664,6 +3721,15 @@ fn invalid_payload() -> ErrorBody {
         "invalid_payload",
         false,
         "The message payload is invalid or contains unsupported fields.",
+    )
+}
+
+/// The same refusal, naming the field to change. The value is never repeated.
+fn wrong_field(name: &str, reason: &str) -> ErrorBody {
+    ErrorBody::new(
+        "invalid_payload",
+        false,
+        format!("The message payload is invalid: `{name}` {reason}."),
     )
 }
 
@@ -5603,6 +5669,24 @@ mod tests {
                 .unwrap_err()
                 .code,
             "invalid_payload"
+        );
+    }
+
+    #[test]
+    fn a_wrong_field_is_named_without_its_value() {
+        let fields = |value: Value| value.as_object().cloned().expect("fields");
+        let missing = string(&fields(json!({})), "body").expect_err("missing");
+        assert!(missing.description.contains("`body` is missing"));
+        let secret = fields(json!({"operation_id": "synthetic-secret", "allow_queue": "yes"}));
+        let wrong = operation_id(&secret).expect_err("not a UUID");
+        assert_eq!(wrong.code, "invalid_payload");
+        assert!(wrong.description.contains("`operation_id` must be a UUID"));
+        assert!(!wrong.description.contains("synthetic-secret"));
+        let wrong = optional_bool(&secret, "allow_queue").expect_err("not a switch");
+        assert!(
+            wrong
+                .description
+                .contains("`allow_queue` must be true or false")
         );
     }
 }

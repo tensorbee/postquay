@@ -23,6 +23,9 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Challenges that may wait for an answer at once.
+const MAX_CHALLENGES_PER_PERSON: i64 = 16;
+const MAX_SIGN_IN_CHALLENGES: i64 = 4096;
 const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 const LINK_LIFETIME: Duration = Duration::from_secs(60);
 const PERSON_SESSION: Duration = Duration::from_secs(7 * 86_400);
@@ -275,6 +278,18 @@ pub fn new_challenge(
         "DELETE FROM passkey_challenges WHERE expires_at < ?1",
         params![rfc3339_utc(now)],
     ))?;
+    // Only the newest are kept: for one person, or for everyone signing in.
+    let keep = if account_id.is_some() {
+        MAX_CHALLENGES_PER_PERSON
+    } else {
+        MAX_SIGN_IN_CHALLENGES
+    };
+    internal(connection.execute(
+        "DELETE FROM passkey_challenges WHERE rowid IN (
+             SELECT rowid FROM passkey_challenges WHERE account_id IS ?1
+             ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
+        params![account_id, keep - 1],
+    ))?;
     internal(connection.execute(
         "INSERT INTO passkey_challenges (challenge_hash, purpose, account_id, subject, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -322,18 +337,17 @@ fn spend_challenge(
 pub enum Registrant {
     /// An unused link. Its code is checked again when the answer arrives.
     Invite(Zeroizing<String>),
-    /// Someone who signed in a moment ago.
-    Person {
-        org_id: String,
-        account_id: String,
-        signed_in_at: String,
-    },
+    /// Someone who signed in a moment ago, by the hash of their session. It is
+    /// looked up again each time, so a session that ended cannot add a passkey.
+    Session([u8; 32]),
 }
 
 struct Registering {
     org_id: String,
     account_id: String,
     invite_id: Option<String>,
+    /// What the challenge is tied to: this invite, or this browser session.
+    subject: String,
     replaces: bool,
 }
 
@@ -351,21 +365,20 @@ fn registrant(
             Ok(Registering {
                 org_id: invite.org_id,
                 account_id: invite.account_id,
+                subject: invite.invite_id.clone(),
                 invite_id: Some(invite.invite_id),
                 replaces: invite.purpose == InvitePurpose::Passkey,
             })
         }
-        Registrant::Person {
-            org_id,
-            account_id,
-            signed_in_at,
-        } => {
-            if *signed_in_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
+        Registrant::Session(session_hash) => {
+            let session = lookup_hash(connection, session_hash, now)?;
+            if !session.strong || session.started_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
                 return Err(AuthError::PasskeyRequired);
             }
             Ok(Registering {
-                org_id: org_id.clone(),
-                account_id: account_id.clone(),
+                org_id: session.context.org.org_id,
+                account_id: session.context.account_id,
+                subject: URL_SAFE_NO_PAD.encode(session_hash),
                 invite_id: None,
                 replaces: false,
             })
@@ -409,7 +422,7 @@ pub fn start_registration(
         connection,
         ChallengePurpose::Register,
         Some(&person.account_id),
-        person.invite_id.as_deref(),
+        Some(&person.subject),
         now,
     )?;
     Ok(RegistrationStart {
@@ -428,6 +441,10 @@ fn forget_ways_in(
     account_id: &str,
     now_text: &str,
 ) -> Result<(), AuthError> {
+    internal(transaction.execute(
+        "DELETE FROM passkey_challenges WHERE account_id = ?1",
+        params![account_id],
+    ))?;
     for table in ["passkeys", "passwords"] {
         internal(transaction.execute(
             &format!("DELETE FROM {table} WHERE account_id = ?1 AND org_id = ?2"),
@@ -672,7 +689,7 @@ pub fn finish_registration(
         &passkey.challenge,
         ChallengePurpose::Register,
         Some(&person.account_id),
-        person.invite_id.as_deref(),
+        Some(&person.subject),
         now,
     )?;
     if person.replaces {
@@ -820,13 +837,15 @@ pub fn sign_in(
 /// Approve one deletion with a passkey signature made for that approval.
 pub fn approve(
     connection: &mut Connection,
-    context: &AuthContext,
+    session: &WebSession,
     approval_id: &str,
     assertion: &Assertion,
     site: &Site,
     now: SystemTime,
 ) -> Result<ApprovalView, AuthError> {
+    let context = &session.context;
     let transaction = begin(connection)?;
+    lookup_hash(&transaction, &session.session_hash, now)?;
     spend_challenge(
         &transaction,
         &assertion.challenge,
@@ -1129,11 +1148,7 @@ mod tests {
             .passkey_id
             .clone();
         assert!(remove_passkey(&mut connection, &context, &first, at(3)).is_err());
-        let me = Registrant::Person {
-            org_id: outcome.org_id,
-            account_id: outcome.account_id,
-            signed_in_at: rfc3339_utc(at(1)),
-        };
+        let me = browser(&session);
         assert_eq!(
             add(&mut connection, &me, &new, at(601)).err(),
             Some(AuthError::PasskeyRequired),
@@ -1257,11 +1272,15 @@ mod tests {
         assert!(add(&mut connection, &who, &SoftPasskey::new(7), at(3)).is_err());
 
         for typed in ["sam", " Sam ", "SAM"] {
-            let found = passwords::find(&connection, typed).expect("find");
+            let found = passwords::find(&connection, typed, None).expect("find");
             assert_eq!(found.len(), 1, "{typed}");
             assert_eq!(found[0].account_id, outcome.account_id);
         }
-        assert!(passwords::find(&connection, "maya").unwrap().is_empty());
+        assert!(
+            passwords::find(&connection, "maya", None)
+                .unwrap()
+                .is_empty()
+        );
         let checked = saved(&connection, &outcome);
         assert!(sign_in_with_password(&mut connection, &checked, at(4)).is_ok());
         let old = Saved {
@@ -1283,7 +1302,11 @@ mod tests {
         let passkey = SoftPasskey::new(7);
         add(&mut connection, &Registrant::Invite(code), &passkey, at(32)).expect("replace");
         assert!(lookup(&connection, &first.session, at(33)).is_err());
-        assert!(passwords::find(&connection, "sam").unwrap().is_empty());
+        assert!(
+            passwords::find(&connection, "sam", None)
+                .unwrap()
+                .is_empty()
+        );
 
         let code = reset_code(&mut connection, &outcome);
         join_with_password(&mut connection, code, "second", at(34)).expect("replace");
@@ -1348,7 +1371,11 @@ mod tests {
         connection
             .execute("UPDATE org_memberships SET state = 'disabled'", [])
             .expect("turn off");
-        assert!(passwords::find(&connection, "sam").unwrap().is_empty());
+        assert!(
+            passwords::find(&connection, "sam", None)
+                .unwrap()
+                .is_empty()
+        );
         assert!(sign_in_with_password(&mut connection, &checked, at(5)).is_err());
     }
 
@@ -1384,5 +1411,141 @@ mod tests {
             .query_row("SELECT method FROM approvals", [], |row| row.get(0))
             .expect("method");
         assert_eq!(method, "password");
+    }
+
+    /// Which browser a session cookie belongs to, as a handler sees it.
+    fn browser(session: &NewSession) -> Registrant {
+        Registrant::Session(hash_secret(&session.session))
+    }
+
+    #[test]
+    fn a_passkey_cannot_be_added_once_the_browser_that_asked_has_ended() {
+        for end in ["reset", "sign out", "disconnect", "another browser"] {
+            let (mut connection, outcome) = set_up();
+            let session = joined(&mut connection, &outcome);
+            let who = browser(&session);
+            let start = start_registration(&mut connection, &who, at(20)).expect("start");
+            let passkey = SoftPasskey::new(9);
+            let answer = register(&passkey.create(&start.challenge, &site()), &site()).unwrap();
+            let mut finisher = browser(&session);
+            match end {
+                "reset" => {
+                    let code = reset_code(&mut connection, &outcome);
+                    let hash = saved(&connection, &outcome).hash;
+                    join_with_password(&mut connection, code, &hash, at(31)).expect("reset");
+                }
+                "sign out" => {
+                    sign_out(&mut connection, &hash_secret(&session.session), at(31)).unwrap()
+                }
+                "disconnect" => {
+                    connection
+                        .execute("UPDATE devices SET revoked_at = '2027-01-01T00:00:00Z'", [])
+                        .unwrap();
+                }
+                _ => {
+                    let checked = saved(&connection, &outcome);
+                    let other = sign_in_with_password(&mut connection, &checked, at(31)).unwrap();
+                    finisher = browser(&other);
+                }
+            }
+            let devices = |connection: &Connection| -> i64 {
+                connection
+                    .query_row("SELECT count(*) FROM device_org_grants", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+            };
+            let before = devices(&connection);
+            let refused =
+                finish_registration(&mut connection, &finisher, &answer, "Laptop", at(32));
+            assert!(refused.is_err(), "{end}");
+            let passkeys: i64 = connection
+                .query_row("SELECT count(*) FROM passkeys", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!((passkeys, devices(&connection)), (0, before), "{end}");
+        }
+    }
+
+    #[test]
+    fn waiting_challenges_are_limited() {
+        let (mut connection, outcome) = set_up();
+        let mut newest = String::new();
+        for _ in 0..40 {
+            newest = new_challenge(
+                &mut connection,
+                ChallengePurpose::Approve,
+                Some(&outcome.account_id),
+                Some("one"),
+                at(20),
+            )
+            .unwrap();
+        }
+        new_challenge(
+            &mut connection,
+            ChallengePurpose::SignIn,
+            None,
+            None,
+            at(20),
+        )
+        .unwrap();
+        let count = |connection: &Connection, filter: &str| -> i64 {
+            connection
+                .query_row(
+                    &format!("SELECT count(*) FROM passkey_challenges WHERE {filter}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            count(&connection, "account_id IS NOT NULL"),
+            MAX_CHALLENGES_PER_PERSON
+        );
+        assert_eq!(
+            count(&connection, "account_id IS NULL"),
+            1,
+            "others are not affected"
+        );
+        let transaction = begin(&mut connection).unwrap();
+        spend_challenge(
+            &transaction,
+            &newest,
+            ChallengePurpose::Approve,
+            Some(&outcome.account_id),
+            Some("one"),
+            at(21),
+        )
+        .expect("the newest still works");
+    }
+
+    #[test]
+    fn everyone_can_reach_each_of_their_organisations() {
+        let (mut connection, outcome) = set_up();
+        joined(&mut connection, &outcome);
+        let mut organisations = vec![outcome.org_id.clone()];
+        for number in 1..=6 {
+            let org_id = Uuid::new_v4().to_string();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO organisations (org_id, name, created_at)
+                         VALUES ('{org_id}', 'Org {number}', '2026-01-01T00:00:00Z');
+                     INSERT INTO org_memberships
+                         (org_id, account_id, role, kind, state, created_at, updated_at)
+                         VALUES ('{org_id}', '{account}', 'member', 'human', 'active',
+                                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                     INSERT INTO passwords (org_id, account_id, hash, changed_at)
+                         VALUES ('{org_id}', '{account}', 'hash', '2026-01-01T00:00:00Z');",
+                    account = outcome.account_id
+                ))
+                .expect("another organisation");
+            organisations.push(org_id);
+        }
+        let all = passwords::find(&connection, "sam", None).unwrap();
+        assert_eq!(all.len(), organisations.len());
+        for org_id in &organisations {
+            let one = passwords::find(&connection, "sam", Some(org_id)).unwrap();
+            assert_eq!(one.len(), 1);
+            assert_eq!(&one[0].org_id, org_id);
+        }
     }
 }

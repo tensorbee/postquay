@@ -445,15 +445,11 @@ pub fn publish_with_hints(
                         if recipient == agent_id {
                             return Err(AuthError::InvalidRecipient);
                         }
-                        let active: bool = transaction
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM channel_memberships
-                                 WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'active')",
-                                params![channel.channel_id, recipient],
-                                |row| row.get(0),
-                            )
-                            .map_err(|_| AuthError::Internal)?;
-                        if !active {
+                        if !crate::server::membership::can_take_work(
+                            &transaction,
+                            &channel.channel_id,
+                            &recipient,
+                        )? {
                             return Err(AuthError::InvalidRecipient);
                         }
                         Some(recipient)
@@ -531,24 +527,27 @@ pub fn publish_with_hints(
         input.kind.as_str(),
         threads::ACK | threads::ANSWER | threads::CLARIFICATION
     ) {
-        let parent = parent_id.as_deref().ok_or(AuthError::InvalidParent)?;
-        let mut targets = vec![parent];
-        if thread_id != parent {
-            targets.push(thread_id.as_str());
-        }
-        for message_id in targets {
-            let active: Option<(String, String, String, String)> = transaction
-                .query_row(
-                    "SELECT lease_id, holder_agent_id, session_id, expires_at FROM claims
-                     WHERE channel_id = ?1 AND message_id = ?2 AND state = 'active'",
-                    params![channel.channel_id, message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        // One claim covers the thread, whichever message in it was claimed.
+        let claims: Vec<(String, String, String, String)> = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT c.lease_id, c.holder_agent_id, c.session_id, c.expires_at
+                     FROM claims c
+                     JOIN messages m
+                       ON m.channel_id = c.channel_id AND m.message_id = c.message_id
+                     WHERE c.channel_id = ?1 AND m.thread_id = ?2 AND c.state = 'active'
+                     ORDER BY c.granted_at, c.lease_id",
                 )
-                .optional()
                 .map_err(|_| AuthError::Internal)?;
-            let Some((lease_id, holder, session, expires_at)) = active else {
-                continue;
-            };
+            statement
+                .query_map(params![channel.channel_id, thread_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|_| AuthError::Internal)?
+                .collect::<Result<_, _>>()
+                .map_err(|_| AuthError::Internal)?
+        };
+        for (lease_id, holder, session, expires_at) in claims {
             if expires_at.as_str() <= now_text.as_str() {
                 transaction
                     .execute(
@@ -634,7 +633,10 @@ pub fn publish_with_hints(
         &now_text,
     )?;
 
-    let attribution = sessions::attribution_for(&transaction, context, &channel.channel_id)?;
+    let attribution = crate::server::events::AttributionSnapshot {
+        session_id: Some(input.session_id.clone()),
+        ..sessions::attribution_as(&transaction, context, &channel.channel_id, Some(&agent_id))?
+    };
     let payload = serde_json::json!({
         "message_id": input.message_id,
         "thread_id": thread_id,
@@ -722,6 +724,15 @@ fn validate_evidence(
     Ok(())
 }
 
+/// The channel and sender an operation ID belongs to. Two devices may use the
+/// same ID for different sends, so a sender who knows both names them; an older
+/// client leaves them out and gets the earliest match.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ReceiptScope {
+    pub channel_id: Option<String>,
+    pub agent_id: Option<String>,
+}
+
 /// Read one receipt for its authorised submitter. The caller's account and
 /// pinned organisation must own the submitting agent; anything else is the
 /// uniform 404.
@@ -729,6 +740,7 @@ pub fn receipt(
     connection: &Connection,
     context: &AuthContext,
     operation_id: &str,
+    scope: &ReceiptScope,
 ) -> Result<ReceiptRecord, AuthError> {
     if Uuid::parse_str(operation_id).is_err() {
         return Err(AuthError::NotFound);
@@ -740,8 +752,16 @@ pub fn receipt(
              JOIN channels c ON c.channel_id = r.channel_id
              JOIN channel_agents a ON a.agent_id = r.sender_agent_id
              WHERE r.operation_id = ?1 AND c.org_id = ?2 AND a.account_id = ?3
+               AND (?4 IS NULL OR r.channel_id = ?4)
+               AND (?5 IS NULL OR r.sender_agent_id = ?5)
              ORDER BY r.created_at, r.channel_id LIMIT 1",
-            params![operation_id, context.org.org_id, context.account_id],
+            params![
+                operation_id,
+                context.org.org_id,
+                context.account_id,
+                scope.channel_id,
+                scope.agent_id
+            ],
             |row| {
                 Ok(ReceiptRecord {
                     operation_id: row.get(0)?,
@@ -1073,7 +1093,13 @@ mod tests {
         assert_eq!(row.3, "question");
         assert_eq!(row.4, 1);
 
-        let receipt = receipt(&connection, &fixture.admin, &input.operation_id).expect("receipt");
+        let receipt = receipt(
+            &connection,
+            &fixture.admin,
+            &input.operation_id,
+            &ReceiptScope::default(),
+        )
+        .expect("receipt");
         assert_eq!(receipt.message_id, input.message_id);
         assert_eq!(receipt.seq, 4);
 
@@ -1734,7 +1760,13 @@ mod tests {
         .expect("publish");
         // The addressed member never sees the sender's receipt.
         assert_eq!(
-            receipt(&connection, &fixture.member, &input.operation_id).expect_err("other account"),
+            receipt(
+                &connection,
+                &fixture.member,
+                &input.operation_id,
+                &ReceiptScope::default()
+            )
+            .expect_err("other account"),
             AuthError::NotFound
         );
 
@@ -1745,7 +1777,13 @@ mod tests {
         org_membership(&connection, &other_org, &other_account, OrgRole::Member);
         let other = context(&other_org, &other_account, &other_device, OrgRole::Member);
         assert_eq!(
-            receipt(&connection, &other, &input.operation_id).expect_err("other org"),
+            receipt(
+                &connection,
+                &other,
+                &input.operation_id,
+                &ReceiptScope::default()
+            )
+            .expect_err("other org"),
             AuthError::NotFound
         );
     }
@@ -2276,7 +2314,13 @@ mod tests {
         );
 
         // The original receipt still answers its own operation.
-        let receipt = receipt(&connection, &fixture.admin, &input.operation_id).expect("receipt");
+        let receipt = receipt(
+            &connection,
+            &fixture.admin,
+            &input.operation_id,
+            &ReceiptScope::default(),
+        )
+        .expect("receipt");
         assert_eq!(receipt.message_id, first.message_id);
         assert_eq!(receipt.seq, first.seq);
     }
@@ -3004,6 +3048,123 @@ mod tests {
         assert_eq!(
             validate_input(&status).expect_err("status has no recipient"),
             AuthError::InvalidPayload
+        );
+    }
+
+    #[test]
+    fn a_receipt_is_found_by_channel_and_sender_not_by_its_number_alone() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0 + 10).now();
+        let input = question(&fixture);
+        publish(&mut connection, &fixture.admin, &input, now).expect("publish");
+        let find = |channel_id: &str, agent_id: &str| {
+            let scope = ReceiptScope {
+                channel_id: Some(channel_id.to_owned()),
+                agent_id: Some(agent_id.to_owned()),
+            };
+            receipt(&connection, &fixture.admin, &input.operation_id, &scope)
+        };
+        let found = find(&fixture.channel_id, &fixture.admin_agent).expect("its own");
+        assert_eq!(found.message_id, input.message_id);
+        let elsewhere = Uuid::new_v4().to_string();
+        for (channel_id, agent_id) in [
+            (&elsewhere, &fixture.admin_agent),
+            (&fixture.channel_id, &elsewhere),
+        ] {
+            assert_eq!(find(channel_id, agent_id).err(), Some(AuthError::NotFound));
+        }
+    }
+
+    #[test]
+    fn a_message_names_the_agent_that_sent_it() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0 + 10).now();
+        // The member's older agent is joined by the administrator's.
+        let input = crate::server::agents::AssignAgentInput {
+            account_id: fixture.member_account.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let (channel, agent) = (&fixture.channel_id, &fixture.admin_agent);
+        crate::server::agents::assign(&mut connection, &fixture.admin, channel, agent, &input, now)
+            .expect("assign");
+        let mut sent = Vec::new();
+        for agent_id in [&fixture.admin_agent, &fixture.member_agent] {
+            let session = sessions::create_session(
+                &mut connection,
+                &fixture.member,
+                &sessions::CreateSessionInput {
+                    channel_id: channel.clone(),
+                    agent_id: agent_id.clone(),
+                    tool_label: None,
+                },
+                now,
+            )
+            .expect("session");
+            let input = PublishInput {
+                session_id: session.session_id.clone(),
+                recipient: None,
+                ..question(&fixture)
+            };
+            let seq = publish(&mut connection, &fixture.member, &input, now)
+                .expect("publish")
+                .seq;
+            sent.push((seq, agent_id.clone(), session.session_id));
+        }
+        for (seq, agent_id, session_id) in sent {
+            let (agent, session, name): (String, String, String) = connection
+                .query_row(
+                    "SELECT e.actor_agent_id, e.actor_session_id, e.actor_agent_name = n.name
+                     FROM events e JOIN channel_agent_names n
+                       ON n.agent_id = ?2 AND n.retired_at IS NULL
+                     WHERE e.seq = ?1",
+                    params![seq, agent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.to_string())),
+                )
+                .expect("event");
+            assert_eq!((agent, session, name.as_str()), (agent_id, session_id, "1"));
+        }
+    }
+
+    #[test]
+    fn a_question_to_somebody_who_left_the_organisation_is_refused() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'removed' WHERE account_id = ?1",
+                params![fixture.member_account],
+            )
+            .expect("remove");
+        let now = FixedClock::at(T0 + 10).now();
+        let refused = publish(&mut connection, &fixture.admin, &question(&fixture), now);
+        assert_eq!(refused.err(), Some(AuthError::InvalidRecipient));
+    }
+
+    #[test]
+    fn a_claim_anywhere_in_a_thread_holds_every_reply_to_it() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0 + 10).now();
+        let root = question(&fixture);
+        publish(&mut connection, &fixture.admin, &root, now).expect("question");
+        let session = &fixture.member_session.session_id;
+        let first = reply_input(&fixture, session, "answer", &root.message_id, "", "b");
+        publish(&mut connection, &fixture.member, &first, now).expect("answer");
+        insert_claim(&connection, &fixture, &first.message_id, 1);
+        // The same agent's session on another computer does not hold the claim.
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 UPDATE claims SET session_id = '00000000-0000-4000-8000-000000000001'",
+            )
+            .expect("another session");
+        let second = reply_input(&fixture, session, "answer", &root.message_id, "", "b");
+        let refused = publish(&mut connection, &fixture.member, &second, now);
+        assert!(
+            matches!(refused, Err(AuthError::ClaimHeld { .. })),
+            "{refused:?}"
         );
     }
 }

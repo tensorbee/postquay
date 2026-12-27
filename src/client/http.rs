@@ -458,6 +458,27 @@ pub trait RemoteApi: Send + Sync {
     ) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
+    /// Read coordination with the caller's receipt for one event in it.
+    fn coordination_read_for_event(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        _event_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        self.coordination_read(origin, access_token, channel_id)
+    }
+    /// Read the receipt of one message this agent sent to this channel.
+    fn fetch_message_receipt(
+        &self,
+        origin: &str,
+        access_token: &str,
+        _channel_id: &str,
+        _agent_id: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        self.fetch_operation(origin, access_token, operation_id)
+    }
     /// Read one channel's purge tombstone (F-042). A 404 is the uniform answer
     /// for a revoked membership, another organisation or a missing channel.
     fn fetch_tombstone(
@@ -996,7 +1017,11 @@ impl RemoteApi for UreqRemoteApi {
     }
 
     fn list_channels(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
-        bearer_get(&format!("{origin}/v1/channels"), access_token)
+        bearer_get_with_limit(
+            &format!("{origin}/v1/channels"),
+            access_token,
+            MAX_PAGE_RESPONSE_BYTES,
+        )
     }
 
     fn channel_roster(
@@ -1005,9 +1030,10 @@ impl RemoteApi for UreqRemoteApi {
         access_token: &str,
         channel_id: &str,
     ) -> Result<HttpResponse, ClientError> {
-        bearer_get(
+        bearer_get_with_limit(
             &format!("{origin}/v1/channels/{channel_id}/roster"),
             access_token,
+            MAX_PAGE_RESPONSE_BYTES,
         )
     }
 
@@ -1194,6 +1220,35 @@ impl RemoteApi for UreqRemoteApi {
     ) -> Result<HttpResponse, ClientError> {
         bearer_get(
             &format!("{origin}/v1/operations/{operation_id}"),
+            access_token,
+        )
+    }
+
+    fn coordination_read_for_event(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!("{origin}/v1/channels/{channel_id}/coordination?event_id={event_id}"),
+            access_token,
+        )
+    }
+
+    fn fetch_message_receipt(
+        &self,
+        origin: &str,
+        access_token: &str,
+        channel_id: &str,
+        agent_id: &str,
+        operation_id: &str,
+    ) -> Result<HttpResponse, ClientError> {
+        bearer_get(
+            &format!(
+                "{origin}/v1/operations/{operation_id}?channel_id={channel_id}&agent_id={agent_id}"
+            ),
             access_token,
         )
     }
@@ -1704,9 +1759,9 @@ mod tests {
 
         let (origin, handle) = serve_once(json!({"padding": "x".repeat(70 * 1024)}).to_string());
         let error = UreqRemoteApi
-            .channel_roster(&origin, "pqa_SYNTHETIC", "channel")
+            .fetch_tombstone(&origin, "pqa_SYNTHETIC", "channel")
             .err()
-            .expect("a 70 KiB roster response is refused");
+            .expect("a 70 KiB tombstone response is refused");
         assert_eq!(
             error,
             ClientError::InvalidResponse,
@@ -1956,6 +2011,24 @@ mod tests {
             ClientError::ServiceUnavailable
         );
         assert!(received.is_empty());
+        handle.join().expect("stub thread");
+    }
+
+    /// The most channels and sessions a server may hold are bigger than the
+    /// small default limit, and must still arrive whole.
+    #[test]
+    fn the_largest_channel_list_and_roster_are_accepted() {
+        let body = json!({"padding": "x".repeat(700 * 1024)}).to_string();
+        let (origin, handle) = serve_once(body.clone());
+        assert!(
+            UreqRemoteApi
+                .list_channels(&origin, "pqa_SYNTHETIC")
+                .is_ok()
+        );
+        handle.join().expect("stub thread");
+        let (origin, handle) = serve_once(body);
+        let roster = UreqRemoteApi.channel_roster(&origin, "pqa_SYNTHETIC", "channel");
+        assert!(roster.is_ok());
         handle.join().expect("stub thread");
     }
 }

@@ -60,3 +60,10 @@ describe('mergeMessages', () => {
     expect(mergeMessages([second], [first])).toEqual([first, second])
   })
 })
+
+it('names a note by its own subject, and a conversation never by a status marker', () => {
+  const note = message('status', 'api', { message_id: 'n', thread_id: 'n', subject: 'Deployed' })
+  expect(groupThreads([note])[0]!.subject).toBe('Deployed')
+  const later = message('status', 'api', { thread_id: 'gone', subject: 'blocked' })
+  expect(groupThreads([later])[0]!.subject).toBe('No subject')
+})

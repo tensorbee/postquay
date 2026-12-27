@@ -300,6 +300,7 @@ pub fn account_leave(
             &transaction,
             context,
             &channel.channel_id,
+            Some(&holder),
             &holder,
             revision,
             new_revision,

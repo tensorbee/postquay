@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ Z · HISTORY ───────────────────────────────────────────────────────────────────────────────────╮
+ │ Z · HISTORY   # checkout   local · Free space here                                             │
+ │ Policy  local · disabled · older than 90d · weekly · max 100 threads · 512 MiB                 │
+ │ Schedule  granted — · expires — · next due — · last run — · outcome —                          │
+ │ Estimate  0 threads · 0 messages · 0 attachments · 0 B   Last job  —                           │
+ │ Cutoff  2026-09-28T11:40:59Z   Local  2026-09-28T11:40:59+00:00   High-water  6   Revision  0  │
+ │ Candidates  0 threads · 0 messages · 0 attachments · 0 B   Delay  ~0s                          │
+ │ Barriers  legal hold off · held backups 0 · backup expiry unknown                              │
+ │ Reasons  recent_activity 1                                                                     │
+ │ Devices  0   Unconfirmed  0                                                                    │
+ │ Local  0 queued · 0 uncertain · 0 held · spool 0 B   barrier —                                 │
+ │ Empty · no eligible thread · no ticket · nothing to trim.                                      │
+ │ F previews local and applies it · T previews server and applies the TRIM phrase · no body,     │
+ │ subject, name, label, path or token is shown.                                                  │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  L Free space here   S Trim server history   R Re-run   Esc Close
+  Preview only · nothing is removed · content is never rendered
+  local retention policy read.

@@ -203,6 +203,8 @@ pub enum AuthError {
     DutyExists,
     /// The target membership is not active.
     SuccessorRevoked,
+    /// The successor cannot read the question, or asked it itself.
+    SuccessorCannotAnswer,
     /// The coordinator role is vacant; use a request or an admin grant.
     CoordinatorVacant,
     /// A deletion waits for a passkey (F-069). The writer stores the request.
@@ -312,6 +314,7 @@ impl AuthError {
             Self::OperatorForbidden => "operator_forbidden",
             Self::DutyExists => "duty_exists",
             Self::SuccessorRevoked => "successor_revoked",
+            Self::SuccessorCannotAnswer => "successor_cannot_answer",
             Self::CoordinatorVacant => "coordinator_vacant",
             Self::InvalidDutyName => "invalid_name",
             Self::ApprovalRequired(_) => "approval_required",
@@ -401,6 +404,7 @@ impl AuthError {
             | Self::ConsentRequired
             | Self::DutyExists
             | Self::SuccessorRevoked
+            | Self::SuccessorCannotAnswer
             | Self::LifecycleConflict { .. }
             | Self::PurgeBlocked { .. }
             | Self::RetentionBlocked { .. }
@@ -601,6 +605,9 @@ impl AuthError {
             }
             Self::SuccessorRevoked => {
                 "The selected successor is not an active member of this channel."
+            }
+            Self::SuccessorCannotAnswer => {
+                "The successor cannot answer this work: it asked the question and nobody has answered yet, or it joined after the question was asked. Send the successor a new question instead."
             }
             Self::CoordinatorVacant => {
                 "The coordinator role is vacant; request it or use an admin grant."
@@ -979,6 +986,7 @@ mod tests {
             AuthError::OperatorForbidden,
             AuthError::DutyExists,
             AuthError::SuccessorRevoked,
+            AuthError::SuccessorCannotAnswer,
             AuthError::CoordinatorVacant,
             AuthError::InvalidDutyName,
             AuthError::AlreadySetUp,

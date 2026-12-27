@@ -677,15 +677,7 @@ pub fn create_invitation(
     if pending_reservation_exists(&transaction, &channel.channel_id, &input.agent_name)? {
         return Err(AuthError::InviteExists);
     }
-    let agents = agent_count(&transaction, &channel.channel_id)?;
-    let pending: i64 = transaction
-        .query_row(
-            "SELECT count(*) FROM invitations WHERE channel_id = ?1 AND state = 'pending'",
-            params![channel.channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if agents + pending >= MAX_AGENTS_PER_CHANNEL {
+    if places_taken(&transaction, &channel.channel_id)? >= MAX_AGENTS_PER_CHANNEL {
         return Err(AuthError::ChannelFull);
     }
 
@@ -964,7 +956,8 @@ pub fn redeem(
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Err(AuthError::AgentNameTaken);
     }
-    if agent_count(&transaction, &channel.channel_id)? >= MAX_AGENTS_PER_CHANNEL {
+    // This invitation already holds one of the places being counted.
+    if places_taken(&transaction, &channel.channel_id)? > MAX_AGENTS_PER_CHANNEL {
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Err(AuthError::ChannelFull);
     }
@@ -1082,8 +1075,10 @@ pub fn join_channel(
         return Err(AuthError::ChannelNotOpen);
     }
 
+    // Someone who left before may join again under a new name.
     if let Some(existing) =
         channel_membership(&transaction, &channel.channel_id, &context.account_id)?
+            .filter(|existing| existing.state == "active")
     {
         let existing_name =
             channel_agent_name(&transaction, &channel.channel_id, &existing.agent_id)?
@@ -1103,10 +1098,14 @@ pub fn join_channel(
         return Err(AuthError::AgentNameTaken);
     }
 
-    if agent_name_taken(&transaction, &channel.channel_id, &input.agent_name)? {
+    // An invitation holds its name and place until it is used or expires.
+    sweep_expired(&transaction, &channel.channel_id, &now_text)?;
+    if agent_name_taken(&transaction, &channel.channel_id, &input.agent_name)?
+        || pending_reservation_exists(&transaction, &channel.channel_id, &input.agent_name)?
+    {
         return Err(AuthError::AgentNameTaken);
     }
-    if agent_count(&transaction, &channel.channel_id)? >= MAX_AGENTS_PER_CHANNEL {
+    if places_taken(&transaction, &channel.channel_id)? >= MAX_AGENTS_PER_CHANNEL {
         return Err(AuthError::ChannelFull);
     }
 
@@ -1186,20 +1185,22 @@ pub fn join_channel(
     })
 }
 
-/// The caller's active channel memberships in its pinned organisation.
+/// The channels the caller belongs to in its pinned organisation, once each.
+/// `MIN(role)` is the highest role, because `admin` sorts before `member`.
 pub fn list_channels(
     connection: &Connection,
     context: &AuthContext,
 ) -> Result<Vec<ChannelAccess>, AuthError> {
     let mut statement = connection
         .prepare(
-            "SELECT c.channel_id, c.name, c.display_name, c.generation, m.role,
-                    c.visibility, c.history_policy, m.visible_from_seq, c.state,
+            "SELECT c.channel_id, c.name, c.display_name, c.generation,
+                    MIN(m.role), c.visibility, c.history_policy, MIN(m.visible_from_seq), c.state,
                     COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
              FROM channel_memberships m
              JOIN channels c ON c.channel_id = m.channel_id
              LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
              WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
+             GROUP BY c.channel_id
              ORDER BY c.name, c.channel_id",
         )
         .map_err(|_| AuthError::Internal)?;
@@ -1390,10 +1391,41 @@ pub(crate) fn require_active_member(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    match state.as_deref() {
-        Some("active") => Ok(()),
-        _ => Err(AuthError::AccountDisabled),
+    if state.as_deref() != Some("active") {
+        return Err(AuthError::AccountDisabled);
     }
+    // The computer may have been disconnected since the request came in.
+    let disconnected: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id = ?1 AND revoked_at IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM device_org_grants
+                           WHERE device_id = ?1 AND org_id = ?2 AND state <> 'active')",
+            params![context.device_id, context.org.org_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if disconnected {
+        Err(AuthError::DeviceRevoked)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the caller administers the organisation now. `context.org.role` was
+/// read when the request arrived; it may have changed while the request waited
+/// for its turn, so it is for display only.
+pub(crate) fn is_org_admin(
+    connection: &Connection,
+    context: &AuthContext,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM org_memberships
+             WHERE org_id = ?1 AND account_id = ?2 AND state = 'active' AND role = 'admin')",
+            params![context.org.org_id, context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Refuse a workload account on an operator-only route (S8-R4). The caller
@@ -1495,6 +1527,10 @@ pub(crate) fn resolve_channel_any(
     }))
 }
 
+/// What an account may do in a channel. One account can hold several agents
+/// there, and rows of agents that left stay as history. Active rows count
+/// first: the highest role, and the longest history any of them may read. The
+/// row of an agent that left is returned only when no active one exists.
 pub(crate) fn channel_membership(
     connection: &Connection,
     channel_id: &str,
@@ -1502,10 +1538,11 @@ pub(crate) fn channel_membership(
 ) -> Result<Option<MembershipRow>, AuthError> {
     let row: Option<(String, String, i64, String)> = connection
         .query_row(
-            "SELECT agent_id, role, visible_from_seq, state
+            "SELECT agent_id, role,
+                    MIN(visible_from_seq) OVER (PARTITION BY state), state
              FROM channel_memberships
              WHERE channel_id = ?1 AND account_id = ?2
-             ORDER BY joined_at, agent_id LIMIT 1",
+             ORDER BY state = 'active' DESC, role = 'admin' DESC, joined_at, agent_id LIMIT 1",
             params![channel_id, account_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -1530,12 +1567,14 @@ fn load_channel_access(
     let row: Option<AccessRowValues> = connection
         .query_row(
             "SELECT c.channel_id, c.name, c.display_name, c.generation, m.role,
-                    c.visibility, c.history_policy, m.visible_from_seq, c.state,
+                    c.visibility, c.history_policy,
+                    MIN(m.visible_from_seq) OVER (), c.state,
                     COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
              FROM channels c
              JOIN channel_memberships m ON m.channel_id = c.channel_id
              LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
-             WHERE c.channel_id = ?1 AND m.account_id = ?2 AND m.state = 'active'",
+             WHERE c.channel_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
+             ORDER BY m.role = 'admin' DESC, m.joined_at LIMIT 1",
             params![channel_id, account_id],
             |row| {
                 Ok((
@@ -1610,7 +1649,7 @@ pub(crate) fn require_channel_admin(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<(), AuthError> {
-    if context.org.role.is_admin() {
+    if is_org_admin(transaction, context)? {
         return Ok(());
     }
     let membership = require_channel_member(transaction, context, channel_id)?;
@@ -1625,7 +1664,7 @@ fn require_channel_admin_read(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<(), AuthError> {
-    if context.org.role.is_admin() {
+    if is_org_admin(connection, context)? {
         return Ok(());
     }
     let membership = require_channel_member_read(connection, context, channel_id)?;
@@ -1666,10 +1705,12 @@ fn pending_reservation_exists(
     Ok(exists)
 }
 
-fn agent_count(connection: &Connection, channel_id: &str) -> Result<i64, AuthError> {
+/// Agents in the channel, and unused invitations that each hold a place for one.
+fn places_taken(connection: &Connection, channel_id: &str) -> Result<i64, AuthError> {
     connection
         .query_row(
-            "SELECT count(*) FROM channel_agents WHERE channel_id = ?1",
+            "SELECT (SELECT count(*) FROM channel_agents WHERE channel_id = ?1)
+                  + (SELECT count(*) FROM invitations WHERE channel_id = ?1 AND state = 'pending')",
             params![channel_id],
             |row| row.get(0),
         )
@@ -1689,6 +1730,32 @@ fn channel_agent_name(
             |row| row.get(0),
         )
         .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
+/// Whether an agent may be given work: a question, a duty, a role or a
+/// transfer. Its owner must still belong to the organisation as well as the
+/// channel, because somebody who was removed can no longer sign in to do it.
+pub(crate) fn can_take_work(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<bool, AuthError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM channel_memberships m
+                 JOIN channels c ON c.channel_id = m.channel_id
+                 JOIN channel_agents a
+                   ON a.agent_id = m.agent_id AND a.account_id = m.account_id
+                  AND a.state = 'active'
+                 JOIN org_memberships o
+                   ON o.org_id = c.org_id AND o.account_id = m.account_id
+                  AND o.state = 'active'
+                 WHERE m.channel_id = ?1 AND m.agent_id = ?2 AND m.state = 'active')",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
         .map_err(|_| AuthError::Internal)
 }
 
@@ -3475,5 +3542,152 @@ mod tests {
         writer
             .shutdown(std::time::Duration::from_secs(5))
             .expect("shutdown");
+    }
+
+    #[test]
+    fn leaving_and_joining_again_gives_access_from_the_new_start() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&connection);
+        let private = CreateChannelInput {
+            history_policy: HistoryPolicy::FromJoin,
+            ..create_input("private", "admin")
+        };
+        let channel = create_channel(&mut connection, &fixture.admin, &private, now(1_000))
+            .expect("channel")
+            .channel
+            .channel_id;
+        let join = |connection: &mut Connection, agent: &str| {
+            let member = &fixture.member.account_id;
+            let created = invite(connection, &fixture.admin, &channel, member, agent);
+            let (id, secret) = split(&created.invite);
+            redeem(connection, &fixture.member, &id, &secret, now(1_001)).expect("redeem")
+        };
+        join(&mut connection, "first");
+        connection
+            .execute(
+                "UPDATE channel_memberships SET state = 'revoked' WHERE account_id = ?1",
+                params![fixture.member.account_id],
+            )
+            .unwrap();
+        assert!(require_channel_member_read(&connection, &fixture.member, &channel).is_err());
+        let second = join(&mut connection, "second");
+        let access = require_channel_member_read(&connection, &fixture.member, &channel)
+            .expect("the new membership counts");
+        assert_eq!(access.agent_id, second.agent_id);
+        assert_eq!(access.visible_from_seq, second.channel.visible_from_seq);
+
+        // With two agents the channel is listed once, with everything either may do.
+        let third = join(&mut connection, "third");
+        assert!(third.channel.visible_from_seq > second.channel.visible_from_seq);
+        connection
+            .execute(
+                "UPDATE channel_memberships SET role = 'admin' WHERE agent_id = ?1",
+                params![third.agent_id],
+            )
+            .unwrap();
+        let access = require_channel_member_read(&connection, &fixture.member, &channel).unwrap();
+        assert_eq!(access.role, ChannelRole::Admin);
+        assert_eq!(access.visible_from_seq, second.channel.visible_from_seq);
+        let listed = list_channels(&connection, &fixture.member).expect("list");
+        assert_eq!(listed.len(), 1);
+        let detail = channel_detail(&connection, &fixture.member, &channel).expect("detail");
+        for view in [&listed[0], &detail] {
+            assert_eq!(view.role, ChannelRole::Admin);
+            assert_eq!(view.visible_from_seq, second.channel.visible_from_seq);
+        }
+    }
+
+    #[test]
+    fn an_invitation_keeps_its_name_and_place_from_people_joining_directly() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&connection);
+        let open = CreateChannelInput {
+            visibility: ChannelVisibility::TeamOpen,
+            ..create_input("open", "admin")
+        };
+        let channel = create_channel(&mut connection, &fixture.admin, &open, now(1_000))
+            .expect("channel")
+            .channel
+            .channel_id;
+        let other = account(&connection, "subject-other");
+        let device = device(&connection, &other, "host-other");
+        org_membership(
+            &connection,
+            &fixture.org_id,
+            &other,
+            OrgRole::Member,
+            OrgKind::Human,
+        );
+        let other = context(
+            &fixture.org_id,
+            &other,
+            &device,
+            OrgRole::Member,
+            OrgKind::Human,
+        );
+        let invited = invite(
+            &mut connection,
+            &fixture.admin,
+            &channel,
+            &fixture.member.account_id,
+            "held",
+        );
+        let as_agent = |name: &str| JoinChannelInput {
+            agent_name: name.to_owned(),
+        };
+        let taken = join_channel(
+            &mut connection,
+            &other,
+            &channel,
+            &as_agent("held"),
+            now(1_001),
+        );
+        assert_eq!(taken.err(), Some(AuthError::AgentNameTaken));
+
+        // Every other place is taken: the last one belongs to the invitation.
+        for number in 0..MAX_AGENTS_PER_CHANNEL - 2 {
+            connection
+                .execute(
+                    "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                     VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+                    params![
+                        format!("00000000-0000-4000-8000-{number:012}"),
+                        channel,
+                        fixture.admin.account_id
+                    ],
+                )
+                .expect("agent");
+        }
+        let full = join_channel(
+            &mut connection,
+            &other,
+            &channel,
+            &as_agent("free"),
+            now(1_001),
+        );
+        assert_eq!(full.err(), Some(AuthError::ChannelFull));
+        let (id, secret) = split(&invited.invite);
+        redeem(&mut connection, &fixture.member, &id, &secret, now(1_002)).expect("its owner");
+    }
+
+    #[test]
+    fn an_expired_invitation_frees_its_name_for_people_joining_directly() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&connection);
+        let open = CreateChannelInput {
+            visibility: ChannelVisibility::TeamOpen,
+            ..create_input("open", "admin")
+        };
+        let channel = create_channel(&mut connection, &fixture.admin, &open, now(1_000))
+            .expect("channel")
+            .channel
+            .channel_id;
+        let admin = fixture.admin.account_id.clone();
+        invite(&mut connection, &fixture.admin, &channel, &admin, "held");
+        let later = now(1_000 + INVITE_TTL_SECONDS + 1);
+        let input = JoinChannelInput {
+            agent_name: "held".to_owned(),
+        };
+        join_channel(&mut connection, &fixture.member, &channel, &input, later).expect("free");
     }
 }

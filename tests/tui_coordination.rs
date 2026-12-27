@@ -766,6 +766,32 @@ mod acceptance {
             .as_str()
             .expect("work id")
             .to_owned();
+        // B can take its own question back only once A has answered it.
+        let answer = serde_json::json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "parent_id": work_id,
+            "kind": "answer",
+            "body": "The window is confirmed.",
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let answered = session_run_stdin(
+                &home_a,
+                workspace_a.path(),
+                &binding_a,
+                &["agent", "reply", "--stdin", "--json"],
+                answer.to_string().as_bytes(),
+            );
+            if answered.status.success() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "answer failed: {}",
+                String::from_utf8_lossy(&answered.stdout)
+            );
+            sleep(Duration::from_millis(100));
+        }
         let duty = ok(
             &home_a,
             &[

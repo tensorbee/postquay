@@ -7,15 +7,16 @@
 
 use super::super::limiter::Limiter;
 use crate::server::error::AuthError;
+use crate::server::events::rfc3339_utc;
 use crate::server::people;
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
@@ -24,8 +25,9 @@ const MAX_BYTES: usize = 1024;
 const MIN_DIFFERENT: usize = 5;
 const AT_ONCE: usize = 2;
 const PERSON_WINDOW: Duration = Duration::from_secs(15 * 60);
-/// More people than this with one display name must type their short name.
-const MAX_CANDIDATES: i64 = 3;
+/// Checked in one request, slowly, so there is an end to it. More people than
+/// this with one display name must type their short name.
+const MAX_CANDIDATES: i64 = 16;
 
 /// Words that make a long password easy to guess when little else is in it.
 const COMMON: &[&str] = &[
@@ -57,18 +59,26 @@ pub struct Saved {
     pub org_name: String,
     pub account_id: String,
     pub hash: String,
+    pub changed_at: String,
+}
+
+impl Saved {
+    /// The password is older than any guess that is still counted.
+    fn settled(&self, now: SystemTime) -> bool {
+        self.changed_at < rfc3339_utc(now - PERSON_WINDOW)
+    }
 }
 
 /// Shared by every request that checks or makes a hash.
 pub struct Gate {
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     people: Limiter<String>,
 }
 
 impl Default for Gate {
     fn default() -> Self {
         Self {
-            permits: Semaphore::new(AT_ONCE),
+            permits: Arc::new(Semaphore::new(AT_ONCE)),
             people: Limiter::new(PERSON_WINDOW),
         }
     }
@@ -146,10 +156,22 @@ impl Gate {
 
     /// Make the hash to save for a new password.
     pub async fn hash(&self, password: Zeroizing<String>) -> Result<String, AuthError> {
-        let _permit = self.permits.acquire().await;
-        tokio::task::spawn_blocking(move || hash_now(&password))
+        let permit = self.permit().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_now(&password)
+        })
+        .await
+        .map_err(|_| AuthError::Internal)?
+    }
+
+    /// A turn to do slow work. The work itself holds it: when a client hangs up
+    /// the work carries on, and so must its turn.
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, AuthError> {
+        Arc::clone(&self.permits)
+            .acquire_owned()
             .await
-            .map_err(|_| AuthError::Internal)?
+            .map_err(|_| AuthError::Internal)
     }
 
     /// The saved entries this password opens. `typed` names the person when no
@@ -160,28 +182,44 @@ impl Gate {
         typed: &str,
         saved: Vec<Saved>,
         password: Zeroizing<String>,
+        now: SystemTime,
         blocked: impl Fn() -> bool,
     ) -> Result<Vec<Saved>, AuthError> {
+        let permit = self.permit().await?;
+        if blocked() {
+            return Err(AuthError::TooManyAttempts);
+        }
         // Counted for everyone the name could mean, so knowing one of their
-        // passwords does not help to guess another.
+        // passwords does not help to guess another. An entry with too many
+        // wrong guesses is left out, and does not keep the others from working.
+        let mut paused = false;
+        let mut open = |person: &String| {
+            let blocked = self.people.is_blocked(person);
+            paused |= blocked;
+            !blocked
+        };
+        let mut saved = saved;
         let people: Vec<String> = if saved.is_empty() {
             let name: String = typed.trim().chars().take(64).collect();
-            vec![format!("name:{}", name.to_lowercase())]
+            let mut nobody = vec![format!("name:{}", name.to_lowercase())];
+            nobody.retain(&mut open);
+            nobody
         } else {
+            saved.retain(|entry| open(&key(&entry.org_id, &entry.account_id)));
             saved
                 .iter()
                 .map(|entry| key(&entry.org_id, &entry.account_id))
                 .collect()
         };
-        let _permit = self.permits.acquire().await;
-        if blocked() || people.iter().any(|person| self.people.is_blocked(person)) {
+        if people.is_empty() {
             return Err(AuthError::TooManyAttempts);
         }
         // Counted first: a client that hangs up cannot take its guess back.
-        for person in people {
-            self.people.failed(person);
+        for person in &people {
+            self.people.failed(person.clone());
         }
         let found: Vec<Saved> = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             if password.len() > MAX_BYTES {
                 return Vec::new();
             }
@@ -196,10 +234,23 @@ impl Gate {
         .await
         .map_err(|_| AuthError::Internal)?;
         if found.is_empty() {
-            return Err(AuthError::WrongPassword);
+            return Err(if paused {
+                AuthError::TooManyAttempts
+            } else {
+                AuthError::WrongPassword
+            });
         }
         for entry in &found {
             self.forget(&entry.org_id, &entry.account_id);
+        }
+        // Somebody who signs in often to one organisation repeats one password,
+        // which tells them nothing new about the others. That is certain only
+        // when it has not changed for as long as guesses are remembered:
+        // otherwise a person could set their own password to each guess in turn.
+        if found.iter().any(|entry| entry.settled(now)) {
+            for person in &people {
+                self.people.refund(person);
+            }
         }
         Ok(found)
     }
@@ -208,7 +259,12 @@ impl Gate {
 /// Every saved password the typed name could mean: the short name first, or a
 /// display name when no short name fits. Someone who is no longer an active
 /// member is not found.
-pub fn find(connection: &Connection, typed: &str) -> Result<Vec<Saved>, AuthError> {
+/// `org_id` limits the search to one organisation.
+pub fn find(
+    connection: &Connection,
+    typed: &str,
+    org_id: Option<&str>,
+) -> Result<Vec<Saved>, AuthError> {
     let typed = typed.trim();
     let handle = people::handle_for(typed);
     for (condition, name) in [
@@ -216,7 +272,8 @@ pub fn find(connection: &Connection, typed: &str) -> Result<Vec<Saved>, AuthErro
         ("a.subject = ?1", handle.as_str()),
         ("a.username = ?1 COLLATE NOCASE", typed),
     ] {
-        let found = select(connection, condition, &[&name])?;
+        let condition = format!("{condition} AND (?2 IS NULL OR p.org_id = ?2)");
+        let found = select(connection, &condition, &[&name, &org_id])?;
         if !found.is_empty() {
             return Ok(found);
         }
@@ -246,7 +303,7 @@ fn select(
     let read = || -> rusqlite::Result<Vec<Saved>> {
         connection
             .prepare(&format!(
-                "SELECT p.org_id, o.name, p.account_id, p.hash
+                "SELECT p.org_id, o.name, p.account_id, p.hash, p.changed_at
                  FROM passwords p
                  JOIN accounts a ON a.account_id = p.account_id
                  JOIN organisations o ON o.org_id = p.org_id
@@ -260,6 +317,7 @@ fn select(
                     org_name: row.get(1)?,
                     account_id: row.get(2)?,
                     hash: row.get(3)?,
+                    changed_at: row.get(4)?,
                 })
             })?
             .collect()
@@ -290,7 +348,13 @@ mod tests {
             org_name: "Acme".to_owned(),
             account_id: "sam".to_owned(),
             hash: hash_now(password).expect("hash"),
+            changed_at: "2026-01-01T00:00:00Z".to_owned(),
         }
+    }
+
+    /// Minutes after `saved` was last changed.
+    fn at(minutes: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600 + minutes * 60)
     }
 
     fn typed(password: &str) -> Zeroizing<String> {
@@ -348,7 +412,7 @@ mod tests {
     async fn guesses_at_one_person_stop_and_a_right_answer_clears_them() {
         let gate = Gate::default();
         let entry = vec![saved("correct horse battery")];
-        let attempt = |password| gate.check("sam", entry.clone(), typed(password), || false);
+        let attempt = |password| gate.check("sam", entry.clone(), typed(password), at(0), || false);
         for _ in 0..9 {
             assert_eq!(attempt("wrong").await.err(), Some(AuthError::WrongPassword));
         }
@@ -377,15 +441,27 @@ mod tests {
         ] {
             let gate = Gate::default();
             for _ in 0..9 {
-                let guess = gate.check("Sam", both.clone(), typed("wrong"), || false);
+                let guess = gate.check("Sam", both.clone(), typed("wrong"), at(0), || false);
                 assert_eq!(guess.await.err(), Some(AuthError::WrongPassword));
             }
-            let known = gate.check("Sam", both.clone(), typed("a password I know"), || false);
+            let known = gate.check(
+                "Sam",
+                both.clone(),
+                typed("a password I know"),
+                at(0),
+                || false,
+            );
             assert_eq!(known.await.unwrap().len(), 1);
-            let next = gate.check("Sam", both, typed("wrong"), || false);
+            let next = gate.check("Sam", both, typed("wrong"), at(0), || false);
             assert_eq!(next.await.err(), Some(AuthError::TooManyAttempts));
             // The owner of the known password is not held up.
-            let own = gate.check("", vec![mine.clone()], typed("a password I know"), || false);
+            let own = gate.check(
+                "",
+                vec![mine.clone()],
+                typed("a password I know"),
+                at(0),
+                || false,
+            );
             assert!(own.await.is_ok());
         }
     }
@@ -393,12 +469,84 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_name_is_answered_like_a_known_one() {
         let gate = Gate::default();
-        let attempt = || gate.check("Nobody Here", Vec::new(), typed("anything"), || false);
+        let attempt = || {
+            gate.check("Nobody Here", Vec::new(), typed("anything"), at(0), || {
+                false
+            })
+        };
         for _ in 0..10 {
             assert_eq!(attempt().await.err(), Some(AuthError::WrongPassword));
         }
         assert_eq!(attempt().await.err(), Some(AuthError::TooManyAttempts));
-        let refused = gate.check("sam", Vec::new(), typed("anything"), || true);
+        let refused = gate.check("sam", Vec::new(), typed("anything"), at(0), || true);
         assert_eq!(refused.await.err(), Some(AuthError::TooManyAttempts));
+    }
+
+    /// Signing in to one organisation all day must not block the other.
+    #[tokio::test]
+    async fn a_password_in_daily_use_does_not_count_against_the_persons_other_one() {
+        let gate = Gate::default();
+        let here = saved("correct horse battery");
+        let there = Saved {
+            org_id: "other".to_owned(),
+            ..saved("seven green bicycles")
+        };
+        let both = vec![here, there];
+        for password in ["correct horse battery", "seven green bicycles"] {
+            for _ in 0..12 {
+                let found = gate.check("sam", both.clone(), typed(password), at(60), || false);
+                assert_eq!(found.await.unwrap().len(), 1);
+            }
+        }
+        // Too many guesses at one of them do not keep the other from working.
+        let one = vec![both[0].clone()];
+        for _ in 0..10 {
+            let guess = gate.check("sam", one.clone(), typed("wrong"), at(60), || false);
+            assert_eq!(guess.await.err(), Some(AuthError::WrongPassword));
+        }
+        let other = gate.check(
+            "sam",
+            both.clone(),
+            typed("seven green bicycles"),
+            at(60),
+            || false,
+        );
+        assert_eq!(other.await.unwrap()[0].org_id, "other");
+        let blocked = gate.check("sam", both, typed("correct horse battery"), at(60), || {
+            false
+        });
+        assert_eq!(blocked.await.err(), Some(AuthError::TooManyAttempts));
+    }
+
+    /// The slow work cannot be stopped, so a client that hangs up must not free
+    /// its turn for another one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hanging_up_does_not_start_more_slow_work_than_allowed() {
+        let gate = Arc::new(Gate::default());
+        let requests: Vec<_> = (0..AT_ONCE)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move { gate.hash(typed("correct horse battery")).await })
+            })
+            .collect();
+        while gate.permits.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        for request in requests {
+            request.abort();
+            let _ = request.await;
+        }
+        assert_eq!(
+            gate.permits.available_permits(),
+            0,
+            "both are still working"
+        );
+        for _ in 0..600 {
+            if gate.permits.available_permits() == AT_ONCE {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the turns never came back");
     }
 }

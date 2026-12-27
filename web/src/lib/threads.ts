@@ -52,7 +52,11 @@ export function groupThreads(messages: Message[]): Thread[] {
   return [...groups]
     .map(([id, group]) => {
       const last = group[group.length - 1]!
-      const titled = group.find((message) => message.subject && message.kind !== 'status')
+      // A note on its own is named by its own subject. A status inside a
+      // conversation is not: its subject is a marker such as "blocked".
+      const titled = group.find(
+        (message) => message.subject && (message.kind !== 'status' || message.message_id === id),
+      )
       return {
         id,
         subject: titled?.subject ?? (group[0]!.retired ? 'Deleted conversation' : 'No subject'),

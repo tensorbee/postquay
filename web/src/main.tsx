@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import './app.css'
 import { Frame, Page, Welcome } from './components/layout'
 import { Link } from './components/link'
+import { Button } from './components/ui/button'
 import { Problem } from './components/ui/field'
 import {
   api,
@@ -16,6 +17,7 @@ import {
 } from './lib/api'
 import { describe } from './lib/approvals'
 import { usePath } from './lib/router'
+import { changedElsewhere, identify, IDENTITY_CHANGED } from './lib/session'
 import { Approve } from './pages/approve'
 import { Channels } from './pages/channels'
 import { Computers } from './pages/computers'
@@ -31,19 +33,42 @@ function App() {
   const path = usePath()
   const [state, setState] = useState<ServerState>()
   const [error, setError] = useState<string>()
+  // Counts sign-ins from other tabs. Each one starts every page and form afresh.
+  const [visit, setVisit] = useState(0)
   const refresh = useCallback(async () => {
     try {
-      setState(await api<ServerState>('GET', '/state'))
+      setState(await identify(() => api<ServerState>('GET', '/state')))
       setError(undefined)
+      return true
     } catch (cause) {
       setError(messageOf(cause))
+      return false
     }
   }, [])
+  const signedIn = useCallback(async () => void (await refresh()), [refresh])
   useEffect(() => {
     void refresh()
+    let asking = false
+    const changed = async () => {
+      if (asking) return
+      asking = true
+      if (await refresh()) setVisit((before) => before + 1)
+      asking = false
+    }
+    const look = () => {
+      if (changedElsewhere()) void changed()
+    }
     const signedOut = () => void refresh()
     window.addEventListener(SIGNED_OUT, signedOut)
-    return () => window.removeEventListener(SIGNED_OUT, signedOut)
+    window.addEventListener(IDENTITY_CHANGED, changed)
+    window.addEventListener('focus', look)
+    document.addEventListener('visibilitychange', look)
+    return () => {
+      window.removeEventListener(SIGNED_OUT, signedOut)
+      window.removeEventListener(IDENTITY_CHANGED, changed)
+      window.removeEventListener('focus', look)
+      document.removeEventListener('visibilitychange', look)
+    }
   }, [refresh])
 
   if (!state) {
@@ -55,26 +80,39 @@ function App() {
   }
   if (state.needs_setup) return <Setup state={state} />
   const join = /^\/join\/([^/]+)$/.exec(path)?.[1]
-  if (join) return <Join code={join} state={state} onSignedIn={refresh} />
+  if (join) return <Join code={join} state={state} onSignedIn={signedIn} />
   // A command-line session may look around, but `/sign-in` always offers the
   // password or passkey that lets a person change things.
-  if (!state.me || path === '/sign-in') return <SignIn state={state} onSignedIn={refresh} />
-  return <SignedIn me={state.me} state={state} path={path} onChanged={refresh} />
+  if (!state.me || path === '/sign-in') return <SignIn state={state} onSignedIn={signedIn} />
+  return (
+    <SignedIn
+      key={visit}
+      me={state.me}
+      state={state}
+      path={path}
+      switched={visit > 0}
+      onChanged={signedIn}
+    />
+  )
 }
 
 function SignedIn({
   me,
   state,
   path,
+  switched,
   onChanged,
 }: {
   me: Me
   state: ServerState
   path: string
+  /** Another tab changed the sign-in, which reset this page. */
+  switched: boolean
   onChanged: () => Promise<void>
 }) {
   const waiting = useData<{ approvals: Approval[] }>('/approvals')
   const { reload } = waiting
+  const [told, setTold] = useState(!switched)
   useEffect(() => {
     const again = () => void reload()
     window.addEventListener('focus', again)
@@ -104,6 +142,17 @@ function SignedIn({
       path={path}
       banner={
         <>
+          {told ? null : (
+            <p
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3"
+            >
+              The sign-in changed in another tab. You are now {me.name} at {me.organisation}.
+              <Button variant="outline" size="small" onClick={() => setTold(true)}>
+                OK
+              </Button>
+            </p>
+          )}
           {first ? (
             <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3 font-semibold">
               {describe(first).title} is waiting for you.

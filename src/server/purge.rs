@@ -286,7 +286,7 @@ fn is_active_human_admin(
         .query_row(
             "SELECT role FROM channel_memberships
              WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'
-             LIMIT 1",
+             ORDER BY role = 'admin' DESC LIMIT 1",
             params![channel_id, account_id],
             |row| row.get(0),
         )
@@ -768,7 +768,7 @@ pub fn job_status(
         )
         .map_err(|_| AuthError::Internal)?;
     let allowed = if channel_exists {
-        if context.org.role.is_admin() || recorded_operator {
+        if crate::server::membership::is_org_admin(connection, context)? || recorded_operator {
             true
         } else {
             let channel = resolve_channel_any(connection, &context.org.org_id, &channel_id)?
@@ -782,7 +782,7 @@ pub fn job_status(
             )
         }
     } else {
-        context.org.role.is_admin() || recorded_operator
+        crate::server::membership::is_org_admin(connection, context)? || recorded_operator
     };
     if !allowed {
         return Err(AuthError::NotFound);
@@ -1637,6 +1637,65 @@ pub fn fail(
     Ok(())
 }
 
+/// Compare one restored deletion record with what this copy knows, before any
+/// record deletes something. A record that names another organisation's channel,
+/// or puts a message in a thread it does not belong to, is contradictory: acting
+/// on it would delete history nobody asked to remove. A message this copy never
+/// held is fine, because it may have been sent after the backup.
+pub fn check_deletion(
+    connection: &Connection,
+    record: &crate::backup::DeletionRecord,
+) -> Result<(), AuthError> {
+    use crate::backup::DeletionRecord::{ChannelPurge, MessageRetired};
+    let (ChannelPurge {
+        channel_id, org_id, ..
+    }
+    | MessageRetired {
+        channel_id, org_id, ..
+    }) = record;
+    let one = |sql: &str, values: &[&str]| -> Result<Option<String>, AuthError> {
+        connection
+            .query_row(sql, rusqlite::params_from_iter(values), |row| row.get(0))
+            .optional()
+            .map_err(|_| AuthError::Internal)
+    };
+    let mut known = vec![
+        (
+            one(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                &[channel_id],
+            )?,
+            org_id,
+        ),
+        (
+            one(
+                "SELECT org_id FROM channel_tombstones WHERE channel_id = ?1",
+                &[channel_id],
+            )?,
+            org_id,
+        ),
+    ];
+    if let MessageRetired {
+        message_id,
+        thread_id,
+        ..
+    } = record
+    {
+        for table in ["messages", "message_retirements"] {
+            let sql =
+                format!("SELECT thread_id FROM {table} WHERE channel_id = ?1 AND message_id = ?2");
+            known.push((one(&sql, &[channel_id, message_id])?, thread_id));
+        }
+    }
+    if known
+        .iter()
+        .any(|(found, named)| found.as_ref().is_some_and(|found| found != *named))
+    {
+        return Err(AuthError::Internal);
+    }
+    Ok(())
+}
+
 /// Apply one restored deletion record before the server serves anything
 /// (F-042, S7-R9; F-047). A `ChannelPurge` reuses the F-041 delete routine
 /// without a purge job or inventory; a `MessageRetired` deletes the retired
@@ -1648,6 +1707,7 @@ pub fn reconcile_deletion(
     data_dir: &Path,
     record: &crate::backup::DeletionRecord,
 ) -> Result<(), AuthError> {
+    check_deletion(connection, record)?;
     match record {
         crate::backup::DeletionRecord::ChannelPurge {
             channel_id,
@@ -2209,19 +2269,29 @@ pub fn delete_channel_files(
     Ok(report)
 }
 
+/// What the filesystem says, or `None` only when nothing is there. Not being
+/// able to look is an error: it must never count as proof of removal.
+fn unless_absent<T>(result: std::io::Result<T>) -> Result<Option<T>, AuthError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(AuthError::Internal),
+    }
+}
+
 fn collect_and_remove(directory: &Path, report: &mut PurgeFileReport) -> Result<(), AuthError> {
-    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+    let Some(metadata) = unless_absent(std::fs::symlink_metadata(directory))? else {
         return Ok(());
     };
     if !metadata.is_dir() {
-        return Ok(());
+        return Err(AuthError::Internal);
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Some(entries) = unless_absent(std::fs::read_dir(directory))? else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+    for entry in entries {
+        let path = entry.map_err(|_| AuthError::Internal)?.path();
+        let Some(metadata) = unless_absent(std::fs::symlink_metadata(&path))? else {
             continue;
         };
         if metadata.is_dir() {
@@ -2231,7 +2301,7 @@ fn collect_and_remove(directory: &Path, report: &mut PurgeFileReport) -> Result<
             report.deleted_bytes += metadata.len() as i64;
         }
     }
-    std::fs::remove_dir_all(directory).map_err(|_| AuthError::Internal)?;
+    unless_absent(std::fs::remove_dir_all(directory))?;
     Ok(())
 }
 
@@ -2243,23 +2313,7 @@ pub fn scan_channel_files(data_dir: &Path, channel_id: &str) -> Result<(i64, i64
         crate::server::uploads::stage_dir(data_dir, channel_id),
         crate::server::uploads::blob_dir(data_dir, channel_id),
     ] {
-        let Ok(metadata) = std::fs::symlink_metadata(&directory) else {
-            continue;
-        };
-        if !metadata.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(&directory) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        // Whatever this cannot remove is counted, or reported as unknown, below.
         let _ = std::fs::remove_dir_all(&directory);
     }
     // Count what remains after the cleanup attempt, so a file that could not
@@ -2275,51 +2329,50 @@ pub fn scan_channel_files(data_dir: &Path, channel_id: &str) -> Result<(i64, i64
     Ok((staged_bytes, payload_files))
 }
 
+/// Count everything below `directory` that is not itself a directory.
 fn count_files(directory: &Path, bytes: &mut i64, files: &mut i64) -> Result<(), AuthError> {
-    let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+    let Some(metadata) = unless_absent(std::fs::symlink_metadata(directory))? else {
         return Ok(());
     };
     if !metadata.is_dir() {
+        *bytes += metadata.len() as i64;
+        *files += 1;
         return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Some(entries) = unless_absent(std::fs::read_dir(directory))? else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.is_dir() {
-            count_files(&path, bytes, files)?;
-        } else if metadata.is_file() {
-            *bytes += metadata.len() as i64;
-            *files += 1;
-        }
+    for entry in entries {
+        count_files(
+            &entry.map_err(|_| AuthError::Internal)?.path(),
+            bytes,
+            files,
+        )?;
     }
     Ok(())
 }
 
-/// Count the channel's staged and payload files that still exist. Called after
-/// a failed file step so the failure report never claims zero removal.
-pub fn remaining_channel_files(data_dir: &Path, channel_id: &str) -> (i64, i64) {
+/// Count the channel's staged and payload files that still exist, or `None`
+/// when they could not all be seen. Called after a failed file step so the
+/// failure report never claims zero removal.
+pub fn remaining_channel_files(data_dir: &Path, channel_id: &str) -> Option<(i64, i64)> {
     let mut staged_bytes = 0;
     let mut payload_files = 0;
     for directory in [
         crate::server::uploads::stage_dir(data_dir, channel_id),
         crate::server::uploads::blob_dir(data_dir, channel_id),
     ] {
-        let _ = count_files(&directory, &mut staged_bytes, &mut payload_files);
+        count_files(&directory, &mut staged_bytes, &mut payload_files).ok()?;
     }
-    (staged_bytes, payload_files)
+    Some((staged_bytes, payload_files))
 }
 
 /// The content-free report recorded when a step cannot finish. It counts only
 /// what was observed; `live_rows` stays null when it was not read, and the
 /// snapshot and off-host state stay explicitly unknown.
 fn failure_report(
-    staged_bytes: i64,
-    payload_files: i64,
+    staged_bytes: Option<i64>,
+    payload_files: Option<i64>,
     open_file_handles: i64,
     held_backups: i64,
     held_backup_latest: Option<&str>,
@@ -2473,7 +2526,8 @@ async fn observe_failure(
     let database_path = database.to_path_buf();
     let channel = channel_id.to_owned();
     let observed = tokio::task::spawn_blocking(move || {
-        let (staged_bytes, payload_files) = remaining_channel_files(&directory, &channel);
+        // Null when the files could not be seen: unknown is not zero.
+        let (staged_bytes, payload_files) = remaining_channel_files(&directory, &channel).unzip();
         let (held_backups, held_backup_latest) = lease_state(&directory, now_seconds);
         let wal = wal_bytes(&database_path);
         let sweep = sweep_checkpoint(&directory);
@@ -2487,7 +2541,7 @@ async fn observe_failure(
         )
     })
     .await
-    .unwrap_or((0, 0, 0, None, 0, None));
+    .unwrap_or((None, None, 0, None, 0, None));
     let (staged_bytes, payload_files, held_backups, held_backup_latest, wal, sweep) = observed;
     failure_report(
         staged_bytes,
@@ -3463,7 +3517,7 @@ mod failure_tests {
             r#"{"phase":"deleting","table":"files","deleted":0}"#,
             "{}",
         );
-        let report = failure_report(19, 1, 0, 0, None, 0, None);
+        let report = failure_report(Some(19), Some(1), 0, 0, None, 0, None);
         fail(&mut connection, &job, "file_delete_failed", &report, now()).expect("record");
 
         let (phase, checkpoint, outcome, error_class, completed_at, report_json) =
@@ -3643,7 +3697,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "step_failed",
-            &failure_report(0, 0, 0, 0, None, 0, None),
+            &failure_report(Some(0), Some(0), 0, 0, None, 0, None),
             now(),
         )
         .expect("record");
@@ -3702,7 +3756,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "step_failed",
-            &failure_report(1, 1, 0, 0, None, 0, None),
+            &failure_report(Some(1), Some(1), 0, 0, None, 0, None),
             now(),
         )
         .expect("ignored");
@@ -3729,7 +3783,7 @@ mod failure_tests {
             &mut connection,
             &job,
             "synthetic subject that must not leak",
-            &failure_report(0, 0, 0, 0, None, 0, None),
+            &failure_report(Some(0), Some(0), 0, 0, None, 0, None),
             now(),
         )
         .expect("record");
@@ -4285,5 +4339,98 @@ mod scan_tests {
                 .unwrap(),
             crate::server::retention::TrimStepAction::Failed
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_cannot_be_seen_are_never_reported_as_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        // The channel's own folder, then the folder above it.
+        for level in [0, 1] {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let channel = Uuid::new_v4().to_string();
+            let files = crate::server::uploads::blob_dir(directory.path(), &channel);
+            std::fs::create_dir_all(&files).expect("channel dir");
+            std::fs::write(files.join("kept.bin"), b"kept").expect("file");
+            let locked = files.ancestors().nth(level).expect("folder").to_path_buf();
+            mode(&locked, 0o000);
+            let removed = delete_channel_files(directory.path(), &channel);
+            let scanned = scan_channel_files(directory.path(), &channel);
+            let counted = remaining_channel_files(directory.path(), &channel);
+            mode(&locked, 0o700);
+            assert!(removed.is_err() && scanned.is_err(), "level {level}");
+            assert_eq!(counted, None, "unknown is not zero");
+            assert!(files.join("kept.bin").exists());
+            delete_channel_files(directory.path(), &channel).expect("after the repair");
+            assert_eq!(scan_channel_files(directory.path(), &channel), Ok((0, 0)));
+        }
+    }
+
+    #[test]
+    fn a_contradictory_deletion_record_deletes_nothing() {
+        let mut connection = migrated_connection();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row("SELECT org_id FROM channels", [], |row| row.get(0))
+            .unwrap();
+        let agent = channel_agent(&connection, &channel_id, &org_id);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let [one, two, other] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+        for thread in [&one, &two] {
+            message_with_blob(
+                &connection,
+                directory.path(),
+                &channel_id,
+                &agent,
+                thread,
+                thread,
+            );
+        }
+        let record = |org: &str, message: &str, thread: &str| {
+            crate::backup::DeletionRecord::MessageRetired {
+                channel_id: channel_id.clone(),
+                org_id: org.to_owned(),
+                message_id: message.to_owned(),
+                thread_id: thread.to_owned(),
+                retention_revision: 1,
+                retired_at: "2026-01-01T00:00:00Z".to_owned(),
+                job_id: other.clone(),
+            }
+        };
+        let purge = crate::backup::DeletionRecord::ChannelPurge {
+            channel_id: channel_id.clone(),
+            org_id: other.clone(),
+            generation: 1,
+            archived_at: None,
+            purge_requested_at: "2026-01-01T00:00:00Z".to_owned(),
+            purged_at: "2026-01-01T00:00:00Z".to_owned(),
+            outcome: "removed".to_owned(),
+            audit_ref: other.clone(),
+        };
+        for wrong in [
+            record(&org_id, &one, &two),
+            record(&other, &one, &one),
+            purge,
+        ] {
+            assert!(reconcile_deletion(&mut connection, directory.path(), &wrong).is_err());
+            assert_eq!(count_rows(&connection, "messages", &channel_id), 2);
+        }
+        // A reply this copy never held belongs to a thread it does hold.
+        reconcile_deletion(
+            &mut connection,
+            directory.path(),
+            &record(&org_id, &other, &two),
+        )
+        .expect("a later reply");
+        assert_eq!(count_rows(&connection, "messages", &channel_id), 1);
+        // Applying it again is fine; moving the message to another thread is not.
+        let again = record(&org_id, &other, &two);
+        reconcile_deletion(&mut connection, directory.path(), &again).expect("again");
+        let moved = record(&org_id, &other, &one);
+        assert!(reconcile_deletion(&mut connection, directory.path(), &moved).is_err());
+        assert_eq!(count_rows(&connection, "messages", &channel_id), 1);
     }
 }

@@ -211,6 +211,7 @@ struct StateInner {
     trim_notify: Arc<Notify>,
     /// Wrong codes and keys per source address.
     limiter: limiter::Limiter,
+    sign_in_starts: limiter::Limiter,
     /// Checks passwords, a few at a time.
     passwords: web::passwords::Gate,
     /// Present only while the server waits to be set up in a browser.
@@ -233,6 +234,7 @@ impl AppState {
                 purge_notify: Arc::new(Notify::new()),
                 trim_notify: Arc::new(Notify::new()),
                 limiter: limiter::Limiter::default(),
+                sign_in_starts: limiter::Limiter::starts(),
                 passwords: web::passwords::Gate::default(),
                 setup: Mutex::new(None),
             }),
@@ -313,6 +315,11 @@ impl AppState {
     /// Wake the trim worker after a committed trim request or at startup.
     pub fn trim_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.inner.trim_notify)
+    }
+
+    /// Counts the sign-in pages each address opens.
+    pub fn sign_in_starts(&self) -> &limiter::Limiter {
+        &self.inner.sign_in_starts
     }
 
     pub fn limiter(&self) -> &limiter::Limiter {
@@ -442,6 +449,11 @@ fn reconcile_pending_deletions(
         Err(_) => return Err(crate::backup::BackupError::deletions_invalid()),
     }
     let records = crate::backup::load_deletion_records(&pending)?;
+    // Every record is checked before the first one deletes anything.
+    for record in &records {
+        purge::check_deletion(connection, record)
+            .map_err(|_| crate::backup::BackupError::deletions_invalid())?;
+    }
     for record in &records {
         purge::reconcile_deletion(connection, data_dir, record)
             .map_err(|_| crate::backup::BackupError::deletions_invalid())?;
@@ -633,6 +645,7 @@ async fn serve_async(
         let sweep_client = writer.client();
         let sweep_dir = config.data_dir.clone();
         let sweep_clock = state.clock();
+        let sweep_locks = state.upload_locks();
         tokio::spawn(async move {
             loop {
                 let now = sweep_clock.now();
@@ -661,8 +674,15 @@ async fn serve_async(
                             // File deletion and the checkpoint run outside the
                             // writer on a blocking task (S5-R6).
                             let directory = sweep_dir.clone();
+                            let locks = Arc::clone(&sweep_locks);
                             match tokio::task::spawn_blocking(move || {
-                                uploads::apply_sweep(plan, &directory, block_blobs, &lease_ids)
+                                uploads::apply_sweep(
+                                    plan,
+                                    &directory,
+                                    block_blobs,
+                                    &lease_ids,
+                                    &locks,
+                                )
                             })
                             .await
                             {

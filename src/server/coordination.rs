@@ -595,14 +595,14 @@ pub(crate) fn caller_is_admin(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<bool, AuthError> {
-    if context.org.role.is_admin() {
+    if crate::server::membership::is_org_admin(transaction, context)? {
         return Ok(true);
     }
     let role: Option<String> = transaction
         .query_row(
             "SELECT role FROM channel_memberships
              WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active'
-             ORDER BY joined_at, agent_id LIMIT 1",
+             ORDER BY role = 'admin' DESC, joined_at, agent_id LIMIT 1",
             params![channel_id, context.account_id],
             |row| row.get(0),
         )
@@ -721,6 +721,7 @@ pub(crate) fn restore_vacancy(
             transaction,
             context,
             channel_id,
+            None,
             &holder,
             revision,
             new_revision,
@@ -797,6 +798,7 @@ fn append_change(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
+    actor_agent_id: Option<&str>,
     from_agent_id: Option<&str>,
     to_agent_id: Option<&str>,
     old_revision: i64,
@@ -804,7 +806,7 @@ fn append_change(
     now_text: &str,
 ) -> Result<(String, i64), AuthError> {
     let attribution: AttributionSnapshot =
-        sessions::attribution_for(transaction, context, channel_id)?;
+        sessions::attribution_as(transaction, context, channel_id, actor_agent_id)?;
     let payload = json!({
         "revision": new_revision,
         "from_agent_id": from_agent_id,
@@ -974,6 +976,7 @@ pub fn request(
         &transaction,
         context,
         &channel.channel_id,
+        Some(&session.agent_id),
         None,
         Some(&session.agent_id),
         coordinator.revision,
@@ -1098,6 +1101,7 @@ pub fn release(
         context,
         &channel.channel_id,
         Some(&session.agent_id),
+        Some(&session.agent_id),
         None,
         coordinator.revision,
         new_revision,
@@ -1192,16 +1196,7 @@ pub fn grant(
     if coordinator.revision != input.revision {
         return Err(AuthError::StaleRevision);
     }
-    let target_active: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channel_memberships m
-             JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
-             WHERE m.channel_id = ?1 AND m.agent_id = ?2 AND m.state = 'active')",
-            params![channel.channel_id, input.target_agent_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| AuthError::Internal)?;
-    if !target_active {
+    if !membership::can_take_work(&transaction, &channel.channel_id, &input.target_agent_id)? {
         return Err(AuthError::NotFound);
     }
 
@@ -1227,6 +1222,7 @@ pub fn grant(
         &transaction,
         context,
         &channel.channel_id,
+        Some(&session.agent_id),
         None,
         Some(&input.target_agent_id),
         coordinator.revision,
@@ -1580,45 +1576,45 @@ pub fn acknowledge(
     Ok(outcome)
 }
 
-/// True when the caller has an undelivered notice receipt at or below
-/// `up_to_seq`. The events route checks this on its read connection before it
-/// submits any writer request (S6-R7).
+/// The caller's undelivered notices among the events of one page. The events
+/// route checks this on its read connection before it submits any writer
+/// request (S6-R7).
+const UNDELIVERED_IN_PAGE: &str = "channel_id = ?1 AND delivered_at IS NULL
+    AND event_id IN (SELECT value FROM json_each(?3))
+    AND recipient_agent_id IN (SELECT agent_id FROM channel_agents
+                               WHERE channel_id = ?1 AND account_id = ?2)";
+
 pub fn has_undelivered_notice(
     connection: &Connection,
     context: &AuthContext,
     channel_id: &str,
-    up_to_seq: i64,
+    event_ids: &[String],
 ) -> Result<bool, AuthError> {
     let channel =
         resolve_channel(connection, &context.org.org_id, channel_id)?.ok_or(AuthError::NotFound)?;
     membership::require_channel_member_read(connection, context, &channel.channel_id)?;
-    let (agent_id, _name) =
-        caller_channel_agent(connection, &channel.channel_id, &context.account_id)?;
-    let Some(agent_id) = agent_id else {
-        return Ok(false);
-    };
     connection
         .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM notice_receipts r
-                 JOIN events e ON e.channel_id = r.channel_id AND e.event_id = r.event_id
-                 WHERE r.channel_id = ?1 AND r.recipient_agent_id = ?2
-                   AND r.delivered_at IS NULL AND e.seq <= ?3
-             )",
-            params![channel.channel_id, agent_id, up_to_seq],
+            &format!("SELECT EXISTS(SELECT 1 FROM notice_receipts WHERE {UNDELIVERED_IN_PAGE})"),
+            params![
+                channel.channel_id,
+                context.account_id,
+                json!(event_ids).to_string()
+            ],
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)
 }
 
-/// Mark the caller's undelivered notice receipts at or below `up_to_seq` as
-/// delivered. Timestamps and IDs only; no body is read and no event is
-/// appended. The caller checks `has_undelivered_notice` first (S6-R7).
+/// Mark the caller's notices delivered for exactly the events it was given. A
+/// thread's page or an empty one says nothing about the notices between.
+/// Timestamps and IDs only; no body is read and no event is appended. The
+/// caller checks `has_undelivered_notice` first (S6-R7).
 pub fn mark_notices_delivered(
     connection: &mut Connection,
     context: &AuthContext,
     channel_id: &str,
-    up_to_seq: i64,
+    event_ids: &[String],
     now: SystemTime,
 ) -> Result<u64, AuthError> {
     let now_text = rfc3339_utc(now);
@@ -1629,44 +1625,52 @@ pub fn mark_notices_delivered(
     let channel = resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
     membership::require_channel_member_read(&transaction, context, &channel.channel_id)?;
-    let (agent_id, _name) =
-        caller_channel_agent(&transaction, &channel.channel_id, &context.account_id)?;
-    let Some(agent_id) = agent_id else {
-        return Ok(0);
-    };
     let updated = transaction
         .execute(
-            "UPDATE notice_receipts SET delivered_at = ?1
-             WHERE channel_id = ?2 AND recipient_agent_id = ?3
-               AND delivered_at IS NULL
-               AND EXISTS(SELECT 1 FROM events e
-                          WHERE e.channel_id = notice_receipts.channel_id
-                            AND e.event_id = notice_receipts.event_id
-                            AND e.seq <= ?4)",
-            params![now_text, channel.channel_id, agent_id, up_to_seq],
+            &format!("UPDATE notice_receipts SET delivered_at = ?4 WHERE {UNDELIVERED_IN_PAGE}"),
+            params![
+                channel.channel_id,
+                context.account_id,
+                json!(event_ids).to_string(),
+                now_text
+            ],
         )
         .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(updated as u64)
 }
 
-fn bounded_push(list: &mut Vec<Value>, item: Value, used: &mut usize) {
-    let bytes = serde_json::to_string(&item)
-        .map(|text| text.len())
-        .unwrap_or(usize::MAX);
+/// Add one item while the view has room. The caller stops at the first item
+/// that does not fit, so a long history costs no further work.
+fn bounded_push(list: &mut Vec<Value>, item: Value, used: &mut usize) -> bool {
+    let bytes = item.to_string().len() + 1;
     if *used + bytes > MAX_VIEW_BYTES {
-        return;
+        return false;
     }
     *used += bytes;
     list.push(item);
+    true
 }
 
 /// The bounded read view for agents and the terminal. IDs, integers and state
 /// words only; the uncertain-effects list never carries `effect_ref`.
+#[cfg(test)]
 pub fn coordination_view(
     connection: &Connection,
     context: &AuthContext,
     channel_id: &str,
+    now: SystemTime,
+) -> Result<Value, AuthError> {
+    coordination_view_with(connection, context, channel_id, None, now)
+}
+
+/// The same view, sure to hold the caller's receipt for one named event. An
+/// acknowledgement needs that receipt however many others there are.
+pub fn coordination_view_with(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    event_id: Option<&str>,
     now: SystemTime,
 ) -> Result<Value, AuthError> {
     if !is_uuid(channel_id) {
@@ -1757,7 +1761,9 @@ pub fn coordination_view(
                 "device_id": device_id,
                 "session_status": status.as_str(),
             });
-            bounded_push(&mut eligible, item, &mut used);
+            if !bounded_push(&mut eligible, item, &mut used) {
+                break;
+            }
         }
     }
 
@@ -1768,41 +1774,6 @@ pub fn coordination_view(
         now,
     )?;
 
-    let mut assignments = Vec::new();
-    {
-        let mut statement = connection
-            .prepare(
-                "SELECT work_id, holder_agent_id, revision FROM work_assignments
-                 WHERE channel_id = ?1 ORDER BY work_id",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        for row in rows {
-            let (work_id, holder_agent_id, revision) = row.map_err(|_| AuthError::Internal)?;
-            let reconcile_required = crate::server::transitions::reconcile_required_for_work(
-                connection, channel_id, &work_id,
-            )?;
-            bounded_push(
-                &mut assignments,
-                json!({
-                    "work_id": work_id,
-                    "holder_agent_id": holder_agent_id,
-                    "revision": revision,
-                    "reconcile_required": reconcile_required,
-                }),
-                &mut used,
-            );
-        }
-    }
-
     let mut receipts = Vec::new();
     let mut has_unacknowledged = false;
     if let Some(agent_id) = &caller_agent {
@@ -1811,11 +1782,12 @@ pub fn coordination_view(
                 "SELECT event_id, revision, notice, delivered_at, acknowledged_at
                  FROM notice_receipts
                  WHERE channel_id = ?1 AND recipient_agent_id = ?2
-                 ORDER BY revision, created_at, event_id",
+                 ORDER BY event_id IS ?3 DESC, acknowledged_at IS NULL DESC,
+                          created_at DESC, event_id",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id, agent_id], |row| {
+            .query_map(params![channel_id, agent_id, event_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -1831,7 +1803,7 @@ pub fn coordination_view(
             if acknowledged_at.is_none() {
                 has_unacknowledged = true;
             }
-            bounded_push(
+            if !bounded_push(
                 &mut receipts,
                 json!({
                     "event_id": event_id,
@@ -1841,7 +1813,9 @@ pub fn coordination_view(
                     "acknowledged_at": acknowledged_at,
                 }),
                 &mut used,
-            );
+            ) {
+                break;
+            }
         }
     }
 
@@ -1865,7 +1839,7 @@ pub fn coordination_view(
             .map_err(|_| AuthError::Internal)?;
         for row in rows {
             let (effect_id, work_id, phase) = row.map_err(|_| AuthError::Internal)?;
-            bounded_push(
+            if !bounded_push(
                 &mut uncertain_effects,
                 json!({
                     "effect_id": effect_id,
@@ -1873,11 +1847,78 @@ pub fn coordination_view(
                     "phase": phase,
                 }),
                 &mut used,
-            );
+            ) {
+                break;
+            }
         }
     }
 
-    let admin = context.org.role.is_admin() || membership.role == ChannelRole::Admin;
+    let mut assignments = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT work_id, holder_agent_id, revision FROM work_assignments
+                 WHERE channel_id = ?1
+                 ORDER BY holder_agent_id IS ?2 DESC, holder_agent_id IS NULL DESC,
+                          updated_at DESC, work_id",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id, caller_agent], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            let (work_id, holder_agent_id, revision) = row.map_err(|_| AuthError::Internal)?;
+            // Work that never moved has nothing to reconcile.
+            let reconcile_required = revision > crate::server::work::INITIAL_REVISION
+                && crate::server::transitions::reconcile_required_for_work(
+                    connection, channel_id, &work_id,
+                )?;
+            if !bounded_push(
+                &mut assignments,
+                json!({
+                    "work_id": work_id,
+                    "holder_agent_id": holder_agent_id,
+                    "revision": revision,
+                    "reconcile_required": reconcile_required,
+                }),
+                &mut used,
+            ) {
+                break;
+            }
+        }
+    }
+
+    // What did not fit is counted, never dropped without a word.
+    let omitted = |table: &str, condition: &str, shown: usize| -> Result<i64, AuthError> {
+        connection
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM {table} WHERE channel_id = ?1 AND (?2 IS ?2) {condition}"
+                ),
+                params![channel_id, caller_agent],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|total| (total - shown as i64).max(0))
+            .map_err(|_| AuthError::Internal)
+    };
+    let omitted = json!({
+        "assignments": omitted("work_assignments", "", assignments.len())?,
+        "receipts": omitted("notice_receipts", "AND recipient_agent_id = ?2", receipts.len())?,
+        "uncertain_effects": omitted(
+            "claim_effects",
+            "AND phase = 'uncertain' AND resolution IS NULL",
+            uncertain_effects.len(),
+        )?,
+    });
+
+    let admin = crate::server::membership::is_org_admin(connection, context)?
+        || membership.role == ChannelRole::Admin;
     let can_release =
         caller_agent.is_some() && coordinator.holder_agent_id == caller_agent && lease.is_some();
     let permissions = json!({
@@ -1911,6 +1952,7 @@ pub fn coordination_view(
         "duties": transitions["duties"].clone(),
         "receipts": receipts,
         "uncertain_effects": uncertain_effects,
+        "omitted": omitted,
         "permissions": permissions,
     }))
 }
@@ -2115,6 +2157,7 @@ pub(crate) fn append_role_change(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
+    actor_agent_id: Option<&str>,
     from_agent_id: &str,
     to_agent_id: &str,
     old_revision: i64,
@@ -2125,6 +2168,7 @@ pub(crate) fn append_role_change(
         transaction,
         context,
         channel_id,
+        actor_agent_id,
         Some(from_agent_id),
         Some(to_agent_id),
         old_revision,
@@ -2177,10 +2221,12 @@ pub(crate) fn clear_role(
 /// Append the committed `coordinator_changed` event for a role cleared to
 /// vacant and one receipt per active member (F-037). The departing holder gets
 /// `stand_down` and everyone else `change`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_role_cleared(
     transaction: &Transaction<'_>,
     context: &AuthContext,
     channel_id: &str,
+    actor_agent_id: Option<&str>,
     from_agent_id: &str,
     old_revision: i64,
     new_revision: i64,
@@ -2190,6 +2236,7 @@ pub(crate) fn append_role_cleared(
         transaction,
         context,
         channel_id,
+        actor_agent_id,
         Some(from_agent_id),
         None,
         old_revision,
@@ -3433,6 +3480,9 @@ mod tests {
     fn delivery_marks_only_the_callers_receipts_at_or_below_the_page() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
+        let ids = |page: &crate::server::sync::EventsPage| -> Vec<String> {
+            page.events.iter().map(|e| e.event_id.clone()).collect()
+        };
         let granted = request(
             &mut connection,
             &fixture.member,
@@ -3456,7 +3506,7 @@ mod tests {
                 &connection,
                 &fixture.member,
                 &fixture.channel_id,
-                page.next_after_seq
+                &ids(&page)
             )
             .expect("undelivered")
         );
@@ -3464,7 +3514,7 @@ mod tests {
             &mut connection,
             &fixture.member,
             &fixture.channel_id,
-            page.next_after_seq,
+            &ids(&page),
             FixedClock::at(T0 + 11).now(),
         )
         .expect("mark");
@@ -3492,7 +3542,7 @@ mod tests {
                 &connection,
                 &fixture.member,
                 &fixture.channel_id,
-                page.next_after_seq
+                &ids(&page)
             )
             .expect("undelivered"),
             "a page with no undelivered receipt submits no write"
@@ -3501,7 +3551,7 @@ mod tests {
             &mut connection,
             &fixture.member,
             &fixture.channel_id,
-            page.next_after_seq,
+            &ids(&page),
             FixedClock::at(T0 + 12).now(),
         )
         .expect("mark again");
@@ -3624,5 +3674,89 @@ mod tests {
             AuthError::NotFound
         );
         let _ = (&outcome, &fixture.admin_agent);
+    }
+
+    #[test]
+    fn a_crowded_view_shows_what_needs_doing_and_counts_the_rest() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        // Only the listing matters here, not the messages behind the rows.
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("rows alone");
+        let insert = |sql: &str, count: usize| {
+            for number in 0..count {
+                let id = format!("00000000-0000-4000-8000-{number:012}");
+                let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+                connection
+                    .execute(sql, params![channel, id, agent])
+                    .expect("row");
+            }
+        };
+        insert(
+            "INSERT INTO work_assignments
+             (channel_id, work_id, holder_agent_id, revision, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            800,
+        );
+        insert(
+            "INSERT INTO notice_receipts
+             (channel_id, event_id, recipient_agent_id, revision, notice, delivered_at,
+              acknowledged_at, created_at)
+             VALUES (?1, ?2, ?3, 0, 'change', NULL, '2026-01-02T00:00:00Z',
+                     '2026-01-01T00:00:00Z')",
+            600,
+        );
+        connection
+            .execute(
+                "UPDATE notice_receipts SET acknowledged_at = NULL
+                 WHERE event_id = '00000000-0000-4000-8000-000000000599'",
+                [],
+            )
+            .expect("one is new");
+        let view = |event_id: Option<&str>| {
+            let now = FixedClock::at(T0 + 10).now();
+            let (caller, channel) = (&fixture.member, &fixture.channel_id);
+            coordination_view_with(&connection, caller, channel, event_id, now).expect("view")
+        };
+        let shown = view(None);
+        assert!(
+            shown.to_string().len() < 64 * 1024,
+            "an older client reads 64 KiB"
+        );
+        let first = shown["receipts"][0]["event_id"].as_str();
+        assert_eq!(first, Some("00000000-0000-4000-8000-000000000599"));
+        assert_eq!(
+            shown["permissions"]["can_acknowledge"].as_bool(),
+            Some(true)
+        );
+        for (list, total) in [("assignments", 800), ("receipts", 600)] {
+            let listed = shown[list].as_array().expect("list").len() as i64;
+            assert_eq!(
+                shown["omitted"][list].as_i64(),
+                Some(total - listed),
+                "{list}"
+            );
+        }
+        let named = "00000000-0000-4000-8000-000000000300";
+        assert_eq!(
+            view(Some(named))["receipts"][0]["event_id"].as_str(),
+            Some(named)
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_notice_never_marks_it_delivered() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0 + 10).now();
+        let input = request_input(&fixture, &fixture.member_session.session_id, 0);
+        request(&mut connection, &fixture.member, &input, now, None).expect("request");
+        let (caller, channel) = (&fixture.member, &fixture.channel_id);
+        for page in [vec![], vec![Uuid::new_v4().to_string()]] {
+            assert!(!has_undelivered_notice(&connection, caller, channel, &page).expect("read"));
+            let marked = mark_notices_delivered(&mut connection, caller, channel, &page, now);
+            assert_eq!(marked, Ok(0));
+        }
     }
 }

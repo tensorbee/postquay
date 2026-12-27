@@ -97,10 +97,11 @@ pub fn roster(
                  ON om.org_id = s.org_id AND om.account_id = s.account_id
              WHERE s.channel_id = ?1 AND s.org_id = ?2
                AND s.ended_at IS NULL AND s.revoked_at IS NULL
-             ORDER BY n.name, s.device_id, s.session_id",
+             ORDER BY s.last_seen DESC, s.session_id LIMIT 1000",
         )
         .map_err(|_| AuthError::Internal)?;
-    let rows = statement
+    // The newest thousand sessions fit in one response of the client.
+    let mut rows = statement
         .query_map(params![channel.channel_id, context.org.org_id], |row| {
             Ok(RawRow {
                 agent_id: row.get(0)?,
@@ -124,6 +125,10 @@ pub fn roster(
         .map_err(|_| AuthError::Internal)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| AuthError::Internal)?;
+
+    rows.sort_by(|a, b| {
+        (&a.name, &a.device_id, &a.session_id).cmp(&(&b.name, &b.device_id, &b.session_id))
+    });
 
     let mut name_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();

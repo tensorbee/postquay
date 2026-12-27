@@ -235,6 +235,7 @@ async fn state(State(state): State<AppState>, headers: HeaderMap) -> Reply {
                 "handle": handle,
                 "has_password": has_password,
                 "has_passkey": has_passkey,
+                "organisation_id": session.context.org.org_id,
                 "organisation": session.context.org.name,
                 "admin": session.context.org.role.is_admin(),
                 "can_change": session.strong,
@@ -400,7 +401,12 @@ async fn sign_in_start(
     extensions: Extensions,
     headers: HeaderMap,
 ) -> Reply {
-    Guard::check(&state, &extensions, &headers)?;
+    let guard = Guard::check(&state, &extensions, &headers)?;
+    // Every start is a write, so one sender gets only so many of them.
+    if state.sign_in_starts().is_blocked(&guard.source) {
+        return Err(AuthError::TooManyAttempts);
+    }
+    state.sign_in_starts().failed(guard.source);
     let site = site(&state).await?;
     Ok(write(
         &state,
@@ -440,7 +446,7 @@ async fn check_password(
     let blocked = || state.limiter().is_blocked(&guard.source);
     let checked = state
         .passwords()
-        .check(typed, saved, password, blocked)
+        .check(typed, saved, password, state.clock().now(), blocked)
         .await;
     if let Err(error) = &checked {
         guard.note(state, error);
@@ -504,14 +510,12 @@ async fn sign_in_password(
 ) -> Reply {
     let guard = Guard::check(&state, &extensions, &headers)?;
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
-    let name = body.name.clone();
+    let (name, wanted) = (body.name.clone(), body.organisation_id);
     let saved = runtime(&state)?
-        .read(move |connection| passwords::find(connection, &name))
+        .read(move |connection| passwords::find(connection, &name, wanted.as_deref()))
         .await?;
     let mut opened = check_password(&state, &guard, &body.name, saved, body.password).await?;
-    if let Some(wanted) = body.organisation_id {
-        opened.retain(|entry| entry.org_id == wanted);
-    } else if opened.len() > 1 {
+    if opened.len() > 1 {
         return Ok(json_reply(json!({
             "organisations": opened.iter()
                 .map(|entry| json!({ "organisation_id": entry.org_id, "name": entry.org_name }))
@@ -1085,11 +1089,7 @@ async fn list_passkeys(
 }
 
 fn signed_in(session: &WebSession) -> Registrant {
-    Registrant::Person {
-        org_id: session.context.org.org_id.clone(),
-        account_id: session.context.account_id.clone(),
-        signed_in_at: session.started_at.clone(),
-    }
+    Registrant::Session(session.session_hash)
 }
 
 async fn start_passkey(
@@ -1334,7 +1334,7 @@ async fn approve(
     Ok(write(
         &state,
         move |connection, now| {
-            sessions::approve(connection, &context, &approval_id, &assertion, &site, now)
+            sessions::approve(connection, &session, &approval_id, &assertion, &site, now)
         },
         |view| json_reply(approval_json(&view)),
     )

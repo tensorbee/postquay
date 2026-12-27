@@ -13,11 +13,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_FAILURES: u32 = 10;
+/// Sign-in pages one address may open in a minute.
+const MAX_STARTS: u32 = 60;
 const MAX_KEYS: usize = 4096;
 
 /// Counts failures for each key and blocks it after ten within the window.
 pub struct Limiter<K = IpAddr> {
     window: Duration,
+    most: u32,
     failures: Mutex<HashMap<K, (Instant, u32)>>,
 }
 
@@ -27,11 +30,29 @@ impl Default for Limiter {
     }
 }
 
+impl Limiter {
+    /// For requests that are fine by themselves, but not in large numbers.
+    pub fn starts() -> Self {
+        Self {
+            most: MAX_STARTS,
+            ..Self::default()
+        }
+    }
+}
+
 impl<K: Eq + Hash + Clone> Limiter<K> {
     pub fn new(window: Duration) -> Self {
         Self {
             window,
+            most: MAX_FAILURES,
             failures: Mutex::default(),
+        }
+    }
+
+    /// Take back one count that turned out not to be a guess.
+    pub fn refund(&self, key: &K) {
+        if let Some((_, count)) = self.lock().get_mut(key) {
+            *count = count.saturating_sub(1);
         }
     }
 
@@ -54,7 +75,7 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
 
     fn blocked_at(&self, key: &K, now: Instant) -> bool {
         self.lock().get(key).is_some_and(|(started, count)| {
-            now.duration_since(*started) < self.window && *count >= MAX_FAILURES
+            now.duration_since(*started) < self.window && *count >= self.most
         })
     }
 
@@ -82,8 +103,16 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
 
 /// The client's address. A proxy on this machine (Caddy) reports the real one
 /// as the last `X-Forwarded-For` entry; any other peer is taken as it is, so a
-/// remote client cannot choose its own address.
+/// remote client cannot choose its own address. An IPv6 customer owns a whole
+/// /64 network, so that counts as one address.
 pub fn source(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
+    match address(extensions, headers).to_canonical() {
+        IpAddr::V6(address) => IpAddr::V6((address.to_bits() >> 64 << 64).into()),
+        address => address,
+    }
+}
+
+fn address(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
     let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| info.0.ip());
@@ -144,5 +173,30 @@ mod tests {
         assert_eq!(source(&extensions, &headers), ONE);
         extensions.insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 2], 9))));
         assert_eq!(source(&extensions, &headers), TWO);
+    }
+
+    #[test]
+    fn one_ipv6_network_counts_as_one_source() {
+        let from = |address: &str| {
+            let address: IpAddr = address.parse().unwrap();
+            let mut extensions = Extensions::new();
+            extensions.insert(ConnectInfo(SocketAddr::from((address, 9))));
+            source(&extensions, &HeaderMap::new())
+        };
+        assert_eq!(from("2001:db8:1:2::1"), from("2001:db8:1:2:ffff::9"));
+        assert_ne!(from("2001:db8:1:2::1"), from("2001:db8:1:3::1"));
+        assert_eq!(from("::ffff:192.0.2.1"), ONE);
+    }
+
+    #[test]
+    fn opening_sign_in_pages_has_its_own_higher_limit() {
+        let limiter = Limiter::starts();
+        for _ in 0..MAX_STARTS {
+            assert!(!limiter.is_blocked(&ONE));
+            limiter.failed(ONE);
+        }
+        assert!(limiter.is_blocked(&ONE) && !limiter.is_blocked(&TWO));
+        limiter.refund(&ONE);
+        assert!(!limiter.is_blocked(&ONE));
     }
 }

@@ -424,7 +424,7 @@ pub enum WriteRequest {
     MarkNoticesDelivered {
         context: AuthContext,
         channel_id: String,
-        up_to_seq: i64,
+        event_ids: Vec<String>,
         reply: oneshot::Sender<Result<u64, AuthError>>,
     },
     Shutdown,
@@ -642,6 +642,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::CreateInvitation {
@@ -674,6 +683,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::RedeemInvitation {
@@ -689,6 +707,15 @@ impl Writer {
                                 &secret,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &joined.channel.channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::CreateSession {
@@ -777,6 +804,15 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            if let (Ok(joined), Some(hints)) = (&result, &hints)
+                                && !joined.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::PublishMessage {
@@ -1340,14 +1376,14 @@ impl Writer {
                         WriteRequest::MarkNoticesDelivered {
                             context,
                             channel_id,
-                            up_to_seq,
+                            event_ids,
                             reply,
                         } => {
                             let result = coordination::mark_notices_delivered(
                                 &mut connection,
                                 &context,
                                 &channel_id,
-                                up_to_seq,
+                                &event_ids,
                                 clock.now(),
                             );
                             let _ = reply.send(result);
@@ -2747,7 +2783,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         channel_id: String,
-        up_to_seq: i64,
+        event_ids: Vec<String>,
     ) -> Result<oneshot::Receiver<Result<u64, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2758,7 +2794,7 @@ impl WriterClient {
             WriteRequest::MarkNoticesDelivered {
                 context,
                 channel_id,
-                up_to_seq,
+                event_ids,
                 reply,
             },
         )?;

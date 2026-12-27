@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ L · DETACH ────────────────────────────────────────────────────────────────────────────────────╮
+ │ Channel  # checkout   77dd5a9b-8168-40d8-9f56-4e6de35fc9c2                                     │
+ │ Local state  0 queued · 0 uncertain · 0 held · 0 spool bytes                                   │
+ │ Type DETACH in the confirmation · no server call and no journal write.                         │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  Enter Confirm   Esc Close   Q Detach
+  Local only · no server call and no journal write
+  1 channels · live daemon

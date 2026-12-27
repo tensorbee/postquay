@@ -28,6 +28,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1180,7 +1182,7 @@ fn restore_into(
     let deletions_independent = match deletions_source {
         Some(DeletionSource::Independent(path)) => {
             let independent = read_independent_deletions(path)?;
-            merge_deletions(&mut deletions, independent);
+            merge_deletions(&mut deletions, independent)?;
             true
         }
         Some(DeletionSource::AcceptedUnverified) => {
@@ -1294,6 +1296,37 @@ fn restore_into(
                 params![now_text],
             )
             .map_err(|_| BackupError::restore_failed())?;
+    }
+    // The same goes for channel invitations and the tickets that archive, purge,
+    // trim or hand over: any of them may have been used since the backup. A
+    // second approval counts only with its ticket, so the record of it can stay.
+    if table_exists(&transaction, "invitations") {
+        transaction
+            .execute(
+                "UPDATE invitations SET state = 'revoked' WHERE state = 'pending'",
+                [],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+    }
+    for (table, change) in [
+        (
+            "lifecycle_tickets",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+        (
+            "retention_previews",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+        (
+            "transition_previews",
+            "consumed_at = ?1 WHERE consumed_at IS NULL",
+        ),
+    ] {
+        if table_exists(&transaction, table) {
+            transaction
+                .execute(&format!("UPDATE {table} SET {change}"), params![now_text])
+                .map_err(|_| BackupError::restore_failed())?;
+        }
     }
     if table_exists(&transaction, "agent_sessions") {
         transaction
@@ -1725,18 +1758,46 @@ fn read_audit(path: &Path) -> Result<Vec<AuditEntry>, BackupError> {
 /// Merge an independent deletion log over the set's log. A record for the same
 /// kind and IDs replaces the set's copy; records only in the independent log
 /// are appended. The independent log is the fresher proof after a purge or
-/// retirement that landed after the backup snapshot was taken.
-fn merge_deletions(records: &mut Vec<DeletionRecord>, independent: Vec<DeletionRecord>) {
+/// retirement that landed after the backup snapshot was taken. Two records that
+/// disagree about the organisation or thread are refused.
+fn merge_deletions(
+    records: &mut Vec<DeletionRecord>,
+    independent: Vec<DeletionRecord>,
+) -> Result<(), BackupError> {
+    let owned = |record: &DeletionRecord| {
+        let (kind, channel, message) = deletion_identity(record);
+        (kind, channel.to_owned(), message.map(str::to_owned))
+    };
+    let mut places: HashMap<_, _> = records
+        .iter()
+        .enumerate()
+        .map(|(place, record)| (owned(record), place))
+        .collect();
     for record in independent {
-        let key = deletion_identity(&record);
-        if let Some(existing) = records
-            .iter_mut()
-            .find(|existing| deletion_identity(existing) == key)
-        {
-            *existing = record;
-        } else {
-            records.push(record);
+        match places.entry(owned(&record)) {
+            Entry::Occupied(place) => {
+                let existing = &mut records[*place.get()];
+                if deletion_owner(existing) != deletion_owner(&record) {
+                    return Err(BackupError::deletions_invalid());
+                }
+                *existing = record;
+            }
+            Entry::Vacant(place) => {
+                place.insert(records.len());
+                records.push(record);
+            }
         }
+    }
+    Ok(())
+}
+
+/// What a deletion record says its channel or message belongs to.
+fn deletion_owner(record: &DeletionRecord) -> (&str, Option<&str>) {
+    match record {
+        DeletionRecord::ChannelPurge { org_id, .. } => (org_id, None),
+        DeletionRecord::MessageRetired {
+            org_id, thread_id, ..
+        } => (org_id, Some(thread_id)),
     }
 }
 
@@ -3023,6 +3084,42 @@ mod tests {
                     params![fixture.org_id, account_id, fixture.device_id, now, later],
                 )
                 .unwrap();
+            // An unused channel invitation, and a purge with its second approval.
+            let ticket = uuid::Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO invitations
+                     (invite_id, org_id, channel_id, intended_account_id, reserved_agent_name,
+                      secret_hash, created_by, created_at, expires_at, state)
+                     VALUES (?1, ?2, ?3, ?4, 'late', ?5, ?4, ?6, ?7, 'pending')",
+                    params![
+                        ticket,
+                        fixture.org_id,
+                        fixture.channel_id,
+                        account_id,
+                        "a".repeat(64),
+                        now,
+                        later
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lifecycle_tickets
+                     (ticket_id, channel_id, actor_account_id, action, generation,
+                      preview_revision, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, 'purge', 1, 0, ?4, ?5)",
+                    params![ticket, fixture.channel_id, account_id, now, later],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO purge_approvals
+                     (channel_id, ticket_id, approver_account_id, approved_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![fixture.channel_id, ticket, account_id, now],
+                )
+                .unwrap();
         }
         let (_, set, _) = create_set(&fixture);
         let restored_dir = fixture.root.path().join("restored-data");
@@ -3095,6 +3192,9 @@ mod tests {
         for open in [
             "SELECT count(*) FROM web_sessions",
             "SELECT count(*) FROM invites WHERE revoked_at IS NULL",
+            "SELECT count(*) FROM invitations WHERE state = 'pending'",
+            "SELECT count(*) FROM lifecycle_tickets WHERE consumed_at IS NULL",
+            "SELECT count(*) - 1 FROM purge_approvals",
         ] {
             assert_eq!(
                 connection
@@ -3868,7 +3968,8 @@ mod tests {
                 retirement_for(&fixture, &message_b, 1),
                 tombstone_for(&fixture),
             ],
-        );
+        )
+        .expect("records agree");
         assert_eq!(records.len(), 3, "one purge and two distinct retirements");
         let replacement = records
             .iter()
@@ -3948,5 +4049,35 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "invalid_backup_arguments");
         assert_eq!(error.to_error_body().exit_code(), 2);
+    }
+
+    #[test]
+    fn deletion_records_that_disagree_about_the_owner_are_refused() {
+        let fixture = fixture();
+        let message = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let mut purge = tombstone_for(&fixture);
+        let mut retired = retirement_for(&fixture, &message, 1);
+        let mut moved = retirement_for(&fixture, &message, 1);
+        match (&mut purge, &mut retired, &mut moved) {
+            (
+                DeletionRecord::ChannelPurge { org_id: first, .. },
+                DeletionRecord::MessageRetired { org_id: second, .. },
+                DeletionRecord::MessageRetired { thread_id, .. },
+            ) => {
+                *first = other.clone();
+                *second = other.clone();
+                *thread_id = other;
+            }
+            _ => unreachable!(),
+        }
+        for independent in [purge, retired, moved] {
+            let mut records = vec![
+                tombstone_for(&fixture),
+                retirement_for(&fixture, &message, 1),
+            ];
+            let error = merge_deletions(&mut records, vec![independent]).expect_err("refused");
+            assert_eq!(error.code, BackupError::deletions_invalid().code);
+        }
     }
 }

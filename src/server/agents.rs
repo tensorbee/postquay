@@ -84,7 +84,7 @@ pub fn rename(
     // Rename is an organisation-administrator action (plan F-064). A channel
     // admin who is only an organisation member cannot rewrite another
     // account's agent name.
-    if !context.org.role.is_admin() {
+    if !crate::server::membership::is_org_admin(&transaction, context)? {
         return Err(AuthError::Forbidden);
     }
 
@@ -101,6 +101,23 @@ pub fn rename(
         return Err(AuthError::NotFound);
     }
 
+    if let Some(stored) = coordination::stored_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &digest,
+    )? {
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;
+        let agent = stored["agent"].as_str().ok_or(AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(RenameResult {
+            agent_id: agent_id.to_owned(),
+            agent: agent.to_owned(),
+            replayed: true,
+        });
+    }
     if let Some((stored_digest, stored_name)) = replay_event(
         &transaction,
         &channel.channel_id,
@@ -120,6 +137,19 @@ pub fn rename(
 
     let current = sessions::current_agent_name(&transaction, &channel.channel_id, agent_id)?;
     if current == input.name {
+        // Remember the answer although nothing changed. A late retry must get it
+        // again, not undo what somebody else has changed since.
+        coordination::write_receipt(
+            &transaction,
+            &channel.channel_id,
+            &context.account_id,
+            None,
+            &input.operation_id,
+            &digest,
+            AGENT_RENAMED,
+            &serde_json::json!({ "agent": current }),
+            &now_text,
+        )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(RenameResult {
             agent_id: agent_id.to_owned(),
@@ -244,7 +274,7 @@ pub fn assign(
     // Assign is an organisation-administrator action (plan F-064); a channel
     // admin who is only an organisation member cannot take over another
     // account's agent.
-    if !context.org.role.is_admin() {
+    if !crate::server::membership::is_org_admin(&transaction, context)? {
         return Err(AuthError::Forbidden);
     }
 
@@ -260,6 +290,23 @@ pub fn assign(
         return Err(AuthError::NotFound);
     };
 
+    if let Some(stored) = coordination::stored_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &digest,
+    )? {
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;
+        let account_id = stored["account_id"].as_str().ok_or(AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(AssignResult {
+            agent_id: agent_id.to_owned(),
+            account_id: account_id.to_owned(),
+            replayed: true,
+        });
+    }
     if let Some((stored_digest, stored_account)) =
         replay_assign(&transaction, &channel.channel_id, &input.operation_id)?
     {
@@ -314,6 +361,19 @@ pub fn assign(
     }
 
     if previous_account_id == input.account_id {
+        // Remember the answer although nothing changed. A late retry must get it
+        // again, not undo what somebody else has changed since.
+        coordination::write_receipt(
+            &transaction,
+            &channel.channel_id,
+            &context.account_id,
+            None,
+            &input.operation_id,
+            &digest,
+            AGENT_ASSIGNED,
+            &serde_json::json!({ "account_id": input.account_id }),
+            &now_text,
+        )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(AssignResult {
             agent_id: agent_id.to_owned(),
@@ -1543,5 +1603,122 @@ mod tests {
         );
         assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
         assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+    }
+
+    /// A request that was let in while its sender was an administrator must not
+    /// act once they no longer are one, or once their computer is disconnected.
+    #[test]
+    fn a_change_waiting_its_turn_is_refused_after_losing_the_right_to_make_it() {
+        for (change, expected) in [
+            (
+                "UPDATE org_memberships SET role = 'member'",
+                AuthError::Forbidden,
+            ),
+            (
+                "UPDATE org_memberships SET state = 'removed'",
+                AuthError::AccountDisabled,
+            ),
+            (
+                "UPDATE devices SET revoked_at = '2026-01-02T00:00:00Z'",
+                AuthError::DeviceRevoked,
+            ),
+        ] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            connection
+                .execute(
+                    &format!("{change} WHERE account_id = ?1"),
+                    params![fixture.admin.account_id],
+                )
+                .expect("change");
+            let now = FixedClock::at(T0).now();
+            let operation = || Uuid::new_v4().to_string();
+            let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+            let input = rename_input("ops", &operation());
+            let renamed = rename(&mut connection, &fixture.admin, channel, agent, &input, now);
+            assert_eq!(renamed.err(), Some(expected.clone()), "{change}");
+            let input = AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: operation(),
+            };
+            let assigned = assign(&mut connection, &fixture.admin, channel, agent, &input, now);
+            assert_eq!(assigned.err(), Some(expected.clone()), "{change}");
+            // The channel role is the member's own, so only the organisation
+            // role is in question here.
+            connection
+                .execute(
+                    "UPDATE channel_memberships SET role = 'member' WHERE account_id = ?1",
+                    params![fixture.admin.account_id],
+                )
+                .expect("channel role");
+            let invited = membership::create_invitation(
+                &mut connection,
+                &fixture.admin,
+                channel,
+                &membership::CreateInvitationInput {
+                    intended_account_id: fixture.second_account.clone(),
+                    agent_name: "late".to_owned(),
+                },
+                "https://comms.example.test",
+                now,
+            );
+            assert_eq!(invited.err(), Some(expected), "{change}");
+            let owner: String = connection
+                .query_row(
+                    "SELECT account_id FROM channel_agents WHERE agent_id = ?1",
+                    params![agent],
+                    |row| row.get(0),
+                )
+                .expect("owner");
+            assert_eq!(owner, fixture.member_account);
+        }
+    }
+
+    #[test]
+    fn a_late_retry_of_a_change_that_changed_nothing_still_changes_nothing() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let now = FixedClock::at(T0).now();
+        let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+        let to = |account: &str| AssignAgentInput {
+            account_id: account.to_owned(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let keep = to(&fixture.member_account);
+        let give = to(&fixture.second_account);
+        for input in [&keep, &give, &keep] {
+            assign(&mut connection, &fixture.admin, channel, agent, input, now).expect("assign");
+        }
+        let owner = |connection: &Connection| -> String {
+            connection
+                .query_row(
+                    "SELECT account_id FROM channel_agents WHERE agent_id = ?1",
+                    params![agent],
+                    |row| row.get(0),
+                )
+                .expect("owner")
+        };
+        assert_eq!(owner(&connection), fixture.second_account);
+        let changed = AssignAgentInput {
+            account_id: fixture.second_account.clone(),
+            operation_id: keep.operation_id.clone(),
+        };
+        let conflict = assign(
+            &mut connection,
+            &fixture.admin,
+            channel,
+            agent,
+            &changed,
+            now,
+        );
+        assert_eq!(conflict.err(), Some(AuthError::OperationConflict));
+
+        let same = rename_input("sam", &Uuid::new_v4().to_string());
+        let other = rename_input("sam-two", &Uuid::new_v4().to_string());
+        for input in [&same, &other, &same] {
+            rename(&mut connection, &fixture.admin, channel, agent, input, now).expect("rename");
+        }
+        let name = sessions::current_agent_name(&connection, channel, agent).expect("name");
+        assert_eq!(name, "sam-two");
     }
 }

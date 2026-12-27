@@ -1500,20 +1500,10 @@ pub fn trim_cancel(
         .optional()
         .map_err(|_| AuthError::Internal)?;
     let Some((channel_id, org_id, phase, source)) = job else {
-        // A purge job exists but is never cancellable (S8-R10). An unknown job
-        // is the uniform 404.
-        let purge: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM purge_jobs WHERE job_id = ?1)",
-                params![&input.job_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| AuthError::Internal)?;
-        return Err(if purge {
-            AuthError::JobNotCancellable
-        } else {
-            AuthError::NotFound
-        });
+        // A purge job is never cancellable (S8-R10), but only someone who may
+        // see it learns that it exists. Everyone else gets the uniform 404.
+        crate::server::purge::job_status(&transaction, context, &input.job_id)?;
+        return Err(AuthError::JobNotCancellable);
     };
     if org_id != context.org.org_id {
         return Err(AuthError::NotFound);
@@ -2161,14 +2151,24 @@ fn verify_trim(
     }
     // Completion: one revision bump, one content-free event, one audit row.
     let revision = job.retention_revision + 1;
-    transaction
+    let published = transaction
         .execute(
             "UPDATE channel_retention
              SET revision = ?2, last_job_id = ?3, last_trim_at = ?4, updated_at = ?4
-             WHERE channel_id = ?1",
-            params![&job.channel_id, revision, &job.job_id, now_text],
+             WHERE channel_id = ?1 AND revision = ?5",
+            params![
+                &job.channel_id,
+                revision,
+                &job.job_id,
+                now_text,
+                job.retention_revision
+            ],
         )
         .map_err(|_| AuthError::Internal)?;
+    if published != 1 {
+        // Never reuse or go back to a revision that was already announced.
+        return Err(AuthError::Internal);
+    }
     let payload = json!({
         "job_id": job.job_id,
         "retention_revision": revision,
@@ -2246,6 +2246,42 @@ pub fn trim_step(
             if job.error_class.as_deref() == Some("restore_superseded") {
                 return Ok(TrimStepAction::Failed);
             }
+            // While it was failed, another job may have started on the channel.
+            // It owns the next revision, so this one waits for a later wake.
+            let busy: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trim_jobs
+                     WHERE channel_id = ?1 AND phase NOT IN ('completed', 'failed', 'cancelled'))",
+                    params![&channel_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if busy {
+                return Ok(TrimStepAction::Failed);
+            }
+            // Another job may also have finished. Computers that applied its
+            // revision never ask for it again, so take the next one instead.
+            let revision = retention_revision(&transaction, &channel_id)?;
+            let same_generation: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trim_jobs j
+                     JOIN channels c ON c.channel_id = j.channel_id AND c.generation = j.generation
+                     WHERE j.job_id = ?1)",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if !same_generation {
+                // The channel was archived and restored since the approval. What
+                // was already removed is still announced, but nothing more goes.
+                transaction
+                    .execute(
+                        "UPDATE trim_items SET state = 'skipped', reason = 'generation_changed'
+                         WHERE job_id = ?1 AND state = 'pending'",
+                        params![job_id],
+                    )
+                    .map_err(|_| AuthError::Internal)?;
+            }
             let next = trim_checkpoint_phase(&job.checkpoint_json)
                 .filter(|phase| TRIM_RESUME_PHASES.contains(&phase.as_str()))
                 .unwrap_or_else(|| "retiring".to_owned());
@@ -2253,9 +2289,10 @@ pub fn trim_step(
                 .execute(
                     "UPDATE trim_jobs
                      SET phase = ?2, outcome = NULL, error_class = NULL,
-                         completed_at = NULL, report_json = '{}', updated_at = ?3
+                         completed_at = NULL, report_json = '{}', updated_at = ?3,
+                         retention_revision = ?4
                      WHERE job_id = ?1",
-                    params![job_id, next, now_text],
+                    params![job_id, next, now_text, revision],
                 )
                 .map_err(|_| AuthError::Internal)?;
             TrimStepAction::Continue
@@ -2522,7 +2559,7 @@ pub fn trim_job_status(
         )
         .map_err(|_| AuthError::Internal)?;
     let allowed = if channel_exists {
-        if context.org.role.is_admin() || recorded_operator {
+        if crate::server::membership::is_org_admin(connection, context)? || recorded_operator {
             true
         } else {
             let channel = resolve_channel_any(connection, &context.org.org_id, &channel_id)?
@@ -2540,7 +2577,7 @@ pub fn trim_job_status(
             )
         }
     } else {
-        context.org.role.is_admin() || recorded_operator
+        crate::server::membership::is_org_admin(connection, context)? || recorded_operator
     };
     if !allowed {
         return Err(AuthError::NotFound);
@@ -2625,8 +2662,9 @@ async fn observe_trim_failure(
     let database_path = database.to_path_buf();
     let channel = channel_id.to_owned();
     let observed = tokio::task::spawn_blocking(move || {
+        // Null when the files could not be seen: unknown is not zero.
         let (bytes_remaining, files_remaining) =
-            crate::server::purge::remaining_channel_files(&directory, &channel);
+            crate::server::purge::remaining_channel_files(&directory, &channel).unzip();
         let (held_backups, held_backup_latest) =
             crate::server::purge::lease_state(&directory, now_seconds);
         let wal = crate::server::purge::wal_bytes(&database_path);
@@ -2639,7 +2677,7 @@ async fn observe_trim_failure(
         )
     })
     .await
-    .unwrap_or((0, 0, 0, None, 0));
+    .unwrap_or((None, None, 0, None, 0));
     let (bytes_remaining, files_remaining, held_backups, held_backup_latest, wal) = observed;
     json!({
         "live_rows": null,
@@ -2788,22 +2826,23 @@ async fn run_trim_job(
                 let channel = channel_id.clone();
                 let observed = tokio::task::spawn_blocking(move || {
                     let (bytes_remaining, files_remaining) =
-                        crate::server::purge::remaining_channel_files(&directory, &channel);
+                        crate::server::purge::remaining_channel_files(&directory, &channel)
+                            .ok_or(AuthError::Internal)?;
                     let (held_backups, held_backup_latest) =
                         crate::server::purge::lease_state(&directory, now_seconds);
-                    TrimScanReport {
+                    Ok::<_, AuthError>(TrimScanReport {
                         held_backups,
                         held_backup_latest,
                         files_remaining,
                         bytes_remaining,
                         wal_bytes: crate::server::purge::wal_bytes(&database_path),
                         sweep_checkpoint: crate::server::purge::sweep_checkpoint(&directory),
-                    }
+                    })
                 })
                 .await;
                 let report = match observed {
-                    Ok(report) => report,
-                    Err(_) => {
+                    Ok(Ok(report)) => report,
+                    _ => {
                         record_trim_failure(
                             state,
                             &writer,
@@ -3418,7 +3457,7 @@ pub fn policy_change(
         });
     }
     let existing = load_policy(&transaction, &channel.channel_id)?;
-    let (row, audit_action) = match input.action.as_str() {
+    let (mut row, audit_action) = match input.action.as_str() {
         "grant" => {
             let min_age = input
                 .min_age_seconds
@@ -3542,8 +3581,19 @@ pub fn policy_change(
         }
     };
     // Revoking a standing policy stops deletions, so it needs no approval.
+    // The approval covers the exact result shown to the person: an update names
+    // the policy it changes, and a new end date is the one that was displayed.
     if audit_action != "policy_revoke" {
-        approvals::require(
+        let changes = existing
+            .as_ref()
+            .filter(|_| input.action == "update")
+            .map(|row| {
+                format!(
+                    "{} {} {}",
+                    row.granted_by_account_id, row.granted_at, row.expires_at
+                )
+            });
+        let approved = approvals::require(
             &transaction,
             context,
             &channel.channel_id,
@@ -3557,6 +3607,7 @@ pub fn policy_change(
                 &row.max_batch_bytes.to_string(),
                 &row.interval_seconds.to_string(),
                 &format!("{:?}", input.expires_in_seconds),
+                &format!("{changes:?}"),
                 &input.confirm,
             ]),
             json!({
@@ -3569,6 +3620,16 @@ pub fn policy_change(
             }),
             now,
         )?;
+        row.expires_at = approved["expires_at"]
+            .as_str()
+            .ok_or(AuthError::Internal)?
+            .to_owned();
+        transaction
+            .execute(
+                "UPDATE retention_policies SET expires_at = ?2 WHERE channel_id = ?1",
+                params![&channel.channel_id, &row.expires_at],
+            )
+            .map_err(|_| AuthError::Internal)?;
     }
     let detail = json!({
         "action": audit_action,
@@ -4429,13 +4490,35 @@ mod tests {
             &mut connection,
             &context,
             &TrimCancelInput {
-                job_id: purge,
+                job_id: purge.clone(),
                 operation_id: Uuid::new_v4().to_string(),
             },
             now,
         )
         .expect_err("purge");
         assert_eq!(error.code(), "job_not_cancellable");
+
+        // Whoever may not see the purge gets the same answer as for no job.
+        let mut outsider = second_admin(&connection, &org_id, now);
+        connection
+            .execute(
+                "UPDATE org_memberships SET role = 'member' WHERE account_id = ?1",
+                params![SECOND_ACCOUNT],
+            )
+            .expect("member");
+        for other_org in [false, true] {
+            if other_org {
+                outsider.org.org_id = Uuid::new_v4().to_string();
+            }
+            for job_id in [purge.clone(), Uuid::new_v4().to_string()] {
+                let input = TrimCancelInput {
+                    job_id,
+                    operation_id: Uuid::new_v4().to_string(),
+                };
+                let error = trim_cancel(&mut connection, &outsider, &input, now);
+                assert_eq!(error.expect_err("hidden"), AuthError::NotFound);
+            }
+        }
     }
 
     #[test]
@@ -5876,5 +5959,177 @@ mod tests {
             report.contains("\"outcome\":\"cancelled\""),
             "the kept job records the cancellation report: {report}"
         );
+    }
+
+    fn step_to_end(connection: &mut Connection, job_id: &str, now: SystemTime) -> TrimStepAction {
+        for _ in 0..20 {
+            match trim_step(connection, job_id, now, false, None).expect("step") {
+                TrimStepAction::Continue => {}
+                TrimStepAction::ScanFiles { .. } => {
+                    trim_scan_done(connection, job_id, &TrimScanReport::default(), now)
+                        .expect("scan");
+                }
+                done => return done,
+            }
+        }
+        panic!("the job never ended");
+    }
+
+    /// A trim that failed, another that finished, and a computer that already
+    /// applied the second one's revision.
+    #[test]
+    fn a_trim_that_resumes_after_another_uses_a_new_revision() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                 VALUES (?1, 'open', '2026-01-01T00:00:00Z')
+                 ON CONFLICT(channel_id) DO UPDATE SET phase = 'open'",
+                params![channel_id],
+            )
+            .unwrap();
+        for seq in 1..=3 {
+            insert_old_status(&connection, &channel_id, seq);
+        }
+        let threads: Vec<String> = connection
+            .prepare("SELECT thread_id FROM messages ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let start = |connection: &Connection, threads: &[String], phase: &str| -> String {
+            let job_id = Uuid::new_v4().to_string();
+            let revision = connection
+                .query_row(
+                    "SELECT COALESCE((SELECT revision FROM channel_retention), 0)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            insert_trim_job(
+                connection,
+                &job_id,
+                &channel_id,
+                &org_id,
+                phase,
+                &rfc3339_utc(now),
+            );
+            connection
+                .execute(
+                    "UPDATE trim_jobs SET high_water_seq = 9, retention_revision = ?2
+                     WHERE job_id = ?1",
+                    params![job_id, revision],
+                )
+                .unwrap();
+            for thread in threads {
+                connection
+                    .execute(
+                        "INSERT INTO trim_items (job_id, thread_id, state) VALUES (?1, ?2, 'pending')",
+                        params![job_id, thread],
+                    )
+                    .unwrap();
+            }
+            job_id
+        };
+        let first = start(&connection, &threads[..2], "failed");
+        let second = start(&connection, &threads[2..], "requested");
+        // The first waits while the second is running.
+        assert_eq!(
+            trim_step(&mut connection, &first, now, false, None),
+            Ok(TrimStepAction::Failed)
+        );
+        assert_eq!(
+            step_to_end(&mut connection, &second, now),
+            TrimStepAction::Completed
+        );
+        let feed = |connection: &Connection, after| {
+            retirements_feed(connection, &context, &channel_id, after, None).expect("feed")
+        };
+        let applied = feed(&connection, 0)["retention_revision"].as_i64().unwrap();
+        assert_eq!(
+            step_to_end(&mut connection, &first, now),
+            TrimStepAction::Completed
+        );
+        let later = feed(&connection, applied);
+        assert_eq!(later["retention_revision"].as_i64(), Some(applied + 1));
+        assert_eq!(
+            later["records"].as_array().map(Vec::len),
+            Some(2),
+            "the computer learns about both threads: {later}"
+        );
+        // One approved before the channel was archived and restored removes nothing more.
+        let head: i64 = connection
+            .query_row("SELECT head_seq FROM channels", [], |row| row.get(0))
+            .unwrap();
+        insert_old_status(&connection, &channel_id, head + 1);
+        let thread: String = connection
+            .query_row("SELECT thread_id FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let stale = start(&connection, &[thread], "failed");
+        connection
+            .execute("UPDATE channels SET generation = generation + 1", [])
+            .unwrap();
+        assert_eq!(
+            step_to_end(&mut connection, &stale, now),
+            TrimStepAction::Completed
+        );
+        let left: i64 = connection
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn an_approval_covers_only_the_end_date_that_was_shown() {
+        let (mut connection, channel_id, _, context, now) = fixture();
+        granted_policy(&mut connection, &channel_id, &context, now);
+        let config = LifecycleConfig::default();
+        let name: String = connection
+            .query_row("SELECT name FROM channels", [], |row| row.get(0))
+            .unwrap();
+        let update = |min_age: Option<i64>, age: i64, expires: Option<i64>| PolicyInput {
+            channel_id: channel_id.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+            action: "update".to_owned(),
+            min_age_seconds: min_age,
+            max_batch_threads: None,
+            max_batch_bytes: None,
+            interval_seconds: None,
+            expires_in_seconds: expires,
+            confirm: policy_phrase(&name, &channel_id, age, "update").expect("phrase"),
+        };
+        let ask = |connection: &mut Connection, input: &PolicyInput, now| {
+            let asked = policy_change(connection, &context, input, now, &config);
+            match approvals::record(connection, asked, now) {
+                Err(AuthError::ApprovalRequired(request)) => *request,
+                other => panic!("no approval was needed: {other:?}"),
+            }
+        };
+        // Someone extends the policy between the approval and the change.
+        let shorter = update(Some(172_800), 172_800, None);
+        let request = ask(&mut connection, &shorter, now);
+        approvals::approve(&mut connection, &request.approval_id, None, now).unwrap();
+        let longer = update(None, 86_400, Some(864_000));
+        approved_change(&mut connection, &context, &longer, now).expect("extended");
+        let again = policy_change(&mut connection, &context, &shorter, now, &config);
+        assert_eq!(again.expect_err("asks again").code(), "approval_required");
+
+        // A new end date is the one on the page, however late it is applied.
+        let dated = update(None, 86_400, Some(432_000));
+        let request = ask(&mut connection, &dated, now);
+        approvals::approve(&mut connection, &request.approval_id, None, now).unwrap();
+        let later = now + Duration::from_secs(300);
+        let outcome = policy_change(&mut connection, &context, &dated, later, &config).unwrap();
+        assert_eq!(
+            Some(outcome.expires_at.as_str()),
+            request.summary["expires_at"].as_str()
+        );
+        let stored: String = connection
+            .query_row("SELECT expires_at FROM retention_policies", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, outcome.expires_at);
     }
 }

@@ -115,8 +115,10 @@ ask() {
   esac
 }
 
+# A helper process that ends late can interrupt a print on macOS. Try once more,
+# and never stop an install over a progress line.
 info() {
-  printf '%s\n' "$*"
+  printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" 2>/dev/null || :
 }
 
 cleanup() {

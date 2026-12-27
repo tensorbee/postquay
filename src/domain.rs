@@ -959,7 +959,10 @@ impl ErrorBody {
     pub fn invite_error(code: &str) -> Self {
         let (retryable, description) = match code {
             "invite_expired" => (false, "The invitation expired."),
-            "invite_consumed" => (false, "The invitation was already consumed."),
+            "invite_consumed" => (
+                false,
+                "This invitation was already used. Ask for a new one.",
+            ),
             "channel_not_open" => (false, "The channel does not accept this join."),
             "agent_name_taken" => (false, "That agent name is already used in the channel."),
             "invite_exists" => (
@@ -1116,6 +1119,10 @@ impl ErrorBody {
                 false,
                 "The selected successor is not an active member of this channel.",
             ),
+            "successor_cannot_answer" => (
+                false,
+                "The successor cannot answer this work: it asked the question and nobody has answered yet, or it joined after the question was asked. Send the successor a new question instead.",
+            ),
             "coordinator_vacant" => (
                 false,
                 "The coordinator role is vacant; request it or use an admin grant.",
@@ -1231,6 +1238,7 @@ impl ErrorBody {
             "operator_forbidden" => "operator_forbidden",
             "duty_exists" => "duty_exists",
             "successor_revoked" => "successor_revoked",
+            "successor_cannot_answer" => "successor_cannot_answer",
             "coordinator_vacant" => "coordinator_vacant",
             "last_admin" => "last_admin",
             "reauth_required" => "reauth_required",
@@ -1320,6 +1328,7 @@ impl ErrorBody {
             | "consent_required"
             | "duty_exists"
             | "successor_revoked"
+            | "successor_cannot_answer"
             | "lifecycle_conflict"
             | "trim_in_progress"
             | "coordinator_vacant" => 6,
@@ -1623,6 +1632,7 @@ mod tests {
             ("handover_required", 6),
             ("duty_exists", 6),
             ("successor_revoked", 6),
+            ("successor_cannot_answer", 6),
             ("coordinator_vacant", 6),
             ("confirmation_required", 2),
             ("purge_blocked", 2),

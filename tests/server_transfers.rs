@@ -1859,9 +1859,9 @@ fn an_override_with_reconcile_required_commits_and_reports_the_flag() {
     // A normal transfer with a handover reference reports no reconciliation.
     let second = question(
         server,
-        &world.third_token,
+        &world.admin_token,
         channel_id,
-        &world.third_session,
+        &world.admin_session,
         "builder",
     );
     let handover = status_message(server, &world.admin_token, channel_id, &world.admin_session);
@@ -2718,7 +2718,7 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 17, "a new server migration must update this check");
+    assert_eq!(version, 18, "a new server migration must update this check");
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

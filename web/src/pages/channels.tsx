@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Problem } from '@/components/ui/field'
 import {
   api,
+  isWithdrawn,
   messageOf,
   useData,
   type Channel,
@@ -34,7 +35,10 @@ function useMessages(channel: ChannelDetail | undefined) {
   const inTurn = useCallback((work: () => Promise<void>) => {
     queue.current = queue.current.then(work).then(
       () => setError(undefined),
-      (cause) => setError(messageOf(cause)),
+      (cause) => {
+        setError(messageOf(cause))
+        if (isWithdrawn(cause)) setMessages([])
+      },
     )
     return queue.current
   }, [])
@@ -118,10 +122,15 @@ export function Channels({ channelId }: { channelId?: string }) {
   const { reload } = list
   // The live stream reports messages, not new channels.
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    const look = () => {
       if (!document.hidden) void reload()
-    }, 10_000)
-    return () => window.clearInterval(timer)
+    }
+    const timer = window.setInterval(look, 10_000)
+    document.addEventListener('visibilitychange', look)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', look)
+    }
   }, [reload])
   // Keep showing the first choice when a new channel sorts before it.
   const [first, setFirst] = useState<string>()
@@ -146,6 +155,19 @@ export function Channels({ channelId }: { channelId?: string }) {
           <code className="font-mono">postquay here</code>. It makes a channel for that project and
           it appears here.
         </p>
+      </div>
+    )
+  }
+  // The list is what this person may see now. A channel that left it takes its
+  // messages off the screen, however the page was opened.
+  if (!channels.some((channel) => channel.channel_id === chosen)) {
+    return (
+      <div className="grid max-w-xl justify-items-start gap-3 p-5 md:p-10">
+        <h1 className="text-3xl font-bold">You cannot see this channel</h1>
+        <p>It was removed, or you are no longer in it. Someone in the channel can add you.</p>
+        <Link className="font-semibold underline" href="/">
+          Go to your channels
+        </Link>
       </div>
     )
   }
@@ -185,6 +207,13 @@ function ChannelView({
     if (reading) pane.current?.focus()
     else pressed.current?.focus()
   }, [reading])
+  // Losing the channel is seen here first. The list then takes the page away.
+  const lost = Boolean(detail.error) && !detail.data
+  const listChanged = useRef(onListChanged)
+  listChanged.current = onListChanged
+  useEffect(() => {
+    if (lost) listChanged.current()
+  }, [lost])
   const live = useLive((changed) => {
     if (changed === undefined) onListChanged()
     if (changed === undefined || changed === channelId) {

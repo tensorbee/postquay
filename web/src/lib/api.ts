@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { isStale, token, tracked } from './session'
 
 export class ApiError extends Error {
   constructor(
@@ -29,27 +30,30 @@ const MESSAGES: Record<string, string> = {
   not_found: 'That no longer exists.',
 }
 
-function csrf(): string {
-  const found = document.cookie
-    .split('; ')
-    .map((pair) => pair.split('='))
-    .find(([name]) => name === 'postquay-csrf' || name === '__Host-postquay-csrf')
-  return found?.[1] ?? ''
-}
+/** What a page says instead of acting for somebody it does not show. */
+const CHANGED = 'The sign-in changed in another tab. Check who you are signed in as, then try again.'
 
 export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  if (isStale(path)) throw new ApiError('identity_changed', CHANGED)
   let response: Response
   try {
-    response = await fetch(`/web/api${path}`, {
-      method,
-      headers: {
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-        ...(method === 'GET' ? {} : { 'x-postquay-csrf': csrf() }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
+    response = await tracked(method, path, () =>
+      fetch(`/web/api${path}`, {
+        method,
+        headers: {
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(method === 'GET' ? {} : { 'x-postquay-csrf': token() }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    )
   } catch {
     throw new ApiError('offline', 'The server did not answer. Check your connection.')
+  }
+  // Another tab may have signed in while the server was answering. What it said
+  // is then about that person. A change was still refused, or made for this one.
+  if ((method === 'GET' || !response.ok) && isStale(path)) {
+    throw new ApiError('identity_changed', CHANGED)
   }
   if (response.status === 204) return undefined as T
   const value = await response.json().catch(() => null)
@@ -71,7 +75,15 @@ export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong.'
 }
 
-/** Load one path and keep the last good answer while reloading. */
+/** The server said this person may not see it, rather than failing to answer. */
+export function isWithdrawn(error: unknown): boolean {
+  return error instanceof ApiError && (error.code === 'not_found' || error.code === 'forbidden')
+}
+
+/**
+ * Load one path and keep the last good answer while reloading. A lost connection
+ * leaves it on the page. Losing the right to see it does not.
+ */
 export function useData<T>(path: string) {
   const [data, setData] = useState<T>()
   const [error, setError] = useState<string>()
@@ -85,7 +97,9 @@ export function useData<T>(path: string) {
         setError(undefined)
       }
     } catch (cause) {
-      if (current.current === path) setError(messageOf(cause))
+      if (current.current !== path) return
+      setError(messageOf(cause))
+      if (isWithdrawn(cause)) setData(undefined)
     }
   }, [path])
   useEffect(() => {
@@ -122,6 +136,7 @@ export interface Me {
   handle: string
   has_password: boolean
   has_passkey: boolean
+  organisation_id: string
   organisation: string
   admin: boolean
   can_change: boolean

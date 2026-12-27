@@ -1159,17 +1159,28 @@ impl UploadLocks {
     /// The lock for one upload. The returned guard serialises the truncate,
     /// append and fsync for that upload only.
     pub async fn lock(&self, upload_id: &str) -> UploadLockGuard {
-        let lock = {
-            let mut map = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            Arc::clone(
-                map.entry(upload_id.to_owned())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        };
-        let guard = lock.lock_owned().await;
+        let guard = self.entry(upload_id).lock_owned().await;
+        self.held(upload_id, guard)
+    }
+
+    /// The same lock for a thread that may wait, such as the sweep's.
+    fn lock_blocking(&self, upload_id: &str) -> UploadLockGuard {
+        let guard = self.entry(upload_id).blocking_lock_owned();
+        self.held(upload_id, guard)
+    }
+
+    fn entry(&self, upload_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(
+            map.entry(upload_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn held(&self, upload_id: &str, guard: tokio::sync::OwnedMutexGuard<()>) -> UploadLockGuard {
         UploadLockGuard {
             locks: Arc::clone(&self.inner),
             upload_id: upload_id.to_owned(),
@@ -1399,10 +1410,21 @@ pub fn apply_sweep(
     data_dir: &Path,
     block_blobs: bool,
     lease_ids: &[String],
+    locks: &UploadLocks,
 ) -> Result<SweepReport, AuthError> {
+    let database = data_dir.join(crate::server::fs::DATABASE_FILE);
     let mut removed_stage_files = 0;
     for (channel_id, upload_id) in &plan.stage_files {
         let path = stage_path(data_dir, channel_id, upload_id);
+        if !path.exists() {
+            continue;
+        }
+        // The same upload may have been started again since the plan was made.
+        // Its routes hold this lock while they write, so look again under it.
+        let _guard = locks.lock_blocking(upload_id);
+        if !stage_is_over(&database, upload_id) {
+            continue;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => removed_stage_files += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1427,6 +1449,7 @@ pub fn apply_sweep(
                 Err(_) => {}
             }
         }
+        reclaimed_blobs += remove_unrecorded_blobs(data_dir, &database, &plan.ran_at);
     }
     if blocked {
         let mut logged = lease_ids.to_vec();
@@ -1459,6 +1482,68 @@ pub fn apply_sweep(
     Ok(report)
 }
 
+/// Whether an upload has ended for good. Unknown counts as still going.
+fn stage_is_over(database: &Path, upload_id: &str) -> bool {
+    let Ok(connection) = crate::server::db::open_reader(database) else {
+        return false;
+    };
+    connection
+        .query_row(
+            "SELECT state IN ('expired','cancelled','failed') FROM uploads WHERE upload_id = ?1",
+            params![upload_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+}
+
+/// Remove files that no database row names. A crash after a finished upload was
+/// moved into place and before it was recorded leaves one behind. Only files
+/// past the grace period go, and only when the database says it has no record.
+fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> usize {
+    let cutoff = crate::server::sessions::parse_rfc3339_seconds(ran_at)
+        .and_then(|seconds| u64::try_from(seconds).ok())
+        .and_then(|seconds| seconds.checked_sub(BLOB_GRACE_SECONDS))
+        .map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds));
+    let (Some(cutoff), Ok(connection)) = (cutoff, crate::server::db::open_reader(database)) else {
+        return 0;
+    };
+    let is_id = |name: &std::ffi::OsStr| {
+        name.to_str()
+            .filter(|name| Uuid::parse_str(name).is_ok())
+            .map(str::to_owned)
+    };
+    let mut removed = 0;
+    let channels = std::fs::read_dir(data_dir.join(FILES_DIR));
+    for channel in channels.into_iter().flatten().flatten() {
+        if is_id(&channel.file_name()).is_none()
+            || !channel.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        for file in std::fs::read_dir(channel.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Some(blob_id) = is_id(&file.file_name()) else {
+                continue;
+            };
+            let old = file.metadata().is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(|changed| changed <= cutoff)
+            });
+            let recorded = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_id = ?1)",
+                params![blob_id],
+                |row| row.get::<_, bool>(0),
+            );
+            if old && matches!(recorded, Ok(false)) && std::fs::remove_file(file.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// One synchronous sweep for unit tests and direct callers: read the leases,
 /// select in the writer, then apply outside it.
 #[cfg(test)]
@@ -1471,7 +1556,18 @@ pub fn sweep(
     let lease_ids = active_leases(data_dir, now_seconds);
     let block_blobs = !lease_ids.is_empty();
     let plan = sweep_plan(connection, now, block_blobs)?;
-    apply_sweep(plan, data_dir, block_blobs, &lease_ids)
+    save_for_readers(connection, data_dir);
+    apply_sweep(plan, data_dir, block_blobs, &lease_ids, &UploadLocks::new())
+}
+
+/// The sweep reads the database file, and unit tests keep theirs in memory.
+#[cfg(test)]
+fn save_for_readers(connection: &Connection, data_dir: &Path) {
+    let database = data_dir.join(crate::server::fs::DATABASE_FILE);
+    let _ = std::fs::remove_file(&database);
+    connection
+        .execute("VACUUM INTO ?1", params![database.to_str().expect("path")])
+        .expect("save the database");
 }
 
 /// Write a content-free checkpoint under `maintenance/sweep.json`.
@@ -3132,7 +3228,8 @@ mod tests {
             assert_eq!(state, "expired", "a reclaimed upload leaves complete");
             assert_eq!(blob_id, None, "a reclaimed upload loses its blob reference");
         }
-        let report = apply_sweep(plan, data_dir, false, &[]).expect("apply sweep");
+        let report =
+            apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("apply sweep");
         assert_eq!(report.reclaimed_blobs, 4);
         for (_, finished) in &completed {
             assert!(
@@ -3273,7 +3370,8 @@ mod tests {
             r#"{"owner":"backup","created_at":"2027-01-15T08:00:00Z","expires_at":"2027-01-15T14:00:00Z"}"#,
         )
         .unwrap();
-        let report = apply_sweep(plan, data_dir, false, &[]).expect("apply sweep");
+        let report =
+            apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("apply sweep");
         assert_eq!(report.reclaimed_blobs, 0, "a late lease preserves the blob");
         assert_eq!(report.skipped_blobs, 1);
         assert!(blob.exists(), "the blob file survives the late lease");
@@ -3360,5 +3458,56 @@ mod tests {
         assert_eq!(report.reclaimed_blobs, 0);
         assert!(blob_path(data_dir, &fixture.channel_id, &referenced).exists());
         assert!(blob_path(data_dir, &fixture.channel_id, &recent).exists());
+    }
+
+    #[test]
+    fn an_upload_started_again_keeps_its_bytes_from_an_older_sweep() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+        let mut input = reservation(1, "again.txt", 4);
+        let upload_id = reserve_for(&mut fixture, &mut input).upload_id;
+        set_expiry(&fixture, &upload_id, "1970-01-01T00:00:00Z");
+        let now = FixedClock::at(1_800_000_000).now();
+        let plan = sweep_plan(&mut fixture.connection, now, false).expect("plan");
+        assert_eq!(plan.stage_files.len(), 1);
+
+        // Between the plan and its deletions the same file is sent again.
+        assert!(reserve_for(&mut fixture, &mut input).reset_stage);
+        let stage = stage_path(data_dir, &fixture.channel_id, &upload_id);
+        std::fs::write(&stage, b"new!").unwrap();
+        save_for_readers(&fixture.connection, data_dir);
+        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).unwrap();
+        assert_eq!(report.removed_stage_files, 0);
+        assert_eq!(std::fs::read(&stage).unwrap(), b"new!");
+    }
+
+    #[test]
+    fn a_file_without_a_record_is_reclaimed_after_the_grace_period_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+        let recorded = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &recorded, "2999-01-01T00:00:00Z");
+        let now = FixedClock::at(1_800_000_000).now();
+        let old = now - Duration::from_secs(BLOB_GRACE_SECONDS + 1);
+        let recent = now - Duration::from_secs(BLOB_GRACE_SECONDS - 60);
+        let file = |name: &str, changed: SystemTime| {
+            let path = blob_path(data_dir, &fixture.channel_id, name);
+            std::fs::write(&path, b"abcd").unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(changed).unwrap();
+            path
+        };
+        let known = file(&recorded, old);
+        let orphan = file(&Uuid::new_v4().to_string(), old);
+        let fresh = file(&Uuid::new_v4().to_string(), recent);
+        let foreign = file("notes.txt", old);
+        let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+        assert_eq!(report.reclaimed_blobs, 1);
+        assert!(!orphan.exists());
+        assert!(known.exists() && fresh.exists() && foreign.exists());
     }
 }

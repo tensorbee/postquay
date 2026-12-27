@@ -12322,6 +12322,8 @@ fn queue_resubmit_command(
                 &profile_id,
                 WorkerRequest::FetchOperation {
                     channel_id: source.remote_channel_id.clone(),
+                    agent_id: source.sender_agent_id.clone(),
+                    message_id: source.message_id.clone(),
                     operation_id: source.operation_id.clone(),
                 },
             )
@@ -15258,14 +15260,8 @@ fn resolve_deferred(
                 return failure(request_id, error);
             }
             match report.outcome {
-                WorkerOutcome::OperationFound {
-                    channel_id: returned,
-                    seq,
-                    ..
-                } => {
-                    if returned != channel_id {
-                        return failure(request_id, invalid_remote_response());
-                    }
+                // The worker has checked that this is the message that was sent.
+                WorkerOutcome::OperationFound { seq, .. } => {
                     if let Err(error) = messages::mark_accepted(
                         journal.connection(),
                         &channel_id,
@@ -17387,11 +17383,14 @@ fn submit_receipt(
 ) -> Result<DeferredRemote, ErrorBody> {
     worker_profile(journal, profiles, workers, profile_id)?;
     let remote_channel_id = context.remote_channel_id.clone().unwrap_or_default();
+    let message_id = messages::sent_message_id(journal.connection(), context, operation_id)?;
     let receiver = workers
         .submit(
             profile_id,
             WorkerRequest::FetchOperation {
                 channel_id: remote_channel_id,
+                agent_id: context.agent_id.clone(),
+                message_id,
                 operation_id: operation_id.to_owned(),
             },
         )
@@ -18614,6 +18613,8 @@ fn queue_request(
     });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
+        agent_id: entry.sender_agent_id,
+        message_id: entry.message_id,
         operation_id: entry.operation_id,
         allow_queue: entry.allow_queue,
         replay,
@@ -18978,11 +18979,17 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
     for outcome in outcomes {
         match outcome {
             QueueOutcome::Accepted {
-                operation_id, seq, ..
+                operation_id,
+                message_id,
+                seq,
+                ..
             } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
                     continue;
                 };
+                if entry.message_id != *message_id {
+                    continue;
+                }
                 messages::mark_accepted(
                     journal.connection(),
                     &entry.channel_id,
@@ -20448,7 +20455,10 @@ mod tests {
         let outcomes = vec![
             QueueOutcome::Accepted {
                 operation_id: accepted.clone(),
-                message_id: Uuid::new_v4().to_string(),
+                message_id: messages::queue_entry(journal.connection(), &accepted)
+                    .unwrap()
+                    .unwrap()
+                    .message_id,
                 seq: 9,
                 replayed: true,
             },

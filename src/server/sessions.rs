@@ -518,7 +518,25 @@ pub fn attribution_for(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<AttributionSnapshot, AuthError> {
-    let (agent_id, agent_name) = caller_channel_agent(connection, channel_id, &context.account_id)?;
+    attribution_as(connection, context, channel_id, None)
+}
+
+/// The same snapshot for an action one agent took through its session. An
+/// account may hold several agents in a channel, so the agent that acted is
+/// named here and never guessed from the account.
+pub fn attribution_as(
+    connection: &Connection,
+    context: &AuthContext,
+    channel_id: &str,
+    actor_agent_id: Option<&str>,
+) -> Result<AttributionSnapshot, AuthError> {
+    let (agent_id, agent_name) = match actor_agent_id {
+        Some(agent_id) => (
+            Some(agent_id.to_owned()),
+            Some(current_agent_name(connection, channel_id, agent_id)?),
+        ),
+        None => caller_channel_agent(connection, channel_id, &context.account_id)?,
+    };
     let session_id = match &agent_id {
         Some(agent_id) => active_session_id(
             connection,
@@ -595,7 +613,9 @@ pub fn patch_device_label(
     let Some(owner) = owner else {
         return Err(AuthError::NotFound);
     };
-    if owner != context.account_id && !context.org.role.is_admin() {
+    if owner != context.account_id
+        && !crate::server::membership::is_org_admin(&transaction, context)?
+    {
         return Err(AuthError::Forbidden);
     }
     transaction

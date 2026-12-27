@@ -286,8 +286,7 @@ pub fn events_page(
                     &transaction,
                     channel_id,
                     &message.message_id,
-                )
-                .unwrap_or_default();
+                )?;
             }
             let bytes = serialized_len(&event_json(&event));
             // Always include at least one event, so one maximal message can
@@ -487,8 +486,7 @@ pub fn snapshot_page(
                     &transaction,
                     channel_id,
                     &message.message_id,
-                )
-                .unwrap_or_default();
+                )?;
             }
             let bytes = serialized_len(&message_json(&message, Some(message.seq)));
             if !messages.is_empty() && serialized + bytes > MAX_PAGE_SERIALIZED_BYTES {
@@ -1025,5 +1023,23 @@ mod tests {
             snapshot_page(&connection, &context, &channel_id, None, 0, Some(9), 1).unwrap_err();
         assert_eq!(error, AuthError::StaleGeneration);
         assert_eq!(error.status().as_u16(), 409);
+    }
+
+    #[test]
+    fn a_page_fails_when_its_files_cannot_be_read() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        insert_message_event(&connection, &channel_id, &agent_id, 2, "body");
+        assert!(events_page(&connection, &context, &channel_id, 0, 1, None).is_ok());
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; ALTER TABLE message_attachments RENAME TO gone",
+            )
+            .expect("break the file list");
+        let page = events_page(&connection, &context, &channel_id, 0, 1, None);
+        assert_eq!(page.err(), Some(AuthError::Internal));
+        let page = snapshot_page(&connection, &context, &channel_id, None, 0, None, 1);
+        assert_eq!(page.err(), Some(AuthError::Internal));
     }
 }

@@ -1,0 +1,30 @@
+  POSTQUAY LIVE    LOCAL DAEMON    live operator view
+● Live   1 channels   updated 0s ago   profile: acme · online · stream: connected
+ ╭ V · DEPARTURE ─────────────────────────────────────────────────────────────────────────────────╮
+ │ No coordination read yet.                                                                      │
+ │ Preview  01a2b74d-c496-7a3b-adf6-f35043e36843 · expires 2026-12-27T11:55:56Z                   │
+ │ Responsibilities  0 items   Will be unassigned  0                                              │
+ │ Coordinator  vacant   Successor  none                                                          │
+ │ Type LEAVE in the confirmation · the role moves only to an accepted successor                  │
+ │ STALE · re-read with R before changing                                                         │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │          ╭ CONFIRM · LEAVE ─────────────────────────────────────────────────────────╮          │
+ │          │ Type LEAVE: █                                                            │          │
+ │          │ Tab next · Enter submit · Esc cancel                                     │          │
+ │          ╰──────────────────────────────────────────────────────────────────────────╯          │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ↑↓ Successor   Enter Preview   R Re-read   Esc Close   Q Detach
+  LEAVE confirms · the role moves only to an accepted successor
+  Departure preview ready for checkout · type LEAVE to confirm.

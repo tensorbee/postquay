@@ -6,6 +6,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
 import { api, ApiError, useAction, useData, type Me, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
+import { IDENTITY_CHANGED } from '@/lib/session'
 import { ago, clock, day } from '@/lib/utils'
 
 interface Passkey {
@@ -27,10 +28,16 @@ function signInAgain(cause: unknown): boolean {
   return cause instanceof ApiError && cause.code === 'passkey_required'
 }
 
-/** Prove with a passkey that the person is still here. */
-async function usePasskey() {
+/** Prove with a passkey that the person this page shows is still here. */
+async function usePasskey(me: Me) {
   const options = await api<{ challenge: string; site: string }>('POST', '/sign-in/start')
   await api('POST', '/sign-in', await signWithPasskey(options))
+  // The browser offers every passkey it has, also another person's.
+  const { me: now } = await api<ServerState>('GET', '/state')
+  if (now?.account_id !== me.account_id || now.organisation_id !== me.organisation_id) {
+    window.dispatchEvent(new Event(IDENTITY_CHANGED))
+    throw new Error('That passkey belongs to someone else, who is now signed in.')
+  }
 }
 
 export function Settings({
@@ -60,7 +67,7 @@ export function Settings({
         setAsking(true)
         return
       }
-      await usePasskey()
+      await usePasskey(me)
       options = await api<CreateOptions>('POST', '/passkeys/start')
     }
     await api('POST', '/passkeys', {
@@ -238,7 +245,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
       await send()
     } catch (cause) {
       if (me.has_password || !signInAgain(cause)) throw cause
-      await usePasskey()
+      await usePasskey(me)
       await send()
     }
     setOpen(false)

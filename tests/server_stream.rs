@@ -351,3 +351,32 @@ fn an_organisation_b_credential_receives_no_hint_for_organisation_a() {
 
     let _ = server.stop_gracefully();
 }
+
+/// The first conversation after joining is the one people notice most. An open
+/// socket must learn about its new channel at once, not at its next recheck.
+#[test]
+fn a_channel_joined_while_connected_gets_hints_at_once() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-1", ORG_A));
+    let mut socket = connect(&server, Some(&token)).expect("connect");
+    let ready = read_json(&mut socket);
+    assert_eq!(ready["channels"].as_array().map(Vec::len), Some(0));
+
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    set_read_timeout(&mut socket, Duration::from_secs(5));
+    assert_eq!(
+        read_json(&mut socket)["channel_id"].as_str(),
+        Some(channel_id)
+    );
+    let agent_id = channel["agent_id"].as_str().expect("agent");
+    let session = create_session(&server, &token, channel_id, agent_id);
+    let sent = publish_question(&server, &token, channel_id, &session);
+    let hint = loop {
+        let hint = read_json(&mut socket);
+        if hint["head_seq"] == sent["seq"] {
+            break hint;
+        }
+    };
+    assert_eq!(hint["channel_id"].as_str(), Some(channel_id));
+}

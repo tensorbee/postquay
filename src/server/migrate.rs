@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -31,6 +31,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (15, include_str!("schema/015_retention_policy.sql")),
     (16, include_str!("schema/016_keys.sql")),
     (17, include_str!("schema/017_passwords.sql")),
+    (18, include_str!("schema/018_transfer_index.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];

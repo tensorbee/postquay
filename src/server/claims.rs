@@ -865,35 +865,22 @@ pub fn claim(
     }
 
     // An effect whose backing lease is no longer live cannot be resumed by the
-    // next holder. Promote every such `intent`/`started` effect on the message
-    // or thread root before the hold check, so the refusal is durable and the
-    // row is resolvable by the recorder or an admin.
-    promote_abandoned_effects(
-        &transaction,
-        &channel.channel_id,
-        &input.message_id,
-        false,
-        &now_text,
-    )?;
-    if thread_id != input.message_id {
-        promote_abandoned_effects(
-            &transaction,
-            &channel.channel_id,
-            &thread_id,
-            false,
-            &now_text,
-        )?;
-    }
+    // next holder. Promote every such `intent`/`started` effect in the thread
+    // before the hold check, so the refusal is durable and the row is resolvable
+    // by the recorder or an admin.
+    promote_abandoned_effects_for_work(&transaction, &channel.channel_id, &thread_id, &now_text)?;
 
     // An unresolved uncertain external effect holds the work for review. The
-    // hold covers the claimed message and the thread root (S6-R4).
+    // work is the whole thread, whichever reply the effect was recorded on.
     let uncertain: Option<(String, String)> = transaction
         .query_row(
-            "SELECT effect_id, effect_ref FROM claim_effects
-             WHERE channel_id = ?1 AND message_id IN (?2, ?3)
-               AND phase = 'uncertain' AND resolution IS NULL
-             ORDER BY created_at, effect_id LIMIT 1",
-            params![channel.channel_id, input.message_id, thread_id],
+            "SELECT e.effect_id, e.effect_ref FROM claim_effects e
+             JOIN messages m
+               ON m.channel_id = e.channel_id AND m.message_id = e.message_id
+             WHERE e.channel_id = ?1 AND m.thread_id = ?2
+               AND e.phase = 'uncertain' AND e.resolution IS NULL
+             ORDER BY e.created_at, e.effect_id LIMIT 1",
+            params![channel.channel_id, thread_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -1411,7 +1398,8 @@ pub fn resolve_effect(
         .is_some(),
         _ => false,
     };
-    let admin = context.org.role.is_admin() || membership.role == membership::ChannelRole::Admin;
+    let admin = crate::server::membership::is_org_admin(&transaction, context)?
+        || membership.role == membership::ChannelRole::Admin;
     if !live_recorder && !admin {
         return Err(AuthError::Forbidden);
     }
@@ -2885,5 +2873,55 @@ mod tests {
         )
         .expect("holder claims");
         let _ = (&fixture.admin_account, &fixture.member_account);
+    }
+
+    #[test]
+    fn an_unsettled_action_on_a_reply_holds_the_whole_thread() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let root = question(&mut connection, &fixture, Some("sam"));
+        let session = &fixture.member_session.session_id;
+        let answer = crate::server::messages::PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: session.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(root.clone()),
+            subject: String::new(),
+            body: "Working on it".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        let now = FixedClock::at(T0 + 11).now();
+        crate::server::messages::publish(&mut connection, &fixture.member, &answer, now)
+            .expect("answer");
+        let input = claim_input(&fixture, &answer.message_id, session);
+        let now = FixedClock::at(T0 + 12).now();
+        let granted = claim(&mut connection, &fixture.member, &input, now).expect("claim");
+        let effect = Uuid::new_v4().to_string();
+        let phases = ["intent", "started"];
+        record_phases(
+            &mut connection,
+            &fixture,
+            &granted,
+            &effect,
+            &phases,
+            T0 + 13,
+        );
+        let later = FixedClock::at(T0 + 13 + LEASE_SECONDS + 1).now();
+        let input = claim_input(&fixture, &root, session);
+        let refused = claim(&mut connection, &fixture.member, &input, later);
+        assert!(
+            matches!(refused, Err(AuthError::EffectUncertain { .. })),
+            "{refused:?}"
+        );
+        let (phase, _) = effect_state(&connection, &fixture.channel_id, &effect);
+        assert_eq!(phase, "uncertain", "the hold outlives the refusal");
     }
 }

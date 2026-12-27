@@ -174,19 +174,13 @@ struct OverrideSeed {
 /// and `transition_previews.proposal_id`, which is the three-table FK cycle a
 /// purge must break before deleting.
 fn seed_override(server: &TestServer, admin_token: &str, channel_id: &str) -> OverrideSeed {
-    let (member_token, member_agent) =
-        join(server, admin_token, channel_id, "subject-b", "builder");
-    // The requester is the member; the work is held by the admin's `infra`
-    // agent, so the override moves it to the member.
-    let member_session = create_session(server, &member_token, channel_id, &member_agent);
-    let work_id = publish_question(
-        server,
-        &member_token,
-        channel_id,
-        1,
-        &member_session,
-        "infra",
-    );
+    let (_, member_agent) = join(server, admin_token, channel_id, "subject-b", "builder");
+    // Somebody else asked; the work is held by the admin's `infra` agent, so
+    // the override moves it to the member.
+    let (asker_token, asker_agent) =
+        join(server, admin_token, channel_id, "subject-asker", "asker");
+    let asker_session = create_session(server, &asker_token, channel_id, &asker_agent);
+    let work_id = publish_question(server, &asker_token, channel_id, 1, &asker_session, "infra");
     let (status, preview) = post(
         server.address,
         &format!("/v1/channels/{channel_id}/transitions/preview"),
