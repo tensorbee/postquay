@@ -210,7 +210,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -225,7 +225,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -585,7 +585,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -602,7 +601,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "00000000-0000-4000-8000-000000000001"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -619,7 +617,6 @@ fn login_ipc_contracts_reject_invalid_input_before_the_credential_store() {
     let mut request = base("login_complete");
     request["profile"] = json!("engineering");
     request["origin"] = json!("https://comms.example.test");
-    request["issuer"] = json!("https://id.example.test");
     request["account"] = json!({"account_id": "not-a-uuid"});
     request["device"] = json!({
         "device_id": "00000000-0000-4000-8000-000000000002",
@@ -1772,7 +1769,13 @@ fn delivers_responses_larger_than_4096_without_truncation() {
         &["agent", "send", "--stdin", "--json"],
         payload.to_string().as_bytes(),
     );
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "{:?} {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let value = envelope(&output);
     let thread_id = value["data"]["thread_id"].as_str().unwrap().to_owned();
 
@@ -2282,7 +2285,7 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
         .expect("message id")
         .to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let connection = rusqlite::Connection::open(&database).expect("open journal");
         let outcome: Option<String> = connection

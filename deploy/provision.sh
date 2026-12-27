@@ -17,19 +17,13 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
 	cat <<'EOF'
-Usage: deploy/provision.sh --domain DOMAIN --acme-email EMAIL --issuer URL
-       --client-id ID --org-id UUID --org-name NAME --bootstrap-subject SUBJECT
+Usage: deploy/provision.sh --domain DOMAIN --acme-email EMAIL
        --admin-cidr CIDR --binary PATH --yes
 
 Required:
   --domain             Operator-owned DNS name served by Caddy, for example
                        comms.example.invalid (a placeholder, never a real host).
   --acme-email         ACME account email for certificate issuance.
-  --issuer             HTTPS OIDC issuer URL.
-  --client-id          Public PKCE client id registered with the issuer.
-  --org-id             Organisation UUID pinned in the server configuration.
-  --org-name           Organisation display name (1-128 characters).
-  --bootstrap-subject  Bootstrap administrator subject (1-256 characters).
   --admin-cidr         SSH source CIDR for the firewall, for example
                        203.0.113.0/24 (a documentation placeholder).
   --binary             Path to the operator-provided postquay binary.
@@ -54,11 +48,6 @@ need_arg() {
 
 DOMAIN=""
 ACME_EMAIL=""
-ISSUER=""
-CLIENT_ID=""
-ORG_ID=""
-ORG_NAME=""
-BOOTSTRAP_SUBJECT=""
 ADMIN_CIDR=""
 BINARY=""
 YES=0
@@ -73,31 +62,6 @@ while [ "$#" -gt 0 ]; do
 		--acme-email)
 			need_arg "$1" "${2:-}"
 			ACME_EMAIL="$2"
-			shift 2
-			;;
-		--issuer)
-			need_arg "$1" "${2:-}"
-			ISSUER="$2"
-			shift 2
-			;;
-		--client-id)
-			need_arg "$1" "${2:-}"
-			CLIENT_ID="$2"
-			shift 2
-			;;
-		--org-id)
-			need_arg "$1" "${2:-}"
-			ORG_ID="$2"
-			shift 2
-			;;
-		--org-name)
-			need_arg "$1" "${2:-}"
-			ORG_NAME="$2"
-			shift 2
-			;;
-		--bootstrap-subject)
-			need_arg "$1" "${2:-}"
-			BOOTSTRAP_SUBJECT="$2"
 			shift 2
 			;;
 		--admin-cidr)
@@ -128,11 +92,6 @@ done
 [ "$YES" -eq 1 ] || die "refusing without --yes"
 [ -n "$DOMAIN" ] || die "--domain is required"
 [ -n "$ACME_EMAIL" ] || die "--acme-email is required"
-[ -n "$ISSUER" ] || die "--issuer is required"
-[ -n "$CLIENT_ID" ] || die "--client-id is required"
-[ -n "$ORG_ID" ] || die "--org-id is required"
-[ -n "$ORG_NAME" ] || die "--org-name is required"
-[ -n "$BOOTSTRAP_SUBJECT" ] || die "--bootstrap-subject is required"
 [ -n "$ADMIN_CIDR" ] || die "--admin-cidr is required"
 [ -n "$BINARY" ] || die "--binary is required"
 
@@ -150,27 +109,6 @@ case "$ACME_EMAIL" in
 	*@*.*) ;;
 	*) die "--acme-email must contain a domain part" ;;
 esac
-case "$ISSUER" in
-	https://?*) ;;
-	*) die "--issuer must be an https URL" ;;
-esac
-case "$ISSUER" in
-	*[[:space:]]*|*[\"\\]*|*[[:cntrl:]]*) die "--issuer contains characters that are not allowed" ;;
-esac
-case "$CLIENT_ID" in
-	*[!A-Za-z0-9._-]*|'') die "--client-id must use letters, digits, dot, underscore or hyphen" ;;
-esac
-if ! [[ "$ORG_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-	die "--org-id must be a UUID"
-fi
-case "$ORG_NAME" in
-	*[\"\\]*|*[[:cntrl:]]*) die "--org-name contains characters that are not allowed" ;;
-esac
-[ "${#ORG_NAME}" -ge 1 ] && [ "${#ORG_NAME}" -le 128 ] || die "--org-name must be 1-128 characters"
-case "$BOOTSTRAP_SUBJECT" in
-	*[\"\\]*|*[[:cntrl:]]*) die "--bootstrap-subject contains characters that are not allowed" ;;
-esac
-[ "${#BOOTSTRAP_SUBJECT}" -ge 1 ] && [ "${#BOOTSTRAP_SUBJECT}" -le 256 ] || die "--bootstrap-subject must be 1-256 characters"
 if ! [[ "$ADMIN_CIDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; then
 	die "--admin-cidr must be an IPv4 CIDR such as 203.0.113.0/24"
 fi
@@ -214,8 +152,6 @@ if [ ! -f "$SCRIPT_DIR/server.toml.template" ]; then
 	die "server.toml.template is missing next to provision.sh"
 fi
 server_content="$(<"$SCRIPT_DIR/server.toml.template")"
-server_content="${server_content//__POSTQUAY_ISSUER__/$ISSUER}"
-server_content="${server_content//__POSTQUAY_CLIENT_ID__/$CLIENT_ID}"
 server_content="${server_content//__POSTQUAY_PUBLIC_ORIGIN__/https://$DOMAIN}"
 
 tmp_config="$(mktemp /etc/postquay/server.toml.XXXXXX)"
@@ -224,14 +160,6 @@ cleanup() {
 }
 trap cleanup EXIT
 printf '%s\n' "$server_content" >"$tmp_config"
-cat >>"$tmp_config" <<EOF
-
-[[organisations]]
-id = "$ORG_ID"
-name = "$ORG_NAME"
-bootstrap_admin_issuer = "$ISSUER"
-bootstrap_admin_subject = "$BOOTSTRAP_SUBJECT"
-EOF
 # The diagnostic runs as the service user, so the rendered file must already
 # be readable with its final ownership and mode.
 chown root:postquay "$tmp_config"
@@ -296,6 +224,9 @@ systemctl daemon-reload
 # Only after every check passes.
 systemctl enable --now postquay.service
 systemctl enable --now caddy
+# Running this again must also use the new program and settings.
+systemctl restart postquay.service
+systemctl reload-or-restart caddy
 
 cat <<EOF
 
@@ -307,6 +238,9 @@ Provisioning complete. Next operator steps:
      to $ADMIN_CIDR. Keep console recovery available.
   3. From an authorised workstation run:
        deploy/pilot-check.sh --domain $DOMAIN --host root@<this-host>
-  4. Record the live pilot results in the runbook. The automated test suite
-     never contacts this host, a real identity provider or a real domain.
+  4. Create your organisation and the first administrator. This prints a link
+     that connects your computer and adds your passkey:
+       runuser -u postquay -- postquay server setup
+  5. Record the live pilot results in the runbook. The automated test suite
+     never contacts this host or a real domain.
 EOF

@@ -1,28 +1,25 @@
-# Current Sprint, S11
+# Current Sprint, S12
 
-Branch: `sprint/s11`
+Branch: `sprint/s12`
 
-## S11, Cross-platform production readiness
+## S12, Links, keys and the web app
 
-Milestone: Release
+Milestone: Simple setup
 
-Goal: Package, test and recover the first release on all supported systems.
+Goal: Let a team start and join a server without an identity provider or a configuration file.
 
-Exit: Demonstrate one-command URL installation, verified self-update, rollback and recovery on every supported target.
+Exit: Set up a server in a browser, add a second person with one link, exchange a message, then approve an archive with a passkey.
 
-Design: [docs/delivery.md](../delivery.md) and [installation requirements](../installation.md)
+Design: [docs/hld/17-keys-and-web-app.md](../hld/17-keys-and-web-app.md)
 
 Generated from the [plan](SPRINT_PLAN.md) and [backlog](BACKLOG.md). Read the [acceptance checks](../hld/16-development-backlog.md).
 
 | F-ID | Design | Story | Size | Status | Owner | Depends on |
 |---|---|---|---|---|---|---|
-| F-065 | [plan](../../.claude/plans/F-065-design.md) | Native macOS and Windows acceptance | L | done | - | F-014, F-015, F-016, F-017, F-052, F-056 |
-| F-057 | [plan](../../.claude/plans/F-057-design.md) | Cross-platform packaging and upgrades | M | done | - | F-014, F-049, F-065 |
-| F-058 | [plan](../../.claude/plans/F-058-design.md) | Terminal accessibility and fault handling | S | done | - | F-038, F-048 |
-| F-059 | [plan](../../.claude/plans/F-059-design.md) | Operational drills and diagnostic redaction | M | done | - | F-032, F-047, F-051 |
-| F-061 | [plan](../../.claude/plans/F-061-design.md) | One-command installation from a stable URL | S | done | - | F-057 |
-| F-062 | [plan](../../.claude/plans/F-062-design.md) | Verified client self-update and rollback | M | done | - | F-057, F-061 |
-| F-060 | [plan](../../.claude/plans/F-060-design.md) | Release candidate and operator guide | M | done | - | F-056, F-057, F-058, F-059, F-061, F-062 |
+| F-066 | [plan](../../.claude/plans/F-066-design.md) | Invite links and keys replace OpenID | L | done | - | F-019, F-020, F-021 |
+| F-067 | [plan](../../.claude/plans/F-067-design.md) | Passkeys and approval of deletions | L | done | - | F-042, F-046, F-066 |
+| F-068 | [plan](../../.claude/plans/F-068-design.md) | One-command setup for people and folders | M | done | - | F-022, F-050, F-066 |
+| F-069 | [plan](../../.claude/plans/F-069-design.md) | Server web app | L | done | - | F-025, F-066, F-067 |
 
 Ready to start: none
 

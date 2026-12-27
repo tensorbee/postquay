@@ -1,0 +1,141 @@
+import { setNonce } from 'get-nonce'
+import { StrictMode, useCallback, useEffect, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import './app.css'
+import { Frame, Page, Welcome } from './components/layout'
+import { Link } from './components/link'
+import { Problem } from './components/ui/field'
+import {
+  api,
+  messageOf,
+  SIGNED_OUT,
+  useData,
+  type Approval,
+  type Me,
+  type ServerState,
+} from './lib/api'
+import { describe } from './lib/approvals'
+import { usePath } from './lib/router'
+import { Approve } from './pages/approve'
+import { Channels } from './pages/channels'
+import { Computers } from './pages/computers'
+import { People } from './pages/people'
+import { Settings } from './pages/settings'
+import { Join, Setup, SignIn } from './pages/welcome'
+
+// Lets the dialog library add its one scroll-lock style under the strict policy.
+const nonce = document.querySelector<HTMLMetaElement>('meta[name=csp-nonce]')?.content
+if (nonce) setNonce(nonce)
+
+function App() {
+  const path = usePath()
+  const [state, setState] = useState<ServerState>()
+  const [error, setError] = useState<string>()
+  const refresh = useCallback(async () => {
+    try {
+      setState(await api<ServerState>('GET', '/state'))
+      setError(undefined)
+    } catch (cause) {
+      setError(messageOf(cause))
+    }
+  }, [])
+  useEffect(() => {
+    void refresh()
+    const signedOut = () => void refresh()
+    window.addEventListener(SIGNED_OUT, signedOut)
+    return () => window.removeEventListener(SIGNED_OUT, signedOut)
+  }, [refresh])
+
+  if (!state) {
+    return error ? (
+      <Welcome title="The server did not answer">
+        <Problem>{error}</Problem>
+      </Welcome>
+    ) : null
+  }
+  if (state.needs_setup) return <Setup state={state} />
+  const join = /^\/join\/([^/]+)$/.exec(path)?.[1]
+  if (join) return <Join code={join} state={state} onSignedIn={refresh} />
+  // A command-line session may look around, but `/sign-in` always offers the
+  // passkey that lets a person change things.
+  if (!state.me || path === '/sign-in') return <SignIn state={state} onSignedIn={refresh} />
+  return <SignedIn me={state.me} state={state} path={path} onChanged={refresh} />
+}
+
+function SignedIn({
+  me,
+  state,
+  path,
+  onChanged,
+}: {
+  me: Me
+  state: ServerState
+  path: string
+  onChanged: () => Promise<void>
+}) {
+  const waiting = useData<{ approvals: Approval[] }>('/approvals')
+  const { reload } = waiting
+  useEffect(() => {
+    const again = () => void reload()
+    window.addEventListener('focus', again)
+    return () => window.removeEventListener('focus', again)
+  }, [reload])
+  useEffect(() => void reload(), [path, reload])
+
+  const approval = /^\/approve\/([^/]+)$/.exec(path)?.[1]
+  const channel = /^\/channels\/([^/]+)$/.exec(path)?.[1]
+  const pages: Record<string, () => React.ReactNode> = {
+    '/people': () => <People me={me} />,
+    '/computers': () => <Computers me={me} />,
+    '/settings': () => <Settings me={me} state={state} onChanged={onChanged} />,
+    '/': () => <Channels />,
+    '/setup': () => (
+      <Page title="This server is already set up">
+        <Link className="font-semibold underline" href="/">
+          Go to channels
+        </Link>
+      </Page>
+    ),
+  }
+  const first = approval ? undefined : waiting.data?.approvals[0]
+  return (
+    <Frame
+      me={me}
+      path={path}
+      banner={
+        <>
+          {first ? (
+            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3 font-semibold">
+              {describe(first).title} is waiting for you.
+              <Link className="underline" href={`/approve/${first.approval_id}`}>
+                Review it
+              </Link>
+            </p>
+          ) : null}
+          {me.can_change ? null : (
+            <p className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3">
+              You can look around. To change anything, sign in with your passkey.
+              <Link className="font-semibold underline" href={`/sign-in?next=${path}`}>
+                Sign in
+              </Link>
+            </p>
+          )}
+        </>
+      }
+    >
+      {approval ? (
+        <Approve key={approval} id={approval} me={me} />
+      ) : channel ? (
+        <Channels channelId={channel} />
+      ) : (
+        (pages[path] ?? (() => <Page title="This page does not exist">{null}</Page>))()
+      )}
+    </Frame>
+  )
+}
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)

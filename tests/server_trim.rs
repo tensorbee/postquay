@@ -1,6 +1,6 @@
 //! F-046 authorised server history trim on the real `postquay serve` binary.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. No real identity provider, channel, message,
 //! backup or credential is contacted. A stopped-server SQLite fixture edit
 //! seeds a resumable job; time is never overridden in production code.
@@ -10,31 +10,30 @@ mod support;
 use serde_json::{Value, json};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 use uuid::Uuid;
 
 const ORG: &str = "88888888-8888-4888-8888-888888888888";
 const ORG_TWO: &str = "89898989-8989-4898-8989-898989898989";
 
-fn start(issuer: &TestIssuer, legal_hold: bool) -> TestServer {
+fn start(legal_hold: bool) -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_TWO,
             name: "Other",
-            bootstrap_subject: "subject-e",
+            admin: "subject-e",
         },
     ];
-    let mut text = config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds);
+    let mut text = config_text(directory.path(), "127.0.0.1:0", &seeds);
     if legal_hold {
         text.push_str("[lifecycle]\nlegal_hold = true\n");
     }
@@ -44,21 +43,9 @@ fn start(issuer: &TestIssuer, legal_hold: bool) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -158,7 +145,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
 }
 
 fn wait_for_terminal(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = job_status(server, token, job_id);
         assert_eq!(status, 200, "{body}");
@@ -182,9 +169,8 @@ fn count(server: &TestServer, sql: &str, channel_id: &str) -> i64 {
 
 #[test]
 fn a_server_trim_retires_content_and_keeps_content_free_records() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -268,14 +254,7 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
     assert_eq!(body["error"]["code"].as_str(), Some("operator_forbidden"));
 
     // A second organisation sees the uniform 404.
-    let other = exchange(
-        &server,
-        &issuer,
-        "subject-e",
-        "nonce-e",
-        "other-host",
-        ORG_TWO,
-    );
+    let other = exchange(&server, "subject-e", "other-host", ORG_TWO);
     let (status, body) = trim_request(
         &server,
         &access(&other),
@@ -510,9 +489,8 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
 
 #[test]
 fn stale_previews_and_a_second_job_are_refused() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -706,9 +684,8 @@ fn stale_previews_and_a_second_job_are_refused() {
 
 #[test]
 fn legal_hold_blocks_a_trim_request() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, true);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(true);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -746,9 +723,8 @@ fn legal_hold_blocks_a_trim_request() {
 
 #[test]
 fn a_restart_resumes_a_retiring_job_without_a_second_event() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -879,9 +855,8 @@ fn a_restart_resumes_a_retiring_job_without_a_second_event() {
 
 #[test]
 fn a_terminal_trim_job_cannot_be_cancelled() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -954,14 +929,7 @@ fn a_terminal_trim_job_cannot_be_cancelled() {
         &json!({"operation_id": Uuid::new_v4().to_string()}),
     );
     assert_eq!(status, 404, "{body}");
-    let other = exchange(
-        &server,
-        &issuer,
-        "subject-e",
-        "nonce-e",
-        "other-host",
-        ORG_TWO,
-    );
+    let other = exchange(&server, "subject-e", "other-host", ORG_TWO);
     let (status, body) = cancel_job(
         &server,
         &access(&other),

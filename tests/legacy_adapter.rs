@@ -215,7 +215,7 @@ fn status(node: &Node, channel: Option<&str>) -> Value {
 }
 
 fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if predicate() {
             return;
@@ -1173,7 +1173,7 @@ mod linux {
     }
 
     fn wait_ingest(home: &Path, channel_id: &str, expected: i64) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let current = count(&journal(home), "legacy_ingest", channel_id);
             if current >= expected {

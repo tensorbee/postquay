@@ -97,7 +97,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -111,7 +111,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;

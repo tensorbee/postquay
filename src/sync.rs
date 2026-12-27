@@ -1498,6 +1498,18 @@ pub fn ingest_events_notifying(
             _ => {}
         }
     }
+    let known_generation: i64 = transaction
+        .query_row(
+            "SELECT generation FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    // Every page carries the newest generation, but the event that raised it
+    // may be on a later page. Stop now, because by then it will not look new.
+    if lifecycle.is_none() && page.has_more && page.generation > known_generation {
+        lifecycle = Some("raised");
+    }
     match lifecycle {
         Some("archived") => {
             transaction
@@ -1515,14 +1527,17 @@ pub fn ingest_events_notifying(
                 page.generation,
             )?;
         }
-        Some("restored") => {
+        Some(_) => {
+            // The computer that restored the channel already recorded this and
+            // may have started it since. Its own old event must not undo that.
             transaction
                 .execute(
                     "UPDATE channels
                      SET desired_state = 'stopped', observed_state = 'stopped',
                          last_error = NULL, updated_at = ?2
-                     WHERE channel_id = ?1",
-                    params![channel_id, now_text()],
+                     WHERE channel_id = ?1
+                       AND (?3 < ?4 OR observed_state = 'archived')",
+                    params![channel_id, now_text(), known_generation, page.generation],
                 )
                 .map_err(|_| journal_error())?;
             crate::messages::hold_older_generation_in_transaction(
@@ -1531,7 +1546,7 @@ pub fn ingest_events_notifying(
                 page.generation,
             )?;
         }
-        _ => {}
+        None => {}
     }
     transaction
         .execute(
@@ -3325,6 +3340,83 @@ mod tests {
         assert_eq!(desired, "stopped", "restore never starts the binding");
         assert_eq!(observed, "stopped");
         assert_eq!(generation, 4);
+    }
+
+    /// The computer that restored a channel records it at once. Starting it and
+    /// then reading the restore event must leave it running.
+    #[test]
+    fn a_restore_this_device_already_knew_about_does_not_stop_it_again() {
+        for (known, expected) in [(4, "running"), (3, "stopped")] {
+            let mut journal = Journal::open_in_memory().unwrap();
+            let channel_id = remote_channel(journal.connection_mut(), 1);
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET desired_state = 'running', observed_state = 'running',
+                         generation = ?2 WHERE channel_id = ?1",
+                    params![channel_id, known],
+                )
+                .unwrap();
+            let restored = lifecycle_event(
+                1,
+                "channel_restored",
+                "{\"restored_at\":\"2026-01-02T00:00:00Z\",\"generation\":4,\"invalidated_invitations\":0,\"coordinator_revision\":1,\"actor_account_id\":\"account\"}",
+            );
+            ingest_events(
+                journal.connection_mut(),
+                &channel_id,
+                DEVICE,
+                &lifecycle_page(4, restored),
+            )
+            .unwrap();
+            let desired: String = journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state FROM channels WHERE channel_id = ?1",
+                    params![channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(desired, expected, "known generation {known}");
+        }
+    }
+
+    /// A computer far behind learns the new generation pages before the restore
+    /// event. It must stop then, and never run on.
+    #[test]
+    fn a_new_generation_stops_the_channel_before_its_event_arrives() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running',
+                     generation = 2 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        let agent_id = sender_agent(journal.connection(), &channel_id);
+        queued_row(journal.connection(), &channel_id, &agent_id, 2);
+        let page = EventsPage {
+            events: vec![lifecycle_event(1, "roster_changed", "{}")],
+            next_after_seq: 1,
+            head_seq: 2,
+            generation: 4,
+            visible_from_seq: 1,
+            has_more: true,
+            retention_revision: 0,
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page).unwrap();
+        let (desired, queued): (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, (SELECT count(*) FROM outbox) FROM channels
+                 WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((desired.as_str(), queued), ("stopped", 0));
     }
 
     #[test]

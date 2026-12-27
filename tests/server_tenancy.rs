@@ -1,16 +1,15 @@
 //! Integration tests for F-020 organisation membership and administrator
 //! grants against the real `postquay serve` binary. Two synthetic organisations
 //! are bootstrapped from configuration and two synthetic accounts sign in
-//! through the in-process OIDC issuer. No real provider, keyring or identity is
+//! through one-use invites. No real provider, keyring or identity is
 //! used.
 
 mod support;
 
 use rusqlite::params;
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, patch, post, private_tempdir,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, patch, post, private_tempdir,
     wait_until_ready,
 };
 
@@ -19,24 +18,24 @@ const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
 const NAME_A: &str = "Synthetic A";
 const NAME_B: &str = "Synthetic B";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: NAME_A,
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: NAME_B,
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -46,34 +45,24 @@ fn start(issuer: &TestIssuer) -> TestServer {
 
 fn exchange(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> (u16, Value) {
-    let token = issuer.browser_token(subject, nonce);
-    let mut body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
+    let body = json!({
+        "invite": invite(server.address, subject, organisation_id),
         "device": {"hostname_label": hostname, "platform": "linux"},
     });
-    if let Some(organisation_id) = organisation_id {
-        body["organisation_id"] = json!(organisation_id);
-    }
     post(server.address, "/v1/auth/exchange", &body, None)
 }
 
 fn exchange_ok(
     server: &TestServer,
-    issuer: &TestIssuer,
     subject: &str,
-    nonce: &str,
     organisation_id: Option<&str>,
     hostname: &str,
 ) -> Value {
-    let (status, body) = exchange(server, issuer, subject, nonce, organisation_id, hostname);
+    let (status, body) = exchange(server, subject, organisation_id, hostname);
     assert_eq!(status, 200, "exchange failed: {body}");
     body
 }
@@ -144,11 +133,10 @@ fn active_human_admins(database: &std::path::Path, org_id: &str) -> i64 {
 
 #[test]
 fn two_tenants_sign_in_and_only_see_their_own_organisation() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
+    let server = start();
 
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
-    let b = exchange_ok(&server, &issuer, "subject-b", "nonce-b", None, "host-b");
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
+    let b = exchange_ok(&server, "subject-b", None, "host-b");
     assert_eq!(a["organisation"]["org_id"].as_str(), Some(ORG_A));
     assert_eq!(a["organisation"]["name"].as_str(), Some(NAME_A));
     assert_eq!(b["organisation"]["org_id"].as_str(), Some(ORG_B));
@@ -193,29 +181,11 @@ fn two_tenants_sign_in_and_only_see_their_own_organisation() {
 
 #[test]
 fn exchange_resolves_memberships_and_pre_provisions_people() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
-    let b = exchange_ok(&server, &issuer, "subject-b", "nonce-b", None, "host-b");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
+    let b = exchange_ok(&server, "subject-b", None, "host-b");
     let a_token = access(&a);
     let b_token = access(&b);
-
-    // No membership: the caller learns its verified issuer and subject.
-    let (status, body) = exchange(
-        &server,
-        &issuer,
-        "subject-none",
-        "nonce-none",
-        None,
-        "host-x",
-    );
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("org_membership_required")
-    );
-    assert_eq!(body["issuer"].as_str(), Some(issuer.issuer()));
-    assert_eq!(body["subject"].as_str(), Some("subject-none"));
 
     // An administrator pre-provisions a second person before first sign-in.
     let (status, created) = post(
@@ -224,8 +194,7 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-c",
+            "name": "subject-c",
         }),
         Some(&a_token),
     );
@@ -233,7 +202,7 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
     assert_eq!(created["state"].as_str(), Some("active"));
     let subject_c_account = created["account_id"].as_str().expect("account").to_owned();
 
-    let c = exchange_ok(&server, &issuer, "subject-c", "nonce-c", None, "host-c");
+    let c = exchange_ok(&server, "subject-c", None, "host-c");
     assert_eq!(c["organisation"]["org_id"].as_str(), Some(ORG_A));
     assert_eq!(account(&c), subject_c_account);
     let c_token = access(&c);
@@ -257,8 +226,7 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-c",
+            "name": "subject-c",
         }),
         Some(&a_token),
     );
@@ -277,71 +245,34 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"].as_str(), Some("account_not_found"));
 
-    // An account with two memberships must select one; each selection pins it.
-    let (status, _) = post(
+    // An invite pins the organisation it came from, even for an account that
+    // belongs to two.
+    let (status, multi) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-multi",
+            "name": "subject-multi",
         }),
         Some(&a_token),
     );
-    assert_eq!(status, 201);
+    assert_eq!(status, 201, "{multi}");
     let (status, _) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-multi",
+            "account_id": multi["account_id"],
         }),
         Some(&b_token),
     );
     assert_eq!(status, 201);
 
-    let (status, body) = exchange(
-        &server,
-        &issuer,
-        "subject-multi",
-        "nonce-multi-1",
-        None,
-        "host-m",
-    );
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("organisation_required")
-    );
-    let organisations = body["organisations"].as_array().expect("organisations");
-    assert_eq!(organisations.len(), 2);
-    let ids: Vec<&str> = organisations
-        .iter()
-        .filter_map(|organisation| organisation["org_id"].as_str())
-        .collect();
-    assert!(ids.contains(&ORG_A));
-    assert!(ids.contains(&ORG_B));
-
-    let multi_a = exchange_ok(
-        &server,
-        &issuer,
-        "subject-multi",
-        "nonce-multi-2",
-        Some(ORG_A),
-        "host-m",
-    );
+    let multi_a = exchange_ok(&server, "subject-multi", Some(ORG_A), "host-m");
     assert_eq!(multi_a["organisation"]["org_id"].as_str(), Some(ORG_A));
-    let multi_b = exchange_ok(
-        &server,
-        &issuer,
-        "subject-multi",
-        "nonce-multi-3",
-        Some(ORG_B),
-        "host-m",
-    );
+    let multi_b = exchange_ok(&server, "subject-multi", Some(ORG_B), "host-m");
     assert_eq!(multi_b["organisation"]["org_id"].as_str(), Some(ORG_B));
 
     // A membership can also be added by account ID.
@@ -351,8 +282,7 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
         &json!({
             "role": "member",
             "kind": "workload",
-            "issuer": issuer.issuer(),
-            "subject": "subject-d",
+            "name": "subject-d",
         }),
         Some(&b_token),
     );
@@ -369,14 +299,7 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
         Some(&a_token),
     );
     assert_eq!(status, 201, "{added}");
-    let d = exchange_ok(
-        &server,
-        &issuer,
-        "subject-d",
-        "nonce-d",
-        Some(ORG_A),
-        "host-d",
-    );
+    let d = exchange_ok(&server, "subject-d", Some(ORG_A), "host-d");
     assert_eq!(d["organisation"]["org_id"].as_str(), Some(ORG_A));
 
     let _ = server.stop_gracefully();
@@ -384,11 +307,10 @@ fn exchange_resolves_memberships_and_pre_provisions_people() {
 
 #[test]
 fn a_revoked_device_fails_the_next_request_and_refresh_while_others_work() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let d1 = exchange_ok(&server, &issuer, "subject-a", "nonce-d1", None, "host-1");
-    let d2 = exchange_ok(&server, &issuer, "subject-a", "nonce-d2", None, "host-2");
-    let b = exchange_ok(&server, &issuer, "subject-b", "nonce-b", None, "host-b");
+    let server = start();
+    let d1 = exchange_ok(&server, "subject-a", None, "host-1");
+    let d2 = exchange_ok(&server, "subject-a", None, "host-2");
+    let b = exchange_ok(&server, "subject-b", None, "host-b");
     assert_ne!(device(&d1), device(&d2), "each enrolment is a device");
     let d1_token = access(&d1);
     let d2_token = access(&d2);
@@ -445,10 +367,9 @@ fn a_revoked_device_fails_the_next_request_and_refresh_while_others_work() {
 
 #[test]
 fn cross_tenant_reads_and_writes_are_uniform_404() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
-    let b = exchange_ok(&server, &issuer, "subject-b", "nonce-b", None, "host-b");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
+    let b = exchange_ok(&server, "subject-b", None, "host-b");
     let a_token = access(&a);
     let b_token = access(&b);
     let a_account = account(&a);
@@ -553,9 +474,8 @@ fn cross_tenant_reads_and_writes_are_uniform_404() {
 
 #[test]
 fn the_last_active_human_administrator_is_protected() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
     let a_account = account(&a);
     let a_path = format!("/v1/admin/members/{a_account}");
@@ -579,8 +499,7 @@ fn the_last_active_human_administrator_is_protected() {
         &json!({
             "role": "admin",
             "kind": "workload",
-            "issuer": issuer.issuer(),
-            "subject": "subject-w",
+            "name": "subject-w",
         }),
         Some(&a_token),
     );
@@ -601,13 +520,12 @@ fn the_last_active_human_administrator_is_protected() {
         &json!({
             "role": "admin",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-e",
+            "name": "subject-e",
         }),
         Some(&a_token),
     );
     assert_eq!(status, 201);
-    let e = exchange_ok(&server, &issuer, "subject-e", "nonce-e", None, "host-e");
+    let e = exchange_ok(&server, "subject-e", None, "host-e");
     let e_token = access(&e);
     let (status, body) = patch(
         server.address,
@@ -645,9 +563,8 @@ fn the_last_active_human_administrator_is_protected() {
 
 #[test]
 fn two_concurrent_demotions_leave_exactly_one_human_administrator() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let b = exchange_ok(&server, &issuer, "subject-b", "nonce-b", None, "host-b");
+    let server = start();
+    let b = exchange_ok(&server, "subject-b", None, "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -657,14 +574,13 @@ fn two_concurrent_demotions_leave_exactly_one_human_administrator() {
         &json!({
             "role": "admin",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": "subject-f",
+            "name": "subject-f",
         }),
         Some(&b_token),
     );
     assert_eq!(status, 201, "{added}");
     let f_account = added["account_id"].as_str().expect("account").to_owned();
-    let f = exchange_ok(&server, &issuer, "subject-f", "nonce-f", None, "host-f");
+    let f = exchange_ok(&server, "subject-f", None, "host-f");
     let f_token = access(&f);
 
     let address = server.address;
@@ -703,9 +619,8 @@ fn two_concurrent_demotions_leave_exactly_one_human_administrator() {
 
 #[test]
 fn bootstrap_is_a_no_op_on_restart_and_restores_a_disabled_pinned_admin() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
     let a_account = account(&a);
 
@@ -757,9 +672,8 @@ fn bootstrap_is_a_no_op_on_restart_and_restores_a_disabled_pinned_admin() {
 
 #[test]
 fn tokens_and_secrets_never_appear_in_logs_or_the_server_database() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange_ok(&server, &issuer, "subject-a", "nonce-a", None, "host-a");
+    let server = start();
+    let a = exchange_ok(&server, "subject-a", None, "host-a");
     let a_token = access(&a);
     let a_refresh = refresh(&a);
     let a_device = device(&a);

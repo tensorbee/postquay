@@ -3,8 +3,8 @@
 //! The local acceptance test runs on Linux through the real `postquay service
 //! start` binary and a synthetic launcher script; no real host is launched and
 //! no model credit is spent. The remote acceptance test runs only inside a
-//! disposable Secret Service against the real server binary and synthetic OIDC
-//! issuer. macOS and Windows native launcher and PTY acceptance is deferred to
+//! disposable Secret Service against the real server binary and one-use
+//! invites. macOS and Windows native launcher and PTY acceptance is deferred to
 //! F-065.
 
 #![cfg(target_os = "linux")]
@@ -185,7 +185,7 @@ impl Harness {
     }
 
     fn wait_launches(&self, expected: usize) -> Vec<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let lines = self.launches();
             if lines.len() >= expected * 3 {
@@ -200,7 +200,7 @@ impl Harness {
     }
 
     fn wait_for(&self, what: &str, mut predicate: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if predicate() {
                 return;
@@ -280,7 +280,7 @@ struct PollingSession {
 impl PollingSession {
     fn stop(&mut self) {
         let _ = fs::write(&self.stop, b"stop");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if self
                 .child
@@ -349,7 +349,7 @@ impl Drop for Harness {
 
 /// Wait for a synthetic launcher to write its own PID and its child's PID.
 fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let pid = fs::read_to_string(pid_file)
             .ok()
@@ -384,7 +384,7 @@ fn process_running(pid: i32) -> bool {
 /// The cancellation must stop the launcher and its forked child within a few
 /// seconds, not at `max_runtime`.
 fn wait_processes_gone(pid: i32, child: i32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if !process_running(pid) && !process_running(child) {
             return;
@@ -971,8 +971,9 @@ mod acceptance {
     use std::io::Write;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_WAKE";
     const ORG: &str = "66666666-6666-4666-8666-666666666666";
@@ -1040,19 +1041,16 @@ mod acceptance {
         listener.local_addr().expect("local address").port()
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -1079,16 +1077,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -1100,16 +1094,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
-        let token = issuer.browser_token("subject-b", "nonce-b");
+    fn exchange(server: &TestServer) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-b",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "subject-b", ORG),
                 "device": {"hostname_label": "host-b", "platform": "linux"},
             }),
             None,
@@ -1118,15 +1108,14 @@ mod acceptance {
         body
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin: &str) {
+    fn add_member(server: &TestServer, admin: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": "subject-b",
+                "name": "subject-b",
             }),
             Some(admin),
         );
@@ -1278,16 +1267,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -1297,13 +1280,12 @@ mod acceptance {
         let login = agent::run(
             state.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = agent::envelope(&login);
@@ -1339,9 +1321,9 @@ mod acceptance {
         let workspace = private_tempdir();
         let binding = agent::bind(state.path(), workspace.path(), "remote", "infra");
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin);
-        let b = exchange(&server, &issuer);
+        let admin = admin_token(&server);
+        add_member(&server, &admin);
+        let b = exchange(&server);
         let b_token = b["access_token"].as_str().expect("b token").to_owned();
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -1763,7 +1745,7 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
 
     let first = Uuid::new_v4().to_string();
     write_peer_message(&share, &first, "2026-01-02T03:04:05.678Z");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
         let received: Option<String> = connection

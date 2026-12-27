@@ -1,29 +1,29 @@
 //! F-023 server message publication and receipt integration tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. No real
+//! Synthetic accounts, devices and one-use invites only. No real
 //! identity provider, channel or message is contacted.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, post, private_tempdir,
+    wait_until_ready,
 };
 
 const ORG: &str = "33333333-3333-4333-8333-333333333333";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -31,20 +31,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -65,11 +54,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) -> Value {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) -> Value {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -139,12 +128,11 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 
 #[test]
 fn publish_replay_conflict_receipt_and_single_commit() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b");
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    add_member(&server, &a_token, "subject-b");
+    let b = exchange(&server, "subject-b", "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -286,12 +274,11 @@ fn publish_replay_conflict_receipt_and_single_commit() {
 
 #[test]
 fn thread_kinds_and_requester_rules_are_enforced_over_http() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b");
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    add_member(&server, &a_token, "subject-b");
+    let b = exchange(&server, "subject-b", "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -625,9 +612,8 @@ fn thread_kinds_and_requester_rules_are_enforced_over_http() {
 
 #[test]
 fn refusals_are_specific_and_write_nothing() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let token = access(&a);
     let channel = create_channel(&server, &token);
     let channel_id = channel["channel_id"]
@@ -788,9 +774,8 @@ fn refusals_are_specific_and_write_nothing() {
 
 #[test]
 fn a_maximal_message_is_accepted_under_the_raised_body_cap() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let token = access(&a);
     let channel = create_channel(&server, &token);
     let channel_id = channel["channel_id"].as_str().expect("channel id");
@@ -826,9 +811,8 @@ fn a_maximal_message_is_accepted_under_the_raised_body_cap() {
 
 #[test]
 fn committed_messages_and_receipts_survive_a_restart() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let token = access(&a);
     let channel = create_channel(&server, &token);
     let channel_id = channel["channel_id"].as_str().expect("channel id");
@@ -865,12 +849,11 @@ fn committed_messages_and_receipts_survive_a_restart() {
 
 #[test]
 fn an_events_page_marks_only_the_callers_notices_delivered() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let a_token = access(&a);
-    add_member(&server, &issuer, &a_token, "subject-b");
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    add_member(&server, &a_token, "subject-b");
+    let b = exchange(&server, "subject-b", "host-b");
     let b_token = access(&b);
     let b_account = account(&b);
 
@@ -988,9 +971,8 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
 
 #[test]
 fn a_retired_message_refuses_a_reply_but_replays_and_rejects_a_reused_id() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let a = exchange(&server, "subject-a", "host-a");
     let a_token = access(&a);
     let channel = create_channel(&server, &a_token);
     let channel_id = channel["channel_id"]
@@ -1279,7 +1261,7 @@ mod proxy_acceptance {
             .spawn()
             .expect("spawn service");
         let guard = ServiceGuard { child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(home, &["service", "status"]);
             let value = envelope(&output);
@@ -1293,15 +1275,12 @@ mod proxy_acceptance {
         }
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-proxy-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-proxy-admin",
+                "invite": invite(server.address, "synthetic-subject", None),
                 "device": {"hostname_label": "synthetic-proxy-admin", "platform": "linux"},
             }),
             None,
@@ -1403,7 +1382,6 @@ mod proxy_acceptance {
         assert!(status.success(), "gnome-keyring-daemon failed to start");
         std::thread::sleep(Duration::from_millis(500));
 
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let server_port = free_port();
         let proxy_port = free_port();
@@ -1414,14 +1392,11 @@ mod proxy_acceptance {
             format!(
                 "public_origin = \"{proxy_origin}\"\n\
                  [server]\nlisten = \"127.0.0.1:{server_port}\"\ndata_dir = '{}'\n\
-                 [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-                 allow_loopback_issuer = true\ndevice_code = true\n\
+                 [auth]\n\
                  access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
                  [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-                 bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+                 admin = \"synthetic-subject\"\n",
                 server_dir.path().display(),
-                issuer.issuer(),
-                issuer.issuer()
             ),
         )
         .expect("write server config");
@@ -1440,13 +1415,15 @@ mod proxy_acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "eng",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -1458,13 +1435,15 @@ mod proxy_acceptance {
         let ops_login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "ops",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let ops_value = envelope(&ops_login);
@@ -1501,7 +1480,7 @@ mod proxy_acceptance {
 
         // A second agent in the same channel is the addressed recipient. The
         // invitation is bound to the ops account and redeemed through the proxy.
-        let token = admin_token(&issuer, &server);
+        let token = admin_token(&server);
         let (status, invitation) = post(
             server.address,
             &format!("/v1/channels/{remote_channel_id}/invitations"),

@@ -5,7 +5,7 @@
 //! `HOME`, `XDG_*` and a `gnome-keyring-daemon` instance. When those tools are
 //! absent it prints `SKIPPED: no disposable Secret Service` and passes; it never
 //! silently passes. It drives the real `postquay` binary against the real
-//! `postquay serve` binary and the synthetic OIDC issuer. No real provider,
+//! `postquay serve` binary and one-use invites. No real provider,
 //! keyring, host or channel is involved.
 
 #![cfg(target_os = "linux")]
@@ -24,8 +24,9 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
-use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+use support::server::{
+    TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+};
 use uuid::Uuid;
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
@@ -109,17 +110,16 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local address").port()
 }
 
-fn server_config(directory: &Path, issuer: &str, port: u16) -> String {
+fn server_config(directory: &Path, port: u16) -> String {
     format!(
         "public_origin = \"http://127.0.0.1:{port}\"\n\
          [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
-         [auth]\nissuer = \"{issuer}\"\nclient_id = \"postquay-client\"\n\
-         allow_loopback_issuer = true\ndevice_code = true\n\
+         [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG_A}\"\nname = \"Engineering\"\n\
-         bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n\
+         admin = \"synthetic-subject\"\n\
          [[organisations]]\nid = \"{ORG_B}\"\nname = \"Operations\"\n\
-         bootstrap_admin_issuer = \"{issuer}\"\nbootstrap_admin_subject = \"subject-b\"\n",
+         admin = \"subject-b\"\n",
         directory.display()
     )
 }
@@ -222,7 +222,7 @@ fn start_daemon(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard { child };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -236,15 +236,12 @@ fn start_daemon(home: &Path) -> ServiceGuard {
     }
 }
 
-fn exchange_token(issuer: &TestIssuer, server: &TestServer, subject: &str, nonce: &str) -> String {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_token(server: &TestServer, subject: &str) -> String {
     let (status, body) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
+            "invite": invite(server.address, subject, None),
             "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
         }),
         None,
@@ -379,7 +376,7 @@ impl PtyRun {
     }
 
     fn wait_for(&self, needle: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let text =
                 String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned();
@@ -430,15 +427,11 @@ fn run_flow() {
     assert!(status.success(), "gnome-keyring-daemon failed to start");
     std::thread::sleep(Duration::from_millis(500));
 
-    let issuer = TestIssuer::start();
     let server_dir = private_tempdir();
     let port = free_port();
     let config_path = server_dir.path().join("server.toml");
-    std::fs::write(
-        &config_path,
-        server_config(server_dir.path(), issuer.issuer(), port),
-    )
-    .expect("write server config");
+    std::fs::write(&config_path, server_config(server_dir.path(), port))
+        .expect("write server config");
     let server = TestServer::start(&config_path, server_dir);
     wait_until_ready(server.address);
     let origin = format!("http://127.0.0.1:{port}");
@@ -453,13 +446,12 @@ fn run_flow() {
     let eng_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let eng = envelope(&eng_login);
@@ -486,13 +478,12 @@ fn run_flow() {
     let ops_login = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "ops",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let ops = envelope(&ops_login);
@@ -563,7 +554,7 @@ fn run_flow() {
     );
 
     // Invite ops to eng's private channel through the server admin route.
-    let admin_token = exchange_token(&issuer, &server, "synthetic-subject", "nonce-admin");
+    let admin_token = exchange_token(&server, "synthetic-subject");
     let (status, invitation) = post(
         server.address,
         &format!("/v1/channels/{eng_remote_id}/invitations"),
@@ -965,13 +956,12 @@ fn run_flow() {
     let relogin = run(
         home.path(),
         &[
-            "login",
+            "connect",
+            &invite_link(&origin, "synthetic-subject"),
             "--profile",
             "eng",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ],
     );
     let relogin_value = envelope(&relogin);

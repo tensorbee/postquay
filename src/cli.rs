@@ -20,6 +20,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod onboard;
+mod server_admin;
+
 const MAX_STDIN: usize = crate::contract::STDIN_BYTES;
 const MAX_INVITATION: usize = 512;
 const RESERVED_FIELDS: &[&str] = &[
@@ -355,7 +358,7 @@ enum Route {
     },
     Service(ServiceCommand),
     Serve {
-        config: String,
+        config: Option<String>,
         check: bool,
     },
     Channel(ChannelCommand),
@@ -390,7 +393,14 @@ enum Route {
         args: Vec<String>,
     },
     SessionRevoke(String),
-    Login(LoginOptions),
+    Connect(onboard::ConnectOptions),
+    Here(onboard::HereOptions),
+    Web(onboard::WebOptions),
+    Run {
+        program: String,
+        args: Vec<String>,
+    },
+    Server(server_admin::ServerOptions),
     ProfileLogout(String),
     ProfileList {
         all: bool,
@@ -449,14 +459,6 @@ struct DoctorOptions {
     json: bool,
     bundle: Option<String>,
     require_service: bool,
-}
-
-struct LoginOptions {
-    profile: String,
-    origin: String,
-    organisation_id: Option<String>,
-    device_code: bool,
-    yes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -543,13 +545,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
             reconcile_required,
         )),
         Route::Service(command) => service_command(command),
-        Route::Serve { config, check } => {
-            if check {
-                crate::server::check_config(&config)
-            } else {
-                crate::server::serve(&config)
-            }
-        }
+        Route::Serve { config, check } => match config {
+            Some(config) if check => crate::server::check_config(&config),
+            config => crate::server::serve(config.as_deref()),
+        },
         Route::Channel(command) => channel_command(command),
         Route::History(command) => history_command(command),
         Route::Wake(command) => wake_command(command),
@@ -571,9 +570,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ttl_seconds,
             program,
             args,
-        } => session_launch(binding, ttl_seconds, program, args),
+        } => session_launch(binding, ttl_seconds, program, args, true),
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
-        Route::Login(options) => login(options),
+        Route::Connect(options) => onboard::connect(options),
+        Route::Here(options) => onboard::here(options),
+        Route::Web(options) => onboard::web(options),
+        Route::Run { program, args } => onboard::run_agent(program, args),
+        Route::Server(options) => server_admin::server(options),
         Route::ProfileLogout(profile) => profile_logout(profile),
         Route::ProfileList { all } => service_result(service::profile_list(all)),
         Route::DeviceSetLabel { profile, label } => {
@@ -671,6 +674,11 @@ fn route(args: &[String], has_session: bool) -> Route {
                         | "sync"
                         | "session"
                         | "login"
+                        | "connect"
+                        | "here"
+                        | "run"
+                        | "web"
+                        | "server"
                         | "profile"
                         | "queue"
                         | "backup"
@@ -703,7 +711,19 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "roster" => route_roster(rest),
         [first, rest @ ..] if first == "sync" => route_sync(rest),
         [first, rest @ ..] if first == "session" => route_session(rest),
-        [first, rest @ ..] if first == "login" => route_login(rest),
+        [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
+        [first, rest @ ..] if first == "web" => onboard::route_web(rest),
+        [first, rest @ ..] if first == "here" => onboard::route_here(rest),
+        [first, program, args @ ..] if first == "run" => Route::Run {
+            program: program.clone(),
+            args: args.to_vec(),
+        },
+        [first, rest @ ..] if first == "server" => server_admin::route_server(rest),
+        [first, ..] if first == "login" => Route::Failure(ErrorBody::new(
+            "unsupported",
+            false,
+            "`login` was replaced. Ask your administrator for a link, then run: postquay connect LINK",
+        )),
         [first, rest @ ..] if first == "profile" => route_profile(rest),
         [first, rest @ ..] if first == "device" => route_device(rest),
         [first, rest @ ..] if first == "queue" => route_queue(rest),
@@ -1339,80 +1359,10 @@ fn route_serve(args: &[String]) -> Route {
             _ => return Route::Failure(ErrorBody::unsupported()),
         }
     }
-    match config {
-        Some(config) => Route::Serve { config, check },
-        None => Route::Failure(ErrorBody::missing_config()),
+    if check && config.is_none() {
+        return Route::Failure(ErrorBody::missing_config());
     }
-}
-
-fn route_login(args: &[String]) -> Route {
-    let mut profile: Option<String> = None;
-    let mut origin: Option<String> = None;
-    let mut organisation: Option<String> = None;
-    let mut device_code = false;
-    let mut yes = false;
-
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--profile" => {
-                if profile.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => profile = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--origin" => {
-                if origin.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => origin = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--organisation" => {
-                if organisation.is_some() {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                match args.get(index + 1) {
-                    Some(value) => organisation = Some(value.clone()),
-                    None => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-                }
-                index += 2;
-            }
-            "--device-code" => {
-                if device_code {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                device_code = true;
-                index += 1;
-            }
-            "--yes" => {
-                if yes {
-                    return Route::Failure(ClientError::InvalidLoginArgs.to_error_body());
-                }
-                yes = true;
-                index += 1;
-            }
-            _ => return Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-        }
-    }
-
-    match (profile, origin) {
-        (Some(profile), Some(origin)) => Route::Login(LoginOptions {
-            profile,
-            origin,
-            organisation_id: organisation,
-            device_code,
-            yes,
-        }),
-        _ => Route::Failure(ClientError::InvalidLoginArgs.to_error_body()),
-    }
+    Route::Serve { config, check }
 }
 
 fn route_profile(args: &[String]) -> Route {
@@ -4867,6 +4817,7 @@ fn session_launch(
     ttl_seconds: u64,
     program: String,
     args: Vec<String>,
+    announce: bool,
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
@@ -4898,7 +4849,9 @@ fn session_launch(
         "agent": data.get("agent").cloned().unwrap_or(serde_json::Value::Null),
         "expires_in_seconds": data.get("expires_in_seconds").cloned().unwrap_or(serde_json::Value::Null),
     });
-    eprintln!("{info}");
+    if announce {
+        eprintln!("{info}");
+    }
 
     let mut child = match session::spawn(&program, &args, capability, root) {
         Ok(child) => child,
@@ -4925,189 +4878,6 @@ fn session_revoke(session_id: &str) -> ExitCode {
     service_result(service::session_revoke(session_id))
 }
 
-fn login(options: LoginOptions) -> ExitCode {
-    if !client::validate_profile_name(&options.profile) {
-        return failure(ClientError::InvalidProfile.to_error_body());
-    }
-    let origin = match client::validate_origin(&options.origin) {
-        Ok(origin) => origin,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let organisation_id = match options.organisation_id.as_deref() {
-        None => None,
-        Some(value) => match Uuid::parse_str(value) {
-            Ok(uuid) => Some(uuid.to_string()),
-            Err(_) => return failure(ClientError::InvalidLoginArgs.to_error_body()),
-        },
-    };
-
-    // Preflight: the profile name and origin are valid and the OS credential
-    // store is usable. A locked or missing store fails before any browser flow.
-    let preflight = match service::login_preflight(&options.profile, &origin) {
-        Ok(value) => value,
-        Err(error) => return service_failure(error),
-    };
-    if preflight.get("ok").and_then(Value::as_bool) != Some(true) {
-        return print_service_value(&preflight);
-    }
-    // A signed-out profile at the same origin offers its previous device id so
-    // the server can reuse the device row. A different origin never supplies it.
-    let previous_device_id = preflight
-        .get("data")
-        .and_then(|data| data.get("device_id"))
-        .and_then(Value::as_str)
-        .filter(|value| Uuid::parse_str(value).is_ok())
-        .map(str::to_owned);
-
-    let config = match client::http::fetch_auth_config(&origin) {
-        Ok(config) => config,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let issuer = match client::validate_issuer(&config.issuer) {
-        Ok(issuer) => issuer,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    let discovery = match client::oidc::discover(&issuer) {
-        Ok(discovery) => discovery,
-        Err(error) => return failure(error.to_error_body()),
-    };
-
-    let (id_token, flow, nonce) = if options.device_code {
-        if !config.device_code {
-            return failure(ClientError::UnsupportedDeviceCode.to_error_body());
-        }
-        let grant = match client::oidc::start_device(&discovery, &config) {
-            Ok(grant) => grant,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        let id_token = match client::oidc::poll_device(&discovery, &config, &grant, |grant| {
-            eprintln!(
-                "Open {} and enter the code {}.",
-                grant.verification_uri, grant.user_code
-            );
-            if let Some(complete) = &grant.verification_uri_complete {
-                eprintln!("Or open {complete} to approve this device.");
-            }
-        }) {
-            Ok(token) => token,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        (id_token, "device", None)
-    } else {
-        let browser = match client::oidc::BrowserFlow::start(&discovery, &config) {
-            Ok(browser) => browser,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        if let Err(error) = browser.open() {
-            return failure(error.to_error_body());
-        }
-        let code = match browser.wait_for_code() {
-            Ok(code) => code,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        let id_token = match browser.finish(&discovery, &config, &code) {
-            Ok(token) => token,
-            Err(error) => return failure(error.to_error_body()),
-        };
-        // Keep the transient nonce copy zeroized on drop.
-        let nonce = Some(browser.nonce.clone());
-        (id_token, "browser", nonce)
-    };
-
-    let mut body = Map::new();
-    body.insert("id_token".into(), json!(id_token.as_str()));
-    body.insert("flow".into(), json!(flow));
-    if let Some(nonce) = &nonce {
-        body.insert("nonce".into(), json!(nonce.as_str()));
-    }
-    if let Some(organisation_id) = &organisation_id {
-        body.insert("organisation_id".into(), json!(organisation_id));
-    }
-    let mut device = Map::new();
-    device.insert("hostname_label".into(), json!(client::suggested_hostname()));
-    device.insert("platform".into(), json!(client::platform()));
-    if let Some(device_id) = &previous_device_id {
-        device.insert("device_id".into(), json!(device_id));
-    }
-    body.insert("device".into(), Value::Object(device));
-
-    let response = match client::http::exchange(&origin, &Value::Object(body)) {
-        Ok(response) => response,
-        Err(error) => return failure(error.to_error_body()),
-    };
-    if response.status != 200 {
-        return failure(auth_server_error(&response.body));
-    }
-    let credentials = match client::http::parse_credentials(&response.body) {
-        Ok(credentials) => credentials,
-        Err(error) => return failure(error.to_error_body()),
-    };
-
-    eprintln!(
-        "Signing in to {origin} as {}.",
-        credentials
-            .username
-            .as_deref()
-            .unwrap_or(credentials.account_id.as_str())
-    );
-    eprintln!("Device label: {}.", credentials.hostname_label);
-    // The server resolves and verifies the organisation during exchange. Show
-    // it before the confirmation prompt and save the verified values.
-    let (Some(verified_organisation_id), Some(verified_organisation_name)) = (
-        credentials.organisation_id.as_deref(),
-        credentials.organisation_name.as_deref(),
-    ) else {
-        let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-        return failure(ClientError::InvalidResponse.to_error_body());
-    };
-    eprintln!("Verified organisation: {verified_organisation_name} ({verified_organisation_id}).");
-    if !options.yes {
-        if !io::stdin().is_terminal() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        eprint!("Save this profile? [y/N] ");
-        if io::stderr().flush().is_err() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        let mut answer = String::new();
-        if io::stdin().read_line(&mut answer).is_err() {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-        if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES") {
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            return failure(ClientError::ConfirmationRequired.to_error_body());
-        }
-    }
-
-    let completion = service::LoginCompletion {
-        profile: &options.profile,
-        origin: &origin,
-        issuer: &issuer,
-        organisation_id: Some(verified_organisation_id),
-        organisation_name: Some(verified_organisation_name),
-        account_id: &credentials.account_id,
-        username: credentials.username.as_deref(),
-        subject: &credentials.subject,
-        device_id: &credentials.device_id,
-        hostname_label: &credentials.hostname_label,
-        refresh_secret: credentials.refresh_secret.as_str(),
-        access_token: credentials.access_token.as_str(),
-        access_expires_at: &credentials.access_expires_at,
-    };
-    match service::login_complete(completion) {
-        Ok(value) => print_service_value(&value),
-        Err(error) => {
-            // The daemon could not persist the profile; revoke the exchange so
-            // the refresh secret we are about to drop cannot be replayed.
-            let _ = client::http::logout(&origin, credentials.refresh_secret.as_str());
-            service_failure(error)
-        }
-    }
-}
-
 fn profile_logout(profile: String) -> ExitCode {
     if !client::validate_profile_name(&profile) {
         return failure(ClientError::InvalidProfile.to_error_body());
@@ -5124,77 +4894,56 @@ fn auth_server_error(body: &Value) -> ErrorBody {
         .and_then(Value::as_str)
         .unwrap_or_default();
     match code {
-        "organisation_required" => {
-            let organisations = body
-                .get("organisations")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| {
-                            let id = item.get("org_id").and_then(Value::as_str)?;
-                            let name = item.get("name").and_then(Value::as_str)?;
-                            Some((id.to_owned(), name.to_owned()))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            ErrorBody::organisation_required(&organisations)
-        }
-        "org_membership_required" => {
-            let issuer = body
-                .get("issuer")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let subject = body
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            ErrorBody::org_membership_required(issuer, subject)
-        }
-        "invalid_token" => {
-            ErrorBody::new("invalid_token", false, "The identity token was rejected.")
-        }
-        "token_expired" => ErrorBody::new("token_expired", false, "The identity token expired."),
-        "nonce_mismatch" => ErrorBody::new(
-            "nonce_mismatch",
+        "invite_not_found" => ErrorBody::new(
+            "invite_not_found",
             false,
-            "The identity token did not match this sign-in.",
+            "This link is not valid. Check that you copied all of it.",
         ),
-        "id_token_replayed" => ErrorBody::new(
-            "id_token_replayed",
+        "invite_expired" => ErrorBody::new(
+            "invite_expired",
             false,
-            "This identity token was already used.",
+            "This link expired. Ask your administrator for a new one.",
+        ),
+        "invite_consumed" => ErrorBody::new(
+            "invite_consumed",
+            false,
+            "This link was already used. Ask your administrator for a new one.",
+        ),
+        "account_disabled" => ErrorBody::new(
+            "account_disabled",
+            false,
+            "This account is turned off. Ask your administrator.",
+        ),
+        "invalid_token" => ErrorBody::new("invalid_token", false, "The key is not valid."),
+        "token_expired" => ErrorBody::new("token_expired", false, "The key expired."),
+        "device_revoked" => ErrorBody::new("device_revoked", false, "The key was turned off."),
+        "too_many_attempts" => ErrorBody::new(
+            "too_many_attempts",
+            true,
+            "Too many attempts. Wait a minute and try again.",
         ),
         "refresh_reuse" => ErrorBody::new(
             "refresh_reuse",
             false,
-            "The refresh secret was already used; sign in again.",
+            "The refresh secret was already used; connect again with a new link.",
         ),
         "grant_revoked" => ErrorBody::new(
             "grant_revoked",
             false,
-            "The sign-in was revoked; sign in again.",
+            "The connection was revoked; connect again with a new link.",
         ),
-        "jwks_unavailable" => ErrorBody::new(
-            "jwks_unavailable",
-            true,
-            "The identity provider keys are unavailable; retry.",
-        ),
-        "payload_too_large" => ErrorBody::new(
-            "payload_too_large",
-            false,
-            "The sign-in request was too large.",
-        ),
+        "payload_too_large" => {
+            ErrorBody::new("payload_too_large", false, "The request was too large.")
+        }
         "invalid_payload" => ErrorBody::new(
             "invalid_payload",
             false,
-            "The service rejected the sign-in payload.",
+            "The service rejected the request.",
         ),
         "invalid_request" => ErrorBody::new(
             "invalid_request",
             false,
-            "The service rejected the sign-in request.",
+            "The service rejected the request.",
         ),
         _ => ErrorBody::new(
             "invalid_response",
@@ -5245,6 +4994,13 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
         .and_then(|error| error.get("code"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if let Some(url) = value
+        .pointer("/error/details/approval_url")
+        .and_then(serde_json::Value::as_str)
+        && io::stderr().is_terminal()
+    {
+        eprintln!("Approve this in your browser, then run the same command again:\n\n  {url}\n");
+    }
     ExitCode::from(service_exit_code(code))
 }
 
@@ -5256,7 +5012,6 @@ fn service_exit_code(code: &str) -> u8 {
         | "binding_disabled"
         | "service_paused"
         | "session_limit"
-        | "jwks_unavailable"
         | "remote_unavailable"
         | "profile_offline"
         | "queue_expired"
@@ -5294,6 +5049,7 @@ fn service_exit_code(code: &str) -> u8 {
         | "forbidden"
         | "not_requester"
         | "grant_required"
+        | "approval_required"
         | "not_coordinator" => 5,
         "stale_generation" | "operation_conflict" | "server_regression" => 6,
         "claim_held"
@@ -5539,7 +5295,46 @@ fn help() -> &'static str {
     "\
 Postquay 0.1.0
 
-Usage:
+Start here:
+  postquay connect LINK         Connect this computer with the link you were sent.
+  postquay here                 Set up this folder: pick a channel and name its agent.
+  postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
+                                postquay run claude.
+  postquay web [--print]        Open your team's web page in the browser; --print
+                                shows the link instead.
+
+Run a server for your team:
+  postquay serve [--config PATH]
+                                Start the server. With no configuration it keeps
+                                its data in your own data folder and listens on
+                                this computer only.
+  postquay server setup [--organisation NAME --name NAME --address URL]
+                                Answer three questions, or give the answers here,
+                                and get your first link.
+  postquay server invite NAME [--admin] [--restore | --new]
+                                Add a person, or make a new link for one.
+  postquay server people        List everyone.
+  postquay server reset NAME    Make a link that replaces a lost passkey.
+  postquay server remove NAME   End a person's access at once.
+  postquay server key create --user NAME [--label TEXT] [--expires DAYSd]
+                                Create a key for a script; it is shown once.
+  postquay server key list      List script keys.
+  postquay server key revoke KEY_ID
+                                Stop a script key now.
+  postquay server approve LINK_OR_ID
+                                Approve a deletion someone asked for.
+                                Every server command takes --config PATH,
+                                --organisation NAME and --json.
+
+All commands:
+  postquay connect LINK [--profile NAME] [--yes] [--json]
+  postquay connect --key-stdin --origin URL [--profile NAME] [--yes] [--json]
+                                Connect with an invite link, or with a script
+                                key read from standard input.
+  postquay here [--channel NAME] [--agent NAME] [--profile NAME] [--local]
+                [--yes]
+                                Join or create the channel, bind this folder and
+                                start receiving. --local uses no server.
   postquay --version [--json]
                                 Print the compiled binary version; --json adds
                                 the managed release label, sequence and target
@@ -5648,8 +5443,6 @@ Usage:
                                 refuses an existing file or symlink. No
                                 credential, token, header, body, subject,
                                 attachment name or local path is ever printed.
-  postquay serve --config PATH  Run the private self-hosted server.
-                                Requires an absolute data_dir in the TOML config.
   postquay serve --config PATH --check-config
                                 Validate the server configuration and data
                                 directory without binding, locking or migrating.
@@ -5669,9 +5462,6 @@ Usage:
                                 Export the durable purge tombstone log from a
                                 read-only connection at mode 0600 for off-host
                                 custody.
-  postquay login --profile NAME --origin URL [--organisation ID]
-                [--device-code] [--yes]
-                                Sign in through the configured identity provider.
   postquay profile list [--all]
                                 List saved profiles and their connection state.
   postquay profile logout --profile NAME
@@ -5768,8 +5558,8 @@ Usage:
                                 disconnected devices and the active backup
                                 retention (unknown). Local scope reads the local
                                 journal and stays within the 2 s budget; server
-                                scope needs a profile, a fresh sign-in and a
-                                human administrator role and returns a one-use
+                                scope needs a profile and a human
+                                administrator role and returns a one-use
                                 ticket with the phrase TRIM NAME ID8 COUNT. It
                                 never prints a body, subject, name, label, path
                                 or token.
@@ -5790,8 +5580,8 @@ Usage:
   postquay history apply --profile NAME --channel NAME_OR_ID
                 --preview PREVIEW_ID --confirm \"TRIM NAME ID8 COUNT\" --json
                                 Request one authorised server trim from an
-                                unexpired server preview. It requires a fresh
-                                sign-in and a human administrator role, records a
+                                unexpired server preview. It requires a human
+                                administrator role and an approval, records a
                                 checkpointed job distinct from a purge and
                                 returns its job ID. A stale, consumed or changed
                                 preview is stale_preview (exit 6), a second job
@@ -5808,8 +5598,8 @@ Usage:
                                 committed threads, messages and bytes with no
                                 undo. A terminal job or a purge job answers
                                 job_not_cancellable (exit 2); an unknown job is
-                                the uniform 404 (exit 3). It requires a fresh
-                                sign-in and a human administrator role.
+                                the uniform 404 (exit 3). It requires a
+                                human administrator role.
   postquay history policy --channel NAME_OR_ID [--profile NAME]
                 --scope local|server (--enable|--disable) [--older-than AGE]
                 [--interval daily|weekly|off] [--max-batch N]
@@ -5821,7 +5611,7 @@ Usage:
                                 and reads the local journal; server scope is
                                 deferred to the worker and needs a profile, a
                                 human channel or organisation administrator, a
-                                fresh sign-in and the exact POLICY phrase. A
+                                approval and the exact POLICY phrase. A
                                 server policy records its grantor, expiry, next
                                 due and last content-free outcome; a volume spike,
                                 an expired grant or a revoked grantor pauses it
@@ -6307,10 +6097,14 @@ validates the configuration and data directory read-only: it never binds,
 locks, migrates or creates anything, and it prints one JSON report. It binds loopback only unless
 allow_non_loopback is set, prints one JSON readiness line after migrations and
 the writer are up, and exposes public health routes plus the auth routes
-(/v1/auth/config, /v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the
+(/v1/auth/exchange, /v1/auth/refresh, /v1/auth/logout), the web app, the
 authenticated GET /v1/session, and organisation-scoped channel, invitation and
-membership routes. Sign-in uses the configured OIDC issuer with browser PKCE or
-the device code flow; tokens are opaque and only hashes are stored server-side.
+membership routes. The server issues its own sign-ins: a one-use link connects a
+computer, a passkey opens the web app and a key signs in a script. Links, keys and
+tokens are random and only their hashes are stored server-side. Archiving, purging,
+trimming and granting a retention policy answer `approval_required` with a link: a
+person approves it with a passkey, or the operator does with `server approve`, and
+the same command then succeeds once.
 Refresh secrets live in the OS credential store, never in a plaintext file.
 TLS termination remains a future story; resumable attachment upload, status,
 completion, cancellation and streamed download are implemented.
@@ -6628,7 +6422,7 @@ mod tests {
     fn routes_serve_with_a_config_path() {
         match route(&args(&["serve", "--config", "/tmp/server.toml"]), false) {
             Route::Serve { config, check } => {
-                assert_eq!(config, "/tmp/server.toml");
+                assert_eq!(config.as_deref(), Some("/tmp/server.toml"));
                 assert!(!check);
             }
             _ => panic!("expected the serve route"),
@@ -6639,7 +6433,7 @@ mod tests {
         ] {
             match route(&args(values), false) {
                 Route::Serve { config, check } => {
-                    assert_eq!(config, "/tmp/server.toml", "{values:?}");
+                    assert_eq!(config.as_deref(), Some("/tmp/server.toml"), "{values:?}");
                     assert!(check, "{values:?}");
                 }
                 _ => panic!("expected the check-config route for {values:?}"),
@@ -6648,10 +6442,13 @@ mod tests {
     }
 
     #[test]
-    fn serve_without_a_config_or_with_extra_options_fails_closed() {
+    fn serve_needs_no_config_and_refuses_extra_options() {
         match route(&args(&["serve"]), false) {
-            Route::Failure(error) => assert_eq!(error.code, "missing_config"),
-            _ => panic!("expected missing_config"),
+            Route::Serve { config, check } => {
+                assert_eq!(config, None, "the usual places are searched");
+                assert!(!check);
+            }
+            _ => panic!("expected the serve route"),
         }
         for values in [
             &["serve", "--config"][..],

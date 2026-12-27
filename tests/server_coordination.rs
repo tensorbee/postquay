@@ -1,6 +1,6 @@
 //! F-034 optional channel coordinator integration tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. No real
+//! Synthetic accounts, devices and one-use invites only. No real
 //! identity provider, channel or message is contacted. The real `postquay
 //! serve` binary and a disposable temporary database are used.
 
@@ -10,9 +10,8 @@ use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::Duration;
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 use tungstenite::WebSocket;
 use tungstenite::client::IntoClientRequest;
@@ -22,17 +21,17 @@ use tungstenite::stream::MaybeTlsStream;
 
 const ORG: &str = "55555555-5555-4555-8555-555555555555";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -40,20 +39,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -74,11 +62,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -98,16 +86,14 @@ fn create_channel(server: &TestServer, token: &str) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -417,7 +403,6 @@ fn coordinator_state(server: &TestServer, channel_id: &str) -> (Option<String>, 
 }
 
 struct World {
-    issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -435,9 +420,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token);
     let channel_id = channel["channel_id"]
@@ -452,33 +436,28 @@ fn world() -> World {
 
     let (member_token, _member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b1",
     );
-    let member_b = exchange(&server, &issuer, "subject-b", "nonce-b2", "host-b2");
+    let member_b = exchange(&server, "subject-b", "host-b2");
     let member_token_b = access(&member_b);
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let member_session_b = create_session(&server, &member_token_b, &channel_id, &member_agent);
 
     let (third_token, third_account, third_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-c",
         "reviewer",
-        "nonce-c",
         "host-c",
     );
     let third_session = create_session(&server, &third_token, &channel_id, &third_agent);
 
     World {
-        issuer,
         server,
         admin_token,
         admin_agent,
@@ -820,7 +799,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
     let (status, denied) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": world.issuer.issuer(), "subject": "subject-d"}),
+        &json!({"role": "member", "kind": "human", "name": "subject-d"}),
         Some(&world.member_token),
     );
     assert_eq!(status, 403, "{denied}");
@@ -907,8 +886,8 @@ fn non_members_and_unknown_revisions_get_the_uniform_errors() {
     let channel_id = &world.channel_id;
 
     // An org member who is not in the channel sees the uniform 404.
-    add_member(server, &world.issuer, &world.admin_token, "subject-d");
-    let outsider = exchange(server, &world.issuer, "subject-d", "nonce-d", "host-d");
+    add_member(server, &world.admin_token, "subject-d");
+    let outsider = exchange(server, "subject-d", "host-d");
     let outsider_token = access(&outsider);
     let (status, denied) = coordination(server, &outsider_token, channel_id, None, &json!({}));
     assert_eq!(status, 404, "{denied}");

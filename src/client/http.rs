@@ -6,7 +6,6 @@
 //! `service_unavailable`.
 
 use super::ClientError;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -49,7 +48,7 @@ fn read_retry_after(response: &ureq::Response) -> Option<u64> {
 
 fn agent() -> ureq::Agent {
     // Do not follow redirects: a compromised origin could otherwise replay a
-    // POST body (ID token, refresh secret or authorization code) to another
+    // POST body (invite, key or refresh secret) to another
     // host. Callers treat a 3xx response as a failed request.
     ureq::AgentBuilder::new()
         .timeout(HTTP_TIMEOUT)
@@ -127,33 +126,8 @@ fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse
     }
 }
 
-pub fn get(url: &str) -> Result<HttpResponse, ClientError> {
-    request("GET", url, None)
-}
-
 pub fn post_json(url: &str, body: &Value) -> Result<HttpResponse, ClientError> {
     request("POST", url, Some(body))
-}
-
-/// Form-encoded POST used by the OIDC token and device endpoints.
-pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<HttpResponse, ClientError> {
-    let agent = agent();
-    match agent.post(url).send_form(fields) {
-        Ok(response) => {
-            let status = response.status();
-            Ok(HttpResponse {
-                status,
-                retry_after: read_retry_after(&response),
-                body: read_body(response)?,
-            })
-        }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
-        Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
-    }
 }
 
 /// `POST /v1/auth/logout` with the refresh secret. The secret is never logged.
@@ -182,25 +156,15 @@ impl AuthHttp for UreqAuthHttp {
     }
 }
 
-/// Server auth configuration from `GET /v1/auth/config`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ServerAuthConfig {
-    pub issuer: String,
-    pub client_id: String,
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub device_code: bool,
+/// Ask what an invite is for without using it up.
+pub fn invite_preview(origin: &str, code: &str) -> Result<HttpResponse, ClientError> {
+    post_json(
+        &format!("{origin}/v1/auth/invite"),
+        &json!({ "invite": code }),
+    )
 }
 
-pub fn fetch_auth_config(origin: &str) -> Result<ServerAuthConfig, ClientError> {
-    let response = get(&format!("{origin}/v1/auth/config"))?;
-    if response.status != 200 {
-        return Err(ClientError::ServiceUnavailable);
-    }
-    serde_json::from_value(response.body).map_err(|_| ClientError::InvalidResponse)
-}
-
-/// Exchange a validated ID token for opaque credentials.
+/// Trade an invite or a script key for opaque credentials.
 pub fn exchange(origin: &str, body: &Value) -> Result<HttpResponse, ClientError> {
     post_json(&format!("{origin}/v1/auth/exchange"), body)
 }
@@ -246,7 +210,6 @@ pub struct IssuedCredentials {
     pub account_id: String,
     pub username: Option<String>,
     pub subject: String,
-    pub issuer: String,
     pub device_id: String,
     pub hostname_label: String,
     pub access_token: Zeroizing<String>,
@@ -265,7 +228,6 @@ impl std::fmt::Debug for IssuedCredentials {
             .debug_struct("IssuedCredentials")
             .field("account_id", &self.account_id)
             .field("subject", &self.subject)
-            .field("issuer", &self.issuer)
             .field("device_id", &self.device_id)
             .field("access_expires_at", &self.access_expires_at)
             .field("refresh_expires_at", &self.refresh_expires_at)
@@ -289,12 +251,6 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
         .map(str::to_owned);
     let subject = account
         .get("subject")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
-        .ok_or(ClientError::InvalidResponse)?
-        .to_owned();
-    let issuer = account
-        .get("issuer")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
         .ok_or(ClientError::InvalidResponse)?
@@ -347,7 +303,6 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
         account_id,
         username,
         subject,
-        issuer,
         device_id,
         hostname_label,
         access_token: Zeroizing::new(access_token.to_owned()),
@@ -412,6 +367,9 @@ pub trait RemoteApi: Send + Sync {
         _device_id: &str,
         _body: &Value,
     ) -> Result<HttpResponse, ClientError> {
+        Err(ClientError::ServiceUnavailable)
+    }
+    fn web_link(&self, _origin: &str, _access_token: &str) -> Result<HttpResponse, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
     fn join_preview(
@@ -1097,6 +1055,14 @@ impl RemoteApi for UreqRemoteApi {
         )
     }
 
+    fn web_link(&self, origin: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
+        bearer_post(
+            &format!("{origin}/v1/auth/web-link"),
+            access_token,
+            &json!({}),
+        )
+    }
+
     fn join_preview(
         &self,
         origin: &str,
@@ -1768,7 +1734,6 @@ mod tests {
                 "account_id": "a",
                 "username": "synthetic-user",
                 "subject": "subject-1",
-                "issuer": "https://id.example.test",
             },
             "device": {"device_id": "d", "hostname_label": "synthetic-host"},
             "access_token": "pqa_SECRETACCESS",
@@ -1786,7 +1751,6 @@ mod tests {
         );
         assert_eq!(credentials.username.as_deref(), Some("synthetic-user"));
         assert_eq!(credentials.subject, "subject-1");
-        assert_eq!(credentials.issuer, "https://id.example.test");
         assert_eq!(&*credentials.access_token, "pqa_SECRETACCESS");
         let debug = format!("{credentials:?}");
         assert!(debug.contains("<redacted>"));

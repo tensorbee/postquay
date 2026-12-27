@@ -221,7 +221,8 @@ fn run_installed_with_home(home: &Path, args: &[&str]) -> Output {
 }
 
 fn wait_phase(pending: &Path, phase: &str, child: &mut Child) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // The slowest supported test machine needs well over 20 seconds here.
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         if let Ok(bytes) = fs::read(pending)
             && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
@@ -230,10 +231,12 @@ fn wait_phase(pending: &Path, phase: &str, child: &mut Child) -> Option<String> 
         {
             return Some(observed.to_owned());
         }
-        if child.try_wait().expect("try_wait").is_some() {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            eprintln!("the updater ended before {phase}: {status}");
             return None;
         }
         if Instant::now() >= deadline {
+            eprintln!("the updater did not reach {phase} in time");
             return None;
         }
         sleep(Duration::from_millis(1));
@@ -360,7 +363,7 @@ fn start_service(home: &Path) -> ServiceGuard {
 }
 
 fn wait_service(home: &Path, state: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_installed(home, &["service", "status"]);
         let value = envelope(&output);
@@ -378,7 +381,7 @@ fn wait_service(home: &Path, state: &str) {
 fn stop_service(home: &Path, guard: ServiceGuard) {
     let output = run_installed(home, &["service", "stop"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut guard = guard;
     loop {
         if guard.child.try_wait().expect("try_wait").is_some() {

@@ -14,6 +14,10 @@ pub const RESPONSE_LIMIT: usize = 1024 * 1024;
 /// Default client and server read/write budget for one local request. A local
 /// command answers within it.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a command waits for the local service to answer. A busy computer
+/// can need several seconds, and giving up reports a failure for work that the
+/// service then does.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Client read budget for a command the daemon answers only after a profile
 /// worker finishes. It is longer than `workers::WORKER_RESULT_TIMEOUT` (75 s),
 /// which itself covers one 30 s HTTP call plus one refresh round trip, so the

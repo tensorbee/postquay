@@ -1,6 +1,6 @@
 //! F-044 retention eligibility and preview on the real `postquay serve` binary.
 //!
-//! Synthetic accounts, devices, an in-process OIDC issuer and a disposable
+//! Synthetic accounts, devices, one-use invites and a disposable
 //! temporary database only. No real identity provider, channel, message,
 //! backup or credential is contacted. The tests prove strict boundaries, the
 //! one-use ticket, the content-free audit and the admin/re-auth gates.
@@ -8,31 +8,30 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 use uuid::Uuid;
 
 const ORG: &str = "77777777-7777-4777-8777-777777777777";
 const ORG_TWO: &str = "78787878-7878-4878-8878-787878787878";
 
-fn start(issuer: &TestIssuer, legal_hold: bool) -> TestServer {
+fn start(legal_hold: bool) -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_TWO,
             name: "Other",
-            bootstrap_subject: "subject-e",
+            admin: "subject-e",
         },
     ];
-    let mut text = config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds);
+    let mut text = config_text(directory.path(), "127.0.0.1:0", &seeds);
     if legal_hold {
         text.push_str("[lifecycle]\nlegal_hold = true\n");
     }
@@ -42,21 +41,9 @@ fn start(issuer: &TestIssuer, legal_hold: bool) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -77,11 +64,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -101,16 +88,14 @@ fn create_channel(server: &TestServer, token: &str, name: &str, agent: &str) -> 
 #[allow(clippy::too_many_arguments)]
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname, ORG);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname, ORG);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -185,9 +170,8 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
 
 #[test]
 fn preview_refuses_agents_archived_channels_and_another_organisation() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -215,12 +199,10 @@ fn preview_refuses_agents_archived_channels_and_another_organisation() {
     // A member who is not a channel admin is refused.
     let (member_token, _, _) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "helper",
-        "nonce-b",
         "member-host",
     );
     let (status, body) = history_preview(
@@ -233,14 +215,7 @@ fn preview_refuses_agents_archived_channels_and_another_organisation() {
     assert_eq!(body["error"]["code"].as_str(), Some("forbidden"));
 
     // Another organisation sees the uniform 404.
-    let other = exchange(
-        &server,
-        &issuer,
-        "subject-e",
-        "nonce-e",
-        "other-host",
-        ORG_TWO,
-    );
+    let other = exchange(&server, "subject-e", "other-host", ORG_TWO);
     let (status, body) = history_preview(
         &server,
         &access(&other),
@@ -277,9 +252,8 @@ fn preview_refuses_agents_archived_channels_and_another_organisation() {
 
 #[test]
 fn an_empty_preview_returns_no_ticket_and_pages_carry_the_revision() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -347,9 +321,8 @@ fn an_empty_preview_returns_no_ticket_and_pages_carry_the_revision() {
 
 #[test]
 fn the_events_route_filters_one_thread_and_refuses_an_absent_one() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]
@@ -433,9 +406,8 @@ fn the_events_route_filters_one_thread_and_refuses_an_absent_one() {
 
 #[test]
 fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let admin_account = account(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
@@ -447,12 +419,10 @@ fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
     let admin_session = create_session(&server, &admin_token, &channel_id, &admin_agent);
     let (member_token, member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "helper",
-        "nonce-b",
         "member-host",
     );
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
@@ -631,9 +601,8 @@ fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
 
 #[test]
 fn a_workload_administrator_is_refused_on_preview_and_status() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, false);
-    let human = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(false);
+    let human = exchange(&server, "subject-a", "admin-host", ORG);
     let human_token = access(&human);
 
     // A workload organisation administrator is an active member with the admin
@@ -644,20 +613,12 @@ fn a_workload_administrator_is_refused_on_preview_and_status() {
         &json!({
             "role": "admin",
             "kind": "workload",
-            "issuer": issuer.issuer(),
-            "subject": "subject-w",
+            "name": "subject-w",
         }),
         Some(&human_token),
     );
     assert_eq!(status, 201, "{body}");
-    let workload = exchange(
-        &server,
-        &issuer,
-        "subject-w",
-        "nonce-w",
-        "workload-host",
-        ORG,
-    );
+    let workload = exchange(&server, "subject-w", "workload-host", ORG);
     let workload_token = access(&workload);
 
     let channel = create_channel(&server, &human_token, "pilot", "infra");
@@ -730,9 +691,8 @@ fn a_workload_administrator_is_refused_on_preview_and_status() {
 
 #[test]
 fn legal_hold_blocks_the_preview_without_writing() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer, true);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "admin-host", ORG);
+    let server = start(true);
+    let admin = exchange(&server, "subject-a", "admin-host", ORG);
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token, "pilot", "infra");
     let channel_id = channel["channel_id"]

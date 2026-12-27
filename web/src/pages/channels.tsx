@@ -1,0 +1,354 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from '@/components/link'
+import { Button } from '@/components/ui/button'
+import { Problem } from '@/components/ui/field'
+import {
+  api,
+  messageOf,
+  useData,
+  type Channel,
+  type ChannelDetail,
+  type Message,
+  type MessagePage,
+} from '@/lib/api'
+import { useLive } from '@/lib/live'
+import { groupThreads, mergeMessages, type Thread } from '@/lib/threads'
+import { ago, clock, cn, fileSize } from '@/lib/utils'
+
+const WINDOW = 200
+
+/** Load the newest messages, follow new ones, and page backwards on request. */
+function useMessages(channel: ChannelDetail | undefined) {
+  const [messages, setMessages] = useState<Message[]>([])
+  const [range, setRange] = useState({ from: 0, floor: 1 })
+  const [error, setError] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  // Where the next reading starts, and the oldest place already shown.
+  const next = useRef(0)
+  const from = useRef(0)
+  const id = channel?.channel_id
+
+  // One reading at a time, so two answers can never arrive in the wrong order.
+  const queue = useRef(Promise.resolve())
+  const inTurn = useCallback((work: () => Promise<void>) => {
+    queue.current = queue.current.then(work).then(
+      () => setError(undefined),
+      (cause) => setError(messageOf(cause)),
+    )
+    return queue.current
+  }, [])
+
+  const read = useCallback(async (channelId: string, after: number, until = Infinity) => {
+    const found: Message[] = []
+    let floor = 1
+    for (;;) {
+      const page = await api<MessagePage>(
+        'GET',
+        `/channels/${channelId}/messages?after_seq=${after}`,
+      )
+      floor = page.visible_from_seq
+      found.push(...page.messages.filter((message) => message.seq <= until))
+      after = page.next_after_seq
+      if (!page.has_more || after >= until) return { found, after, floor }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!channel) return
+    let current = true
+    const start = Math.max(0, channel.head_seq - WINDOW)
+    setMessages([])
+    void inTurn(async () => {
+      const { found, after, floor } = await read(channel.channel_id, start)
+      if (!current) return
+      next.current = after
+      from.current = start
+      setMessages(mergeMessages([], found))
+      setRange({ from: start, floor })
+    })
+    return () => {
+      current = false
+    }
+    // Only a different channel starts over; new messages arrive through `follow`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
+
+  const follow = useCallback(async () => {
+    if (!id) return
+    await inTurn(async () => {
+      const started = next.current
+      let reading = await read(id, started)
+      const others = reading.after - started > reading.found.length
+      // Something other than a message happened. It may have deleted the text of
+      // messages already on the page, so read those again.
+      if (others) reading = await read(id, from.current)
+      const { found, after } = reading
+      next.current = after
+      setMessages((before) => (others ? mergeMessages([], found) : mergeMessages(before, found)))
+    })
+  }, [id, read, inTurn])
+
+  const earlier = useCallback(async () => {
+    if (!id) return
+    setBusy(true)
+    await inTurn(async () => {
+      const start = Math.max(0, from.current - WINDOW)
+      const { found, floor } = await read(id, start, from.current)
+      from.current = start
+      setMessages((before) => mergeMessages(found, before))
+      setRange({ from: start, floor })
+    })
+    setBusy(false)
+  }, [id, read, inTurn])
+
+  return {
+    messages,
+    error,
+    follow,
+    earlier,
+    busy,
+    hasEarlier: range.from >= range.floor,
+  }
+}
+
+export function Channels({ channelId }: { channelId?: string }) {
+  const list = useData<{ channels: Channel[] }>('/channels')
+  const channels = list.data?.channels
+  const { reload } = list
+  // The live stream reports messages, not new channels.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void reload()
+    }, 10_000)
+    return () => window.clearInterval(timer)
+  }, [reload])
+  // Keep showing the first choice when a new channel sorts before it.
+  const [first, setFirst] = useState<string>()
+  const shown = channels?.find((channel) => channel.channel_id === first) ?? channels?.[0]
+  if (shown && shown.channel_id !== first) setFirst(shown.channel_id)
+  const chosen = channelId ?? shown?.channel_id
+  if (list.error && !channels) {
+    return (
+      <div className="p-5 md:p-10">
+        <Problem>{list.error}</Problem>
+      </div>
+    )
+  }
+  if (!channels) return null
+  if (!chosen) {
+    return (
+      <div className="grid max-w-xl gap-3 p-5 md:p-10">
+        <h1 className="text-3xl font-bold">No channels yet</h1>
+        <p>
+          In a project folder on a connected computer, run{' '}
+          <code className="font-mono">postquay here</code>. It makes a channel for that project and
+          it appears here.
+        </p>
+      </div>
+    )
+  }
+  return (
+    <ChannelView
+      key={chosen}
+      channelId={chosen}
+      channels={channels}
+      onListChanged={() => void list.reload()}
+    />
+  )
+}
+
+function ChannelView({
+  channelId,
+  channels,
+  onListChanged,
+}: {
+  channelId: string
+  channels: Channel[]
+  onListChanged: () => void
+}) {
+  const detail = useData<ChannelDetail>(`/channels/${channelId}`)
+  const { messages, error, follow, earlier, busy, hasEarlier } = useMessages(detail.data)
+  const threads = useMemo(() => groupThreads(messages), [messages])
+  const [chosen, setChosen] = useState<string>()
+  const [reading, setReading] = useState(false)
+  const thread = threads.find((entry) => entry.id === chosen) ?? threads[0]
+  const live = useLive((changed) => {
+    if (changed === undefined) onListChanged()
+    if (changed === undefined || changed === channelId) {
+      void follow()
+      void detail.reload()
+    }
+  })
+
+  return (
+    <div className="grid h-full md:grid-cols-[20rem_1fr] md:grid-rows-[auto_1fr]">
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-line bg-white px-5 py-4 md:col-span-2">
+        <nav aria-label="Channels" className="flex flex-wrap gap-1">
+          {channels.map((channel) => (
+            <Link
+              key={channel.channel_id}
+              href={`/channels/${channel.channel_id}`}
+              aria-current={channel.channel_id === channelId ? 'page' : undefined}
+              className={cn(
+                'rounded-control px-3 py-1 font-semibold hover:bg-line',
+                channel.channel_id === channelId && 'bg-ink text-white hover:bg-ink',
+              )}
+            >
+              {channel.name}
+              {channel.phase === 'open' ? '' : ` (${channel.phase})`}
+            </Link>
+          ))}
+        </nav>
+        {detail.data ? (
+          <p className="text-sm text-quiet">
+            {detail.data.agents
+              .filter((agent) => agent.state === 'active')
+              .map((agent) => `${agent.name} (${agent.person})`)
+              .join(', ')}
+          </p>
+        ) : null}
+        <p className="ml-auto text-sm text-quiet" role="status">
+          {live ? 'Live' : 'Reconnecting'}
+        </p>
+      </div>
+      <div
+        className={cn(
+          'border-line md:block md:min-h-0 md:overflow-y-auto md:border-r',
+          reading && 'hidden',
+        )}
+      >
+        <Problem>{error ?? detail.error}</Problem>
+        {threads.length === 0 && detail.data ? (
+          <p className="p-5 text-quiet">No messages yet. They appear here as agents write.</p>
+        ) : null}
+        <ul>
+          {threads.map((entry) => (
+            <li key={entry.id} className="border-b border-line">
+              <button
+                type="button"
+                aria-pressed={entry === thread}
+                onClick={() => {
+                  setChosen(entry.id)
+                  setReading(true)
+                }}
+                className={cn(
+                  'grid w-full gap-1 px-5 py-3 text-left hover:bg-line',
+                  entry === thread && 'md:bg-white md:shadow-[inset_4px_0_0_var(--color-ink)]',
+                )}
+              >
+                <span className="font-semibold break-words">{entry.subject}</span>
+                <span className="flex items-center justify-between gap-3 text-sm text-quiet">
+                  <State thread={entry} />
+                  {ago(entry.latest)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        {hasEarlier ? (
+          <div className="p-5">
+            <Button variant="outline" size="small" disabled={busy} onClick={() => void earlier()}>
+              Show earlier messages
+            </Button>
+          </div>
+        ) : null}
+      </div>
+      <div className={cn('md:block md:min-h-0 md:overflow-y-auto', !reading && 'hidden')}>
+        {thread ? (
+          <Conversation
+            key={thread.id}
+            channelId={channelId}
+            thread={thread}
+            onBack={() => setReading(false)}
+          />
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/** Filled while someone still has to act, outlined once it is settled. */
+function State({ thread }: { thread: Thread }) {
+  const waiting = ['Waiting', 'Seen', 'Needs detail', 'Blocked'].includes(thread.state)
+  return (
+    <span
+      className={cn(
+        'rounded-sm border border-ink px-1.5 text-xs font-semibold text-ink',
+        waiting && 'bg-ink text-white',
+      )}
+    >
+      {thread.state}
+    </span>
+  )
+}
+
+const VERBS: Record<string, string> = {
+  question: 'asked',
+  answer: 'answered',
+  clarification: 'asked for detail',
+  ack: 'saw this',
+  resolution: 'resolved this',
+  status: 'gave an update',
+}
+
+function Conversation({
+  channelId,
+  thread,
+  onBack,
+}: {
+  channelId: string
+  thread: Thread
+  onBack: () => void
+}) {
+  return (
+    <article className="grid max-w-3xl gap-4 p-5 md:p-8">
+      <div className="grid justify-items-start gap-2">
+        <Button variant="quiet" size="small" className="-ml-3 md:hidden" onClick={onBack}>
+          Back to conversations
+        </Button>
+        <h1 className="text-2xl font-bold break-words">{thread.subject}</h1>
+        <State thread={thread} />
+      </div>
+      <ol className="grid gap-6">
+        {thread.messages.map((message) => (
+          <li
+            key={message.message_id}
+            className="arrive -mx-3 grid gap-1 rounded-control px-3 py-2"
+          >
+            <p className="flex flex-wrap items-baseline gap-x-2">
+              <strong>{message.sender}</strong>
+              <span>
+                {VERBS[message.kind] ?? message.kind}
+                {message.kind === 'question' && message.recipient ? ` ${message.recipient}` : ''}
+              </span>
+              <span className="text-sm text-quiet">
+                {message.attribution.username} on {message.attribution.hostname},{' '}
+                <time dateTime={message.created_at}>{clock(message.created_at)}</time>
+              </span>
+            </p>
+            {message.retired ? (
+              <p className="text-quiet">The text of this message was deleted.</p>
+            ) : (
+              <>
+                {message.kind === 'status' ? (
+                  <p className="font-semibold">{message.subject}</p>
+                ) : null}
+                <p className="break-words whitespace-pre-wrap">{message.body}</p>
+              </>
+            )}
+            {message.attachments.map((file) => (
+              <a
+                key={file.file_id}
+                download={file.name}
+                href={`/web/api/channels/${channelId}/messages/${message.message_id}/attachments/${file.file_id}`}
+                className="justify-self-start font-semibold break-all underline"
+              >
+                {file.name} ({fileSize(file.size_bytes)})
+              </a>
+            ))}
+          </li>
+        ))}
+      </ol>
+    </article>
+  )
+}

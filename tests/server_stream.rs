@@ -1,6 +1,6 @@
 //! F-025 real-binary WebSocket hint acceptance tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. The real
+//! Synthetic accounts, devices and one-use invites only. The real
 //! `postquay serve` binary is used; no real provider, keyring or user data is
 //! involved.
 
@@ -10,9 +10,8 @@ use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text_with_access_ttl, post, private_tempdir,
+    OrganisationSeed, TestServer, config_text_with_access_ttl, invite, post, private_tempdir,
     wait_until_ready,
 };
 use tungstenite::client::IntoClientRequest;
@@ -24,23 +23,23 @@ use tungstenite::{Error as WsError, WebSocket};
 const ORG_A: &str = "33333333-3333-4333-8333-333333333333";
 const ORG_B: &str = "44444444-4444-4444-8444-444444444444";
 
-fn start(issuer: &TestIssuer) -> TestServer {
-    start_with_ttl(issuer, 900)
+fn start() -> TestServer {
+    start_with_ttl(900)
 }
 
-fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestServer {
+fn start_with_ttl(access_token_ttl_seconds: u64) -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [
         OrganisationSeed {
             id: ORG_A,
             name: "Synthetic A",
-            bootstrap_subject: "subject-a",
+            admin: "subject-a",
         },
         OrganisationSeed {
             id: ORG_B,
             name: "Synthetic B",
-            bootstrap_subject: "subject-b",
+            admin: "subject-b",
         },
     ];
     std::fs::write(
@@ -48,7 +47,6 @@ fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestSer
         config_text_with_access_ttl(
             directory.path(),
             "127.0.0.1:0",
-            issuer.issuer(),
             &seeds,
             access_token_ttl_seconds,
         ),
@@ -59,20 +57,9 @@ fn start_with_ttl(issuer: &TestIssuer, access_token_ttl_seconds: u64) -> TestSer
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, organisation: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": organisation,
-        "device": {"hostname_label": "host-synthetic", "platform": "linux"},
+        "invite": invite(server.address, subject, organisation),"device": {"hostname_label": "host-synthetic", "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -219,8 +206,7 @@ fn wait_for_close(
 
 #[test]
 fn an_unauthenticated_upgrade_is_refused() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
+    let server = start();
     match connect(&server, None) {
         Err(WsError::Http(response)) => {
             assert_eq!(response.status().as_u16(), 401);
@@ -232,15 +218,14 @@ fn an_unauthenticated_upgrade_is_refused() {
 
 #[test]
 fn ready_then_content_free_hints_then_a_lapsed_grant_closes_with_1008() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
+    let server = start();
 
     // Two devices for the same account: one observes the stream, the other
     // publishes. The observer's grant is then revoked.
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-a1", ORG_A);
+    let observer = exchange(&server, "subject-a", ORG_A);
     let observer_token = access(&observer);
     let observer_device = device_id(&observer);
-    let publisher = exchange(&server, &issuer, "subject-a", "nonce-a2", ORG_A);
+    let publisher = exchange(&server, "subject-a", ORG_A);
     let publisher_token = access(&publisher);
 
     let channel = create_channel(&server, &publisher_token);
@@ -290,11 +275,10 @@ fn ready_then_content_free_hints_then_a_lapsed_grant_closes_with_1008() {
 
 #[test]
 fn an_expired_access_token_closes_the_socket_without_a_hint() {
-    let issuer = TestIssuer::start();
     // A short access lifetime is injected through the server configuration,
     // not an environment hook (ruling R1).
-    let server = start_with_ttl(&issuer, 3);
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-expiry", ORG_A);
+    let server = start_with_ttl(3);
+    let observer = exchange(&server, "subject-a", ORG_A);
     let mut socket = connect(&server, Some(&access(&observer))).expect("authenticated upgrade");
     let ready = read_json(&mut socket);
     assert_eq!(ready["type"].as_str(), Some("ready"));
@@ -311,9 +295,8 @@ fn an_expired_access_token_closes_the_socket_without_a_hint() {
 
 #[test]
 fn a_logout_closes_the_socket_within_the_recheck_window_without_a_hint() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let observer = exchange(&server, &issuer, "subject-a", "nonce-logout", ORG_A);
+    let server = start();
+    let observer = exchange(&server, "subject-a", ORG_A);
     let mut socket = connect(&server, Some(&access(&observer))).expect("authenticated upgrade");
     let ready = read_json(&mut socket);
     assert_eq!(ready["type"].as_str(), Some("ready"));
@@ -340,11 +323,10 @@ fn a_logout_closes_the_socket_within_the_recheck_window_without_a_hint() {
 
 #[test]
 fn an_organisation_b_credential_receives_no_hint_for_organisation_a() {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let a = exchange(&server, &issuer, "subject-a", "nonce-a", ORG_A);
+    let server = start();
+    let a = exchange(&server, "subject-a", ORG_A);
     let a_token = access(&a);
-    let b = exchange(&server, &issuer, "subject-b", "nonce-b", ORG_B);
+    let b = exchange(&server, "subject-b", ORG_B);
     let b_token = access(&b);
 
     let channel = create_channel(&server, &a_token);

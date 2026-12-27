@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -29,6 +29,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (13, include_str!("schema/013_retention.sql")),
     (14, include_str!("schema/014_retention_jobs.sql")),
     (15, include_str!("schema/015_retention_policy.sql")),
+    (16, include_str!("schema/016_keys.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -45,8 +46,9 @@ const V2_TABLES: &[&str] = &[
     "devices",
     "refresh_credentials",
     "access_tokens",
-    "exchanged_id_tokens",
 ];
+/// Dropped by migration 016 with OpenID sign-in.
+const V2_ONLY_TABLES: &[&str] = &["exchanged_id_tokens"];
 const V2_INDEXES: &[&str] = &[
     "accounts_by_subject",
     "devices_by_account",
@@ -196,6 +198,26 @@ const V14_REBUILT_TABLES: &[&str] = &["message_receipts", "claim_fencing_counter
 const V15_TABLES: &[&str] = &["retention_policies"];
 const V15_INDEXES: &[&str] = &["retention_policies_by_due", "retention_policies_by_org"];
 
+const V16_TABLES: &[&str] = &[
+    "server_settings",
+    "invites",
+    "script_keys",
+    "passkeys",
+    "passkey_challenges",
+    "web_sessions",
+    "web_links",
+    "approvals",
+];
+const V16_INDEXES: &[&str] = &[
+    "invites_by_account",
+    "script_keys_by_org",
+    "script_keys_by_device",
+    "passkeys_by_account",
+    "web_sessions_by_account",
+    "web_sessions_by_device",
+    "approvals_by_digest",
+];
+
 #[derive(Debug)]
 #[allow(dead_code)] // Fields are diagnostics for tests and logs; public descriptions stay generic.
 pub enum MigrationError {
@@ -251,6 +273,12 @@ impl From<rusqlite::Error> for MigrationError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error.to_string())
     }
+}
+
+/// Whether another process already brought this database to this version.
+pub fn is_current(connection: &Connection) -> bool {
+    read_application_id(connection).is_ok_and(|id| id == APPLICATION_ID)
+        && read_user_version(connection).is_ok_and(|version| version == SCHEMA_VERSION)
 }
 
 /// Apply every pending migration and validate the resulting schema. Returns
@@ -394,6 +422,13 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
     for trigger in V1_TRIGGERS {
         if !object_exists(connection, "trigger", trigger)? {
             missing.push(format!("trigger {trigger}"));
+        }
+    }
+    if (2..16).contains(&version) {
+        for table in V2_ONLY_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
         }
     }
     if version >= 2 {
@@ -644,6 +679,21 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             if !column_exists(connection, "retention_policies", column)? {
                 missing.push(format!("column retention_policies.{column}"));
             }
+        }
+    }
+    if version >= 16 {
+        for table in V16_TABLES {
+            if !object_exists(connection, "table", table)? {
+                missing.push(format!("table {table}"));
+            }
+        }
+        for index in V16_INDEXES {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
+        if !column_exists(connection, "refresh_credentials", "key_id")? {
+            missing.push("column refresh_credentials.key_id".to_owned());
         }
     }
     if !missing.is_empty() {

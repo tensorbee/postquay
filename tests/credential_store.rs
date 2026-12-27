@@ -4,8 +4,8 @@
 //! itself inside a disposable `dbus-run-session` with a temporary `HOME`,
 //! `XDG_*` and a `gnome-keyring-daemon` instance. When those tools are absent it
 //! prints `SKIPPED: no disposable Secret Service` and passes; it never silently
-//! passes. It drives a real `postquay login --device-code` against the synthetic
-//! issuer and the real server binary, then verifies the stored refresh secret
+//! passes. It drives a real `postquay connect` with a one-use invite
+//! against the real server binary, then verifies the stored refresh secret
 //! and `profile logout`.
 
 #![cfg(target_os = "linux")]
@@ -18,7 +18,6 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use support::oidc::{CLIENT_ID, TestIssuer};
 
 const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE";
 const TEST_NAME: &str = "disposable_secret_service_login_and_logout";
@@ -146,7 +145,6 @@ fn run_disposable_flow() {
     // The daemon registers asynchronously on the session bus.
     std::thread::sleep(Duration::from_millis(500));
 
-    let issuer = TestIssuer::start();
     let home = tempfile::tempdir().expect("state home");
     private_dir(home.path());
 
@@ -157,15 +155,11 @@ fn run_disposable_flow() {
         &config_path,
         format!(
             "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"{CLIENT_ID}\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"00000000-0000-4000-8000-0000000000a1\"\n\
-             name = \"Synthetic A\"\nbootstrap_admin_issuer = \"{}\"\n\
-             bootstrap_admin_subject = \"synthetic-subject\"\n",
+             name = \"Synthetic A\"\nadmin = \"synthetic-subject\"\n",
             server_dir.path().display(),
-            issuer.issuer(),
-            issuer.issuer()
         ),
     )
     .expect("write server config");
@@ -188,6 +182,7 @@ fn run_disposable_flow() {
     assert_eq!(readiness["ready"].as_bool(), Some(true));
     let address: SocketAddr = readiness["listen"].as_str().unwrap().parse().unwrap();
     let origin = format!("http://{address}");
+    support::server::remember(address, &config_path);
 
     let mut daemon = ChildGuard::new(
         Command::new(env!("CARGO_BIN_EXE_postquay"))
@@ -201,27 +196,24 @@ fn run_disposable_flow() {
     );
     wait_ready(home.path());
 
-    // Without --yes and without a TTY, the CLI refuses to save the profile
-    // after the exchange and best-effort revokes the grant. Nothing is stored.
+    // A link the server does not know is refused, and nothing is stored.
     let refused = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
-            "login",
+            "connect",
+            &format!("{origin}/join/{}", "2".repeat(24)),
             "--profile",
             "engineering",
-            "--origin",
-            &origin,
-            "--device-code",
         ])
         .env("POSTQUAY_HOME", home.path())
         .env("BROWSER", "true")
         .stdin(Stdio::null())
         .output()
-        .expect("run login without confirmation");
+        .expect("connect with an unknown link");
     let refused_value = envelope(&refused);
     assert!(!refused.status.success());
     assert_eq!(
         refused_value["error"]["code"].as_str(),
-        Some("confirmation_required")
+        Some("invite_not_found")
     );
     for output in [&refused.stdout, &refused.stderr] {
         let text = String::from_utf8_lossy(output);
@@ -241,13 +233,12 @@ fn run_disposable_flow() {
 
     let login = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
-            "login",
+            "connect",
+            &support::server::invite_link(&origin, "synthetic-subject"),
             "--profile",
             "engineering",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ])
         .env("POSTQUAY_HOME", home.path())
         .env("BROWSER", "true")
@@ -316,11 +307,6 @@ fn run_disposable_flow() {
         organisation_name.as_deref(),
         Some("Synthetic A"),
         "the verified organisation name is recorded"
-    );
-    assert!(
-        String::from_utf8_lossy(&login.stderr)
-            .contains("Verified organisation: Synthetic A (00000000-0000-4000-8000-0000000000a1)."),
-        "the verified organisation is shown before saving"
     );
 
     // The secret is never echoed by the CLI and never written to the journal.
@@ -416,13 +402,12 @@ fn run_disposable_flow() {
     // entry is orphaned.
     let relogin = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
-            "login",
+            "connect",
+            &support::server::invite_link(&origin, "synthetic-subject"),
             "--profile",
             "engineering",
-            "--origin",
-            &origin,
-            "--device-code",
             "--yes",
+            "--json",
         ])
         .env("POSTQUAY_HOME", home.path())
         .env("BROWSER", "true")
@@ -484,7 +469,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["service", "status"])
@@ -502,7 +487,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;

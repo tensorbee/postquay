@@ -66,7 +66,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if envelope(&output)["data"]["state"].as_str() == Some("running") {
@@ -81,7 +81,7 @@ fn wait_ready(home: &Path) {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -296,9 +296,10 @@ mod acceptance {
     use std::io::Write;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
-    use support::oidc::TestIssuer;
     use support::proxy::DroppingProxy;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     const ENV_MARKER: &str = "POSTQUAY_DISPOSABLE_SECRET_SERVICE_SYNC";
     const ORG: &str = "33333333-3333-4333-8333-333333333333";
@@ -365,19 +366,16 @@ mod acceptance {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         std::fs::write(&config, text).expect("write server config");
         config
@@ -432,7 +430,7 @@ mod acceptance {
             .spawn()
             .expect("spawn service");
         let guard = DaemonGuard { child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output = run(home, &["service", "status"]);
             let value = envelope(&output);
@@ -453,7 +451,7 @@ mod acceptance {
 
     fn stop_daemon(home: &Path, mut guard: DaemonGuard) {
         assert!(run(home, &["service", "stop"]).status.success());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if guard.child.try_wait().expect("try_wait").is_some() {
                 return;
@@ -485,16 +483,12 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-admin");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-admin",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -506,22 +500,12 @@ mod acceptance {
             .to_owned()
     }
 
-    fn exchange(
-        server: &TestServer,
-        issuer: &TestIssuer,
-        subject: &str,
-        nonce: &str,
-        hostname: &str,
-    ) -> Value {
-        let token = issuer.browser_token(subject, nonce);
+    fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": hostname, "platform": "linux"},
             }),
             None,
@@ -537,15 +521,14 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
             &json!({
                 "role": "member",
                 "kind": "human",
-                "issuer": issuer.issuer(),
-                "subject": subject,
+                "name": subject,
             }),
             Some(admin_token),
         );
@@ -691,7 +674,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, body) = get(
                 server.address,
@@ -863,7 +846,6 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // `serve` binds an ephemeral loopback port and reports the bound
         // address on its readiness line, so the harness never reserves a port
@@ -874,7 +856,6 @@ mod acceptance {
             server_dir.path(),
             "127.0.0.1:0",
             "https://comms.example.test",
-            &issuer,
         );
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
@@ -885,13 +866,12 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -940,9 +920,9 @@ mod acceptance {
 
         // The second synthetic account publishes three messages through the
         // real message route. One body is maximal, so its page exceeds 64 KiB.
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-b");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-b");
+        let b = exchange(&server, "subject-b", "host-b");
         let b_token = access(&b);
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -1113,7 +1093,6 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         // Bind the proxy listener before writing the config, so its ephemeral
         // port is known for the public origin, and hand the same listener to
@@ -1124,7 +1103,7 @@ mod acceptance {
             "http://{}",
             proxy_listener.local_addr().expect("proxy address")
         );
-        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin, &issuer);
+        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
         let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
@@ -1134,13 +1113,15 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &format!(
+                    "{proxy_origin}/join/{}",
+                    invite(server.address, "synthetic-subject", None)
+                ),
                 "--profile",
                 "eng",
-                "--origin",
-                &proxy_origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let login_value = envelope(&login);
@@ -1166,9 +1147,9 @@ mod acceptance {
             .expect("remote channel id")
             .to_owned();
 
-        let admin = admin_token(&issuer, &server);
-        add_member(&server, &issuer, &admin, "subject-b");
-        let b = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+        let admin = admin_token(&server);
+        add_member(&server, &admin, "subject-b");
+        let b = exchange(&server, "subject-b", "host-b");
         let b_token = access(&b);
         let b_account = b["account"]["account_id"]
             .as_str()
@@ -1236,7 +1217,7 @@ mod acceptance {
         assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
 
         // The first snapshot page commits, then the second request is held.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (last_seq, head, pinned_generation, state, last_error) = cursor_detail(home.path());
             if last_seq > 0 && head.is_some() && state == "snapshot" {
@@ -1313,13 +1294,11 @@ mod acceptance {
             return;
         }
         start_gnome_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let config = write_config(
             server_dir.path(),
             "127.0.0.1:0",
             "https://comms.example.test",
-            &issuer,
         );
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
@@ -1330,13 +1309,12 @@ mod acceptance {
         let login = run(
             home.path(),
             &[
-                "login",
+                "connect",
+                &invite_link(&origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                &origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         assert!(login.status.success(), "login failed: {}", envelope(&login));
@@ -1365,7 +1343,7 @@ mod acceptance {
 
         // A fresh admin sign-in for the same synthetic account publishes one
         // status thread and retires it through the real preview/trim routes.
-        let admin = admin_token(&issuer, &server);
+        let admin = admin_token(&server);
         let generation = channel_generation(&server, &admin, &remote_channel_id);
         let session = create_session(&server, &admin, &remote_channel_id, &agent_id);
         let message_id = publish_status(

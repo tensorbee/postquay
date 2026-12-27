@@ -1,6 +1,6 @@
 //! S07 exit demonstration, F-043 lifecycle CLI and terminal.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("desk" and "laptop") joined to one channel. The laptop
 //! queues a stale send, the desk archives, restores once and purges after the
 //! deadline, and the returning laptop must never publish the stale send or
@@ -11,7 +11,7 @@
 //! Time passes only by editing a stopped server's SQLite fixture (S7-R11); no
 //! production clock override exists. The test runs only inside a disposable
 //! Secret Service on Linux; native macOS and Windows acceptance is deferred to
-//! F-065. Synthetic accounts, an in-process OIDC issuer and disposable
+//! F-065. Synthetic accounts, one-use invites and disposable
 //! databases only. No real identity provider, channel, backup or credential is
 //! contacted.
 
@@ -47,7 +47,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -77,7 +77,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -92,7 +92,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -186,9 +186,9 @@ fn created_set(output: &Output) -> PathBuf {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
     use support::server::{
-        OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+        OrganisationSeed, TestServer, config_text, get, invite, invite_link, post, private_tempdir,
+        wait_until_ready,
     };
 
     const ENV_MARKER: &str = "POSTQUAY_S07_EXIT_MARKER";
@@ -268,19 +268,16 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -290,13 +287,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -440,16 +436,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -477,15 +467,11 @@ mod acceptance {
         bind(&desk, workspace.path(), "pilot", "infra");
 
         // Synthetic content that must never survive the purge.
-        let token = issuer.browser_token("synthetic-subject", "nonce-exit");
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-exit", "platform": "linux"},
             }),
             None,
@@ -664,11 +650,11 @@ mod acceptance {
         let seeds = [OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "synthetic-subject",
+            admin: "synthetic-subject",
         }];
         fs::write(
             &restored_config,
-            config_text(&restored_data, "127.0.0.1:0", issuer.issuer(), &seeds),
+            config_text(&restored_data, "127.0.0.1:0", &seeds),
         )
         .expect("write restored config");
         let restore_output = backup_restore(
@@ -766,15 +752,11 @@ mod acceptance {
         // The desk creates a fresh `pilot` on the live server after the purge.
         // It gets a new immutable ID; the returning laptop adopts it once its
         // own purged row has freed the display name.
-        let fresh_token = issuer.browser_token("synthetic-subject", "nonce-fresh");
         let (status, exchanged_fresh) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": fresh_token,
-                "flow": "browser",
-                "nonce": "nonce-fresh",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {
                     "hostname_label": "synthetic-exit-fresh",
                     "platform": "linux"

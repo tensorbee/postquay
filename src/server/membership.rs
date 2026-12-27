@@ -278,6 +278,8 @@ pub struct CreateChannelInput {
     pub history_policy: HistoryPolicy,
     pub agent_name: String,
     pub operation_id: Option<String>,
+    /// Join the channel of this name when it exists and is open to the team.
+    pub join_existing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,6 +415,30 @@ fn valid_operation_id(operation_id: &str) -> bool {
 /// Create a channel, its first agent and the creator's admin membership, and
 /// append `channel_created` at sequence 1 in one transaction.
 pub fn create_channel(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &CreateChannelInput,
+    now: SystemTime,
+) -> Result<ChannelMembershipResult, AuthError> {
+    match insert_channel(connection, context, input, now) {
+        Err(AuthError::ChannelExists) if input.join_existing => {
+            let channel_id: String = connection
+                .query_row(
+                    "SELECT channel_id FROM channels WHERE org_id = ?1 AND name = ?2",
+                    params![context.org.org_id, input.name],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            let join = JoinChannelInput {
+                agent_name: input.agent_name.clone(),
+            };
+            join_channel(connection, context, &channel_id, &join, now)
+        }
+        result => result,
+    }
+}
+
+fn insert_channel(
     connection: &mut Connection,
     context: &AuthContext,
     input: &CreateChannelInput,
@@ -2009,6 +2035,7 @@ mod tests {
 
     fn create_input(name: &str, agent: &str) -> CreateChannelInput {
         CreateChannelInput {
+            join_existing: false,
             name: name.to_owned(),
             display_name: None,
             visibility: ChannelVisibility::Private,
@@ -2202,14 +2229,17 @@ mod tests {
         );
         for input in [
             CreateChannelInput {
+                join_existing: false,
                 name: "Pilot".to_owned(),
                 ..create_input("pilot", "infra")
             },
             CreateChannelInput {
+                join_existing: false,
                 name: "pilot-".to_owned(),
                 ..create_input("pilot", "infra")
             },
             CreateChannelInput {
+                join_existing: false,
                 agent_name: "Infra".to_owned(),
                 ..create_input("pilot", "infra")
             },

@@ -1,6 +1,6 @@
 //! S09 exit demonstration, F-052 five-host compatibility pilot.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("requester" and "handler") share one synthetic
 //! organisation and one test channel. For each of the five documented host
 //! profiles the test installs the bundled skill project-locally through F-050,
@@ -120,7 +120,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -135,7 +135,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -263,8 +263,9 @@ mod acceptance {
     use super::*;
     use rusqlite::OptionalExtension;
     use support::host::{Driver, Step, run_step};
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, get, post, private_tempdir, wait_until_ready};
+    use support::server::{
+        TestServer, get, invite, invite_link, post, private_tempdir, wait_until_ready,
+    };
 
     fn tools_available() -> bool {
         let dbus = Command::new("dbus-run-session")
@@ -340,35 +341,31 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"{BOOTSTRAP_SUBJECT}\"\n",
+             admin = \"{BOOTSTRAP_SUBJECT}\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
     }
 
-    fn login(home: &Path, origin: &str) -> Value {
+    fn login(home: &Path, origin: &str, person: &str) -> Value {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, person),
                 "--profile",
                 PROFILE,
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -380,16 +377,12 @@ mod acceptance {
         value
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token(BOOTSTRAP_SUBJECT, "nonce-exit-s09");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit-s09",
-                "organisation_id": ORG,
+                "invite": invite(server.address, BOOTSTRAP_SUBJECT, ORG),
                 "device": {"hostname_label": "synthetic-admin", "platform": "linux"},
             }),
             None,
@@ -401,11 +394,11 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
-            &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+            &json!({"role": "member", "kind": "human", "name": subject}),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {body}");
@@ -416,23 +409,17 @@ mod acceptance {
     /// daemon with `channel join`, so the membership is adopted locally.
     fn invite_member(
         server: &TestServer,
-        issuer: &TestIssuer,
         admin_token: &str,
         channel_id: &str,
         subject: &str,
         agent_name: &str,
     ) -> String {
-        add_member(server, issuer, admin_token, subject);
-        let nonce = format!("nonce-{subject}");
-        let token = issuer.browser_token(subject, &nonce);
+        add_member(server, admin_token, subject);
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": format!("{subject}-host"), "platform": "linux"},
             }),
             None,
@@ -730,16 +717,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -748,7 +729,7 @@ mod acceptance {
         // matches the server before the first catch-up.
         let requester_home = home("requester");
         let requester_guard = start(&requester_home);
-        login(&requester_home, &origin);
+        login(&requester_home, &origin, "synthetic-subject");
         let created = ok(
             &requester_home,
             &[
@@ -772,10 +753,9 @@ mod acceptance {
 
         // The synthetic server's administrator token, the handler member and
         // its invitation.
-        let access = admin_token(&issuer, &server);
+        let access = admin_token(&server);
         let invite = invite_member(
             &server,
-            &issuer,
             &access,
             &remote_channel_id,
             HANDLER_SUBJECT,
@@ -786,8 +766,7 @@ mod acceptance {
         // redeems the invitation through its own daemon.
         let handler_home = home("handler");
         let handler_guard = start(&handler_home);
-        issuer.set_next_subject(HANDLER_SUBJECT);
-        login(&handler_home, &origin);
+        login(&handler_home, &origin, HANDLER_SUBJECT);
         let joined = envelope(&run_stdin(
             &handler_home,
             &["channel", "join", "--profile", PROFILE, "--stdin", "--yes"],

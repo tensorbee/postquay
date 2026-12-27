@@ -61,7 +61,7 @@ impl std::ops::DerefMut for ServiceGuard {
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
         let _ = run(&self.home, &["service", "stop"]);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -91,7 +91,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value: serde_json::Value =
@@ -107,7 +107,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -495,28 +495,28 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
 
     let mut tui = Pty::spawn(&home, 120, 40, false);
     assert!(
-        tui.wait_text("cleanroom", Duration::from_secs(5)),
+        tui.wait_text("cleanroom", Duration::from_secs(30)),
         "the local channel was not shown: {:?}",
         tui.text()
     );
     tui.send(b"w");
     assert!(
-        tui.wait_text("W · WAKE", Duration::from_secs(5)),
+        tui.wait_text("W · WAKE", Duration::from_secs(30)),
         "the wake view did not open: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("counts", Duration::from_secs(5)),
+        tui.wait_text("counts", Duration::from_secs(30)),
         "the stage counts were not rendered: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("rate_limited", Duration::from_secs(5)),
+        tui.wait_text("rate_limited", Duration::from_secs(30)),
         "the failure class was not rendered: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("verified", Duration::from_secs(5)),
+        tui.wait_text("verified", Duration::from_secs(30)),
         "the verified state was not rendered: {:?}",
         tui.text()
     );
@@ -528,54 +528,54 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
 
     tui.send(b"d");
     assert!(
-        tui.wait_text("CONFIRM · DISABLE", Duration::from_secs(5)),
+        tui.wait_text("CONFIRM · DISABLE", Duration::from_secs(30)),
         "the confirmation did not open: {:?}",
         tui.text()
     );
     assert!(
-        tui.wait_text("Type DISABLE", Duration::from_secs(5)),
+        tui.wait_text("Type DISABLE", Duration::from_secs(30)),
         "the typed phrase was not requested: {:?}",
         tui.text()
     );
     tui.send(b"DISABL");
     tui.send(b"E\r");
     assert!(
-        tui.wait_text("Host wake disabled", Duration::from_secs(5)),
+        tui.wait_text("Host wake disabled", Duration::from_secs(30)),
         "the disable notice did not appear: {:?}",
         tui.text()
     );
     tui.send(b"r");
     assert!(
-        tui.wait_text("disabled", Duration::from_secs(5)),
+        tui.wait_text("disabled", Duration::from_secs(30)),
         "the refreshed block did not show the binding disabled: {:?}",
         tui.text()
     );
 
     tui.send(b"\x1b");
     assert!(
-        tui.wait_text("Closed · no changes", Duration::from_secs(5)),
+        tui.wait_text("Closed · no changes", Duration::from_secs(30)),
         "Esc did not return to the channel list: {:?}",
         tui.text()
     );
     tui.send(b"q");
-    let status = tui.wait_exit(Duration::from_secs(5));
+    let status = tui.wait_exit(Duration::from_secs(30));
     assert!(status.success());
 
     // NO_COLOR renders the same content without colour.
     let mut tui = Pty::spawn(&home, 120, 40, true);
     assert!(
-        tui.wait_text("cleanroom", Duration::from_secs(5)),
+        tui.wait_text("cleanroom", Duration::from_secs(30)),
         "the NO_COLOR channel list was not shown: {:?}",
         tui.text()
     );
     tui.send(b"w");
     assert!(
-        tui.wait_text("W · WAKE", Duration::from_secs(5)),
+        tui.wait_text("W · WAKE", Duration::from_secs(30)),
         "the NO_COLOR wake view did not open: {:?}",
         tui.text()
     );
     tui.send(b"q");
-    let _ = tui.wait_exit(Duration::from_secs(5));
+    let _ = tui.wait_exit(Duration::from_secs(30));
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);

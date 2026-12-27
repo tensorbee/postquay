@@ -30,7 +30,7 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 fn auth_section() -> &'static str {
-    "[auth]\nissuer = \"https://id.example.test\"\nclient_id = \"postquay-client\"\n"
+    "[auth]\naccess_token_ttl_seconds = 900\n"
 }
 
 fn config_text(data_dir: &Path, listen: &str) -> String {
@@ -87,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(15),
+        Some(16),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -255,17 +255,6 @@ fn serve_reports_readiness_and_health() {
     let readyz: Value = serde_json::from_str(&body).expect("readyz body");
     assert_eq!(readyz["status"].as_str(), Some("ready"));
 
-    let (status, body) = get(server.address, "/v1/auth/config").expect("auth config response");
-    assert_eq!(status, 200);
-    let auth_config: Value = serde_json::from_str(&body).expect("auth config body");
-    assert_eq!(
-        auth_config["issuer"].as_str(),
-        Some("https://id.example.test")
-    );
-    assert_eq!(auth_config["client_id"].as_str(), Some("postquay-client"));
-    assert!(auth_config.get("account").is_none());
-    assert!(auth_config.get("access_token").is_none());
-
     let (status, body) = get(server.address, "/v1/session").expect("session response");
     assert_eq!(status, 401, "tenant routes require a bearer token");
     let session: Value = serde_json::from_str(&body).expect("session body");
@@ -288,23 +277,22 @@ fn serve_reports_readiness_and_health() {
 fn serve_rejects_invalid_configuration() {
     let directory = private_tempdir();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .arg("serve")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run serve without a config");
-    assert_refused(&output, 2, "missing_config");
-
     let missing = directory.path().join("absent.toml");
     assert_refused(&run_serve(&missing), 2, "config_unreadable");
 
-    let no_auth = directory.path().join("no-auth.toml");
+    // A configuration from an OpenID server says what to change.
+    let openid = directory.path().join("openid.toml");
     std::fs::write(
-        &no_auth,
-        format!("[server]\ndata_dir = '{}'\n", directory.path().display()),
+        &openid,
+        format!(
+            "[server]\ndata_dir = '{}'\n[auth]\nissuer = \"https://id.example.test\"\n",
+            directory.path().display()
+        ),
     )
     .expect("write");
-    assert_refused(&run_serve(&no_auth), 2, "invalid_config");
+    let refused = run_serve(&openid);
+    assert_refused(&refused, 2, "invalid_config");
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("postquay server invite"));
 
     let malformed = directory.path().join("malformed.toml");
     std::fs::write(&malformed, "this is not toml").expect("write");
@@ -477,7 +465,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(15));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(16));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));

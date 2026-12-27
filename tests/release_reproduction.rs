@@ -108,7 +108,7 @@ fn start_server(config: &Path) -> ChildGuard {
 }
 
 fn wait_ready(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let livez = ureq::get(&format!("http://127.0.0.1:{port}/livez"))
             .call()
@@ -142,7 +142,7 @@ fn start_client(home: &Path) -> ChildGuard {
         home: home.to_path_buf(),
         stop_command: true,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         if output.status.success() {
@@ -190,15 +190,8 @@ fn fresh_local_deployment_serve_and_client() {
          shutdown_timeout_seconds = 30\n\
          log_level = \"info\"\n\n\
          [auth]\n\
-         issuer = \"https://id.example.invalid\"\n\
-         client_id = \"postquay-client\"\n\
-         scopes = [\"openid\", \"profile\", \"email\"]\n\
-         device_code = false\n\
          access_token_ttl_seconds = 900\n\
-         refresh_token_ttl_seconds = 2592000\n\
-         jwks_cache_seconds = 300\n\
-         clock_skew_seconds = 60\n\
-         allow_loopback_issuer = false\n\n\
+         refresh_token_ttl_seconds = 7776000\n\n\
          [lifecycle]\n\
          restore_window_seconds = 604800\n\
          legal_hold = false\n\

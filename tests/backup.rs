@@ -14,9 +14,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, delete, get, patch, post, private_tempdir,
+    OrganisationSeed, TestServer, config_text, delete, get, invite, patch, post, private_tempdir,
     read_json, wait_until_ready,
 };
 
@@ -25,17 +24,17 @@ const CHUNK: usize = 1024 * 1024;
 const SUBJECT: &str = "Can you deploy?";
 const BODY: &str = "Synthetic body for the restore drill.";
 
-fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
+fn start() -> (TestServer, PathBuf) {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -43,20 +42,9 @@ fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
     (server, config)
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -84,11 +72,11 @@ fn device(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) -> Value {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) -> Value {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -230,7 +218,6 @@ fn envelope(output: &Output) -> Value {
 /// A synthetic server with one published message and attachment, a revoked
 /// device, a disabled membership and an interrupted upload.
 struct Pilot {
-    issuer: TestIssuer,
     server: TestServer,
     config: PathBuf,
     channel_id: String,
@@ -243,19 +230,18 @@ struct Pilot {
 }
 
 fn pilot() -> Pilot {
-    let issuer = TestIssuer::start();
-    let (server, config) = start(&issuer);
+    let (server, config) = start();
 
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
 
-    let member = add_member(&server, &issuer, &admin_token, "subject-b");
+    let member = add_member(&server, &admin_token, "subject-b");
     assert_eq!(member["role"].as_str(), Some("member"));
-    let revoked = exchange(&server, &issuer, "subject-b", "nonce-b", "host-b");
+    let revoked = exchange(&server, "subject-b", "host-b");
     let revoked_token = access(&revoked);
 
-    add_member(&server, &issuer, &admin_token, "subject-c");
-    let disabled = exchange(&server, &issuer, "subject-c", "nonce-c", "host-c");
+    add_member(&server, &admin_token, "subject-c");
+    let disabled = exchange(&server, "subject-c", "host-c");
     let disabled_token = access(&disabled);
 
     let channel = create_channel(&server, &admin_token);
@@ -351,7 +337,6 @@ fn pilot() -> Pilot {
     assert_eq!(status, 200, "{body}");
 
     Pilot {
-        issuer,
         server,
         config,
         channel_id,
@@ -366,20 +351,16 @@ fn pilot() -> Pilot {
 
 /// A fresh data directory and configuration, standing in for a replacement
 /// host. The directory itself is created by the restore.
-fn replacement_host(issuer: &TestIssuer) -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn replacement_host() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let directory = private_tempdir();
     let data_dir = directory.path().join("server-data");
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
-    std::fs::write(
-        &config,
-        config_text(&data_dir, "127.0.0.1:0", issuer.issuer(), &seeds),
-    )
-    .expect("write config");
+    std::fs::write(&config, config_text(&data_dir, "127.0.0.1:0", &seeds)).expect("write config");
     (directory, config, data_dir)
 }
 
@@ -480,7 +461,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(15));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(16));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
@@ -549,7 +530,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
 
     // Restore into a fresh data directory (a simulated replacement host) with
     // the separately replicated deletion log the runbook requires.
-    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (_replacement_dir, restored_config, restored_data) = replacement_host();
     let log_dir = private_tempdir();
     let independent = log_dir.path().join("deletions.jsonl");
     let exported = backup_deletions(&pilot.config, &independent);
@@ -571,7 +552,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(15));
+    assert_eq!(report["schema_version"].as_i64(), Some(16));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -716,7 +697,7 @@ fn restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target() {
     let pilot = pilot();
     let output_dir = private_tempdir();
     let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
-    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (_replacement_dir, restored_config, restored_data) = replacement_host();
 
     // Corrupt one blob.
     let blob_path = std::fs::read_dir(set.join("files").join(&pilot.channel_id))
@@ -787,7 +768,21 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = rusqlite::Connection::open(&database).expect("open the set database");
         connection
             .execute_batch(
-                "DROP TRIGGER events_immutable_delete;
+                "DROP TABLE approvals;
+                 DROP TABLE web_links;
+                 DROP TABLE web_sessions;
+                 DROP TABLE passkey_challenges;
+                 DROP TABLE passkeys;
+                 DROP TABLE invites;
+                 DROP TABLE server_settings;
+                 ALTER TABLE refresh_credentials DROP COLUMN key_id;
+                 DROP TABLE script_keys;
+                 DELETE FROM org_audit WHERE actor_account_id IS NULL;
+                 CREATE TABLE exchanged_id_tokens (
+                     token_hash BLOB PRIMARY KEY CHECK(length(token_hash) = 32),
+                     expires_at TEXT NOT NULL
+                 ) STRICT;
+                 DROP TRIGGER events_immutable_delete;
                  CREATE TRIGGER events_immutable_delete
                  BEFORE DELETE ON events
                  BEGIN
@@ -864,7 +859,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     }
     std::fs::write(set.join("checksums.sha256"), checksums).expect("write checksums");
 
-    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (_replacement_dir, restored_config, restored_data) = replacement_host();
     // A set that predates the tombstone export carries no authoritative log, so
     // the operator supplies a version-only independent log.
     let log_dir = private_tempdir();
@@ -891,7 +886,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        15,
+        16,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -901,15 +896,20 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         ),
         1
     );
-    let (status, channels) = get(
+    // Schema 016 ends every earlier credential, so the person connects again
+    // and keeps the same account and channels.
+    let (status, refused) = get(
         restored_server.address,
         "/v1/channels",
         Some(&pilot.admin_token),
     );
+    assert_eq!(status, 401, "{refused}");
+    let admin_token = access(&exchange(&restored_server, "subject-a", "admin-host"));
+    let (status, channels) = get(restored_server.address, "/v1/channels", Some(&admin_token));
     assert_eq!(status, 200, "{channels}");
     let (status, bytes) = download(
         restored_server.address,
-        &pilot.admin_token,
+        &admin_token,
         &pilot.channel_id,
         &pilot.message_id,
         1,
@@ -967,7 +967,7 @@ fn the_default_set_is_plaintext_and_a_requested_encryptor_fails_closed() {
             .expect("manifest");
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert!(set.join("server.sqlite3").is_file());
-    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (_replacement_dir, restored_config, restored_data) = replacement_host();
     let overridden = backup_restore(&restored_config, &set, &["--no-independent-deletions"]);
     assert_eq!(
         overridden.status.code(),
@@ -1057,7 +1057,7 @@ fi
     let stored = std::fs::read(set.join("server.sqlite3.age")).expect("ciphertext");
     assert_eq!(&stored[..7], b"FAKEAGE", "the set is not plaintext");
 
-    let (_replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (_replacement_dir, restored_config, restored_data) = replacement_host();
     let config = restored_config.display().to_string();
     let set_path = set.display().to_string();
     let without_identity = postquay(
@@ -1104,7 +1104,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(15)
+        Some(16)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);
@@ -1144,7 +1144,7 @@ fn restore_applies_a_deletion_record_before_serving() {
     std::fs::write(&independent, format!("{{\"version\":1}}\n{}\n", record))
         .expect("independent log");
 
-    let (replacement_dir, restored_config, restored_data) = replacement_host(&pilot.issuer);
+    let (replacement_dir, restored_config, restored_data) = replacement_host();
     let restored = backup_restore(
         &restored_config,
         &set,
@@ -1255,7 +1255,7 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
     assert_eq!(restored_report(&exported)["deletions"].as_u64(), Some(0));
 
     // With neither flag the restore refuses and leaves no serveable directory.
-    let (_refused_dir, refused_config, refused_data) = replacement_host(&pilot.issuer);
+    let (_refused_dir, refused_config, refused_data) = replacement_host();
     let refused = backup_restore(&refused_config, &set, &[]);
     assert_eq!(
         refused.status.code(),
@@ -1273,7 +1273,7 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
     );
 
     // The documented path: the independent log is merged and reported.
-    let (_independent_dir, independent_config, independent_data) = replacement_host(&pilot.issuer);
+    let (_independent_dir, independent_config, independent_data) = replacement_host();
     let restored = backup_restore(
         &independent_config,
         &set,
@@ -1298,7 +1298,7 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
 
     // The explicit override restores, reports `deletions_independent:false` and
     // warns without naming a path, channel or content.
-    let (_override_dir, override_config, override_data) = replacement_host(&pilot.issuer);
+    let (_override_dir, override_config, override_data) = replacement_host();
     let overridden = backup_restore(&override_config, &set, &["--no-independent-deletions"]);
     assert_eq!(
         overridden.status.code(),
@@ -1320,7 +1320,7 @@ fn restore_requires_an_independent_deletion_log_or_an_explicit_override() {
     assert!(override_data.join("server.sqlite3").is_file());
 
     // Both flags are contradictory and refused before anything is written.
-    let (_both_dir, both_config, both_data) = replacement_host(&pilot.issuer);
+    let (_both_dir, both_config, both_data) = replacement_host();
     let both = backup_restore(
         &both_config,
         &set,

@@ -18,14 +18,15 @@
 //! streams, SQLite free pages, WAL bytes and the unknown snapshot/off-host
 //! state. A tombstone, never a stored `purged` phase, is the durable record.
 
+use crate::server::approvals;
 use crate::server::config::LifecycleConfig;
 use crate::server::context::AuthContext;
-use crate::server::coordination::{stored_receipt, write_receipt};
+use crate::server::coordination::{digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
 use crate::server::lifecycle::{
     LifecycleInput, consume_ticket, earliest_purge_at, lifecycle_digest, load_phase, load_ticket,
-    require_recent_sign_in, validate_lifecycle, write_audit,
+    validate_lifecycle, write_audit,
 };
 use crate::server::membership::{
     ChannelRole, channel_membership, require_active_member, require_channel_admin,
@@ -377,7 +378,6 @@ pub fn approve(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "archived" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -423,6 +423,26 @@ pub fn approve(
         &context.account_id,
     )? {
         return Err(AuthError::Forbidden);
+    }
+    let already: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM purge_approvals
+             WHERE channel_id = ?1 AND ticket_id = ?2 AND approver_account_id = ?3)",
+            params![&channel.channel_id, &input.ticket_id, &context.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if !already {
+        approvals::require(
+            &transaction,
+            context,
+            &channel.channel_id,
+            "purge_approve",
+            Some(&input.ticket_id),
+            &digest(&[&channel.channel_id, &input.ticket_id]),
+            json!({ "channel": channel.name }),
+            now,
+        )?;
     }
     let inserted = transaction
         .execute(
@@ -507,7 +527,6 @@ pub fn request(
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
-    require_recent_sign_in(&transaction, context, now)?;
     let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
     if phase.phase != "archived" {
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
@@ -571,6 +590,16 @@ pub fn request(
     } else {
         None
     };
+    approvals::require(
+        &transaction,
+        context,
+        &channel.channel_id,
+        "purge",
+        Some(&input.ticket_id),
+        &expected_digest,
+        json!({ "channel": channel.name }),
+        now,
+    )?;
     consume_ticket(&transaction, input, &now_text)?;
     let updated = transaction
         .execute(

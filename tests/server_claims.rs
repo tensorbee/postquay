@@ -1,30 +1,29 @@
 //! F-033 server claim, lease, fencing, effect and shared-receipt integration
 //! tests.
 //!
-//! Synthetic accounts, devices and an in-process OIDC issuer only. No real
+//! Synthetic accounts, devices and one-use invites only. No real
 //! identity provider, channel or external effect is contacted.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "44444444-4444-4444-8444-444444444444";
 
-fn start(issuer: &TestIssuer) -> TestServer {
+fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
     std::fs::write(
         &config,
-        config_text(directory.path(), "127.0.0.1:0", issuer.issuer(), &seeds),
+        config_text(directory.path(), "127.0.0.1:0", &seeds),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -32,20 +31,9 @@ fn start(issuer: &TestIssuer) -> TestServer {
     server
 }
 
-fn exchange(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    hostname: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange(server: &TestServer, subject: &str, hostname: &str) -> Value {
     let body = json!({
-        "id_token": token,
-        "flow": "browser",
-        "nonce": nonce,
-        "organisation_id": ORG,
-        "device": {"hostname_label": hostname, "platform": "linux"},
+        "invite": invite(server.address, subject, ORG),"device": {"hostname_label": hostname, "platform": "linux"},
     });
     let (status, value) = post(server.address, "/v1/auth/exchange", &body, None);
     assert_eq!(status, 200, "exchange failed: {value}");
@@ -66,11 +54,11 @@ fn account(value: &Value) -> String {
         .to_owned()
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
-        &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+        &json!({"role": "member", "kind": "human", "name": subject}),
         Some(admin_token),
     );
     assert_eq!(status, 201, "add member failed: {body}");
@@ -90,16 +78,14 @@ fn create_channel(server: &TestServer, token: &str) -> Value {
 #[allow(clippy::too_many_arguments)] // The fixture names each identity explicitly.
 fn join(
     server: &TestServer,
-    issuer: &TestIssuer,
     admin_token: &str,
     channel_id: &str,
     subject: &str,
     agent_name: &str,
-    nonce: &str,
     hostname: &str,
 ) -> (String, String, String) {
-    add_member(server, issuer, admin_token, subject);
-    let value = exchange(server, issuer, subject, nonce, hostname);
+    add_member(server, admin_token, subject);
+    let value = exchange(server, subject, hostname);
     let token = access(&value);
     let account_id = account(&value);
     let (status, invitation) = post(
@@ -222,7 +208,6 @@ fn resolve_effect(
 }
 
 struct World {
-    issuer: TestIssuer,
     server: TestServer,
     admin_token: String,
     admin_agent: String,
@@ -237,9 +222,8 @@ struct World {
 }
 
 fn world() -> World {
-    let issuer = TestIssuer::start();
-    let server = start(&issuer);
-    let admin = exchange(&server, &issuer, "subject-a", "nonce-a", "host-a");
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
     let admin_token = access(&admin);
     let channel = create_channel(&server, &admin_token);
     let channel_id = channel["channel_id"]
@@ -254,21 +238,18 @@ fn world() -> World {
 
     let (member_token, member_account, member_agent) = join(
         &server,
-        &issuer,
         &admin_token,
         &channel_id,
         "subject-b",
         "builder",
-        "nonce-b",
         "host-b1",
     );
-    let member_b = exchange(&server, &issuer, "subject-b", "nonce-b2", "host-b2");
+    let member_b = exchange(&server, "subject-b", "host-b2");
     let member_token_b = access(&member_b);
     let member_session = create_session(&server, &member_token, &channel_id, &member_agent);
     let member_session_b = create_session(&server, &member_token_b, &channel_id, &member_agent);
 
     World {
-        issuer,
         server,
         admin_token,
         admin_agent,
@@ -861,12 +842,10 @@ fn effect_validation_authority_and_operator_receipts() {
     // A third member who records nothing and is not an admin.
     let (carol_token, _carol_account, carol_agent) = join(
         &world.server,
-        &world.issuer,
         &world.admin_token,
         channel_id,
         "subject-c",
         "carol",
-        "nonce-c",
         "host-c",
     );
     let carol_session = create_session(server, &carol_token, channel_id, &carol_agent);

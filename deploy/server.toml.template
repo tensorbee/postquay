@@ -2,11 +2,9 @@
 #
 # Copy to /etc/postquay/server.toml (mode 0640, owner root, group postquay) and
 # replace every __POSTQUAY_*__ placeholder, or let deploy/provision.sh render it.
-# Never commit a real issuer, client id, organisation id or bootstrap subject.
-# Unknown keys are refused, including inline secrets; this is a public PKCE
-# client and holds no client secret.
+# Unknown keys are refused, including inline secrets.
 
-# Used in invitation links; must be the public HTTPS origin served by Caddy.
+# The address people use; must be the public HTTPS origin served by Caddy.
 # Top-level keys must appear before the first table header.
 public_origin = "__POSTQUAY_PUBLIC_ORIGIN__"
 
@@ -18,15 +16,9 @@ shutdown_timeout_seconds = 30
 log_level = "info"
 
 [auth]
-issuer = "__POSTQUAY_ISSUER__"
-client_id = "__POSTQUAY_CLIENT_ID__"
-scopes = ["openid", "profile", "email"]
-device_code = false
 access_token_ttl_seconds = 900
-refresh_token_ttl_seconds = 2592000
-jwks_cache_seconds = 300
-clock_skew_seconds = 60
-allow_loopback_issuer = false
+# A computer unused for this long has to be connected again.
+refresh_token_ttl_seconds = 7776000
 
 # Lifecycle policy. The restore window is at least seven days. A global legal
 # hold refuses every purge; retention_seconds adds a floor after archive (0 is
@@ -37,11 +29,5 @@ legal_hold = false
 retention_seconds = 0
 second_approver = false
 
-# One block per operator-pinned organisation. Duplicate or invalid UUIDs and
-# blank names are refused before the server binds. The commented example shows
-# the shape; provision.sh appends a real block from its arguments.
-# [[organisations]]
-# id = "__POSTQUAY_ORG_ID__"
-# name = "__POSTQUAY_ORG_NAME__"
-# bootstrap_admin_issuer = "__POSTQUAY_ISSUER__"
-# bootstrap_admin_subject = "__POSTQUAY_BOOTSTRAP_SUBJECT__"
+# People and organisations are not configured here. Open the setup link the
+# server prints, or run: postquay server setup

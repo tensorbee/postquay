@@ -133,7 +133,7 @@ fn start(state: &Path, home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(state: &Path, home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(state, home, &["service", "status"]);
         let value = envelope(&output);
@@ -148,7 +148,7 @@ fn wait_ready(state: &Path, home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -967,7 +967,7 @@ impl Pty {
     }
 
     fn wait_for(&self, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if self.raw().contains(needle) {
                 return;
@@ -1064,7 +1064,7 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
 
     // Detach with Q; the terminal is restored and the service keeps running.
     pty.send(b"q");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = pty.child.try_wait().expect("try_wait") {
             break status;

@@ -1,0 +1,1000 @@
+//! Browser sessions, passkey records and one-use links (F-067).
+//!
+//! The browser holds a random session cookie the page cannot read, and a
+//! second random value the page repeats in a header on every change. Both are
+//! stored only as hashes. A session opened from the command line can look but
+//! not change anything: only a passkey proves that a person is present.
+
+use super::passkeys::{Assertion, NewPasskey, Site};
+use crate::server::approvals::{self, ApprovalView};
+use crate::server::auth::tokens::{self, hash_secret};
+use crate::server::context::AuthContext;
+use crate::server::error::AuthError;
+use crate::server::events::rfc3339_utc;
+use crate::server::people::{self, InvitePurpose};
+use crate::server::tenancy;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::time::{Duration, SystemTime};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
+const LINK_LIFETIME: Duration = Duration::from_secs(60);
+const PASSKEY_SESSION: Duration = Duration::from_secs(7 * 86_400);
+const LINK_SESSION: Duration = Duration::from_secs(12 * 3_600);
+const BROWSER_PLATFORM: &str = "web";
+pub const MAX_PASSKEY_LABEL: usize = 64;
+const MAX_PASSKEYS: i64 = 20;
+/// Adding a passkey needs a passkey used this recently, so a browser somebody
+/// left open cannot be given a permanent way in.
+const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
+
+/// One signed-in browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSession {
+    pub context: AuthContext,
+    /// True only after a passkey.
+    pub strong: bool,
+    pub session_hash: [u8; 32],
+    pub started_at: String,
+    csrf_hash: [u8; 32],
+}
+
+impl WebSession {
+    pub fn has_csrf(&self, value: &str) -> bool {
+        hash_secret(value).ct_eq(&self.csrf_hash).into()
+    }
+}
+
+/// The two secrets of a new session, set as cookies once.
+pub struct NewSession {
+    pub session: Zeroizing<String>,
+    pub csrf: Zeroizing<String>,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengePurpose {
+    Register,
+    SignIn,
+    Approve,
+}
+
+impl ChallengePurpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::SignIn => "sign_in",
+            Self::Approve => "approve",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyView {
+    pub passkey_id: String,
+    pub label: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+fn internal<T>(result: rusqlite::Result<T>) -> Result<T, AuthError> {
+    result.map_err(|_| AuthError::Internal)
+}
+
+fn begin(connection: &mut Connection) -> Result<Transaction<'_>, AuthError> {
+    internal(connection.transaction_with_behavior(TransactionBehavior::Immediate))
+}
+
+fn random() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(bytes.as_mut_slice());
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice()))
+}
+
+fn hash_from(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<[u8; 32]> {
+    row.get(index)
+}
+
+fn new_session(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    device_id: &str,
+    passkey_id: Option<&str>,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let (session, csrf) = (random(), random());
+    let lifetime = if passkey_id.is_some() {
+        PASSKEY_SESSION
+    } else {
+        LINK_SESSION
+    };
+    let now_text = rfc3339_utc(now);
+    internal(transaction.execute(
+        "DELETE FROM web_sessions WHERE expires_at < ?1",
+        params![now_text],
+    ))?;
+    internal(transaction.execute(
+        "INSERT INTO web_sessions
+             (session_hash, csrf_hash, org_id, account_id, device_id, strong, passkey_id,
+              created_at, last_seen_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6 IS NOT NULL, ?6, ?7, ?7, ?8)",
+        params![
+            hash_secret(&session).as_slice(),
+            hash_secret(&csrf).as_slice(),
+            org_id,
+            account_id,
+            device_id,
+            passkey_id,
+            now_text,
+            rfc3339_utc(now + lifetime)
+        ],
+    ))?;
+    Ok(NewSession {
+        session,
+        csrf,
+        seconds: lifetime.as_secs(),
+    })
+}
+
+/// A browser is listed with the person's computers, so it can be ended there.
+/// One entry covers every browser of that person.
+fn browser_device(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    now_text: &str,
+) -> Result<String, AuthError> {
+    let existing: Option<String> = internal(
+        transaction
+            .query_row(
+                "SELECT d.device_id FROM devices d
+                 JOIN device_org_grants g ON g.device_id = d.device_id
+                 WHERE d.account_id = ?1 AND d.platform = ?2 AND d.revoked_at IS NULL
+                   AND g.org_id = ?3 AND g.state = 'active'
+                 ORDER BY d.created_at LIMIT 1",
+                params![account_id, BROWSER_PLATFORM, org_id],
+                |row| row.get(0),
+            )
+            .optional(),
+    )?;
+    let device_id = tokens::resolve_device(
+        transaction,
+        account_id,
+        existing.as_deref(),
+        "Web browser",
+        Some(BROWSER_PLATFORM),
+        now_text,
+    )?;
+    let org = people::org_context(transaction, org_id, account_id)?;
+    tenancy::ensure_device_grant(transaction, &device_id, account_id, &org, now_text)?;
+    Ok(device_id)
+}
+
+/// Read a session cookie. Membership and the device are checked on every
+/// request, so removing a person or computer ends the browser at once.
+pub fn lookup(
+    connection: &Connection,
+    session: &str,
+    now: SystemTime,
+) -> Result<WebSession, AuthError> {
+    lookup_hash(connection, &hash_secret(session), now)
+}
+
+pub fn lookup_hash(
+    connection: &Connection,
+    session_hash: &[u8; 32],
+    now: SystemTime,
+) -> Result<WebSession, AuthError> {
+    type Row = (String, String, String, bool, [u8; 32], String, String);
+    let row: Option<Row> = internal(
+        connection
+            .query_row(
+                "SELECT s.org_id, s.account_id, s.device_id, s.strong, s.csrf_hash, s.expires_at,
+                        s.created_at
+                 FROM web_sessions s
+                 JOIN devices d ON d.device_id = s.device_id AND d.revoked_at IS NULL
+                 JOIN device_org_grants g ON g.device_id = s.device_id AND g.org_id = s.org_id
+                      AND g.state = 'active'
+                 JOIN org_memberships m ON m.org_id = s.org_id AND m.account_id = s.account_id
+                      AND m.state = 'active'
+                 WHERE s.session_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
+                params![session_hash.as_slice(), rfc3339_utc(now)],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        hash_from(row, 4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional(),
+    )?;
+    let Some((org_id, account_id, device_id, strong, csrf_hash, expires_at, started_at)) = row
+    else {
+        return Err(AuthError::SignInRequired);
+    };
+    Ok(WebSession {
+        context: AuthContext {
+            org: people::org_context(connection, &org_id, &account_id)?,
+            account_id,
+            device_id,
+            credential_id: "web".to_owned(),
+            token_hash: None,
+            expires_at,
+        },
+        strong,
+        session_hash: *session_hash,
+        started_at,
+        csrf_hash,
+    })
+}
+
+pub fn sign_out(
+    connection: &mut Connection,
+    session_hash: &[u8; 32],
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    internal(connection.execute(
+        "UPDATE web_sessions SET revoked_at = ?1 WHERE session_hash = ?2 AND revoked_at IS NULL",
+        params![rfc3339_utc(now), session_hash.as_slice()],
+    ))?;
+    Ok(())
+}
+
+/// Make a random value for a passkey to sign once.
+pub fn new_challenge(
+    connection: &mut Connection,
+    purpose: ChallengePurpose,
+    account_id: Option<&str>,
+    subject: Option<&str>,
+    now: SystemTime,
+) -> Result<String, AuthError> {
+    let challenge = random();
+    internal(connection.execute(
+        "DELETE FROM passkey_challenges WHERE expires_at < ?1",
+        params![rfc3339_utc(now)],
+    ))?;
+    internal(connection.execute(
+        "INSERT INTO passkey_challenges (challenge_hash, purpose, account_id, subject, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            hash_secret(&challenge).as_slice(),
+            purpose.as_str(),
+            account_id,
+            subject,
+            rfc3339_utc(now + CHALLENGE_LIFETIME)
+        ],
+    ))?;
+    Ok(challenge.to_string())
+}
+
+/// Spend a challenge. It must have been made for exactly this purpose, person
+/// and subject.
+fn spend_challenge(
+    transaction: &Transaction<'_>,
+    challenge: &str,
+    purpose: ChallengePurpose,
+    account_id: Option<&str>,
+    subject: Option<&str>,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let spent = internal(transaction.execute(
+        "DELETE FROM passkey_challenges
+         WHERE challenge_hash = ?1 AND purpose = ?2 AND account_id IS ?3 AND subject IS ?4
+           AND expires_at > ?5",
+        params![
+            hash_secret(challenge).as_slice(),
+            purpose.as_str(),
+            account_id,
+            subject,
+            rfc3339_utc(now)
+        ],
+    ))?;
+    if spent == 1 {
+        Ok(())
+    } else {
+        Err(AuthError::PasskeyRejected)
+    }
+}
+
+/// Who a passkey is being added for.
+pub enum Registrant {
+    /// An unused link. Its code is checked again when the passkey arrives.
+    Invite(Zeroizing<String>),
+    /// Someone who signed in with a passkey a moment ago.
+    Person {
+        org_id: String,
+        account_id: String,
+        signed_in_at: String,
+    },
+}
+
+struct Registering {
+    org_id: String,
+    account_id: String,
+    invite_id: Option<String>,
+    replaces: bool,
+}
+
+fn registrant(
+    connection: &Connection,
+    registrant: &Registrant,
+    now: SystemTime,
+) -> Result<Registering, AuthError> {
+    match registrant {
+        Registrant::Invite(code) => {
+            let invite = people::view_invite(connection, code, now)?;
+            if !invite.adds_passkey {
+                return Err(AuthError::InviteConsumed);
+            }
+            Ok(Registering {
+                org_id: invite.org_id,
+                account_id: invite.account_id,
+                invite_id: Some(invite.invite_id),
+                replaces: invite.purpose == InvitePurpose::Passkey,
+            })
+        }
+        Registrant::Person {
+            org_id,
+            account_id,
+            signed_in_at,
+        } => {
+            if *signed_in_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
+                return Err(AuthError::PasskeyRequired);
+            }
+            Ok(Registering {
+                org_id: org_id.clone(),
+                account_id: account_id.clone(),
+                invite_id: None,
+                replaces: false,
+            })
+        }
+    }
+}
+
+/// What the browser needs to create a passkey.
+pub struct RegistrationStart {
+    pub challenge: String,
+    /// What the passkey calls its owner. It differs for each organisation, so
+    /// a device keeps both passkeys of someone who belongs to two.
+    pub user_id: [u8; 32],
+    pub handle: String,
+    pub name: String,
+    pub existing: Vec<Vec<u8>>,
+}
+
+pub fn start_registration(
+    connection: &mut Connection,
+    who: &Registrant,
+    now: SystemTime,
+) -> Result<RegistrationStart, AuthError> {
+    let person = registrant(connection, who, now)?;
+    let (handle, name): (String, String) = internal(connection.query_row(
+        "SELECT subject, COALESCE(username, subject) FROM accounts WHERE account_id = ?1",
+        params![person.account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ))?;
+    let existing = {
+        let mut statement = internal(connection.prepare(
+            "SELECT credential_id FROM passkeys
+             WHERE account_id = ?1 AND org_id = ?2",
+        ))?;
+        let rows = internal(
+            statement.query_map(params![person.account_id, person.org_id], |row| row.get(0)),
+        )?;
+        internal(rows.collect::<Result<_, _>>())?
+    };
+    let challenge = new_challenge(
+        connection,
+        ChallengePurpose::Register,
+        Some(&person.account_id),
+        person.invite_id.as_deref(),
+        now,
+    )?;
+    Ok(RegistrationStart {
+        challenge,
+        user_id: hash_secret(&format!("{}:{}", person.org_id, person.account_id)),
+        handle,
+        name,
+        existing,
+    })
+}
+
+/// Save a passkey and sign this browser in. A reset link replaces every earlier
+/// passkey and ends every browser session that used one.
+pub fn finish_registration(
+    connection: &mut Connection,
+    who: &Registrant,
+    passkey: &NewPasskey,
+    label: &str,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let label = people::clean_name(label, MAX_PASSKEY_LABEL)?;
+    let now_text = rfc3339_utc(now);
+    let transaction = begin(connection)?;
+    let person = registrant(&transaction, who, now)?;
+    spend_challenge(
+        &transaction,
+        &passkey.challenge,
+        ChallengePurpose::Register,
+        Some(&person.account_id),
+        person.invite_id.as_deref(),
+        now,
+    )?;
+    if person.replaces {
+        internal(transaction.execute(
+            "DELETE FROM passkeys WHERE account_id = ?1 AND org_id = ?2",
+            params![person.account_id, person.org_id],
+        ))?;
+        internal(transaction.execute(
+            "UPDATE web_sessions SET revoked_at = ?1
+             WHERE account_id = ?2 AND org_id = ?3 AND strong = 1 AND revoked_at IS NULL",
+            params![now_text, person.account_id, person.org_id],
+        ))?;
+    }
+    let count: i64 = internal(transaction.query_row(
+        "SELECT COUNT(*) FROM passkeys
+         WHERE account_id = ?1 AND org_id = ?2",
+        params![person.account_id, person.org_id],
+        |row| row.get(0),
+    ))?;
+    if count >= MAX_PASSKEYS {
+        return Err(AuthError::PasskeyRejected);
+    }
+    let passkey_id = Uuid::new_v4().to_string();
+    let added = internal(transaction.execute(
+        "INSERT INTO passkeys
+             (passkey_id, org_id, account_id, credential_id, algorithm, public_key, sign_count,
+              label, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(credential_id) DO NOTHING",
+        params![
+            passkey_id,
+            person.org_id,
+            person.account_id,
+            passkey.credential_id,
+            passkey.algorithm,
+            passkey.public_key,
+            passkey.sign_count,
+            label,
+            now_text
+        ],
+    ))?;
+    if added != 1 {
+        return Err(AuthError::PasskeyRejected);
+    }
+    if let Some(invite_id) = &person.invite_id {
+        internal(transaction.execute(
+            "UPDATE invites SET passkey_at = ?1 WHERE invite_id = ?2",
+            params![now_text, invite_id],
+        ))?;
+        super::super::people::end_other_join_links(
+            &transaction,
+            &person.org_id,
+            &person.account_id,
+            invite_id,
+            &now_text,
+        )?;
+    }
+    tenancy::write_audit(
+        &transaction,
+        &person.org_id,
+        Some(&person.account_id),
+        if person.replaces {
+            "passkey_reset"
+        } else {
+            "passkey_add"
+        },
+        Some(&person.account_id),
+        None,
+        &now_text,
+    )?;
+    let device_id = browser_device(&transaction, &person.org_id, &person.account_id, &now_text)?;
+    let session = new_session(
+        &transaction,
+        &person.org_id,
+        &person.account_id,
+        &device_id,
+        Some(&passkey_id),
+        now,
+    )?;
+    internal(transaction.commit())?;
+    Ok(session)
+}
+
+/// The passkey behind a verified signature.
+struct Signed {
+    passkey_id: String,
+    org_id: String,
+    account_id: String,
+}
+
+/// Verify a signed challenge and return the passkey and its owner.
+fn check_assertion(
+    transaction: &Transaction<'_>,
+    assertion: &Assertion,
+    site: &Site,
+    now: SystemTime,
+) -> Result<Signed, AuthError> {
+    type Row = (Signed, i64, Vec<u8>, u32);
+    let row: Option<Row> = internal(
+        transaction
+            .query_row(
+                "SELECT passkey_id, org_id, account_id, algorithm, public_key, sign_count
+                 FROM passkeys WHERE credential_id = ?1",
+                params![assertion.credential_id],
+                |row| {
+                    Ok((
+                        Signed {
+                            passkey_id: row.get(0)?,
+                            org_id: row.get(1)?,
+                            account_id: row.get(2)?,
+                        },
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional(),
+    )?;
+    let (signed, algorithm, key, last_count) = row.ok_or(AuthError::PasskeyRejected)?;
+    let count = assertion.verify(algorithm, &key, last_count, site)?;
+    internal(transaction.execute(
+        "UPDATE passkeys SET sign_count = ?1, last_used_at = ?2 WHERE passkey_id = ?3",
+        params![count, rfc3339_utc(now), signed.passkey_id],
+    ))?;
+    Ok(signed)
+}
+
+pub fn sign_in(
+    connection: &mut Connection,
+    assertion: &Assertion,
+    site: &Site,
+    now: SystemTime,
+) -> Result<NewSession, AuthError> {
+    let transaction = begin(connection)?;
+    spend_challenge(
+        &transaction,
+        &assertion.challenge,
+        ChallengePurpose::SignIn,
+        None,
+        None,
+        now,
+    )?;
+    let signed = check_assertion(&transaction, assertion, site, now)?;
+    // Refuses anyone who is no longer an active member.
+    people::org_context(&transaction, &signed.org_id, &signed.account_id)?;
+    let device_id = browser_device(
+        &transaction,
+        &signed.org_id,
+        &signed.account_id,
+        &rfc3339_utc(now),
+    )?;
+    let session = new_session(
+        &transaction,
+        &signed.org_id,
+        &signed.account_id,
+        &device_id,
+        Some(&signed.passkey_id),
+        now,
+    )?;
+    internal(transaction.commit())?;
+    Ok(session)
+}
+
+/// Approve one deletion with a passkey signature made for that approval.
+pub fn approve(
+    connection: &mut Connection,
+    context: &AuthContext,
+    approval_id: &str,
+    assertion: &Assertion,
+    site: &Site,
+    now: SystemTime,
+) -> Result<ApprovalView, AuthError> {
+    let transaction = begin(connection)?;
+    spend_challenge(
+        &transaction,
+        &assertion.challenge,
+        ChallengePurpose::Approve,
+        Some(&context.account_id),
+        Some(approval_id),
+        now,
+    )?;
+    let signed = check_assertion(&transaction, assertion, site, now)?;
+    if signed.account_id != context.account_id || signed.org_id != context.org.org_id {
+        return Err(AuthError::PasskeyRejected);
+    }
+    let view = approvals::approve_in(&transaction, approval_id, Some(&context.account_id), now)?;
+    internal(transaction.commit())?;
+    Ok(view)
+}
+
+/// The one-use code behind `postquay web`. A script's key cannot open a
+/// browser: the session would not end on the key's own date.
+pub fn create_link(
+    connection: &mut Connection,
+    context: &AuthContext,
+    now: SystemTime,
+) -> Result<Zeroizing<String>, AuthError> {
+    if tokens::is_script_device(connection, &context.device_id)? {
+        return Err(AuthError::Forbidden);
+    }
+    let code = people::new_code();
+    let now_text = rfc3339_utc(now);
+    internal(connection.execute(
+        "DELETE FROM web_links WHERE expires_at < ?1 OR device_id = ?2",
+        params![now_text, context.device_id],
+    ))?;
+    internal(connection.execute(
+        "INSERT INTO web_links (code_hash, org_id, account_id, device_id, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            hash_secret(&code).as_slice(),
+            context.org.org_id,
+            context.account_id,
+            context.device_id,
+            rfc3339_utc(now + LINK_LIFETIME)
+        ],
+    ))?;
+    Ok(code)
+}
+
+/// Spend the code and open a view-only session. A browser that is already signed
+/// in with this person's passkey keeps that session and gets nothing new.
+pub fn redeem_link(
+    connection: &mut Connection,
+    code: &str,
+    current: Option<&WebSession>,
+    now: SystemTime,
+) -> Result<Option<NewSession>, AuthError> {
+    let transaction = begin(connection)?;
+    let row: Option<(String, String, String, String)> = internal(
+        transaction
+            .query_row(
+                "DELETE FROM web_links WHERE code_hash = ?1
+                 RETURNING org_id, account_id, device_id, expires_at",
+                params![hash_secret(code).as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional(),
+    )?;
+    let (org_id, account_id, device_id, expires_at) = row.ok_or(AuthError::InviteNotFound)?;
+    if expires_at <= rfc3339_utc(now) {
+        return Err(AuthError::InviteExpired);
+    }
+    let keeps = current.is_some_and(|session| {
+        session.strong
+            && session.context.account_id == account_id
+            && session.context.org.org_id == org_id
+    });
+    let session = if keeps {
+        None
+    } else {
+        Some(new_session(
+            &transaction,
+            &org_id,
+            &account_id,
+            &device_id,
+            None,
+            now,
+        )?)
+    };
+    internal(transaction.commit())?;
+    Ok(session)
+}
+
+pub fn list_passkeys(
+    connection: &Connection,
+    context: &AuthContext,
+) -> Result<Vec<PasskeyView>, AuthError> {
+    let mut statement = internal(connection.prepare(
+        "SELECT passkey_id, label, created_at, last_used_at FROM passkeys
+         WHERE account_id = ?1 AND org_id = ?2 ORDER BY created_at",
+    ))?;
+    let ids = params![context.account_id, context.org.org_id];
+    let rows = internal(statement.query_map(ids, |row| {
+        Ok(PasskeyView {
+            passkey_id: row.get(0)?,
+            label: row.get(1)?,
+            created_at: row.get(2)?,
+            last_used_at: row.get(3)?,
+        })
+    }))?;
+    internal(rows.collect())
+}
+
+/// Remove one of the person's own passkeys and end every browser it opened. The last one stays, because without
+/// it only the server operator could let them back in.
+pub fn remove_passkey(
+    connection: &mut Connection,
+    context: &AuthContext,
+    passkey_id: &str,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let transaction = begin(connection)?;
+    let passkeys = list_passkeys(&transaction, context)?;
+    if !passkeys.iter().any(|entry| entry.passkey_id == passkey_id) {
+        return Err(AuthError::NotFound);
+    }
+    if passkeys.len() == 1 {
+        return Err(AuthError::PasskeyRequired);
+    }
+    let now_text = rfc3339_utc(now);
+    internal(transaction.execute(
+        "DELETE FROM passkeys WHERE passkey_id = ?1",
+        params![passkey_id],
+    ))?;
+    internal(transaction.execute(
+        "UPDATE web_sessions SET revoked_at = ?1 WHERE passkey_id = ?2 AND revoked_at IS NULL",
+        params![now_text, passkey_id],
+    ))?;
+    tenancy::write_audit(
+        &transaction,
+        &context.org.org_id,
+        Some(&context.account_id),
+        "passkey_remove",
+        Some(&context.account_id),
+        None,
+        &now_text,
+    )?;
+    internal(transaction.commit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::people::{Lifetimes, SetupInput, SetupOutcome};
+    use crate::server::test_support::migrated_connection;
+    use crate::server::web::passkeys::testing::SoftPasskey;
+    use crate::server::web::passkeys::{read_assertion, register};
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + seconds)
+    }
+
+    fn site() -> Site {
+        Site::new("https://chat.example.com").expect("site")
+    }
+
+    fn set_up() -> (Connection, SetupOutcome) {
+        let mut connection = migrated_connection();
+        let input = SetupInput {
+            organisation: "Acme".to_owned(),
+            person: "Sam".to_owned(),
+            public_origin: Some("https://chat.example.com".to_owned()),
+        };
+        let outcome = people::setup(&mut connection, &input, at(0)).expect("setup");
+        (connection, outcome)
+    }
+
+    fn add(
+        connection: &mut Connection,
+        who: &Registrant,
+        passkey: &SoftPasskey,
+        now: SystemTime,
+    ) -> Result<NewSession, AuthError> {
+        let start = start_registration(connection, who, now)?;
+        let created = register(&passkey.create(&start.challenge, &site()), &site())?;
+        finish_registration(connection, who, &created, "Laptop", now)
+    }
+
+    fn enter(connection: &mut Connection, passkey: &SoftPasskey) -> Result<NewSession, AuthError> {
+        let challenge = new_challenge(connection, ChallengePurpose::SignIn, None, None, at(20))?;
+        let assertion = read_assertion(&passkey.sign(&challenge, &site()), &site())?;
+        sign_in(connection, &assertion, &site(), at(20))
+    }
+
+    fn reset_code(connection: &mut Connection, outcome: &SetupOutcome) -> Zeroizing<String> {
+        let transaction = begin(connection).expect("transaction");
+        let code = people::create_invite(
+            &transaction,
+            &outcome.org_id,
+            &outcome.account_id,
+            InvitePurpose::Passkey,
+            None,
+            at(30),
+        )
+        .expect("reset");
+        transaction.commit().expect("commit");
+        code
+    }
+
+    #[test]
+    fn an_invite_adds_one_passkey_that_signs_in() {
+        let (mut connection, outcome) = set_up();
+        let who = Registrant::Invite(outcome.code.clone());
+        let passkey = SoftPasskey::new(7);
+        let session = add(&mut connection, &who, &passkey, at(1)).expect("add");
+        let seen = lookup(&connection, &session.session, at(2)).expect("session");
+        assert!(seen.strong);
+        assert_eq!(seen.context.account_id, outcome.account_id);
+        assert!(seen.has_csrf(&session.csrf) && !seen.has_csrf("other"));
+        assert_eq!(
+            add(&mut connection, &who, &SoftPasskey::new(8), at(3)).err(),
+            Some(AuthError::InviteConsumed)
+        );
+
+        let session = enter(&mut connection, &passkey).expect("sign in");
+        assert!(lookup(&connection, &session.session, at(21)).is_ok());
+        assert_eq!(
+            lookup(&connection, &session.session, at(20 + 7 * 86_400)).err(),
+            Some(AuthError::SignInRequired)
+        );
+        assert!(enter(&mut connection, &SoftPasskey::new(9)).is_err());
+    }
+
+    #[test]
+    fn a_signed_challenge_is_spent_and_only_fits_its_purpose() {
+        let (mut connection, outcome) = set_up();
+        let who = Registrant::Invite(outcome.code.clone());
+        let passkey = SoftPasskey::new(7);
+        add(&mut connection, &who, &passkey, at(1)).expect("add");
+        let challenge = new_challenge(
+            &mut connection,
+            ChallengePurpose::SignIn,
+            None,
+            None,
+            at(20),
+        )
+        .expect("challenge");
+        let assertion =
+            read_assertion(&passkey.sign(&challenge, &site()), &site()).expect("signed");
+        assert!(sign_in(&mut connection, &assertion, &site(), at(21)).is_ok());
+        assert!(sign_in(&mut connection, &assertion, &site(), at(22)).is_err());
+
+        // A signature made to approve something cannot sign anyone in.
+        let challenge = new_challenge(
+            &mut connection,
+            ChallengePurpose::Approve,
+            Some(&outcome.account_id),
+            Some("approval"),
+            at(20),
+        )
+        .expect("challenge");
+        let assertion =
+            read_assertion(&passkey.sign(&challenge, &site()), &site()).expect("signed");
+        assert!(sign_in(&mut connection, &assertion, &site(), at(21)).is_err());
+    }
+
+    #[test]
+    fn a_reset_link_replaces_passkeys_and_ends_their_sessions() {
+        let (mut connection, outcome) = set_up();
+        let old = SoftPasskey::new(7);
+        let who = Registrant::Invite(outcome.code.clone());
+        let session = add(&mut connection, &who, &old, at(1)).expect("add");
+        let code = reset_code(&mut connection, &outcome);
+        assert!(lookup(&connection, &session.session, at(31)).is_ok());
+
+        let new = SoftPasskey::new(8);
+        add(&mut connection, &Registrant::Invite(code), &new, at(32)).expect("replace");
+        assert!(lookup(&connection, &session.session, at(33)).is_err());
+        assert!(enter(&mut connection, &old).is_err());
+        assert!(enter(&mut connection, &new).is_ok());
+    }
+
+    #[test]
+    fn the_last_passkey_cannot_be_removed() {
+        let (mut connection, outcome) = set_up();
+        let who = Registrant::Invite(outcome.code.clone());
+        let session = add(&mut connection, &who, &SoftPasskey::new(7), at(1)).expect("add");
+        let context = lookup(&connection, &session.session, at(2))
+            .expect("session")
+            .context;
+        let first = list_passkeys(&connection, &context).expect("list")[0]
+            .passkey_id
+            .clone();
+        assert!(remove_passkey(&mut connection, &context, &first, at(3)).is_err());
+        let me = Registrant::Person {
+            org_id: outcome.org_id,
+            account_id: outcome.account_id,
+            signed_in_at: rfc3339_utc(at(1)),
+        };
+        assert_eq!(
+            add(&mut connection, &me, &SoftPasskey::new(8), at(601)).err(),
+            Some(AuthError::PasskeyRequired),
+            "a browser left open cannot add one"
+        );
+        let second = add(&mut connection, &me, &SoftPasskey::new(8), at(4)).expect("second");
+        assert!(remove_passkey(&mut connection, &context, &first, at(5)).is_ok());
+        // Only the browser opened with the removed passkey is signed out.
+        assert!(lookup(&connection, &session.session, at(6)).is_err());
+        assert!(lookup(&connection, &second.session, at(6)).is_ok());
+        assert!(enter(&mut connection, &SoftPasskey::new(7)).is_err());
+        assert!(enter(&mut connection, &SoftPasskey::new(8)).is_ok());
+    }
+
+    /// The same account can belong to two organisations. Each one's
+    /// administrator controls only the passkeys of their own.
+    #[test]
+    fn another_organisation_cannot_replace_or_use_a_passkey() {
+        let (mut connection, outcome) = set_up();
+        let own = SoftPasskey::new(7);
+        let who = Registrant::Invite(outcome.code.clone());
+        let session = add(&mut connection, &who, &own, at(1)).expect("add");
+        let other = Uuid::new_v4().to_string();
+        let now_text = rfc3339_utc(at(2));
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'Other', ?2)",
+                params![other, now_text],
+            )
+            .expect("organisation");
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                     (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'member', 'human', 'active', ?3, ?3)",
+                params![other, outcome.account_id, now_text],
+            )
+            .expect("member");
+        let transaction = begin(&mut connection).expect("transaction");
+        let code = people::create_invite(
+            &transaction,
+            &other,
+            &outcome.account_id,
+            InvitePurpose::Passkey,
+            None,
+            at(3),
+        )
+        .expect("reset");
+        transaction.commit().expect("commit");
+        let attacker = SoftPasskey::new(9);
+        add(&mut connection, &Registrant::Invite(code), &attacker, at(4)).expect("their own");
+
+        assert!(lookup(&connection, &session.session, at(5)).is_ok());
+        for (passkey, org_id) in [(&own, &outcome.org_id), (&attacker, &other)] {
+            let session = enter(&mut connection, passkey).expect("sign in");
+            let seen = lookup(&connection, &session.session, at(21)).expect("session");
+            assert_eq!(&seen.context.org.org_id, org_id);
+        }
+    }
+
+    #[test]
+    fn a_link_from_the_command_line_opens_a_view_only_session_once() {
+        let (mut connection, outcome) = set_up();
+        let lifetimes = Lifetimes {
+            access: Duration::from_secs(900),
+            refresh: Duration::from_secs(900),
+        };
+        let device = people::DeviceInput {
+            requested_device_id: None,
+            hostname_label: "laptop".to_owned(),
+            platform: None,
+        };
+        let issued =
+            people::redeem_invite(&mut connection, &outcome.code, &device, lifetimes, at(1))
+                .expect("connect");
+        let context = AuthContext {
+            org: people::org_context(&connection, &outcome.org_id, &outcome.account_id)
+                .expect("org"),
+            account_id: outcome.account_id,
+            device_id: issued.device_id,
+            credential_id: "credential".to_owned(),
+            token_hash: None,
+            expires_at: String::new(),
+        };
+        let late = create_link(&mut connection, &context, at(2)).expect("link");
+        assert!(redeem_link(&mut connection, &late, None, at(62)).is_err());
+        let code = create_link(&mut connection, &context, at(70)).expect("link");
+        let session = redeem_link(&mut connection, &code, None, at(71))
+            .expect("open")
+            .expect("a new session");
+        assert!(
+            !lookup(&connection, &session.session, at(72))
+                .expect("session")
+                .strong
+        );
+        assert!(redeem_link(&mut connection, &code, None, at(73)).is_err());
+    }
+}

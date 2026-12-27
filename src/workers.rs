@@ -119,6 +119,7 @@ pub enum WorkerRequest {
     FetchRoster {
         channel_id: String,
     },
+    WebLink,
     RenameAgent {
         channel_id: String,
         agent_id: String,
@@ -632,6 +633,7 @@ pub enum WorkerOutcome {
     Joined(RemoteMembership),
     Reconciled(ReconcileOutcome),
     Roster(Value),
+    WebLink(String),
     Renamed(Value),
     Assigned(Value),
     DevicePatched(Value),
@@ -775,6 +777,8 @@ pub struct ErrorDetails {
     pub earliest_purge_at: Option<String>,
     pub phase: Option<String>,
     pub job_id: Option<String>,
+    /// Where the person approves this deletion.
+    pub approval_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -790,7 +794,10 @@ pub enum WorkerFailure {
     /// A server error code, mapped by the service to the documented exit code.
     Remote(String),
     /// A server error code with content-free lifecycle details (F-043).
-    RemoteDetailed { code: String, details: ErrorDetails },
+    RemoteDetailed {
+        code: String,
+        details: Box<ErrorDetails>,
+    },
     /// The server response could not be parsed.
     InvalidResponse,
     /// The invitation belongs to another organisation than the profile.
@@ -1468,6 +1475,19 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
+        WorkerRequest::WebLink => match remote_body(cache, identity, store, remote, |token| {
+            remote.web_link(&identity.origin, token)
+        }) {
+            Ok(value) => match body_string(&value, "url") {
+                Ok(url) => WorkerReport {
+                    outcome: WorkerOutcome::WebLink(url),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::RenameAgent {
             channel_id,
             agent_id,
@@ -2645,6 +2665,16 @@ fn call_with_token<F>(
 where
     F: FnMut(&str) -> Result<HttpResponse, ClientError>,
 {
+    let mut call = |token: &str| {
+        let mut response = call(token)?;
+        if let Some(id) = response.body.get("approval_id").and_then(Value::as_str)
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            let url = format!("{}/approve/{id}", identity.origin);
+            response.body["approval_url"] = Value::String(url);
+        }
+        Ok::<_, ClientError>(response)
+    };
     let token = acquire_token(cache, identity, store, remote)?;
     let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
     if response.status != 401 {
@@ -2691,13 +2721,14 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                 earliest_purge_at: field("earliest_purge_at"),
                 phase: field("phase"),
                 job_id: field("job_id"),
+                approval_url: field("approval_url"),
             };
             if details == ErrorDetails::default() {
                 WorkerFailure::Remote(other.to_owned())
             } else {
                 WorkerFailure::RemoteDetailed {
                     code: other.to_owned(),
-                    details,
+                    details: Box::new(details),
                 }
             }
         }

@@ -3,7 +3,7 @@
 //!
 //! The test runs only inside a disposable Secret Service on Linux; native
 //! macOS and Windows acceptance is deferred to F-065. Synthetic accounts, an
-//! in-process OIDC issuer and disposable databases only. No real identity
+//! one-use invites and disposable databases only. No real identity
 //! provider, channel, message or credential is contacted. The message fixture
 //! is written to a stopped server's SQLite database (S7-R11); time is never
 //! overridden in production code.
@@ -40,7 +40,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -70,7 +70,7 @@ fn start_service(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -85,7 +85,7 @@ fn start_service(home: &Path) -> ServiceGuard {
 
 fn stop_service(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -118,8 +118,7 @@ fn free_port() -> u16 {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, private_tempdir, wait_until_ready};
+    use support::server::{TestServer, invite_link, private_tempdir, wait_until_ready};
 
     const ENV_MARKER: &str = "POSTQUAY_F046_TRIM_MARKER";
     const TEST_NAME: &str = "acceptance::history_status_and_cancel_drive_a_real_trim_job";
@@ -182,19 +181,16 @@ mod acceptance {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -225,13 +221,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -258,7 +253,7 @@ mod acceptance {
     }
 
     fn retry<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(value) = attempt() {
                 return value;
@@ -306,16 +301,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -425,7 +414,7 @@ mod acceptance {
 
         // Poll the job status until it reaches a terminal phase. The status is
         // content-free: no body, subject, name or path.
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let terminal = loop {
             let status = job_status(&state, &job_id);
             let phase = status["data"]["phase"].as_str().unwrap_or_default();

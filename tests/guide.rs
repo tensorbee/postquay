@@ -8,7 +8,7 @@
 //! not accept fails this test, so a guide edit and a CLI edit cannot drift.
 //!
 //! The test also proves the guide is self-contained: no script, no external
-//! stylesheet, font, image or `url(http...)`, no `@import`, and no Windows
+//! stylesheet, font, linked image or `url(http...)`, no `@import`, and no Windows
 //! command (S11-O1). Relative links to repository documents are allowed.
 //!
 //! It runs on every host that can build the client. The `sh -n` installer check
@@ -392,7 +392,14 @@ fn assert_no_external_resources(html: &str) {
         !lower.contains("@font-face"),
         "the guide must not embed an external font"
     );
-    assert!(!lower.contains("<img"), "the guide must not contain images");
+    // Screenshots are inside the file, so it still works offline.
+    for image in lower.split("<img").skip(1) {
+        let tag = image.split('>').next().unwrap_or_default();
+        assert!(
+            tag.contains("src=\"data:image/webp;base64,") && tag.contains("alt=\""),
+            "every guide picture must be embedded and described"
+        );
+    }
     // Every href/src that appears must be relative, a fragment, or a data URI
     // that cannot be a remote load.
     for attribute in ["href=", "src="] {
@@ -418,6 +425,15 @@ fn assert_no_external_resources(html: &str) {
             search = value_end + 1;
         }
     }
+    // Picture bytes are not words: "pwsh" can turn up in them by chance.
+    let words: String = lower
+        .split("base64,")
+        .enumerate()
+        .map(|(index, part)| match (index, part.find('"')) {
+            (0, _) | (_, None) => part,
+            (_, Some(end)) => &part[end..],
+        })
+        .collect();
     for term in [
         "install.ps1",
         "powershell",
@@ -432,7 +448,7 @@ fn assert_no_external_resources(html: &str) {
         "system32",
     ] {
         assert!(
-            !lower.contains(term),
+            !words.contains(term),
             "the guide must not contain a Windows command term: {term}"
         );
     }
@@ -478,7 +494,14 @@ fn guide_commands_match_the_real_cli_and_the_files_are_self_contained() {
         &["backup", "create"],
         &["backup", "restore"],
         &["backup", "deletions"],
-        &["login"],
+        &["connect"],
+        &["here"],
+        &["run"],
+        &["web"],
+        &["server", "setup"],
+        &["server", "invite"],
+        &["server", "key", "create"],
+        &["server", "approve"],
         &["profile", "list"],
         &["channel", "create"],
         &["channel", "join"],

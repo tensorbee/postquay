@@ -40,7 +40,7 @@ impl Connection {
 
     /// Set this connection's read budget. A client raises it only for a
     /// command the daemon answers after a profile worker finishes; local
-    /// commands keep `IO_TIMEOUT`.
+    /// commands keep `ANSWER_TIMEOUT`.
     pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.stream.set_read_timeout(Some(timeout))?;
         Ok(())

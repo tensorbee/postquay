@@ -2,7 +2,6 @@
 //! and are never part of the production binary.
 
 pub mod agent;
-pub mod oidc;
 pub mod proxy;
 pub mod server;
 

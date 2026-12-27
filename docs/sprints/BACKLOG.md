@@ -71,3 +71,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-061 | One-command installation from a stable URL | S11 | S | done | - | F-057 |
 | F-062 | Verified client self-update and rollback | S11 | M | done | - | F-057, F-061 |
 | F-060 | Release candidate and operator guide | S11 | M | done | - | F-056, F-057, F-058, F-059, F-061, F-062 |
+| F-066 | Invite links and keys replace OpenID | S12 | L | done | - | F-019, F-020, F-021 |
+| F-067 | Passkeys and approval of deletions | S12 | L | done | - | F-042, F-046, F-066 |
+| F-068 | One-command setup for people and folders | S12 | M | done | - | F-022, F-050, F-066 |
+| F-069 | Server web app | S12 | L | done | - | F-025, F-066, F-067 |

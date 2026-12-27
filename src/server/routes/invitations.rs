@@ -35,7 +35,7 @@ pub async fn create_invitation(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let Some(public_origin) = runtime.public_origin.clone() else {
+    let Some(public_origin) = runtime.public_origin().await else {
         return AuthError::Unavailable.into_response();
     };
     let receiver =
@@ -78,7 +78,7 @@ pub async fn join_preview(
         return AuthError::Internal.into_response();
     };
     let database = runtime.database.clone();
-    let public_origin = runtime.public_origin.clone();
+    let public_origin = runtime.public_origin().await;
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
         let connection =

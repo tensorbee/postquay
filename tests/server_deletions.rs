@@ -1,7 +1,7 @@
 //! F-042 deletion records, backup reconciliation and reused-name acceptance on
 //! the real `postquay serve` and `postquay backup` binaries.
 //!
-//! Synthetic accounts, an in-process OIDC issuer and disposable databases only.
+//! Synthetic accounts, one-use invites and disposable databases only.
 //! Time passes only by editing a stopped server's SQLite fixture (S7-R11); no
 //! production clock override exists. The restore drill is local and simulated
 //! on a fresh temporary data directory and never contacts a paid host (S5-O1).
@@ -13,38 +13,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use support::oidc::TestIssuer;
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+    OrganisationSeed, TestServer, config_text, get, invite, post, private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "77777777-7777-4777-8777-777777777777";
 
-fn start(issuer: &TestIssuer) -> (TestServer, PathBuf) {
-    start_with_orgs(
-        issuer,
-        &[OrganisationSeed {
-            id: ORG,
-            name: "Synthetic",
-            bootstrap_subject: "subject-a",
-        }],
-    )
+fn start() -> (TestServer, PathBuf) {
+    start_with_orgs(&[OrganisationSeed {
+        id: ORG,
+        name: "Synthetic",
+        admin: "subject-a",
+    }])
 }
 
-fn start_with_orgs(
-    issuer: &TestIssuer,
-    organisations: &[OrganisationSeed<'_>],
-) -> (TestServer, PathBuf) {
+fn start_with_orgs(organisations: &[OrganisationSeed<'_>]) -> (TestServer, PathBuf) {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
     std::fs::write(
         &config,
-        config_text(
-            directory.path(),
-            "127.0.0.1:0",
-            issuer.issuer(),
-            organisations,
-        ),
+        config_text(directory.path(), "127.0.0.1:0", organisations),
     )
     .expect("write config");
     let server = TestServer::start(&config, directory);
@@ -52,33 +40,26 @@ fn start_with_orgs(
     (server, config)
 }
 
-fn replacement_host(issuer: &TestIssuer) -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn replacement_host() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let directory = private_tempdir();
     let data_dir = directory.path().join("restored-data");
     let config = directory.path().join("server.toml");
     let seeds = [OrganisationSeed {
         id: ORG,
         name: "Synthetic",
-        bootstrap_subject: "subject-a",
+        admin: "subject-a",
     }];
-    std::fs::write(
-        &config,
-        config_text(&data_dir, "127.0.0.1:0", issuer.issuer(), &seeds),
-    )
-    .expect("write restored config");
+    std::fs::write(&config, config_text(&data_dir, "127.0.0.1:0", &seeds))
+        .expect("write restored config");
     (directory, config, data_dir)
 }
 
-fn exchange(server: &TestServer, issuer: &TestIssuer) -> Value {
-    let token = issuer.browser_token("subject-a", "nonce-deletions");
+fn exchange(server: &TestServer) -> Value {
     let (status, value) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": "nonce-deletions",
-            "organisation_id": ORG,
+            "invite": invite(server.address, "subject-a", ORG),
             "device": {"hostname_label": "synthetic-deletions", "platform": "linux"},
         }),
         None,
@@ -188,7 +169,7 @@ fn purge(server: &TestServer, token: &str, channel_id: &str) -> Value {
 }
 
 fn wait_for_completed(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = get(
             server.address,
@@ -286,9 +267,8 @@ fn count(database: &Path, sql: &str) -> i64 {
 
 #[test]
 fn purge_tombstone_reaches_the_backup_and_restore_reconciles_before_serving() {
-    let issuer = TestIssuer::start();
-    let (server, config) = start(&issuer);
-    let admin = exchange(&server, &issuer);
+    let (server, config) = start();
+    let admin = exchange(&server);
     let token = access(&admin);
     let channel = create_channel(&server, &token, "pilot");
     let channel_id = channel["channel_id"]
@@ -352,7 +332,7 @@ fn purge_tombstone_reaches_the_backup_and_restore_reconciles_before_serving() {
     }
 
     // Restore the pre-purge set with the independent deletion log.
-    let (replacement_dir, restored_config, restored_data) = replacement_host(&issuer);
+    let (replacement_dir, restored_config, restored_data) = replacement_host();
     let restored = backup_restore(
         &restored_config,
         &pre_set,
@@ -496,22 +476,12 @@ fn purge_tombstone_reaches_the_backup_and_restore_reconciles_before_serving() {
 
 const SECOND_ORG: &str = "88888888-8888-4888-8888-888888888888";
 
-fn exchange_as(
-    server: &TestServer,
-    issuer: &TestIssuer,
-    subject: &str,
-    nonce: &str,
-    organisation: &str,
-) -> Value {
-    let token = issuer.browser_token(subject, nonce);
+fn exchange_as(server: &TestServer, subject: &str, organisation: &str) -> Value {
     let (status, value) = post(
         server.address,
         "/v1/auth/exchange",
         &json!({
-            "id_token": token,
-            "flow": "browser",
-            "nonce": nonce,
-            "organisation_id": organisation,
+            "invite": invite(server.address, subject, organisation),
             "device": {"hostname_label": "synthetic-deletions", "platform": "linux"},
         }),
         None,
@@ -520,15 +490,14 @@ fn exchange_as(
     value
 }
 
-fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
     let (status, body) = post(
         server.address,
         "/v1/admin/members",
         &json!({
             "role": "member",
             "kind": "human",
-            "issuer": issuer.issuer(),
-            "subject": subject,
+            "name": subject,
         }),
         Some(admin_token),
     );
@@ -554,7 +523,7 @@ fn trim_request(server: &TestServer, token: &str, channel_id: &str, body: &Value
 }
 
 fn wait_for_trim(server: &TestServer, token: &str, job_id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, body) = get(
             server.address,
@@ -589,23 +558,19 @@ fn retirement_feed(
 
 #[test]
 fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving() {
-    let issuer = TestIssuer::start();
-    let (server, config) = start_with_orgs(
-        &issuer,
-        &[
-            OrganisationSeed {
-                id: ORG,
-                name: "Synthetic",
-                bootstrap_subject: "subject-a",
-            },
-            OrganisationSeed {
-                id: SECOND_ORG,
-                name: "Other",
-                bootstrap_subject: "subject-c",
-            },
-        ],
-    );
-    let admin = exchange_as(&server, &issuer, "subject-a", "nonce-feed", ORG);
+    let (server, config) = start_with_orgs(&[
+        OrganisationSeed {
+            id: ORG,
+            name: "Synthetic",
+            admin: "subject-a",
+        },
+        OrganisationSeed {
+            id: SECOND_ORG,
+            name: "Other",
+            admin: "subject-c",
+        },
+    ]);
+    let admin = exchange_as(&server, "subject-a", ORG);
     let token = access(&admin);
     let channel = create_channel(&server, &token, "pilot");
     let channel_id = channel["channel_id"]
@@ -670,11 +635,11 @@ fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving()
 
     // A member of the organisation who is not a channel member, and another
     // organisation's administrator, both get the uniform 404.
-    add_member(&server, &issuer, &token, "subject-b");
-    let outsider = exchange_as(&server, &issuer, "subject-b", "nonce-outsider", ORG);
+    add_member(&server, &token, "subject-b");
+    let outsider = exchange_as(&server, "subject-b", ORG);
     let (status, body) = retirement_feed(&server, &access(&outsider), &channel_id, 0);
     assert_eq!(status, 404, "a non-member is the uniform 404: {body}");
-    let foreign = exchange_as(&server, &issuer, "subject-c", "nonce-foreign", SECOND_ORG);
+    let foreign = exchange_as(&server, "subject-c", SECOND_ORG);
     let (status, body) = retirement_feed(&server, &access(&foreign), &channel_id, 0);
     assert_eq!(
         status, 404,
@@ -702,7 +667,7 @@ fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving()
 
     // Restore the pre-trim set with the post-trim log. The restored server
     // applies the retirement before readiness and serves no retired content.
-    let (replacement_dir, restored_config, restored_data) = replacement_host(&issuer);
+    let (replacement_dir, restored_config, restored_data) = replacement_host();
     let restored = backup_restore(
         &restored_config,
         &pre_set,

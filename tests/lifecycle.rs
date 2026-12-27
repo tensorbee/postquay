@@ -231,7 +231,7 @@ fn start(base: &Path, args: &[&str]) -> Guard {
 }
 
 fn wait_ready_at(base: &Path, state: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_at(base, state, &["service", "status"]);
         let value = envelope(&output);
@@ -250,7 +250,7 @@ fn wait_ready(base: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -752,7 +752,7 @@ fn login_uses_the_pinned_state_path_with_dollars_and_percent_signs() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn login command");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             break;

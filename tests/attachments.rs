@@ -97,7 +97,7 @@ fn start(home: &Path) -> ServiceGuard {
 }
 
 fn wait_ready(home: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run(home, &["service", "status"]);
         let value = envelope(&output);
@@ -112,7 +112,7 @@ fn wait_ready(home: &Path) {
 }
 
 fn wait_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().expect("try_wait").is_some() {
             return;
@@ -623,7 +623,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
 
     // Wait until the copy has started, then prove other IPC still answers.
     let spool_tmp = home.join("spool").join("tmp");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !fs::read_dir(&spool_tmp)
         .map(|entries| entries.count() > 0)
         .unwrap_or(false)

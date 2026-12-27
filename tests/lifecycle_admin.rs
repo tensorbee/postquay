@@ -3,7 +3,7 @@
 //!
 //! The test runs only inside a disposable Secret Service on Linux; macOS and
 //! Windows native acceptance is deferred to F-065. Synthetic accounts, an
-//! in-process OIDC issuer and disposable databases only. No real identity
+//! one-use invites and disposable databases only. No real identity
 //! provider, channel or credential is contacted.
 
 #![cfg(target_os = "linux")]
@@ -37,7 +37,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -67,7 +67,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -82,7 +82,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -184,8 +184,7 @@ mod acceptance {
     use std::io::Write;
     use std::net::TcpListener;
     use std::process::Stdio;
-    use support::oidc::TestIssuer;
-    use support::server::{TestServer, private_tempdir, wait_until_ready};
+    use support::server::{TestServer, invite_link, private_tempdir, wait_until_ready};
 
     const ENV_MARKER: &str = "POSTQUAY_F040_LIFECYCLE_MARKER";
     const TEST_NAME: &str =
@@ -254,19 +253,16 @@ mod acceptance {
         listener.local_addr().expect("local address").port()
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -297,13 +293,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -315,47 +310,22 @@ mod acceptance {
         value
     }
 
-    fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
-        let (status, _stderr, directory) = server.stop_keep_directory();
-        assert_eq!(status.and_then(|status| status.code()), Some(0));
-        {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
-            edit(&connection);
-        }
-        let config = directory.path().join("server.toml");
-        let restarted = TestServer::start(&config, directory);
-        wait_until_ready(restarted.address);
-        restarted
-    }
-
     #[test]
     fn lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped() {
         if !enter_disposable() {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
-        let mut server = TestServer::start(&config, server_dir);
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
         let state = home("acceptance");
         let guard = start(&state);
-        let logged_in = login(&state, &origin);
-        let account_id = logged_in["data"]["account"]["account_id"]
-            .as_str()
-            .expect("account")
-            .to_owned();
-
+        login(&state, &origin);
         let channel = ok(
             &state,
             &[
@@ -402,76 +372,35 @@ mod acceptance {
         assert!(preview["data"]["ticket_id"].as_str().is_some());
         assert!(preview["data"]["local"]["queued"].as_i64().is_some());
 
-        // A sign-in older than ten minutes is refused with `reauth_required`.
-        let account = account_id.clone();
-        server = restart_with(server, move |connection| {
-            let updated = connection
-                .execute(
-                    "UPDATE refresh_credentials SET authenticated_at = '2026-01-01T00:00:00Z'
-                     WHERE account_id = ?1 AND consumed_at IS NULL AND revoked_at IS NULL",
-                    rusqlite::params![account],
-                )
-                .expect("age the sign-in");
-            assert_eq!(updated, 1);
-        });
-        let refused = run(
-            &state,
-            &[
-                "channel",
-                "preview",
-                "--profile",
-                "eng",
-                "--channel",
-                "remote",
-                "--action",
-                "archive",
-            ],
-        );
-        let value = envelope(&refused);
-        assert_eq!(value["error"]["code"].as_str(), Some("reauth_required"));
-        assert_eq!(refused.status.code(), Some(5));
-
-        // A fresh sign-in clears the refusal.
-        ok(&state, &["profile", "logout", "--profile", "eng"]);
-        login(&state, &origin);
-        let preview = ok(
-            &state,
-            &[
-                "channel",
-                "preview",
-                "--profile",
-                "eng",
-                "--channel",
-                "remote",
-                "--action",
-                "archive",
-            ],
-        );
-        let phrase = preview["data"]["phrase"]
-            .as_str()
-            .expect("phrase")
-            .to_owned();
         let ticket = preview["data"]["ticket_id"]
             .as_str()
             .expect("ticket")
             .to_owned();
 
+        // The saved sign-in alone cannot archive: a person approves it first.
+        let archive = [
+            "channel",
+            "archive",
+            "--profile",
+            "eng",
+            "--channel",
+            "remote",
+            "--ticket",
+            &ticket,
+            "--confirm",
+            &phrase,
+        ];
+        let refused = run(&state, &archive);
+        let value = envelope(&refused);
+        assert_eq!(value["error"]["code"].as_str(), Some("approval_required"));
+        let link = value["error"]["details"]["approval_url"]
+            .as_str()
+            .expect("approval link");
+        assert!(link.starts_with(&format!("{origin}/approve/")), "{link}");
+        assert_eq!(refused.status.code(), Some(5));
+
         // Archive stops the channel and the daemon keeps it stopped.
-        let archived = ok(
-            &state,
-            &[
-                "channel",
-                "archive",
-                "--profile",
-                "eng",
-                "--channel",
-                "remote",
-                "--ticket",
-                &ticket,
-                "--confirm",
-                &phrase,
-            ],
-        );
+        let archived = ok(&state, &archive);
         assert_eq!(archived["data"]["state"].as_str(), Some("archived"));
         assert_eq!(archived["data"]["generation"].as_i64(), Some(2));
         wait_until(

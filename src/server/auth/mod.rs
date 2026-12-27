@@ -1,4 +1,4 @@
-//! Sign-in, identity-token validation and opaque device credentials (F-019).
+//! Opaque device credentials and the authenticated tenant context (F-019).
 //!
 //! `AuthContext` is the authenticated tenant context (F-020). It carries a
 //! mandatory organisation: F-019 issued org-less credentials and F-020 replaces
@@ -6,8 +6,6 @@
 
 pub mod config;
 pub mod extractor;
-pub mod jwks;
-pub mod oidc;
 pub mod tokens;
 
 use crate::server::context::AuthContext;
@@ -86,22 +84,12 @@ mod tests {
         }
         let issued = {
             let mut connection = connection;
-            tokens::exchange(
+            crate::server::test_support::connect(
                 &mut connection,
-                &tokens::ExchangeInput {
-                    issuer: "https://id.example.test".to_owned(),
-                    subject: "subject-1".to_owned(),
-                    username: Some("synthetic-user".to_owned()),
-                    id_token_hash: [3u8; 32],
-                    id_token_expires_at: 1_600,
-                    requested_device_id: None,
-                    hostname_label: "synthetic-host".to_owned(),
-                    platform: Some("linux".to_owned()),
-                    organisation_id: None,
-                    now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
-                    access_ttl: std::time::Duration::from_secs(900),
-                    refresh_ttl: std::time::Duration::from_secs(2_592_000),
-                },
+                &org_id,
+                &account_id,
+                None,
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
             )
             .expect("exchange")
         };

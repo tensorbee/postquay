@@ -450,7 +450,7 @@ impl ErrorBody {
         Self::new(
             "reauth_required",
             false,
-            "This profile must sign in again before remote work continues.",
+            "This computer must connect again before remote work continues: ask for a new link, then run postquay connect LINK.",
         )
     }
 
@@ -916,7 +916,7 @@ impl ErrorBody {
         Self::new(
             "profile_logged_out",
             false,
-            "The profile is signed out; sign in again before replaying queued work.",
+            "The profile is signed out; connect again before replaying queued work.",
         )
     }
 
@@ -956,31 +956,6 @@ impl ErrorBody {
         )
     }
 
-    pub fn organisation_required(organisations: &[(String, String)]) -> Self {
-        let listed = organisations
-            .iter()
-            .map(|(id, name)| format!("{name} ({id})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self::new(
-            "organisation_required",
-            false,
-            format!(
-                "The account belongs to several organisations; select one with --organisation. Eligible: {listed}"
-            ),
-        )
-    }
-
-    pub fn org_membership_required(issuer: &str, subject: &str) -> Self {
-        Self::new(
-            "org_membership_required",
-            false,
-            format!(
-                "The account has no active organisation membership. Ask an administrator to add issuer {issuer} subject {subject}."
-            ),
-        )
-    }
-
     pub fn invite_error(code: &str) -> Self {
         let (retryable, description) = match code {
             "invite_expired" => (false, "The invitation expired."),
@@ -1001,7 +976,7 @@ impl ErrorBody {
             "not_found" => (false, "The requested resource was not found."),
             "invalid_token" | "token_expired" | "device_revoked" | "grant_revoked" => (
                 false,
-                "The profile credential is no longer valid; sign in again.",
+                "This computer is no longer signed in. Ask for a new link, then run postquay connect LINK.",
             ),
             "account_disabled" | "forbidden" => (
                 false,
@@ -1104,6 +1079,11 @@ impl ErrorBody {
                 "The role lease belongs to another session or device of this agent.",
             ),
             "not_coordinator" => (false, "The caller is not the channel coordinator."),
+            "approval_required" => (
+                false,
+                "Approve this in the web app, then run the same command again.",
+            ),
+            "too_many_attempts" => (true, "Too many attempts. Wait a minute and try again."),
             "stale_preview" => (
                 false,
                 "The transfer preview is unknown, expired, consumed or bound to stale revisions.",
@@ -1143,10 +1123,6 @@ impl ErrorBody {
             "last_admin" => (
                 false,
                 "The change would leave the channel without an active administrator; name a successor.",
-            ),
-            "reauth_required" => (
-                false,
-                "This action requires a recent sign-in; run `postquay login --profile NAME`.",
             ),
             "lifecycle_conflict" => (
                 false,
@@ -1239,7 +1215,8 @@ impl ErrorBody {
             "invalid_payload" => "invalid_payload",
             "invalid_request" => "invalid_request",
             "unavailable" => "unavailable",
-            "jwks_unavailable" => "jwks_unavailable",
+            "approval_required" => "approval_required",
+            "too_many_attempts" => "too_many_attempts",
             "internal_error" => "internal_error",
             "grant_required" => "grant_required",
             "not_coordinator" => "not_coordinator",

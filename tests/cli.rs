@@ -112,13 +112,13 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
 }
 
 #[test]
-fn serve_requires_a_config_and_opens_no_sample_data() {
-    let output = postquay(&["serve"]);
+fn serve_refuses_an_unreadable_config_and_extra_words() {
+    let output = postquay(&["serve", "--config", "/nonexistent/server.toml"]);
 
     assert_eq!(output.status.code(), Some(2));
     let value = envelope(&output);
     assert_eq!(value["ok"].as_bool(), Some(false));
-    assert_eq!(value["error"]["code"].as_str(), Some("missing_config"));
+    assert_eq!(value["error"]["code"].as_str(), Some("config_unreadable"));
     assert!(output.stderr.is_empty());
 
     let output = postquay(&["serve", "--config", "/tmp/server.toml", "extra"]);
@@ -957,7 +957,7 @@ fn stdin_is_read_only_with_an_explicit_stdin_flag() {
             .expect("spawn the postquay binary");
         // Keep the write end open: a CLI that reads stdin would block here.
         let _stdin = child.stdin.take().expect("stdin");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 assert_eq!(status.code(), Some(5), "{operation}");

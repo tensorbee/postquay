@@ -1,7 +1,7 @@
 //! HTTP surface for the server.
 //!
 //! The router is built from one `ROUTES` table. Classes are `Public` (health),
-//! `PreAuth` (auth config, exchange, refresh, logout) and `Tenant` (everything
+//! `PreAuth` (exchange, refresh, logout) and `Tenant` (everything
 //! else). Every `Tenant` route is wrapped with the session extractor, so it
 //! cannot run without a validated access token. Request bodies are capped at
 //! 64 KiB, every route has a 10 second timeout except the 1 MiB chunk route
@@ -10,11 +10,12 @@
 
 use crate::server::AppState;
 use crate::server::auth::extractor::require_session;
-use crate::server::auth::oidc::{self, Flow};
 use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::db::WriterError;
 use crate::server::error::AuthError;
 use crate::server::events::EventError;
+use crate::server::limiter;
+use crate::server::people::{self, DeviceInput, KEY_PREFIX};
 use crate::server::routes;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::rejection::JsonRejection;
@@ -45,7 +46,6 @@ const DRAIN_LIMIT: usize = 2 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
-pub const MAX_NONCE_LENGTH: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthClass {
@@ -61,8 +61,9 @@ pub enum AuthClass {
 pub enum Handler {
     Livez,
     Readyz,
-    AuthConfig,
     Exchange,
+    InviteView,
+    WebLink,
     Refresh,
     Logout,
     Session,
@@ -164,16 +165,22 @@ pub const ROUTES: &[RouteSpec] = &[
         handler: Handler::Readyz,
     },
     RouteSpec {
-        method: Method::GET,
-        path: "/v1/auth/config",
-        auth: AuthClass::PreAuth,
-        handler: Handler::AuthConfig,
-    },
-    RouteSpec {
         method: Method::POST,
         path: "/v1/auth/exchange",
         auth: AuthClass::PreAuth,
         handler: Handler::Exchange,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/auth/invite",
+        auth: AuthClass::PreAuth,
+        handler: Handler::InviteView,
+    },
+    RouteSpec {
+        method: Method::POST,
+        path: "/v1/auth/web-link",
+        auth: AuthClass::Tenant,
+        handler: Handler::WebLink,
     },
     RouteSpec {
         method: Method::POST,
@@ -634,6 +641,7 @@ pub fn router(state: AppState) -> Router {
     }
     limited
         .merge(chunk)
+        .merge(crate::server::web::router(&state))
         .with_state(state)
         .layer(middleware::from_fn(drain_unread_body))
         .layer(middleware::from_fn(log_requests))
@@ -696,8 +704,9 @@ fn method_router(route: &RouteSpec) -> MethodRouter<AppState> {
     match (route.method.clone(), route.handler) {
         (Method::GET, Handler::Livez) => get(livez),
         (Method::GET, Handler::Readyz) => get(readyz),
-        (Method::GET, Handler::AuthConfig) => get(auth_config),
         (Method::POST, Handler::Exchange) => post(exchange),
+        (Method::POST, Handler::InviteView) => post(invite_view),
+        (Method::POST, Handler::WebLink) => post(web_link),
         (Method::POST, Handler::Refresh) => post(refresh),
         (Method::POST, Handler::Logout) => post(logout),
         (Method::GET, Handler::Session) => get(routes::org::session),
@@ -794,46 +803,19 @@ async fn readyz(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn auth_config(State(state): State<AppState>) -> Response {
-    let Some(runtime) = state.auth() else {
-        return AuthError::Internal.into_response();
-    };
-    Json(json!({
-        "issuer": runtime.config.issuer,
-        "client_id": runtime.config.client_id,
-        "scopes": runtime.config.scopes,
-        "device_code": runtime.config.device_code,
-    }))
-    .into_response()
+/// What a computer presents to get its first credential. An invite says which
+/// computer it connects; a script key already belongs to one.
+enum Exchange {
+    Invite(zeroize::Zeroizing<String>, DeviceInput),
+    Key(zeroize::Zeroizing<String>),
 }
 
-struct ExchangeBody {
-    id_token: zeroize::Zeroizing<String>,
-    flow: Flow,
-    nonce: Option<zeroize::Zeroizing<String>>,
-    organisation_id: Option<String>,
-    hostname_label: String,
-    platform: Option<String>,
-    device_id: Option<String>,
-}
-
-impl std::fmt::Debug for ExchangeBody {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ExchangeBody")
-            .field("id_token", &"<redacted>")
-            .field("flow", &self.flow)
-            .field("nonce", &"<redacted>")
-            .field("organisation_id", &self.organisation_id)
-            .field("hostname_label", &self.hostname_label)
-            .field("platform", &self.platform)
-            .field("device_id", &self.device_id)
-            .finish()
-    }
-}
-
+/// Trade an invite or a script key for credentials. A wrong one counts against
+/// the caller's address; neither is ever logged or echoed.
 async fn exchange(
     State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let Some(runtime) = state.auth() else {
@@ -843,6 +825,10 @@ async fn exchange(
         Ok(Json(value)) => value,
         Err(_) => return AuthError::InvalidRequest.into_response(),
     };
+    let source = limiter::source(&extensions, &headers);
+    if state.limiter().is_blocked(source) {
+        return AuthError::TooManyAttempts.into_response();
+    }
     let body = match parse_exchange(&value) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -850,52 +836,100 @@ async fn exchange(
     // The parsed body owns zeroizing copies; release the raw JSON early.
     drop(value);
 
-    let config = runtime.config.clone();
-    let jwks = Arc::clone(&runtime.jwks);
-    let now = state.clock().now();
-    let id_token = body.id_token;
-    let flow = body.flow;
-    let nonce = body.nonce;
-    let validated = tokio::task::spawn_blocking(move || {
-        oidc::validate_id_token(
-            &jwks,
-            &config,
-            &id_token,
-            flow,
-            nonce.as_ref().map(|value| value.as_str()),
-            now,
-        )
-    })
-    .await;
-    let validated = match validated {
-        Ok(Ok(validated)) => validated,
-        Ok(Err(error)) => return error.into_response(),
-        Err(_) => return AuthError::Internal.into_response(),
-    };
-
-    let input = tokens::ExchangeInput {
-        issuer: validated.issuer,
-        subject: validated.subject,
-        username: validated.username,
-        id_token_hash: validated.token_hash,
-        id_token_expires_at: validated.expires_at_epoch,
-        requested_device_id: body.device_id,
-        hostname_label: body.hostname_label,
-        platform: body.platform,
-        organisation_id: body.organisation_id,
-        now,
-        access_ttl: runtime.config.access_token_ttl,
-        refresh_ttl: runtime.config.refresh_token_ttl,
-    };
-
-    let receiver = match runtime.writer.try_exchange(input) {
-        Ok(receiver) => receiver,
-        Err(error) => return writer_error_response(error),
-    };
-    match receiver.await {
+    let lifetimes = runtime.lifetimes();
+    let result = runtime
+        .writer
+        .run(move |connection, now| match &body {
+            Exchange::Invite(code, device) => {
+                people::redeem_invite(connection, code, device, lifetimes, now)
+            }
+            Exchange::Key(key) => people::exchange_key(connection, key, lifetimes, now),
+        })
+        .await;
+    match result {
         Ok(Ok(credentials)) => Json(credentials_json(&credentials)).into_response(),
+        Ok(Err(error)) => {
+            if matches!(error, AuthError::InviteNotFound | AuthError::InvalidToken) {
+                state.limiter().failed(source);
+            }
+            error.into_response()
+        }
+        Err(error) => writer_error_response(error),
+    }
+}
+
+/// Say what a link is for without using it up.
+pub(crate) async fn invite_view(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let source = limiter::source(&extensions, &headers);
+    if state.limiter().is_blocked(source) {
+        return AuthError::TooManyAttempts.into_response();
+    }
+    let code = match &payload {
+        Ok(Json(value)) => value
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.get("invite"))
+            .and_then(Value::as_str)
+            .map(|code| zeroize::Zeroizing::new(code.to_owned())),
+        Err(_) => None,
+    };
+    let Some(code) = code else {
+        return AuthError::InvalidPayload.into_response();
+    };
+    let now = state.clock().now();
+    match runtime
+        .read(move |connection| people::view_invite(connection, &code, now))
+        .await
+    {
+        Ok(invite) => Json(json!({
+            "organisation": invite.org_name,
+            "organisation_id": invite.org_id,
+            "name": invite.name,
+            "purpose": invite.purpose.as_str(),
+            "expires_at": invite.expires_at,
+            "connects": invite.connects,
+            "adds_passkey": invite.adds_passkey,
+        }))
+        .into_response(),
+        Err(error) => {
+            if error == AuthError::InviteNotFound {
+                state.limiter().failed(source);
+            }
+            error.into_response()
+        }
+    }
+}
+
+/// A one-use link that opens the web app as this computer's person.
+async fn web_link(
+    State(state): State<AppState>,
+    axum::Extension(context): axum::Extension<crate::server::context::AuthContext>,
+) -> Response {
+    let Some(runtime) = state.auth() else {
+        return AuthError::Internal.into_response();
+    };
+    let address = crate::server::web::address(&state, &runtime).await;
+    let created = runtime
+        .writer
+        .run(move |connection, now| {
+            crate::server::web::sessions::create_link(connection, &context, now)
+        })
+        .await;
+    match created {
+        // The code follows `#`, so it never reaches a server or proxy log.
+        Ok(Ok(code)) => {
+            Json(json!({ "url": format!("{address}/sign-in#{}", code.as_str()) })).into_response()
+        }
         Ok(Err(error)) => error.into_response(),
-        Err(_) => AuthError::Internal.into_response(),
+        Err(error) => writer_error_response(error),
     }
 }
 
@@ -957,49 +991,23 @@ async fn logout(
     }
 }
 
-fn parse_exchange(value: &Value) -> Result<ExchangeBody, AuthError> {
+fn parse_exchange(value: &Value) -> Result<Exchange, AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;
-    let allowed = ["id_token", "flow", "nonce", "organisation_id", "device"];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+    if object
+        .keys()
+        .any(|key| !["invite", "key", "device"].contains(&key.as_str()))
+    {
         return Err(AuthError::InvalidPayload);
     }
-
-    let id_token = object
-        .get("id_token")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or(AuthError::InvalidPayload)?;
-    let id_token = zeroize::Zeroizing::new(id_token.to_owned());
-
-    let flow = match object.get("flow").and_then(Value::as_str) {
-        Some("browser") => Flow::Browser,
-        Some("device") => Flow::Device,
+    let text = |name: &str| object.get(name).and_then(Value::as_str);
+    let code = match (text("invite"), text("key")) {
+        (Some(code), None) if people::is_code(code) => zeroize::Zeroizing::new(code.to_owned()),
+        (None, Some(key))
+            if tokens::is_well_formed(key, KEY_PREFIX) && !object.contains_key("device") =>
+        {
+            return Ok(Exchange::Key(zeroize::Zeroizing::new(key.to_owned())));
+        }
         _ => return Err(AuthError::InvalidPayload),
-    };
-
-    let nonce = match object.get("nonce") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => {
-            if value.is_empty()
-                || value.len() > MAX_NONCE_LENGTH
-                || value.chars().any(char::is_control)
-            {
-                return Err(AuthError::InvalidPayload);
-            }
-            Some(zeroize::Zeroizing::new(value.clone()))
-        }
-        Some(_) => return Err(AuthError::InvalidPayload),
-    };
-
-    let organisation_id = match object.get("organisation_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => {
-            if uuid::Uuid::parse_str(value).is_err() {
-                return Err(AuthError::InvalidPayload);
-            }
-            Some(value.clone())
-        }
-        Some(_) => return Err(AuthError::InvalidPayload),
     };
 
     let device = object
@@ -1050,15 +1058,14 @@ fn parse_exchange(value: &Value) -> Result<ExchangeBody, AuthError> {
         Some(_) => return Err(AuthError::InvalidPayload),
     };
 
-    Ok(ExchangeBody {
-        id_token,
-        flow,
-        nonce,
-        organisation_id,
-        hostname_label,
-        platform,
-        device_id,
-    })
+    Ok(Exchange::Invite(
+        code,
+        DeviceInput {
+            requested_device_id: device_id,
+            hostname_label,
+            platform,
+        },
+    ))
 }
 
 /// Parse a `{ "<field>": "pqr_..." }` body. Unknown fields and malformed
@@ -1210,7 +1217,6 @@ mod tests {
     use crate::server::Readiness;
     use crate::server::auth::AccessTokenReader;
     use crate::server::auth::config::AuthConfig;
-    use crate::server::auth::jwks::{FetchError, JwksCache, OidcFetcher};
     use crate::server::context::AuthContext;
     use crate::server::db::WriterClient;
     use crate::server::test_support::FixedClock;
@@ -1219,14 +1225,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
     use tower::ServiceExt;
-
-    struct NoFetch;
-
-    impl OidcFetcher for NoFetch {
-        fn fetch(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
-            Err(FetchError::Transport)
-        }
-    }
 
     struct NoTokens;
 
@@ -1255,23 +1253,7 @@ mod tests {
     fn state_with_reader(reader: Arc<dyn AccessTokenReader>) -> AppState {
         let state = state();
         state.set_auth(crate::server::AuthRuntime {
-            config: AuthConfig::validate(
-                "https://id.example.test",
-                "postquay-client",
-                &["openid".to_owned(), "profile".to_owned()],
-                false,
-                900,
-                2_592_000,
-                300,
-                60,
-                false,
-            )
-            .expect("auth config"),
-            jwks: Arc::new(JwksCache::new(
-                Arc::new(NoFetch),
-                state.clock(),
-                Duration::from_secs(300),
-            )),
+            config: AuthConfig::default(),
             writer: WriterClient::test_client(),
             reader,
             database: std::path::PathBuf::from("/nonexistent/server.sqlite3"),
@@ -1306,20 +1288,32 @@ mod tests {
     }
 
     #[test]
-    fn exchange_body_debug_redacts_the_id_token_and_nonce() {
-        let body = ExchangeBody {
-            id_token: zeroize::Zeroizing::new("header.payload.signature".to_owned()),
-            flow: Flow::Browser,
-            nonce: Some(zeroize::Zeroizing::new("nonce-secret".to_owned())),
-            organisation_id: None,
-            hostname_label: "synthetic-host".to_owned(),
-            platform: Some("linux".to_owned()),
-            device_id: None,
-        };
-        let debug = format!("{body:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("header.payload.signature"));
-        assert!(!debug.contains("nonce-secret"));
+    fn an_exchange_names_one_secret_and_only_an_invite_names_a_computer() {
+        let code = people::new_code();
+        let key = tokens::new_secret(KEY_PREFIX);
+        let device = json!({"hostname_label": "synthetic-host", "platform": "linux"});
+        assert!(matches!(
+            parse_exchange(&json!({"invite": *code, "device": device})),
+            Ok(Exchange::Invite(..))
+        ));
+        assert!(matches!(
+            parse_exchange(&json!({"key": *key})),
+            Ok(Exchange::Key(_))
+        ));
+        for body in [
+            json!({}),
+            json!([]),
+            json!({"invite": *code}),
+            json!({"invite": "short", "device": device}),
+            json!({"invite": *code, "device": {"hostname_label": " "}}),
+            json!({"invite": *code, "device": {"hostname_label": "host", "device_id": "x"}}),
+            json!({"invite": *code, "device": device, "id_token": "x"}),
+            json!({"invite": *code, "key": *key, "device": device}),
+            json!({"key": *key, "device": device}),
+            json!({"key": "short"}),
+        ] {
+            assert!(parse_exchange(&body).is_err(), "{body}");
+        }
     }
 
     /// Replace every path parameter with a synthetic UUID so a route can be
@@ -1347,11 +1341,11 @@ mod tests {
 
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
-        assert_eq!(ROUTES.len(), 71);
+        assert_eq!(ROUTES.len(), 72);
         for route in ROUTES {
             match route.path {
                 "/livez" | "/readyz" => assert_eq!(route.auth, AuthClass::Public),
-                "/v1/auth/config" | "/v1/auth/exchange" | "/v1/auth/refresh"
+                "/v1/auth/exchange" | "/v1/auth/invite" | "/v1/auth/refresh"
                 | "/v1/auth/logout" => {
                     assert_eq!(route.auth, AuthClass::PreAuth, "{}", route.path)
                 }
@@ -1409,6 +1403,7 @@ mod tests {
                 | "/v1/admin/channels/{channel_id}/retention/policy"
                 | "/v1/admin/jobs/{job_id}/cancel"
                 | "/v1/channels/{channel_id}/duties"
+                | "/v1/auth/web-link"
                 | "/v1/channels/{channel_id}/uploads"
                 | "/v1/uploads/{upload_id}"
                 | "/v1/uploads/{upload_id}/complete"
@@ -1518,22 +1513,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_config_exposes_no_secrets_or_tenant_data() {
-        let response = router(ready_state())
-            .oneshot(Request::get("/v1/auth/config").body(Body::empty()).unwrap())
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
-        assert_eq!(body["issuer"], "https://id.example.test");
-        assert_eq!(body["client_id"], "postquay-client");
-        assert_eq!(body["device_code"], false);
-        assert!(body["scopes"].is_array());
-        assert!(body.get("account").is_none());
-        assert!(body.get("token").is_none());
-    }
-
-    #[tokio::test]
     async fn tenant_routes_reject_a_malformed_or_unknown_bearer_token() {
         for token in ["pqa_synthetic", "pqr_wrongprefix"] {
             let response = router(ready_state())
@@ -1615,9 +1594,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_access_token_is_a_401_token_expired_with_the_injected_clock() {
         use crate::server::auth::DbAccessTokenReader;
-        use crate::server::auth::tokens;
         use crate::server::test_support::temp_database;
-        use std::time::UNIX_EPOCH;
 
         let (directory, path, connection) = temp_database();
         let org_id = uuid::Uuid::new_v4().to_string();
@@ -1646,22 +1623,12 @@ mod tests {
             .expect("membership");
         let issued = {
             let mut connection = connection;
-            tokens::exchange(
+            crate::server::test_support::connect(
                 &mut connection,
-                &tokens::ExchangeInput {
-                    issuer: "https://id.example.test".to_owned(),
-                    subject: "subject-1".to_owned(),
-                    username: None,
-                    id_token_hash: [7u8; 32],
-                    id_token_expires_at: 1_600,
-                    requested_device_id: None,
-                    hostname_label: "synthetic-host".to_owned(),
-                    platform: None,
-                    organisation_id: None,
-                    now: UNIX_EPOCH + Duration::from_secs(1_000),
-                    access_ttl: Duration::from_secs(900),
-                    refresh_ttl: Duration::from_secs(2_592_000),
-                },
+                &org_id,
+                &account_id,
+                None,
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
             )
             .expect("exchange")
         };
@@ -1672,23 +1639,7 @@ mod tests {
             Arc::new(FixedClock::at(2_000)),
         );
         state.set_auth(crate::server::AuthRuntime {
-            config: AuthConfig::validate(
-                "https://id.example.test",
-                "postquay-client",
-                &["openid".to_owned()],
-                false,
-                900,
-                2_592_000,
-                300,
-                60,
-                false,
-            )
-            .expect("auth config"),
-            jwks: Arc::new(JwksCache::new(
-                Arc::new(NoFetch),
-                state.clock(),
-                Duration::from_secs(300),
-            )),
+            config: AuthConfig::default(),
             writer: WriterClient::test_client(),
             reader: Arc::new(DbAccessTokenReader::new(&path)),
             database: path.clone(),
@@ -1717,14 +1668,14 @@ mod tests {
 
     #[tokio::test]
     async fn exchange_rejects_identity_fields_and_unknown_keys() {
+        let code = people::new_code();
+        let device = json!({"hostname_label": "h"});
         for body in [
-            json!({"id_token": "x", "flow": "browser", "account_id": "forged"}),
-            json!({"id_token": "x", "flow": "browser", "username": "forged"}),
-            json!({"id_token": "x", "flow": "browser", "role": "admin"}),
-            json!({"id_token": "x", "flow": "browser", "device": {"hostname_label": "h", "extra": true}}),
-            json!({"id_token": "x", "flow": "browser"}),
-            json!({"id_token": "x", "flow": "other", "device": {"hostname_label": "h"}}),
-            json!({"id_token": "", "flow": "browser", "device": {"hostname_label": "h"}}),
+            json!({"invite": *code, "device": device, "account_id": "forged"}),
+            json!({"invite": *code, "device": device, "username": "forged"}),
+            json!({"invite": *code, "device": device, "role": "admin"}),
+            json!({"invite": *code, "device": {"hostname_label": "h", "extra": true}}),
+            json!({"id_token": "x", "flow": "browser", "device": device}),
         ] {
             let response = router(ready_state())
                 .oneshot(post("/v1/auth/exchange", &body.to_string()))
@@ -1736,24 +1687,6 @@ mod tests {
                 "invalid_payload"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn exchange_refuses_device_flow_when_the_server_disables_it() {
-        let body = json!({
-            "id_token": "header.payload.signature",
-            "flow": "device",
-            "device": {"hostname_label": "synthetic-host"},
-        });
-        let response = router(ready_state())
-            .oneshot(post("/v1/auth/exchange", &body.to_string()))
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body_json(response).await["error"]["code"],
-            "invalid_request"
-        );
     }
 
     #[tokio::test]

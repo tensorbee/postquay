@@ -424,6 +424,7 @@ fn parse_create_channel(value: &Value) -> Result<CreateChannelInput, AuthError> 
         "history_policy",
         "agent",
         "operation_id",
+        "join_existing",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(AuthError::InvalidPayload);
@@ -460,7 +461,13 @@ fn parse_create_channel(value: &Value) -> Result<CreateChannelInput, AuthError> 
         Some(Value::String(value)) => Some(value.clone()),
         Some(_) => return Err(AuthError::InvalidPayload),
     };
+    let join_existing = match object.get("join_existing") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
     let input = CreateChannelInput {
+        join_existing,
         name: name.to_owned(),
         display_name,
         visibility,

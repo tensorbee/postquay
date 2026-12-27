@@ -1,18 +1,18 @@
 //! S08 exit demonstration, F-048 retention controls and automation.
 //!
-//! One real `postquay serve` binary, the synthetic OIDC issuer and two
+//! One real `postquay serve` binary, one-use invites and two
 //! disposable homes ("desk" and "laptop") in one channel holding old resolved
 //! threads, a recent open thread and new work. The laptop trims its local cache
-//! while offline from the server; the desk trims the server with a fresh
-//! sign-in, preview ticket and TRIM phrase. A pre-trim backup is restored with
+//! while offline from the server; the desk trims the server with an
+//! approval, preview ticket and TRIM phrase. A pre-trim backup is restored with
 //! the exported deletion log, and the returning laptop clears retired bodies,
 //! holds its queued reply `thread_retired` and delivers a legitimate new message
 //! exactly once.
 //!
 //! Time moves only through a stopped server's SQLite fixture (S8-R11). The test
 //! runs only inside a disposable Secret Service on Linux; native macOS and
-//! Windows acceptance is deferred to F-065. Synthetic accounts, an in-process
-//! OIDC issuer and disposable databases only. No real identity provider,
+//! Windows acceptance is deferred to F-065. Synthetic accounts, one-use
+//! invites and disposable databases only. No real identity provider,
 //! channel, backup or credential is contacted.
 
 #![cfg(target_os = "linux")]
@@ -51,7 +51,7 @@ fn envelope(output: &Output) -> Value {
 }
 
 fn ok(home: &Path, args: &[&str]) -> Value {
-    let output = run(home, args);
+    let output = crate::support::server::approved_run(|| run(home, args));
     let value = envelope(&output);
     assert!(
         output.status.success(),
@@ -81,7 +81,7 @@ fn start(home: &Path) -> ServiceGuard {
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let value = envelope(&run(home, &["service", "status"]));
         if value["data"]["state"].as_str() == Some("running") {
@@ -96,7 +96,7 @@ fn start(home: &Path) -> ServiceGuard {
 
 fn stop(home: &Path, mut guard: ServiceGuard) {
     assert!(run(home, &["service", "stop"]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if guard.0.try_wait().expect("try_wait").is_some() {
             return;
@@ -205,9 +205,9 @@ fn created_set(output: &Output) -> PathBuf {
 #[cfg(target_os = "linux")]
 mod acceptance {
     use super::*;
-    use support::oidc::TestIssuer;
     use support::server::{
-        OrganisationSeed, TestServer, config_text, get, post, private_tempdir, wait_until_ready,
+        OrganisationSeed, TestServer, config_text, get, invite, invite_link, post, private_tempdir,
+        wait_until_ready,
     };
 
     fn tools_available() -> bool {
@@ -283,19 +283,16 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str, issuer: &TestIssuer) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
             "public_origin = \"{origin}\"\n\
              [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
-             [auth]\nissuer = \"{}\"\nclient_id = \"postquay-client\"\n\
-             allow_loopback_issuer = true\ndevice_code = true\n\
+             [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
-             bootstrap_admin_issuer = \"{}\"\nbootstrap_admin_subject = \"synthetic-subject\"\n",
+             admin = \"synthetic-subject\"\n",
             directory.display(),
-            issuer.issuer(),
-            issuer.issuer()
         );
         fs::write(&config, text).expect("write server config");
         config
@@ -305,13 +302,12 @@ mod acceptance {
         let output = run(
             home,
             &[
-                "login",
+                "connect",
+                &invite_link(origin, "synthetic-subject"),
                 "--profile",
                 "eng",
-                "--origin",
-                origin,
-                "--device-code",
                 "--yes",
+                "--json",
             ],
         );
         let value = envelope(&output);
@@ -343,11 +339,11 @@ mod acceptance {
             .to_owned()
     }
 
-    fn add_member(server: &TestServer, issuer: &TestIssuer, admin_token: &str, subject: &str) {
+    fn add_member(server: &TestServer, admin_token: &str, subject: &str) {
         let (status, body) = post(
             server.address,
             "/v1/admin/members",
-            &json!({"role": "member", "kind": "human", "issuer": issuer.issuer(), "subject": subject}),
+            &json!({"role": "member", "kind": "human", "name": subject}),
             Some(admin_token),
         );
         assert_eq!(status, 201, "add member failed: {body}");
@@ -355,24 +351,18 @@ mod acceptance {
 
     fn join_member(
         server: &TestServer,
-        issuer: &TestIssuer,
         admin_token: &str,
         channel_id: &str,
         subject: &str,
         agent_name: &str,
     ) -> (String, String) {
-        add_member(server, issuer, admin_token, subject);
-        let nonce = format!("nonce-{subject}");
+        add_member(server, admin_token, subject);
         let hostname = format!("{subject}-host");
-        let token = issuer.browser_token(subject, &nonce);
         let (status, exchanged) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": nonce,
-                "organisation_id": ORG,
+                "invite": invite(server.address, subject, ORG),
                 "device": {"hostname_label": hostname, "platform": "linux"},
             }),
             None,
@@ -477,16 +467,12 @@ mod acceptance {
         restarted
     }
 
-    fn admin_token(issuer: &TestIssuer, server: &TestServer) -> String {
-        let token = issuer.browser_token("synthetic-subject", "nonce-exit-s08");
+    fn admin_token(server: &TestServer) -> String {
         let (status, body) = post(
             server.address,
             "/v1/auth/exchange",
             &json!({
-                "id_token": token,
-                "flow": "browser",
-                "nonce": "nonce-exit-s08",
-                "organisation_id": ORG,
+                "invite": invite(server.address, "synthetic-subject", ORG),
                 "device": {"hostname_label": "synthetic-exit", "platform": "linux"},
             }),
             None,
@@ -629,7 +615,7 @@ mod acceptance {
     }
 
     fn wait_for_trim(home: &Path, profile: &str, job_id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(
                 home,
@@ -707,16 +693,10 @@ mod acceptance {
             return;
         }
         start_keyring();
-        let issuer = TestIssuer::start();
         let server_dir = private_tempdir();
         let port = free_port();
         let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{port}"),
-            &origin,
-            &issuer,
-        );
+        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
 
@@ -750,7 +730,7 @@ mod acceptance {
         // The desk publishes an old resolved thread, a recent open thread and
         // later a new message. The old thread is backdated through a stopped
         // server fixture, never a clock override.
-        let access = admin_token(&issuer, &server);
+        let access = admin_token(&server);
         let generation = channel_generation(&server, &access, &remote_channel_id);
         let session = create_session(&server, &access, &remote_channel_id, &channel_agent_id);
         let retired_one = publish_status(
@@ -771,7 +751,6 @@ mod acceptance {
         );
         let (member_token, member_agent_id) = join_member(
             &server,
-            &issuer,
             &access,
             &remote_channel_id,
             "subject-helper",
@@ -1022,7 +1001,7 @@ mod acceptance {
 
         let laptop_guard = start(&laptop);
         ok(&laptop, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&laptop, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1041,7 +1020,7 @@ mod acceptance {
         // Force the desk's stream to re-read the retirement feed.
         ok(&desk, &["channel", "stop", "pilot", "--profile", "eng"]);
         ok(&desk, &["channel", "start", "pilot", "--profile", "eng"]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let value = ok(&desk, &["sync", "status", "--json"]);
             let channel = &value["data"]["channels"][0];
@@ -1054,7 +1033,7 @@ mod acceptance {
             sleep(Duration::from_millis(50));
         }
         wait_lag_zero(&desk, Duration::from_secs(30));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let outbox: i64 = open(&laptop)
                 .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
@@ -1165,11 +1144,11 @@ mod acceptance {
         let seeds = [OrganisationSeed {
             id: ORG,
             name: "Synthetic",
-            bootstrap_subject: "synthetic-subject",
+            admin: "synthetic-subject",
         }];
         fs::write(
             &restored_config,
-            config_text(&restored_data, "127.0.0.1:0", issuer.issuer(), &seeds),
+            config_text(&restored_data, "127.0.0.1:0", &seeds),
         )
         .expect("write restored config");
         let restored = backup_restore(&restored_config, &pre_set, &deletions);

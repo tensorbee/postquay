@@ -1,0 +1,191 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/** Plain words for the refusals a person can act on. */
+const MESSAGES: Record<string, string> = {
+  invite_not_found: 'This link is not valid. Check that you copied all of it.',
+  invite_expired: 'This link expired. Ask for a new one.',
+  invite_consumed: 'This link was already used. Ask for a new one.',
+  member_exists: 'Someone here already has that name.',
+  member_removed: 'Someone with that name was removed.',
+  member_ambiguous:
+    'Several people with that name were removed. Whoever runs the server can bring one back with postquay server invite.',
+  last_admin: 'There must be at least one administrator.',
+  passkey_required: 'Sign in with your passkey to make changes.',
+  forbidden: 'You are not allowed to do that.',
+  invalid_payload: 'Something in the form is not right. Check it and try again.',
+  not_found: 'That no longer exists.',
+}
+
+function csrf(): string {
+  const found = document.cookie
+    .split('; ')
+    .map((pair) => pair.split('='))
+    .find(([name]) => name === 'postquay-csrf' || name === '__Host-postquay-csrf')
+  return found?.[1] ?? ''
+}
+
+export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`/web/api${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(method === 'GET' ? {} : { 'x-postquay-csrf': csrf() }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch {
+    throw new ApiError('offline', 'The server did not answer. Check your connection.')
+  }
+  if (response.status === 204) return undefined as T
+  const value = await response.json().catch(() => null)
+  if (!response.ok) {
+    const code: string = value?.error?.code ?? 'unknown'
+    if (code === 'sign_in_required') window.dispatchEvent(new Event(SIGNED_OUT))
+    throw new ApiError(
+      code,
+      MESSAGES[code] ?? value?.error?.description ?? 'The server could not do that.',
+    )
+  }
+  return value as T
+}
+
+/** Sent when the server ended this browser's session, so the app asks to sign in. */
+export const SIGNED_OUT = 'postquay:signed-out'
+
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'Something went wrong.'
+}
+
+/** Load one path and keep the last good answer while reloading. */
+export function useData<T>(path: string) {
+  const [data, setData] = useState<T>()
+  const [error, setError] = useState<string>()
+  const current = useRef(path)
+  current.current = path
+  const reload = useCallback(async () => {
+    try {
+      const value = await api<T>('GET', path)
+      if (current.current === path) {
+        setData(value)
+        setError(undefined)
+      }
+    } catch (cause) {
+      if (current.current === path) setError(messageOf(cause))
+    }
+  }, [path])
+  useEffect(() => {
+    setData(undefined)
+    void reload()
+  }, [reload])
+  return { data, error, reload }
+}
+
+/** Run one action at a time and keep its error for the form that started it. */
+export function useAction() {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const run = useCallback(async (work: () => Promise<void>) => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await work()
+      return true
+    } catch (cause) {
+      setError(messageOf(cause))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+  return { busy, error, run }
+}
+
+export interface Me {
+  account_id: string
+  name: string
+  organisation: string
+  admin: boolean
+  can_change: boolean
+}
+
+export interface ServerState {
+  needs_setup: boolean
+  address: string
+  address_is_set: boolean
+  passkeys_work: boolean
+  version: string
+  me: Me | null
+}
+
+export interface Invite {
+  organisation: string
+  name: string
+  purpose: 'person' | 'computer' | 'passkey'
+  expires_at: string
+  connects: boolean
+  adds_passkey: boolean
+}
+
+export interface Channel {
+  channel_id: string
+  name: string
+  display_name: string
+  phase: string
+  visibility: string
+}
+
+export interface ChannelDetail extends Channel {
+  head_seq: number
+  agents: { name: string; person: string; state: string }[]
+}
+
+export interface Attachment {
+  file_id: number
+  name: string
+  size_bytes: number
+}
+
+export interface Message {
+  seq: number
+  message_id: string
+  thread_id: string
+  sender_agent_id: string
+  sender: string
+  recipient: string | null
+  kind: string
+  subject: string
+  body: string
+  created_at: string
+  attribution: { username: string; hostname: string }
+  attachments: Attachment[]
+  retired?: boolean
+}
+
+export interface MessagePage {
+  messages: Message[]
+  next_after_seq: number
+  visible_from_seq: number
+  head_seq: number
+  has_more: boolean
+}
+
+export interface Approval {
+  approval_id: string
+  person: string
+  action: string
+  summary: Record<string, string | number | null>
+  expires_at: string
+  approved: boolean
+  used: boolean
+}

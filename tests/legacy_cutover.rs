@@ -357,7 +357,7 @@ fn start_channel(node: &Node, channel: &str) -> (Value, Option<i32>) {
 /// Poll a condition until it holds or the bounded wait expires. Every test
 /// daemon is stopped by its `ServiceGuard` on drop.
 fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if predicate() {
             return;

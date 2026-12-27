@@ -477,3 +477,29 @@ Consolidate support matrix, residual risks, upgrade notes, migration gate and re
 **Acceptance**  Reproduce a fresh deployment, two-machine handover and retention recovery from the guide. Record release decision separately from shipping.
 
 **Evidence (F-060)**  `docs/guide/index.html` is one self-contained offline HTML file with inline CSS, a skip link, semantic headings, a table of contents and a print stylesheet; it has no script, no remote font, image or stylesheet, no `@import`, no `url(http...)` and no Windows command. It covers the support matrix, local and DigitalOcean server setup, OIDC, backup/restore and the restore drill, server upgrades and rollback, the POSIX installer and its download-inspect-verify trust boundary, the per-user layout, PATH, `--version`, `doctor` and uninstall, Linux systemd and macOS launchd login startup, sign-in, channel create/join/invite/bind, the live terminal and demo with `--plain`, `--no-color`, `--no-alt-screen` and `NO_COLOR`, the 64×20 floor, the 60×16 mutation gate, the full key reference and typed phrases, stale and partial states, the terminal's non-actions, approved sessions and the agent contract, project-local skills for Codex, Claude Code, Antigravity, OpenCode and OMP, wake configuration and safety, a worked ask/answer/handover example, client updates and rollback, the S10-O1 legacy caveat with inventory/import/adapter/cutover/rollback, troubleshooting and exit codes, and the release status and gaps. `tests/guide.rs` extracts every `postquay` command from `<code class="cmd">` and `<pre class="cmd">` blocks, parses `postquay --help` into literal verb paths and flags, and fails on any unknown verb or flag; it also asserts no `<script>`, no external `href`/`src`/`url(http...)`/`@import`/`@font-face`/`<img>`, no Windows command term, the one S11-O1 Windows statement, the required verb coverage, and POSIX `sh` syntax for the installer snippets. `docs/release/RELEASE_CANDIDATE.md` records the support matrix (Linux x86-64 passed locally; Linux arm64 and macOS pending F-065 CI; Windows deferred by S11-O1), residual risks, upgrade notes, the migration gate (server 015 and local 19 unchanged, no F-060 migration), the `docs/installation.md` § Release evidence checklist per target with exact commands and latest local results, the evidence table and every external gap with its owner (S5-O1, S9-O1, S10-O1, S11-O3, S11-O4, S11-O1). `docs/release/RELEASE_DECISION.md` records S11-R10 as `decision: conditional`, `shipping:false`, `tag:none`, `publish:none`, `deploy:none`, version `0.1.0`, kept separate from shipping. The guide reproduction ran on Linux: `tests/release_reproduction.rs` starts one real `postquay serve` on loopback and one real `postquay service start` in disposable directories, creates and binds a local channel, starts and stops it, and passes `doctor --json` at schema 19 in 0.72 s; `tests/exit_s09.rs` runs the two-home ask/answer/consented handover in 6.28 s; `tests/exit_s08.rs` runs retention recovery with the returning laptop, exported deletion log and restored backup in 4.75 s. All three fit the 120 s budget (S9-R7) and stop every daemon with a drop guard. `tests/exit_s11.rs` (83.13 s) proves the Linux one-command install, verified update, queue and stopped-channel preservation, interrupted-update recovery, rollback, tampered/expired refusal, rerun and uninstall. `tests/installer.rs` (15), `tests/self_update.rs` (8), `tests/doctor.rs` (7), `tests/release.rs` (14) and `tests/journal_schema.rs` (5) pass. Native Linux strict Clippy and both cross-Clippy targets (`x86_64-pc-windows-gnu` and `aarch64-apple-darwin`) are clean. No server or local migration is added (S11-R2), no real release host, URL, key, credential, identity provider, Desktop share, legacy share or coding host is used (S11-O3, S9-O1, S10-O1), and no environment-gated production hook is added (R1).
+
+## S12, Links, keys and the web app
+
+### F-066, Invite links and keys replace OpenID
+
+Issue sign-ins from the server itself: single-use invite links for people, fixed keys for scripts, and `postquay server` commands to manage both. Remove OpenID. Follow the [design](17-keys-and-web-app.md).
+
+**Acceptance**  Two people opening the same link cannot both use it. Revoking a key or removing a person ends open connections and stops tokens at once. An existing database migrates with accounts, memberships and message authorship unchanged. An OpenID configuration is refused with an explanation. Codes and keys stay out of logs.
+
+### F-067, Passkeys and approval of deletions
+
+Add passkeys for the web app, and require a person's approval for archive, purge, history trimming and standing retention policies.
+
+**Acceptance**  An approval works once, for the exact action and person it was given to, and expires. A stolen computer credential can neither approve a deletion nor add a passkey. An operator can approve on the server without a browser.
+
+### F-068, One-command setup for people and folders
+
+Add `postquay connect`, `here`, `run` and `web`, and a server that starts without a configuration file.
+
+**Acceptance**  Two people on separate computers go from a link to an exchanged message with `connect`, `here` and `run`. Every question has a usable suggestion. An agent in a session cannot run these commands.
+
+### F-069, Server web app
+
+Serve setup, people, computers, settings, channels and live messages from the `postquay` program, with the built files committed.
+
+**Acceptance**  Set up a server in a real browser with a passkey. A new message appears without a reload. Message text containing HTML is shown literally under a strict content security policy. An administrator cannot read a private channel they do not belong to. The committed build matches its source in CI.
