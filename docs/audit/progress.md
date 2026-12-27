@@ -7,7 +7,8 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 | Step | State |
 |---|---|
 | Baseline commit | `6cfe5ac`; product code is the same as `main` at `93b0cc0` |
-| Cycle 1 passes | running: local core, server security, server messaging |
+| Cycle 1 passes | **blocked 2026-12-27 03:39: the ChatGPT workspace has no credits.** Passes 1, 3 and 4 were cut off without a report and do not count. Passes 2, 5 and 6 did not start. The briefs are in [briefs](briefs) |
+| Partial notes | Ten leads from the cut-off passes, L1 to L10 in [findings.md](findings.md). They are suspicions until reproduced |
 | Clean passes in a row | 0 of 2 |
 
 Rules: work on the local branch `audit`, commit often, and do not push it without the owner's permission. Never start the client by hand on the owner's Mac, because it would use the real login keychain. Run it in a Linux container.
