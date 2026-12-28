@@ -153,3 +153,15 @@ Measured on `f987331`. The first five rows are the median of short runs that tak
 | Messages kept after being killed, of 2,800 | 2,800 | | 2,800 |
 | Disk for each 1,000-byte message | 3.7 KB | | 4.0 KB |
 | Service memory, idle | 15.3 MB | | 15.8 MB |
+
+## After review cycle 6
+
+Measured on `87ea65c`: the median of four short runs of each version, taking turns. Nothing changed that would show here, so the longer runs were not repeated.
+
+| What | Before (`6cfe5ac`) | After cycle 5 (`f987331`) | Now (`87ea65c`) |
+|---|---|---|---|
+| List an inbox | 255.7 ms | 5.4 ms | 5.4 ms |
+| Send on this computer | 1.35 ms | 1.6 ms | 1.55 ms |
+| Send on this computer with a full history | 1.3 ms | 1.6 ms | 1.6 ms |
+| Eight senders at once | 1,533 a second | 1,656 a second | 1,659 a second |
+| Start a program with `postquay run` | 2.7 ms | 3.0 ms | 2.85 ms |
