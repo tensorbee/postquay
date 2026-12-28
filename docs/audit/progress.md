@@ -10,9 +10,10 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 | Cycle 1 passes | 8 of 8 finished, in [cycles/1](cycles/1). Server security (15 findings) and server messaging (17) by Astra on `b1be06b`: fixed, PQ-026 to PQ-056. The other six by Neon on `87531c3`: 75 findings under the reviewer's own ids in [findings.md](findings.md), all fixed, joined to another, or answered with a reason; one deferred (ARCH-01) |
 | Cycle 2 passes | On `b4218e0` by Neon, 8 of 8 finished, in [cycles/2](cycles/2). 65 findings and three of our own, all fixed or answered with a reason; PQ-079 is deferred |
 | Cycle 3 passes | On `f4b879a` by Neon, 8 of 8 finished, in [cycles/3](cycles/3). The findings and one of our own are in [findings.md](findings.md), all fixed or answered with a reason |
-| Next | Cycle 4: a full review by Neon of the commit after `0202282`, which holds the fixes of cycle 3; the measurements are in [baseline.md](baseline.md). Two clean rounds in a row on the same commit are needed |
+| Cycle 4 passes | On `1cc6297` by Neon, 8 of 8 finished, in [cycles/4](cycles/4). 30 findings and one of our own, all fixed or answered with a reason |
+| Next | Cycle 5: a full review by Neon of the commit after `9fc80a5`, which holds the fixes of cycle 4. Two clean rounds in a row on the same commit are needed |
 | Partial notes | The first cut-off passes left ten leads, all real: PQ-004, 005, 007 to 010 and 012 to 015 in [findings.md](findings.md). The passes cut off at 15:59 left L11 to L21: nine confirmed and fixed (PQ-062 to PQ-071), L13 partly explained, L14 is LC-002 |
-| Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059. All 57 pass again on `0202282`, and so do the browser checks |
+| Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059. All 57 pass again on `9fc80a5`, and so do the browser checks |
 | Between cycles | The new logo, and PQ-075 and PQ-076, two slowdowns that came from cycle 1 fixes and were found by measuring again |
 | Clean passes in a row | 0 of 2 |
 

@@ -109,3 +109,25 @@ Measured on `0202282` in the same way: twice for each version, taking turns, wit
 | Server memory | 19 MB | 19 MB |
 
 Not in these runs: removing old messages. One batch in a channel of 2,100 messages took about 1,287,000 database steps before the fix of ARCH3-003 and takes about 23,900 now (the unit test counts them). The small costs named after cycle 2 are still there, and a send to a server takes about 0.4 ms longer.
+
+## After review cycle 4
+
+Measured on `9fc80a5`. Other work kept the computer busy this time (load 6 to 10), so single values vary by up to three times, also for the version before the audit. The first five rows are therefore the median and the best of six short runs of each version, taking turns, with 2,400 messages. The others are two full runs of each.
+
+| What | Before (`6cfe5ac`) | After cycle 3 (`0202282`) | Now (`9fc80a5`) |
+|---|---|---|---|
+| List an inbox | 277 (best 253) ms | 9.0 (6.8) ms | 7.5 (5.9) ms |
+| Send on this computer | 1.65 (1.3) ms | 1.9 (1.6) ms | 2.4 (1.8) ms |
+| Send on this computer with a full history | 1.7 (1.4) ms | 2.2 (1.8) ms | 2.15 (1.9) ms |
+| Eight senders at once | 1,186 (1,509) a second | 1,339 (1,424) a second | 1,145 (1,303) a second |
+| Start a program with `postquay run` | 2.75 (2.5) ms | 3.65 (2.9) ms | 3.85 (3.1) ms |
+| Message reaches the other computer after sending, median | 225 to 227 ms | | 86 to 90 ms |
+| Send to a server, median | 12.5 to 13.4 ms | | 12.9 to 13.3 ms |
+| Idle service, processor | 1.5 to 5.3% | | 0.05 to 0.2% |
+| Idle service connected to a server, processor | 1.6 to 4.2% | | 0.2 to 0.35% |
+| Idle server with two computers, processor | 2.3 to 2.7% | | 0.05% |
+| Messages kept after being killed, of 2,800 | 2,800 | | 2,800 |
+| Disk for each 1,000-byte message | 3.7 KB | | 4.0 KB |
+| Program size | 27.35 MB | 28.29 MB | 28.60 MB |
+
+The place of a message that PQ-083 stores costs a local send about 0.1 to 0.2 ms, going by the best runs. In return an inbox is quick for every mix of agents, which the earlier way was not. Counted in database steps by the unit tests, so without noise: 50 removed files take 49,200 steps instead of 559,200, and one batch of a trim among 2,100 messages, each with a finished action, stays below 42,000 where it took 73,100.
