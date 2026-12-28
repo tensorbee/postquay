@@ -1,0 +1,305 @@
+{
+ "summary": "The earlier web and terminal fixes that were checked hold in the code. Two small new problems were found (P4), both by reading: the approval page trusts the browser's clock, and a focus move for narrow windows also runs on wide ones. No release blocker was found in this area. Nothing was built or run, and many regression tests are known only by name.",
+ "findings": [
+  {
+   "id": "WT25-01",
+   "title": "The approval page decides by the browser's clock whether a request has expired",
+   "category": "UI/UX/accessibility",
+   "location": "web/src/pages/approve.tsx:26-27; src/server/web/api.rs:1346 (approval_json)",
+   "evidence": "approve.tsx computes `expired = new Date(approval.data.expires_at).getTime() < Date.now()` and then shows only 'This request expired. Run the command again to ask again.', without the form. expires_at is written from the server's clock (REQUEST_SECONDS = 900 in src/server/approvals.rs). approval_json sends no statement of the server about expiry. The banner in web/src/main.tsx lists what the server's own check (approvals::waiting) returns, so it keeps offering the same request.",
+   "reproduction": "By reading, not run. 1. Use a computer whose clock is more than 15 minutes ahead of the server. 2. Run a command that needs an approval. 3. Open the web app there: the banner says the request is waiting. 4. Open it: the page says it expired and has no form. Running the command again, as the page advises, gives the same result. After an approval the same happens with a clock more than 10 minutes ahead: the page says expired although the approval counts.",
+   "root_cause": "A time set by the server is compared with the clock of another computer, although the server already decides expiry itself.",
+   "impact": "A person on a computer with a wrong clock cannot approve there and gets advice that does not help. Nothing unsafe is allowed: the server checks expiry again when it approves. Needs an unusual clock error, and another computer or phone works.",
+   "recommendation": "Return `expired` in approval_json, computed with the server's clock, and use it in the page. Or remove the check in the page and show the server's refusal.",
+   "tradeoffs": "One more field in the answer. A page left open then notices expiry only on the next load or when the server refuses, which it has to handle anyway.",
+   "verification": "Page test: expires_at in the past by the browser's clock and `expired: false` must show the form; `expired: true` must show the text. Server test: the field changes at expires_at with the test clock.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT25-02",
+   "title": "On a wide window only the first chosen conversation takes the keyboard away from the list",
+   "category": "UI/UX/accessibility",
+   "location": "web/src/pages/channels.tsx:293-301 and 405-408",
+   "evidence": "Choosing a conversation calls setReading(true). The effect on `reading` moves the focus to the conversation pane when the value changes. Its comment gives the reason: 'On a narrow screen the list and the conversation replace each other.' There is no check for a narrow screen. The Back button that sets `reading` to false is hidden on wide windows (md:hidden).",
+   "reproduction": "By reading, not run. 1. Open a channel with several conversations in a wide window. 2. Tab to a conversation in the list and press Enter: the focus jumps to the conversation pane. 3. Go back to the list and press Enter on another one: the focus stays in the list.",
+   "root_cause": "A focus move meant for the narrow layout, where the list disappears, also runs in the wide one, where `reading` never goes back to false.",
+   "impact": "Keyboard and screen reader users lose their place in the list once, and the same key then behaves differently. Nothing becomes unreachable.",
+   "recommendation": "Move the focus only when the list is hidden, for example when the pressed button has no layout box (offsetParent is null) after the change.",
+   "tradeoffs": "jsdom has no layout, so the condition needs a stub in the page test or a check in a real browser.",
+   "verification": "In a real browser at a wide size, choose two conversations with Enter: the focus stays in the list both times. At a narrow size it goes to the conversation, and Back returns it.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every sensitive web change checks the session and its age again inside the write transaction.",
+  "The terminal ties a typed confirmation to the immutable id and refuses a renamed or vanished target; tests cover both.",
+  "Late answers are matched to the person, dialog or view that asked.",
+  "Page tests run axe on dialogs and forms and make the server fail on purpose."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/main.tsx, web/src/lib (without tests), web/src/components",
+   "depth": "full",
+   "note": "Read in full or nearly so."
+  },
+  {
+   "module": "web/src/pages (channels, settings, approve, computers, people, welcome)",
+   "depth": "full",
+   "note": "Read in full; the two findings are here."
+  },
+  {
+   "module": "web/src/app.css, web/index.html, web/package.json",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "web tests (pages.test.tsx, approvals.test.ts)",
+   "depth": "partial",
+   "note": "Read pages.test.tsx 1-120, 318-380, 600-700 and 820-898, and approvals.test.ts; the rest by test name."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "index.html read; app.js searched for the text of the WT24-02 fix, which is there. Not compared with a new build."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, sessions.rs",
+   "depth": "full",
+   "note": "Without the tests of sessions.rs."
+  },
+  {
+   "module": "src/server/web/passkeys.rs, passwords.rs",
+   "depth": "partial",
+   "note": "passkeys.rs 1-260 and passwords.rs 1-400."
+  },
+  {
+   "module": "src/server/approvals.rs",
+   "depth": "partial",
+   "note": "Lines 1-420."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "Program logic from about 2075 to 7328 mostly read; the parsing structs before it outlined; tests mostly by name."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "All but the end of the demo popup."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Most of the text read and compared with the web app."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Section 6 (terminal client) read; the rest searched by keyword. Its key tables were not compared key by key with the code."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Read for the documented limits."
+  },
+  {
+   "module": "src/people.rs, src/threads.rs, src/bindings.rs, src/service.rs, src/server/retention.rs, src/server/sync.rs",
+   "depth": "partial",
+   "note": "Only the functions that the paths under review reach."
+  },
+  {
+   "module": "review-context",
+   "depth": "partial",
+   "note": "evidence.md read; findings.md read for its header, the web and terminal ids and late cycles. changes.diff, baseline.md and coverage.md not read."
+  },
+  {
+   "module": "WT24-01",
+   "depth": "full",
+   "note": "The page shows the answer of the POST (approval.replace) for password and passkey; the server returns the approval in both. The test makes the later GET fail, so it can fail without the fix; it covers the password route only."
+  },
+  {
+   "module": "WT24-02",
+   "depth": "full",
+   "note": "The text 'Nothing was written lately. Earlier messages may be there.' is shown when there is more before. The test checks text, button and the absence of 'No messages yet'."
+  },
+  {
+   "module": "WT23-01",
+   "depth": "full",
+   "note": "Page and conversation go back to their beginning on a change; the test sets scrollTop to 500 and expects 0 for both, so it can fail."
+  },
+  {
+   "module": "WT23-02",
+   "depth": "partial",
+   "note": "The button may wrap (h-auto, whitespace-normal, max-w-full). No automated test; appearance not seen by me."
+  },
+  {
+   "module": "WT23-03",
+   "depth": "full",
+   "note": "signedOut clears the state when the refresh fails; the test lets the server answer 500 and expects no navigation."
+  },
+  {
+   "module": "WT22-01, 4SS22-001, 4SS21-001",
+   "depth": "partial",
+   "note": "The session is checked again inside the write transaction for rename, people, links, computers, keys, passkeys, password and approvals. Tests not read."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "A failed refresh after an identity change clears the state; test read."
+  },
+  {
+   "module": "WT22-02",
+   "depth": "partial",
+   "note": "BackTab goes backwards through CoordForm::step. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT22-03",
+   "depth": "partial",
+   "note": "overflow-wrap: anywhere is on body. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT21-02",
+   "depth": "partial",
+   "note": "The add and returning dialogs keep their own person; the test about a late answer was read and can fail. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT21-03",
+   "depth": "partial",
+   "note": "action_approve has its own sentence in the activity list. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT18-01",
+   "depth": "partial",
+   "note": "Channel actions and bind pass the profile or the local flag. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT18-02, WT19-01, WT20-01",
+   "depth": "partial",
+   "note": "Long views scroll by row counts and start at the top when opened. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT18-03",
+   "depth": "partial",
+   "note": "A downgrade is told and not offered. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT18-04",
+   "depth": "partial",
+   "note": "The year is shown when it is another one. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT17-01",
+   "depth": "partial",
+   "note": "still_member is used. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT17-02",
+   "depth": "partial",
+   "note": "The 'Leaves' line is there. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT17-03",
+   "depth": "partial",
+   "note": "fileName() is used. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "partial",
+   "note": "writer() uses the recorded attribution. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT16-02",
+   "depth": "partial",
+   "note": "name_key and meant_names are used. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT15-01",
+   "depth": "partial",
+   "note": "The selection is cleared on TransitionApply. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT14-02",
+   "depth": "partial",
+   "note": "'Loading messages' is shown while loading. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT14-03",
+   "depth": "partial",
+   "note": "keep_transfer is used. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT13-01",
+   "depth": "partial",
+   "note": "marked_member is used. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT13-02, WT14-01, WT15-02",
+   "depth": "partial",
+   "note": "dialog.tsx places and returns the focus (placeNow, goBack). Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "partial",
+   "note": "UpdateApply carries the version that was shown. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT13-04",
+   "depth": "partial",
+   "note": "Refused and unreachable are told apart on the approve and welcome pages. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "partial",
+   "note": "The question for a recent sign-in is shared. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT10-01",
+   "depth": "partial",
+   "note": "action_refused clears the loading flags. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT9-04",
+   "depth": "partial",
+   "note": "The policy is read again in the form. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT8-02",
+   "depth": "partial",
+   "note": "Letters are ignored as commands in the Join view. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT5-04",
+   "depth": "partial",
+   "note": "The live feed catches up when it opens again. Fix read in the code and holds; its test was not read unless said here."
+  },
+  {
+   "module": "WT5-08",
+   "depth": "partial",
+   "note": "trim_approval is there. Fix read in the code and holds; its test was not read unless said here."
+  }
+ ],
+ "checks_run": [
+  "Read-only cat, sed, grep and ls on the checkout; no product command was run.",
+  "Compared the actions written to org_audit with the sentences in settings.tsx: all have one.",
+  "Compared stateOf in threads.ts with derive_state in src/threads.rs: the same rules.",
+  "Searched the web app for expiry decided in the browser: only approve.tsx.",
+  "Traced the 2027-01-01 trust date in tests/self_update.rs: the updater does not enforce it, so the test does not start to fail on that day.",
+  "Parsed this report and checked its fields against schema.json."
+ ],
+ "limitations": [
+  "The product, its tests, a browser, axe, a screen reader and a terminal were not run; both findings come from reading.",
+  "Colours, layout and real focus behaviour were not seen.",
+  "That web/dist matches web/src was not proven by a build.",
+  "Many earlier fixes were checked in the code only; whether their tests can fail was judged only where the coverage note says so.",
+  "Earlier ids of this area that are not in the coverage list were not checked one by one."
+ ],
+ "release_blockers": []
+}

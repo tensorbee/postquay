@@ -703,12 +703,21 @@ fn tokens_and_secrets_never_appear_in_logs_or_the_server_database() {
     let a_token = access(&a);
     let a_refresh = refresh(&a);
     let a_device = device(&a);
-    let _ = post(
+    let (status, renewed) = post(
+        server.address,
+        "/v1/auth/refresh",
+        &json!({"refresh_secret": a_refresh}),
+        None,
+    );
+    assert_eq!(status, 200, "{renewed}");
+    let (new_token, new_refresh) = (access(&renewed), refresh(&renewed));
+    let (status, revoked) = post(
         server.address,
         &format!("/v1/admin/devices/{a_device}/revoke"),
         &json!({}),
-        Some(&a_token),
+        Some(&new_token),
     );
+    assert_eq!(status, 204, "{revoked}");
 
     let (status, stderr, directory) = server.stop_keep_directory();
     #[cfg(unix)]
@@ -728,7 +737,8 @@ fn tokens_and_secrets_never_appear_in_logs_or_the_server_database() {
     let wal_text = std::fs::read(&wal_path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
-    for secret in [&a_token, &a_refresh] {
+    assert!(!stderr.is_empty(), "there is a log to look at");
+    for secret in [&a_token, &a_refresh, &new_token, &new_refresh] {
         assert!(
             !database_text.contains(secret.as_str()),
             "the database stores only hashes"

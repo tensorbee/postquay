@@ -245,6 +245,8 @@ export interface Approval {
   action: string
   summary: Record<string, string | number | null>
   expires_at: string
+  /** By the clock of the server. */
+  expired: boolean
   approved: boolean
   used: boolean
 }

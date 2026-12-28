@@ -920,6 +920,8 @@ fn uninstall_removes_only_owned_files_and_preserves_data() {
     let bin_dir = directory.join("bin");
     let foreign = root.join("updates").join("note.txt");
     fs::write(&foreign, b"own").expect("a file of somebody else");
+    let unfinished = root.join("updates").join(".pending.json.tmp-0");
+    fs::write(&unfinished, b"synthetic").expect("a write that was cut off");
 
     let output = run_exe(&binary, &state, &["uninstall", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -935,6 +937,7 @@ fn uninstall_removes_only_owned_files_and_preserves_data() {
     // The updater's notes would keep the installer out of this folder. A file
     // that is not ours stays.
     assert!(!root.join("updates").join("state.json").exists());
+    assert!(!unfinished.exists());
     assert_eq!(fs::read(&foreign).expect("a file of somebody else"), b"own");
     assert!(!bin_dir.join("postquay").exists());
     assert!(

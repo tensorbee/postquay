@@ -103,6 +103,7 @@ pub fn account_leave(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_ACCOUNT_LEAVE],
     )? {
         let result = crate::server::transitions::whole_result(
             &transaction,

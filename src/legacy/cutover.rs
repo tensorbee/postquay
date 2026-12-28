@@ -14,7 +14,7 @@ use crate::attachments::{self, ManifestEntry};
 use crate::domain::ErrorBody;
 use crate::ipc;
 use crate::legacy::adapter::{self, AttachmentRow, ROLE_INFRA, ROLE_OWNER, RoleMap};
-use crate::legacy::import::{PlannedMessage, ShareScan};
+use crate::legacy::import::{Place, PlannedMessage, ShareScan, parents_first};
 use crate::legacy::protocol::{self, Manifest};
 use crate::legacy::share::{self, ActualFile, MAX_MANIFEST_BYTES};
 use crate::legacy::writer;
@@ -1880,40 +1880,20 @@ pub fn build_export(
     }
 
     // Parent-first order so the legacy workers can consume the bundle in order.
-    let mut pending: BTreeMap<(String, String), Candidate> = candidates
-        .into_iter()
-        .map(|candidate| {
-            (
-                (
-                    candidate.message.created_at.clone(),
-                    candidate.message.message_id.clone(),
-                ),
-                candidate,
-            )
-        })
-        .collect();
-    let mut ordered: Vec<ExportMessage> = Vec::new();
-    let mut ordered_ids: HashSet<String> = HashSet::new();
     // A message goes out only after its parent and its thread did. That leaves
     // out replies to a message that was itself left out.
-    loop {
-        let sent = |id: &str| share_ids.contains(id) || ordered_ids.contains(id);
-        let ready = pending.iter().find_map(|((created_at, id), candidate)| {
-            let parent_ready = candidate.parent_id.as_deref().map(sent).unwrap_or(true);
-            let thread_ready = candidate.thread_id == candidate.message.message_id
-                || sent(candidate.thread_id.as_str());
-            (parent_ready && thread_ready).then(|| (created_at.clone(), id.clone()))
-        });
-        let Some(key) = ready else {
-            break;
-        };
-        if let Some(candidate) = pending.remove(&key) {
-            ordered_ids.insert(candidate.message.message_id.clone());
-            ordered.push(candidate.message);
-        }
-    }
+    let (ordered, left, _) = parents_first(candidates, share_ids, |candidate| Place {
+        created_at: &candidate.message.created_at,
+        message_id: &candidate.message.message_id,
+        parent_id: candidate.parent_id.as_deref(),
+        thread_id: &candidate.thread_id,
+    });
+    let ordered = ordered
+        .into_iter()
+        .map(|candidate| candidate.message)
+        .collect();
     // Anything left could not be ordered; quarantine it as a missing parent.
-    for (_, candidate) in pending {
+    for candidate in left {
         quarantined.push(QuarantineItem {
             item_id: candidate.message.message_id,
             item_kind: "message",

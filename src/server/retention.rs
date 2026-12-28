@@ -509,40 +509,24 @@ fn counts(
     }))
 }
 
-/// Devices that could still hold a copy. `unconfirmed` is true when the device
+/// Computers that could still hold a copy. `unconfirmed` is true when the device
 /// has not been seen within the server's presence window (`STALE_SECONDS`).
 fn devices(
     transaction: &Transaction<'_>,
     channel_id: &str,
     presence_cutoff: &str,
 ) -> Result<Vec<Value>, AuthError> {
-    let mut statement = transaction
-        .prepare(
-            "SELECT DISTINCT d.device_id, d.last_seen_at
-             FROM devices d
-             JOIN channel_memberships m ON m.account_id = d.account_id
-             JOIN channels c ON c.channel_id = m.channel_id
-             WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
-               -- One disconnected from the organisation may still hold a copy.
-               AND EXISTS(SELECT 1 FROM device_org_grants g
-                          WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
-             ORDER BY d.last_seen_at, d.device_id LIMIT 100",
-        )
-        .map_err(|_| AuthError::Internal)?;
-    let rows = statement
-        .query_map(params![channel_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    let list = crate::server::lifecycle::computers(transaction, channel_id)?;
+    Ok(list
+        .into_iter()
+        .map(|(device_id, last_seen_at)| {
+            json!({
+                "device_id": device_id,
+                "last_seen_at": last_seen_at,
+                "unconfirmed": last_seen_at.as_str() < presence_cutoff,
+            })
         })
-        .map_err(|_| AuthError::Internal)?;
-    rows.map(|row| {
-        let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
-        Ok(json!({
-            "device_id": device_id,
-            "last_seen_at": last_seen_at,
-            "unconfirmed": last_seen_at.as_str() < presence_cutoff,
-        }))
-    })
-    .collect()
+        .collect())
 }
 
 fn retention_revision(transaction: &Transaction<'_>, channel_id: &str) -> Result<i64, AuthError> {
@@ -1293,6 +1277,7 @@ pub fn trim_request(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["trim"],
     )? {
         let mut outcome: TrimOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -1649,6 +1634,7 @@ pub fn trim_cancel(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["trim_cancel"],
     )? {
         let mut outcome: TrimCancelOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -3546,6 +3532,7 @@ pub fn policy_change(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["retention_policy"],
     )? {
         let mut outcome: PolicyOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;

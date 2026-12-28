@@ -2124,36 +2124,44 @@ fn pending_waits_are_bounded_and_report_service_busy() {
             .success()
     );
 
-    // Eight waits occupy every pending slot. Each session launch first creates
-    // a grant and then its child sends the wait, so give the serialized accept
-    // loop time to register all eight.
-    let mut waits = Vec::new();
-    for _ in 0..8 {
-        waits.push(
-            command(
-                &home,
-                &session_args(&binding, &["agent", "wait", "--timeout", "10", "--json"]),
-            )
-            .current_dir(&first)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn wait"),
-        );
-    }
-    sleep(Duration::from_secs(6));
+    // Eight waits occupy every pending slot, longer than this test needs.
+    let long_wait = || {
+        command(
+            &home,
+            &session_args(&binding, &["agent", "wait", "--timeout", "120", "--json"]),
+        )
+        .current_dir(&first)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wait")
+    };
+    let mut waits: Vec<_> = (0..8).map(|_| long_wait()).collect();
 
-    let ninth = command(
-        &home,
-        &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
-    )
-    .current_dir(&first)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .output()
-    .expect("run the ninth wait");
+    // Until all of them are there, the ninth finds a place and times out.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let ninth = loop {
+        let ninth = command(
+            &home,
+            &session_args(&binding, &["agent", "wait", "--timeout", "1", "--json"]),
+        )
+        .current_dir(&first)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the ninth wait");
+        if !ninth.status.success() || Instant::now() >= deadline {
+            break ninth;
+        }
+        // The ninth may have taken the place of one of them, which then ended.
+        for wait in &mut waits {
+            if wait.try_wait().expect("wait status").is_some() {
+                *wait = long_wait();
+            }
+        }
+    };
     assert_eq!(
         ninth.status.code(),
         Some(4),

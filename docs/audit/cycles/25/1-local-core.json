@@ -1,0 +1,138 @@
+{
+ "summary": "Reviewed src/messages.rs (non-test code) and lines 1-4135 of src/service.rs in full, following calls into the dispatch, result and queue code. The fixes of cycle 24 that belong here are present and hold up in the code. No loss, duplication or misrouting was found. One small open point: the queue listing has no bound for held and waiting sends, so past roughly 3,000 rows it only answers response_too_large.",
+ "findings": [
+  {
+   "id": "LC25-01",
+   "title": "`queue list` stops working altogether once about 3,000 sends wait or are held",
+   "category": "scalability / recovery",
+   "location": "src/messages.rs:2287-2540 queue_values; src/service.rs:6887-6907 queue_list; src/service.rs:21764 limit_response",
+   "evidence": "queue_values reads queued/uncertain, held and quarantined rows without LIMIT, cursor or a sign that more exist. Only the expired list has LIMIT 50, with the comment that a long-lived journal must not grow one response without limit. One held row is about 341 bytes of JSON (computed with synthetic values), so about 3,075 rows reach RESPONSE_LIMIT (1 MiB, src/ipc/mod.rs:13). limit_response then replaces the whole answer by response_too_large, retryable false. Held drafts never expire, and a search for a limit on queued or held rows found none.",
+   "reproduction": "By reading, not run. 1. Agents send with allow_queue while the server is away, or a channel's sends are held after a revocation or archive, and nobody discards them. 2. More than about 3,000 rows collect in one channel. 3. `postquay queue list --json` answers response_too_large, and `--channel NAME` does too, because the filter is no smaller than that channel.",
+   "root_cause": "The listing was bounded for expired rows only.",
+   "impact": "The person can no longer see the operation IDs that `queue resubmit` and `queue discard` need. Nothing is lost: the rows stay, normal delivery goes on, and `channel detach` with export or discard still handles a whole channel. The number of rows needed makes this rare.",
+   "recommendation": "Bound each list, oldest first, and return the total counts and a flag or cursor when more exist. Discarding or resubmitting the first page then reveals the next.",
+   "tradeoffs": "Adds fields to a documented answer; existing fields can stay as they are.",
+   "verification": "A test that inserts 4,000 held rows and checks that limit_response(queue_list) succeeds, says that more exist, and that every row can be reached.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox and attachment rows of a local send commit in one transaction; a repeat returns the first receipt and changed content is refused.",
+  "An unanswered send becomes uncertain and is settled by its receipt; expiry, late answers and holds each respect that.",
+  "Resubmit takes the stored row and writes the new one in one transaction, so a row discarded meanwhile is not sent again.",
+  "Reads and answers of slow clients run outside the journal thread, with bounded threads, open calls and deferred work.",
+  "Shutdown records unanswered sends and answers every waiting caller."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Lines 1-4279 read. Of the tests only the regression tests named below."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Lines 1-4135 read in full. Beyond that only what calls led to: 5850-5900, 6535-6660, 6880-6925, 7223-7300, 8170-8215, 8640-9060, 9170-9260, 10337-10397, 13700-13800, 16700-17130, 17655-17690, 18285-18310, 18690-18940, 19225-19480, 20100-20130, 20895-21010, 21120-21500, 21755-21800. The rest was not read."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "Outbox, held_drafts, sync_quarantine, upload_progress and the first 100 lines of schema 20."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "skimmed",
+   "note": "Only the control request with its time limit (about 380-440)."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Left to the other passes, apart from single constants and one test."
+  },
+  {
+   "module": "PQ-005",
+   "depth": "full",
+   "note": "complete_progress names the manifest index; the test finishing_one_file_leaves_the_others_to_upload exists (its body was not read)."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "full",
+   "note": "validate_local_reply lets a repeat through to publish, which compares the digest and returns the receipt. The test compares message IDs and refuses changed content, so it can fail."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "The resolve path defers missing checksums (DeferredChecksums) and dispatches again when they are ready. The file thread side and the test body were not read."
+  },
+  {
+   "module": "LC-005",
+   "depth": "full",
+   "note": "settle_unanswered and record_unanswered mark the row uncertain and make the profile due. The test checks both."
+  },
+  {
+   "module": "LC-012",
+   "depth": "partial",
+   "note": "The loop drains every pending list, marks sends uncertain and answers callers, then awaits the answer threads. The test body was not read."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "partial",
+   "note": "Requests are read on threads of their own before they reach the journal thread. The time limit in src/ipc/unix.rs was not read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "doubt_operation and mark_unanswered turn an expired row back into an uncertain one without content; prepare_queue_entries asks only for its receipt. The test covers both ways."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "thread pages by event sequence, by 200 messages or three quarters of the answer limit, and always takes at least one message. The test reads 17 messages over several pages without gaps or repeats."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "full",
+   "note": "move_to_held leaves a failed row alone. The end of expiry_fails_only_past_due_consented_rows checks it."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "partial",
+   "note": "The client reports ErrorBody::remote_pending by command; the test covers attachment, override preview and override. remote_pending itself was not read."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "full",
+   "note": "IMPORT_TIMEOUT is an hour, the client waits five seconds longer, and all seven commands are in the list. The test checks each."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "full",
+   "note": "time_is_up keeps the entry while copies run, and the loop polls it until they end. The test checks that the rows stay until then."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "full",
+   "note": "operation_of lists every kind without a default, and remote_timeout adds the ID. The test uses one kind; the compiler enforces that the list is complete."
+  },
+  {
+   "module": "LC24D-02",
+   "depth": "full",
+   "note": "The same fix as LC24C-03."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the checkout only",
+  "Size of one synthetic queue row computed with Python: 341 bytes, about 3,075 rows per MiB"
+ ],
+ "limitations": [
+  "The product and its tests were not built or run, as the brief requires.",
+  "No timing, crash or load behaviour was measured.",
+  "Regression tests were judged by reading; none was shown to fail without its fix.",
+  "Earlier findings outside this part, or not listed in coverage, were not verified."
+ ],
+ "release_blockers": []
+}

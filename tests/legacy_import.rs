@@ -1532,6 +1532,26 @@ fn sha256_zeros(len: u64) -> String {
 /// A one-root share whose single attachment is a sparse file of `len` zero
 /// bytes. The import hashes the whole attachment in preflight, so a large one
 /// keeps the worker busy while other requests are answered.
+/// Large enough that several commands are answered before it was read.
+const LARGE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Detaching does nothing to a channel without a share, and its refusal says
+/// when the service has begun the import.
+fn wait_for_import(node: &Node) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let detach = agent::run(
+            &node.home,
+            &["legacy", "detach", "--channel", "migration", "--json"],
+        );
+        let answer = agent::envelope(&detach);
+        if answer["error"]["details"]["reason"] == "import_running" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no import began: {answer}");
+    }
+}
+
 fn write_large_share(share: &Path, attachment: &str, len: u64) -> String {
     make_share(share, CHANNEL);
     let dir = share.join("OWNER").join(ROOT_A);
@@ -1629,7 +1649,7 @@ fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
 fn a_slow_preflight_keeps_the_daemon_answering() {
     let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
-    write_large_share(&share, "large.bin", 64 * 1024 * 1024);
+    write_large_share(&share, "large.bin", LARGE_BYTES);
     let node = node();
     create_channel(&node, "migration", "owner");
     let channel = channel_id(&node, "migration");
@@ -1653,9 +1673,9 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
             ],
         )
     });
-    // The worker hashes the 64 MiB attachment in preflight; the accept loop must
+    // The worker hashes the large attachment in preflight; the accept loop must
     // still answer another request before the import finishes (S5-R3).
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for_import(&node);
     let started = Instant::now();
     let list = agent::run(&node.home, &["channel", "list", "--all", "--json"]);
     let elapsed = started.elapsed();
@@ -1696,7 +1716,7 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
 fn channel_mutations_are_refused_while_an_import_is_running() {
     let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
-    write_large_share(&share, "large.bin", 64 * 1024 * 1024);
+    write_large_share(&share, "large.bin", LARGE_BYTES);
     let node = node();
     create_channel(&node, "migration", "owner");
     let channel = channel_id(&node, "migration");
@@ -1719,7 +1739,7 @@ fn channel_mutations_are_refused_while_an_import_is_running() {
             ],
         )
     });
-    std::thread::sleep(Duration::from_millis(100));
+    wait_for_import(&node);
 
     // Starting the channel would let the deferred chunks commit into a running
     // channel.

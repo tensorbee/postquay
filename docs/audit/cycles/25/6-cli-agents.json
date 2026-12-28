@@ -1,0 +1,151 @@
+{
+ "summary": "The command line, onboarding, server administration, skill installation, skills and guides were read against the code. The earlier fixes of this area that were still pending hold. Two gaps remain, both in what agents are told: how to apply a handover proposal, and what the effect commands take. No defect was found in the behaviour of the commands. Everything rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI25-001",
+   "title": "The coordinator skill does not say what applying a proposal needs, so its literal steps are refused",
+   "category": "Agent integration",
+   "location": "skills/postquay-coordinator/SKILL.md:21 (step 4); src/service.rs transition_apply_command (from line 15370)",
+   "evidence": "Step 4 says to use `postquay agent transition --stdin --json` 'with the preview ID', and for accept or decline to 'apply that preview with the same proposal_id'. transition_apply_command reads `field(value, \"action\")?`, so a body without `action` is refused. For offer and request it also refuses proposal_id, successor_agent_id, work_ids and duty_ids. The skill states `action` only for applying a leave, where work_ids and duty_ids must be repeated, which is the opposite of the rule for a proposal. It also never names the action values offer and request; step 3 says only 'Supply action'. docs/host-pilot.md:114-117 shows the right bodies, but the skill does not refer to it. The refusal is ErrorBody::invalid_request(), 'The request is invalid.', which names no field.",
+   "reproduction": "By reading, not run. In a session on a shared channel, preview with action offer, then follow step 4: send {\"preview_id\":\"ID\"} to `postquay agent transition --stdin --json`. Result: invalid_request, exit 2. The same with {\"preview_id\":\"ID\",\"action\":\"offer\",\"work_ids\":[...]}, as the leave paragraph suggests.",
+   "root_cause": "The fields for applying were added to the skill for leave only (CLI17-003); proposals were left out.",
+   "impact": "An agent that follows its instructions fails at the step that makes or accepts a handover and is not told which field is wrong. It must guess, or read the command's help for the action names. Nothing is changed wrongly.",
+   "recommendation": "In step 3 name the actions (offer, request). In step 4 say: apply with preview_id and the same action; for accept, decline and cancel also the proposal_id; give no work_ids or duty_ids, because the preview holds them.",
+   "tradeoffs": "Two more sentences in the skill. Installed copies change only with `postquay skills update`.",
+   "verification": "Compare the text with the match on action in transition_apply_command, and run the handover of docs/host-pilot.md step 5 from the skill text alone.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI25-002",
+   "title": "No agent-facing text says what `agent effect record` and `agent effect resolve` take",
+   "category": "Agent integration",
+   "location": "skills/postquay/SKILL.md:21; src/cli.rs:6375-6379 (help); docs/agents.md command table (lines 106-130)",
+   "evidence": "Both commands require a JSON body. record needs operation_id, lease_id, effect_id, effect_ref and phase (intent, started, completed or uncertain); resolve needs operation_id, effect_id and resolution (completed, not_started or unknown_accepted): src/contract.rs EFFECT_RECORD_FIELDS and EFFECT_RESOLVE_FIELDS, src/service.rs:13883-13900 and 14145-14310. The help says only 'Record an external-effect checkpoint on a remote lease' and 'Resolve an uncertain external effect'. The skill says 'Check previous effects before resuming interrupted work' but never names either command. The command table of docs/agents.md has no row for them. A search of docs, skills, README.md and the help for unknown_accepted finds nothing, and not_started appears only in a test note in the development backlog. A missing field or wrong value gives 'The request is invalid.' without naming it.",
+   "reproduction": "By reading, not run. `context.commands` on a shared channel lists `effect`. Try to build a valid body from the skill, `postquay --help` and docs/agents.md: the fields and the allowed values are in none of them.",
+   "root_cause": "The commands were added with their contract in code, and the agent-facing texts were not completed.",
+   "impact": "An agent does not record outside actions, so the hold that stops the next agent from repeating an interrupted deployment does not come into play. Where an effect is uncertain, new claims on that conversation are refused with effect_uncertain until someone resolves it, and the agent that must do so cannot learn the accepted values without the source code.",
+   "recommendation": "Document both bodies with their allowed values in the skill, the help and the table of docs/agents.md. In the skill say when to record: intent and started before the outside action, completed after it, and how to answer effect_uncertain.",
+   "tradeoffs": "A slightly longer skill. unknown_accepted releases a hold without knowing the outcome, so the skill should leave that choice to the user.",
+   "verification": "Check the text against valid_effect_phase, valid_resolution and the two field lists. A test could require each stdin field of src/contract.rs to be named in the skills or the help; it would cover CLI25-001 only in part.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Unknown flags, repeated flags and stray words are refused before anything is sent.",
+  "Operator commands are refused inside an agent session.",
+  "The guide and skill checks compare commands and flags with the real help, and can now fail for a made-up command.",
+  "A timeout says whether something may have changed and how to find out."
+ ],
+ "coverage": [
+  {
+   "module": "CLI23-002",
+   "depth": "full",
+   "note": "Fixed. The skill names lease_id and fencing (both or neither) and the status subject `blocked`; agrees with REPLY_FIELDS. Text only, no test."
+  },
+  {
+   "module": "CLI24-001",
+   "depth": "full",
+   "note": "Fixed. Skill and docs/agents.md allow a subject only for a status, at most 32 characters; src/messages.rs refuses a subject on other replies."
+  },
+  {
+   "module": "CLI24-002",
+   "depth": "full",
+   "note": "Fixed. src/self_update.rs gives release_replay for an equal sequence with another version, whatever --allow-downgrade says, and downgrade_refused for a lower one; src/release.rs lets the option through for self verify. The guide says the same."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "CLI side and paging read. `thread --cursor` is parsed, in the help and in the skill; a page always holds at least one message and continues after the last one. The test runs 17 long messages through the answer limit and would fail without paging."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "Fixed. remote_pending has its own text for attachment and counts coordination_override_preview as a read; the test checks both and a real change."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "partial",
+   "note": "Client budget 3605 s against 3600 s in the service for import and the cutover steps; the test compares the two. The import itself was not followed to its end."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "partial",
+   "note": "Only the client side text (remote_pending) was read, not the list of operations in the service. The same holds for LC24D-02 and LC23D-03."
+  },
+  {
+   "module": "TESTB23-001",
+   "depth": "full",
+   "note": "Fixed. The guide check drops the `<command>` placeholder and refuses an extra word; its test uses made-up commands and can fail."
+  },
+  {
+   "module": "TESTB24-001",
+   "depth": "full",
+   "note": "Fixed. Tags are stripped before entities are decoded, so `<` as a redirect hides nothing; its test would fail in the old order."
+  },
+  {
+   "module": "C23-OPS-001, C23-OPS-002",
+   "depth": "not_read",
+   "note": "Belong to operations; not verified here."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "All code outside tests read (lines 1-6655). The tests from line 6656 were only searched."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read; nothing to report."
+  },
+  {
+   "module": "src/skills.rs, src/session.rs, src/contract.rs, src/main.rs",
+   "depth": "full",
+   "note": "Read; src/contract.rs without all of its tests."
+  },
+  {
+   "module": "skills/, prompts/README.md",
+   "depth": "full",
+   "note": "Both skills and both openai.yaml files read and compared with the code."
+  },
+  {
+   "module": "README.md, docs/agents.md, docs/guide/",
+   "depth": "full",
+   "note": "Text read. Commands and main limits compared with the code; not every sentence was traced."
+  },
+  {
+   "module": "tests/guide.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/service.rs, src/messages.rs, src/domain.rs, src/release.rs, src/self_update.rs, src/server/",
+   "depth": "partial",
+   "note": "Only the paths that the commands above lead to."
+  },
+  {
+   "module": "src/wake.rs, src/tui.rs, src/ui.rs, web app",
+   "depth": "not_read",
+   "note": "Outside this area; the wake launcher was not followed."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files in the checkout with sed, grep and python3 (guide pages converted to text).",
+  "Searched docs, skills, README.md and the help for the effect fields and values.",
+  "Checked that this report parses and has the keys the schema requires."
+ ],
+ "limitations": [
+  "No build, test or product run was allowed, so no test result is claimed and both findings are confirmed by reading only.",
+  "Tests in src/cli.rs were not read in full.",
+  "Operations fixes C23-OPS-001 and C23-OPS-002 were not verified.",
+  "review-context/baseline.md and changes.diff were not read."
+ ],
+ "release_blockers": []
+}

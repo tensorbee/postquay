@@ -2282,6 +2282,11 @@ fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
     Some((now - seconds).max(0))
 }
 
+/// The most rows of one kind in one queue listing, oldest first. All of them
+/// together stay below the limit for an answer, also with the longest names.
+/// Settling these shows the next.
+const QUEUE_ROWS: i64 = 200;
+
 /// The operator queue listing. It returns identifiers, states, timestamps and
 /// ages only; bodies, subjects and replay payloads never appear.
 pub fn queue_values(
@@ -2291,20 +2296,23 @@ pub fn queue_values(
 ) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT o.channel_id, c.name, p.name, o.operation_id, o.message_id,
-                    o.state, o.queued_at, o.expires_at, o.uncertain_since,
-                    o.remote_seq
-             FROM outbox o
-             JOIN channels c ON c.channel_id = o.channel_id
-             LEFT JOIN profiles p ON p.profile_id = c.profile_id
-             WHERE o.state IN ('queued','uncertain')
-               AND (?1 IS NULL OR c.name = ?1)
-               AND (?2 IS NULL OR p.name = ?2)
-             ORDER BY o.created_at, o.operation_id",
+            "SELECT * FROM (
+                 SELECT o.channel_id, c.name, p.name, o.operation_id, o.message_id,
+                        o.state, o.queued_at, o.expires_at, o.uncertain_since,
+                        o.remote_seq,
+                        row_number() OVER (PARTITION BY o.state
+                                           ORDER BY o.created_at, o.operation_id) AS place
+                 FROM outbox o
+                 JOIN channels c ON c.channel_id = o.channel_id
+                 LEFT JOIN profiles p ON p.profile_id = c.profile_id
+                 WHERE o.state IN ('queued','uncertain')
+                   AND (?1 IS NULL OR c.name = ?1)
+                   AND (?2 IS NULL OR p.name = ?2))
+             WHERE place <= ?3 ORDER BY place",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
-        .query_map(params![channel, profile], |row| {
+        .query_map(params![channel, profile, QUEUE_ROWS], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2370,11 +2378,11 @@ pub fn queue_values(
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              WHERE (?1 IS NULL OR c.name = ?1)
                AND (?2 IS NULL OR p.name = ?2)
-             ORDER BY h.held_at, h.operation_id",
+             ORDER BY h.held_at, h.operation_id LIMIT ?3",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
-        .query_map(params![channel, profile], |row| {
+        .query_map(params![channel, profile, QUEUE_ROWS], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2476,11 +2484,11 @@ pub fn queue_values(
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              WHERE (?1 IS NULL OR c.name = ?1)
                AND (?2 IS NULL OR p.name = ?2)
-             ORDER BY q.quarantined_at, q.operation_id",
+             ORDER BY q.quarantined_at, q.operation_id LIMIT ?3",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
-        .query_map(params![channel, profile], |row| {
+        .query_map(params![channel, profile, QUEUE_ROWS], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2525,14 +2533,38 @@ pub fn queue_values(
             "age": age_seconds(Some(&quarantined_at)),
         }));
     }
-    let quarantined_count = quarantined.len();
+    let count = |rows: &str| -> Result<i64, ErrorBody> {
+        connection
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM {rows}
+                     JOIN channels c ON c.channel_id = r.channel_id
+                     LEFT JOIN profiles p ON p.profile_id = c.profile_id
+                     WHERE (?1 IS NULL OR c.name = ?1) AND (?2 IS NULL OR p.name = ?2)"
+                ),
+                params![channel, profile],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())
+    };
+    let queued_count = count("(SELECT channel_id FROM outbox WHERE state = 'queued') r")?;
+    let uncertain_count = count("(SELECT channel_id FROM outbox WHERE state = 'uncertain') r")?;
+    let held_count = count("held_drafts r")?;
+    let quarantined_count = count("sync_quarantine r")?;
+    let more = [queued_count, uncertain_count, held_count, quarantined_count]
+        .iter()
+        .any(|count| *count > QUEUE_ROWS);
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
         "held": held,
         "expired": expired,
         "quarantined": quarantined,
+        "queued_count": queued_count,
+        "uncertain_count": uncertain_count,
+        "held_count": held_count,
         "quarantined_count": quarantined_count,
+        "more": more,
     }))
 }
 
@@ -6177,6 +6209,37 @@ mod tests {
                 .code,
             "queue_expired"
         );
+
+        // However many there are, the oldest can always be seen and settled.
+        journal
+            .connection()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+                 INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation, digest,
+                  payload, reason, held_at)
+                 SELECT o.channel_id, o.sender_agent_id,
+                        printf('00000000-0000-4000-8000-%012d', i),
+                        printf('00000000-0000-4000-9000-%012d', i),
+                        1, o.digest, '', 'grant_revoked', '2026-01-01T00:00:00Z'
+                 FROM n JOIN outbox o ON o.operation_id = ?1",
+                params![&due],
+            )
+            .unwrap();
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        assert!(listed.to_string().len() < crate::ipc::RESPONSE_LIMIT / 2);
+        assert_eq!(listed["held_count"], 4000);
+        assert_eq!(listed["more"], true);
+        assert_eq!(
+            listed["held"][0]["operation_id"],
+            "00000000-0000-4000-8000-000000000001"
+        );
+        journal
+            .connection()
+            .execute("DELETE FROM held_drafts", [])
+            .unwrap();
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        assert_eq!(listed["more"], false);
 
         // The server was being asked meanwhile, and its refusal comes now.
         let late = queue_entry(journal.connection(), &due).unwrap().unwrap();

@@ -642,12 +642,11 @@ impl ErrorBody {
 
     /// A local channel is already bound to a legacy share role (F-054).
     pub fn legacy_conflict(reason: &str) -> Self {
-        Self::new(
-            "legacy_conflict",
-            false,
-            "The legacy attachment cannot perform this operation in its current state.",
-        )
-        .with_details(json!({"reason": reason}))
+        let description = match reason {
+            "import_running" => "An import or a cutover step of this channel is still running.",
+            _ => "The legacy attachment cannot perform this operation in its current state.",
+        };
+        Self::new("legacy_conflict", false, description).with_details(json!({"reason": reason}))
     }
 
     /// Another writer holds the role's advisory lock (F-054).

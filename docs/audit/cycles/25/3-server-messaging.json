@@ -1,0 +1,624 @@
+{
+ "summary": "The server's messaging area is sound. The fixes awaiting review, 3SM22-01, 4SS24-001 and CONC-04, hold in the code, and no earlier fix was found to be wrong. Two P4 findings remain: an operation ID shared by two kinds of lease change gives a retryable internal error instead of a conflict, and the reference documentation still describes the receipt rule from before 3SM22-01. No problem with lost, doubled or misattributed messages was found. Everything here comes from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "3SM25-01",
+   "title": "An operation ID used for a renewal answers a release of the same lease with a retryable internal error instead of operation_conflict",
+   "severity": "P4",
+   "category": "functional correctness / API contract",
+   "location": "src/server/claims.rs:270-286 (renew_digest, release_digest), 313-334 (stored_receipt), 373-375 (parse_result), 1109-1121 and 1209-1221 (replay branches). Same shape in src/server/coordination.rs:316-336 (grant_digest, lease_digest) and 349-370",
+   "evidence": "renew_digest and release_digest hash the same four values (channel_id, lease_id, session_id, fencing) with nothing that names the action. stored_receipt compares only that digest and does not read the stored `kind` column, although write_receipt stores it ('lease_renew' / 'lease_release'). A release that repeats the operation ID of a renewal therefore counts as an exact replay; the stored JSON has expires_at but no state, so parse_result::<ReleaseOutcome> fails and maps to AuthError::Internal. The reverse order fails on the missing expires_at.",
+   "reproduction": "Traced in code, not run. 1) An agent holds LEASE and runs `postquay agent renew LEASE --stdin --json` with {\"operation_id\":\"X\"}; the CLI help offers this field. 2) It runs `postquay agent release LEASE --stdin --json` with the same X. src/service.rs renew_lease_command and release_lease_command pass the caller's ID on and take session and fencing from the same lease row, so the digests match. 3) The server answers 500 internal_error. src/domain.rs shows this as retryable, 'temporarily unavailable; retry', exit code 4. Every retry with X fails the same way. No guard was found in the CLI, the service or the route.",
+   "root_cause": "The replay check identifies a receipt by operation ID and field digest only, and two pairs of actions have identical digest inputs.",
+   "impact": "Small. Nothing is written and no data is lost, but a caller mistake is presented as a passing server fault. An agent that follows the advice to retry never releases the lease that way, so the work stays held until the lease runs out (120 seconds after its last renewal) or the session ends. The documented answer is 409 operation_conflict, exit code 6. IDs minted by the CLI are not affected.",
+   "recommendation": "Give both stored_receipt functions the expected kind, read `kind` with the digest, and return OperationConflict when it differs. Leave the digests alone, so receipts already stored still replay.",
+   "tradeoffs": "Each caller has to pass its kind constant. Kinds written under more than one name for one action, if any, must be checked first. Adding a tag to the digest instead would break replays of receipts stored before an update.",
+   "verification": "A unit test in src/server/claims.rs: renew with X, release with X, expect OperationConflict and a lease that is still active; then the reverse order; and that an ordinary replay of each still works. The same for a coordinator lease and a grant to the same agent at one revision.",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM25-02",
+   "title": "Documentation still says that a reassigned agent's receipts move to its new holder, the opposite of the 3SM22-01 fix",
+   "severity": "P4",
+   "category": "documentation / API contract",
+   "location": "docs/system.md:130; docs/digitalocean.md:105 (POST messages) and 107 (GET /v1/events). Code: src/server/messages.rs:790-803 (RECEIPT_SQL), src/server/stream.rs:552",
+   "evidence": "system.md:130 says 'A sender-agent reassignment moves the receipt to the new holder: the old account's lookup returns the uniform 404, so a non-consented uncertain row settles as `failed` with `not_committed` even though the message committed, and the new holder owns it.' digitalocean.md:105 says the same in short. Since 3SM22-01 the query compares COALESCE(e.actor_account_id, a.account_id) with the caller, so the sending account finds the receipt and the new holder does not; the regression test asserts exactly that. The row for GET /v1/events is out of date as well: it says a socket keeps one read-only connection (ARCH3-004 made it borrow one per check) and that hints of a channel joined after connect are dropped until the next 30 s recheck (PQ-057 made them arrive at once). docs/implementation-notes.md:426 and 451 repeat the two socket statements.",
+   "reproduction": "Read the lines named above beside RECEIPT_SQL, the test a_reassigned_holder_cannot_ack_answer_or_resolve_a_broadcast_question, and the members_changed branch of the socket loop.",
+   "root_cause": "The fixes changed documented behaviour and the reference text was not changed with them.",
+   "impact": "No effect at run time. An operator or a client author is told that a sent message may be reported as not sent after a reassignment, and that the new holder may look up receipts it is refused. Someone could also restore the old behaviour because the reference describes it as intended.",
+   "recommendation": "Say in both places that the receipt stays with the account that sent the message, and drop the sentence about the failed row. Correct the two statements about the socket in the same edit.",
+   "tradeoffs": "None, text only. implementation-notes.md is a history of the stories; a short note there is enough if it is meant to stay as written.",
+   "verification": "Search docs/ for 'moves the receipt', 'belongs to the new account', 'keeps one read-only WAL connection' and 'next 30 s recheck' and compare each hit with the code.",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every change is one immediate transaction on a single writer, and membership, agent and session are read again inside it.",
+  "Message, event and receipt commit together, and a replay is recognised before names or states that may have changed.",
+  "Hints carry no content, each organisation has its own queue, and a subscriber that falls behind is closed or told to reload.",
+  "Work, claims and unfinished effects are held for the whole thread, with fencing numbers that are never reused.",
+  "The sweep checks again under the upload lock before it deletes, and leaves a channel alone while its purge is unfinished.",
+  "Shutdown is ordered and limited in time, and the server ends if its writer does."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Finding 3SM25-01."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. The order of listed proposals looks at stored approvals, not at approvals that still count, so one whose consent lapsed can rank lower; it is hidden only behind more than 20 others, so not reported."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Non-test code read in full."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Reply rules, state and recipient read in full, without the tests."
+  },
+  {
+   "module": "src/server/routes/messages.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Read: readers, writer start, dispatch, hints, shutdown, queue. The repeated try_* wrappers were only sampled."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Read: state, start, workers, hourly sweep, shutdown."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "Read: the run, one transaction per migration, and the object checks. The upgrade tests were not read."
+  },
+  {
+   "module": "src/server/schema/",
+   "depth": "partial",
+   "note": "018 in full; the receipt, preview and proposal tables of 008 and 010. The rest not read."
+  },
+  {
+   "module": "src/server/routes/claims.rs",
+   "depth": "partial",
+   "note": "Handlers and most parsers."
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "Events, snapshot, roster, tombstone, join."
+  },
+  {
+   "module": "src/server/routes/sessions.rs",
+   "depth": "partial",
+   "note": "Handlers and most parsers."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Only the header, constants and timeouts."
+  },
+  {
+   "module": "src/service.rs, src/workers.rs, src/cli.rs, src/domain.rs",
+   "depth": "partial",
+   "note": "Only the path of lease commands and how a server error is shown."
+  },
+  {
+   "module": "Tests",
+   "depth": "partial",
+   "note": "Two regression tests read in full (3SM22-01, 4SS24-001), plus those of 3SM6-03/3SM7-04 and 3SM10-02. For most other ids below only the code was compared, not the test."
+  },
+  {
+   "module": "src/server/routes/coordination.rs, src/server/routes/transitions.rs",
+   "depth": "skimmed",
+   "note": "Searched, not read through."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "Holds. RECEIPT_SQL uses the account recorded with the event. The test asserts that the sender finds the receipt and the new holder does not, so it fails without the fix. The documentation still states the old rule: 3SM25-02."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "Holds. The sweep leaves stage files, blobs and unrecorded files alone while a purge of the channel is unfinished. The test covers deleting, failed and completed and can fail."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "skimmed",
+   "note": "Only its effect on the uploads sweep was followed, see 4SS24-001. The purge logic belongs to another pass."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Holds. The purge, trim and policy workers read the database and files through spawn_blocking; background work is stopped before the writer."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "skimmed",
+   "note": "Found the in-flight limit in the reservation path and the named test exists. Test not read."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Completion can be repeated after an interruption."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The stream recheck covers browser sessions."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Rights are read again inside the write transaction."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Compared in code; test not read. A receipt lookup can be limited to channel and sender."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The attribution names the sending agent and its session."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Claims and holds work on the whole thread."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Compared in code; test not read. A change that changes nothing also writes its receipt."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Compared in code; test not read. An archive closes open proposals."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Only consent of a current, active member counts."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The new holder must be able to answer."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Lists in receipts and answers are limited."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The view is limited and counts what it leaves out."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Only notices in the returned page are marked."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Compared in code; test not read. A failed read of the file list fails the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The sweep checks again under the upload lock."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "The sweep removes files without a record after the grace period; test read."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Compared in code; test not read. Every send has a time limit."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "Compared in code; test not read. A server fault closes with its own code."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The client has a larger limit for these pages, and the roster is limited."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The receipt key is derived from any operation ID."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The state is read again under the lock."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Shutdown order read: sockets told, workers stopped, readers closed, writer last. Test not read."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "The live feed remembers hidden channels and has a send limit."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "The delivery to a browser ends as soon as the server stops."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "One queue per organisation; a page that fell behind is checked before it reloads."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "skimmed",
+   "note": "Not traced: the stand-in message is made on the client side. Only the existence of the test was checked."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "reply_recipient addresses the current holder."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Compared in code; test not read. The route returns truncated."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "Holds in reply_recipient."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "Holds, see 3SM7-04."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "skimmed",
+   "note": "The limit of 10,000 for all agents ever and the named test exist; the counting query was not read again."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "The server ends when its writer thread does; the exit path was read."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "full",
+   "note": "Test read: it names the items in both orders."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Holds in reply_recipient."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Holds in reply_recipient."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "is_uuid accepts only the 36 character form; case is not limited there, and the named test was not read."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Test read: it drops each index in turn and can fail."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "Both indexes are in migration 018 and in the schema check."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "partial",
+   "note": "The route opens one read transaction."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "No lease or number field is left in routes/transitions.rs (search)."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "skimmed",
+   "note": "See 3SM15-02; the command line side was not checked."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "skimmed",
+   "note": "The server part was read; the command was not."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read. See the note on transitions.rs."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "partial",
+   "note": "Compared in code; test not read."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "partial",
+   "note": "Compared in code; test not read. A place is kept for the receipt asked for by name."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "partial",
+   "note": "Shutdown order read; file work of uploads runs on blocking threads."
+  },
+  {
+   "module": "ARCH2-006",
+   "depth": "partial",
+   "note": "The feed waits for a hint, a stop or the sign-in check; no one-second wake."
+  }
+ ],
+ "checks_run": [
+  "Read the source and searched it with grep, sed and awk. No build, test or program was run.",
+  "Followed a reused operation ID from the command line through the service and route to the receipt lookup and back to the shown error.",
+  "Compared the receipt and socket statements in docs/ with the code.",
+  "Checked whether stored receipts and previews pile up: rows are added only by explicit commands, and the one background renewal runs at service start, so not reported."
+ ],
+ "limitations": [
+  "The brief forbids building and running, so no test result here is my own, and both findings are traced, not executed.",
+  "For most earlier ids only the code was compared; whether their tests can fail was judged for five of them.",
+  "Races and timing were judged from the code only. Load and performance were not measured.",
+  "Schema files 001 to 017 were read only in part, and the coordination and transition routes only searched."
+ ],
+ "release_blockers": []
+}

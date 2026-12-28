@@ -11,12 +11,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 pub const FILE_THREADS: usize = 4;
 pub const FILE_QUEUE: usize = 16;
+/// How many copies of imports run or wait at a time. A slow drive then leaves
+/// the other threads to everybody else.
+const IMPORT_COPIES: usize = 2;
 const COPY_CHUNK: usize = 64 * 1024;
 /// The bounded cache chunk size. The worker reads the network in chunks of at
 /// most this size and submits each one to the file pool; the whole attachment
@@ -123,6 +127,16 @@ pub trait FileOps: Send + Sync {
     }
 }
 
+thread_local! {
+    /// Set on the threads of a pool: true once the pool stops.
+    static STOPPING: std::cell::RefCell<Arc<AtomicBool>> = std::cell::RefCell::default();
+}
+
+/// Nobody waits for the result any more, so a long read ends early.
+fn is_stopping() -> bool {
+    STOPPING.with_borrow(|stopping| stopping.load(Ordering::SeqCst))
+}
+
 pub struct RealFs;
 
 impl FileOps for RealFs {
@@ -172,6 +186,9 @@ impl FileOps for RealFs {
             if read == 0 {
                 break;
             }
+            if is_stopping() {
+                return Err(FileFailure::Io);
+            }
             source_total = source_total.saturating_add(read as u64);
             if source_total > expected.size {
                 return Err(FileFailure::Changed);
@@ -194,6 +211,10 @@ impl FileOps for RealFs {
             let read = input.read(&mut buffer).map_err(|_| FileFailure::Io)?;
             if read == 0 {
                 break;
+            }
+            if is_stopping() {
+                let _ = std::fs::remove_file(temp);
+                return Err(FileFailure::Io);
             }
             total = total.saturating_add(read as u64);
             if total > expected.size {
@@ -321,6 +342,9 @@ impl FileOps for RealFs {
             if read == 0 {
                 break;
             }
+            if is_stopping() {
+                return Err(FileFailure::Io);
+            }
             total = total.saturating_add(read as u64);
             hasher.update(&buffer[..read]);
         }
@@ -400,6 +424,8 @@ enum Job {
         temp: PathBuf,
         final_path: PathBuf,
         expected: SourceInfo,
+        /// Held by a copy for an import until it is done.
+        place: Option<ImportPlace>,
         reply: Sender<Result<CopyResult, FileFailure>>,
     },
     Remove {
@@ -432,8 +458,19 @@ enum Job {
     },
 }
 
+/// One of the `IMPORT_COPIES`, given back when it is dropped.
+struct ImportPlace(Arc<AtomicUsize>);
+
+impl Drop for ImportPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A bounded pool of dedicated file threads. It holds no journal connection.
 pub struct FilePool {
+    stopping: Arc<AtomicBool>,
+    import_copies: Arc<AtomicUsize>,
     sender: Option<SyncSender<Job>>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -448,19 +485,29 @@ impl FilePool {
     pub fn start(threads: usize, queue: usize, ops: Arc<dyn FileOps>) -> std::io::Result<Self> {
         let (sender, receiver) = sync_channel::<Job>(queue.max(1));
         let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let stopping = Arc::<AtomicBool>::default();
         let mut handles = Vec::with_capacity(threads.max(1));
         for index in 0..threads.max(1) {
             let receiver = Arc::clone(&receiver);
             let ops = Arc::clone(&ops);
+            let stopping = Arc::clone(&stopping);
             handles.push(
                 thread::Builder::new()
                     .name(format!("postquay-file-{index}"))
                     .spawn(move || {
+                        STOPPING.set(Arc::clone(&stopping));
                         loop {
                             let job = {
                                 let receiver = receiver.lock().expect("file queue lock");
                                 receiver.recv()
                             };
+                            // What still waits is of no use now. A file that is
+                            // to go still goes.
+                            if stopping.load(Ordering::SeqCst)
+                                && !matches!(job, Ok(Job::Remove { .. }) | Err(_))
+                            {
+                                continue;
+                            }
                             match job {
                                 Ok(Job::Inspect {
                                     root,
@@ -474,14 +521,12 @@ impl FilePool {
                                     temp,
                                     final_path,
                                     expected,
+                                    place,
                                     reply,
                                 }) => {
-                                    let _ = reply.send(ops.copy(
-                                        &source,
-                                        &temp,
-                                        &final_path,
-                                        &expected,
-                                    ));
+                                    let copied = ops.copy(&source, &temp, &final_path, &expected);
+                                    drop(place);
+                                    let _ = reply.send(copied);
                                 }
                                 Ok(Job::Chunk {
                                     path,
@@ -526,6 +571,8 @@ impl FilePool {
             );
         }
         Ok(Self {
+            stopping,
+            import_copies: Arc::default(),
             sender: Some(sender),
             handles,
         })
@@ -560,6 +607,33 @@ impl FilePool {
         final_path: &Path,
         expected: &SourceInfo,
     ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
+        self.submit_copy(source, temp, final_path, expected, None)
+    }
+
+    /// A copy for an import, which has many. `Busy` when as many as may run
+    /// at a time do.
+    pub fn copy_for_import(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+    ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
+        let place = ImportPlace(Arc::clone(&self.import_copies));
+        if self.import_copies.fetch_add(1, Ordering::SeqCst) >= IMPORT_COPIES {
+            return Err(SubmitError::Busy);
+        }
+        self.submit_copy(source, temp, final_path, expected, Some(place))
+    }
+
+    fn submit_copy(
+        &self,
+        source: &Path,
+        temp: &Path,
+        final_path: &Path,
+        expected: &SourceInfo,
+        place: Option<ImportPlace>,
+    ) -> Result<Receiver<Result<CopyResult, FileFailure>>, SubmitError> {
         let (reply, receiver) = channel();
         self.sender()
             .try_send(Job::Copy {
@@ -567,6 +641,7 @@ impl FilePool {
                 temp: temp.to_path_buf(),
                 final_path: final_path.to_path_buf(),
                 expected: expected.clone(),
+                place,
                 reply,
             })
             .map_err(|error| match error {
@@ -679,6 +754,7 @@ impl FilePool {
 
 impl Drop for FilePool {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
         // Close the channel before joining, or a waiting worker never sees EOF.
         self.sender.take();
         for handle in self.handles.drain(..) {
@@ -737,6 +813,107 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
             assert_eq!(mode & 0o111, 0, "no execute bit");
         }
+    }
+
+    /// Copies only when it is let, and counts what it began.
+    struct HeldFs {
+        begun: AtomicUsize,
+        held: Mutex<()>,
+    }
+    impl FileOps for HeldFs {
+        fn inspect(&self, root: &Path, relative: &str) -> Result<SourceInfo, FileFailure> {
+            RealFs.inspect(root, relative)
+        }
+        fn copy(
+            &self,
+            source: &Path,
+            temp: &Path,
+            final_path: &Path,
+            expected: &SourceInfo,
+        ) -> Result<CopyResult, FileFailure> {
+            self.begun.fetch_add(1, Ordering::SeqCst);
+            drop(self.held.lock().unwrap());
+            RealFs.copy(source, temp, final_path, expected)
+        }
+        fn remove(&self, path: &Path) {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, FileFailure> {
+            RealFs.list(dir)
+        }
+    }
+
+    #[test]
+    fn an_import_leaves_room_and_a_stop_drops_what_waits() {
+        let folder = tempdir().expect("folder");
+        let at = |name: &str| folder.path().join(name);
+        write(&at("source"), b"synthetic");
+        write(&at("unwanted"), b"synthetic");
+        let info = RealFs.inspect(folder.path(), "source").expect("inspect");
+        let ops = Arc::new(HeldFs {
+            begun: AtomicUsize::new(0),
+            held: Mutex::new(()),
+        });
+        let pool = FilePool::start(FILE_THREADS, FILE_QUEUE, ops.clone()).expect("pool");
+        let begun = |wanted: usize| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while ops.begun.load(Ordering::SeqCst) < wanted {
+                assert!(Instant::now() < deadline, "{wanted} copies begin");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let import = |name: &str| {
+            pool.copy_for_import(
+                &info.canonical,
+                &at(&format!("{name}.tmp")),
+                &at(name),
+                &info,
+            )
+        };
+        let held = ops.held.lock().unwrap();
+        let first = import("one").expect("first");
+        let second = import("two").expect("second");
+        assert_eq!(import("three").err(), Some(SubmitError::Busy));
+        // Everybody else still has a thread, now and while the import waits.
+        let copy = |name: &str| {
+            pool.copy(
+                &info.canonical,
+                &at(&format!("{name}.tmp")),
+                &at(name),
+                &info,
+            )
+        };
+        let mut others = vec![copy("four").expect("room"), copy("five").expect("room")];
+        begun(4);
+        drop(held);
+        for copied in [first, second] {
+            assert!(copied.recv().expect("answer").is_ok());
+        }
+        for copied in others.drain(..) {
+            assert!(copied.recv().expect("answer").is_ok());
+        }
+
+        // The places are free again.
+        let held = ops.held.lock().unwrap();
+        let running = [import("six"), import("seven"), copy("eight"), copy("nine")];
+        begun(8);
+        let waiting = copy("ten").expect("queued");
+        pool.remove(&at("unwanted"));
+        let stopped = std::thread::spawn(move || drop(pool));
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        stopped.join().expect("stopped");
+        for copied in running {
+            assert_eq!(
+                copied.expect("place").recv().expect("answer"),
+                Err(FileFailure::Io),
+                "a long read ends early"
+            );
+        }
+        assert!(waiting.recv().is_err(), "it never began");
+        assert_eq!(ops.begun.load(Ordering::SeqCst), 8);
+        assert!(!at("unwanted").exists());
+        assert!(!at("six").exists());
     }
 
     #[test]

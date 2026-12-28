@@ -7425,7 +7425,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     )?
                 {
-                    return Err(service_busy());
+                    return Err(import_running());
                 }
                 // The full read-only share scan (every manifest and file
                 // digest) runs on a worker thread so the daemon keeps answering
@@ -7495,7 +7495,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     )?
                 {
-                    return Err(service_busy());
+                    return Err(import_running());
                 }
                 let share_root = attachment.share_root.clone();
                 let (sender, receiver) = mpsc::channel();
@@ -7566,7 +7566,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     )?
                 {
-                    return Err(service_busy());
+                    return Err(import_running());
                 }
                 // Stop this device's writer before the watermark is read. The
                 // peer role is untouched (S10-R3).
@@ -7657,7 +7657,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     )?
                 {
-                    return Err(service_busy());
+                    return Err(import_running());
                 }
                 if resolved.desired != "stopped" {
                     return Err(ErrorBody::legacy_not_isolated("running", None));
@@ -7884,7 +7884,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     )?
                 {
-                    return Err(service_busy());
+                    return Err(import_running());
                 }
                 // Validate the operator-named target off the service thread
                 // before stopping anything. A refused target therefore leaves a
@@ -9969,6 +9969,11 @@ enum ImportPhase {
     Done,
 }
 
+/// The command that asked was ended.
+fn nobody_waits(connection: Option<&Connection>) -> bool {
+    connection.is_some_and(Connection::is_gone)
+}
+
 impl PendingImport {
     /// Advance the import by one step. Returns true when the final envelope is
     /// ready. Every non-committing outcome releases the chunk's reserved rows
@@ -9991,6 +9996,12 @@ impl PendingImport {
                     None => Some(Err(service_busy())),
                 };
                 let Some(result) = received else {
+                    // Nothing was written yet and nobody waits for it, so the
+                    // channel is free again.
+                    if nobody_waits(self.connection.as_ref()) {
+                        self.fail(journal, files, spool_dir, service_busy());
+                        return true;
+                    }
                     return false;
                 };
                 self.scan = None;
@@ -10130,7 +10141,7 @@ impl PendingImport {
                                     &self.chunk[message_index].attachments[attachment_index];
                                 let spool_id = &self.spool_ids[message_index][attachment_index];
                                 *slot = files
-                                    .copy(
+                                    .copy_for_import(
                                         &attachment.source.canonical,
                                         &spool_dir.temp_path(spool_id),
                                         &spool_dir.file_path(spool_id),
@@ -10500,6 +10511,17 @@ impl PendingCutover {
         }
     }
 
+    /// While the share is only read, a step whose command was ended stops, as
+    /// one that ran out of time does. The channel is free again.
+    fn ended_by_its_caller(&mut self, journal: &Journal) -> bool {
+        if !nobody_waits(self.connection.as_ref()) {
+            return false;
+        }
+        let error = self.stopped_error(journal, service_busy());
+        self.fail(error);
+        true
+    }
+
     /// Advance the cutover step by one stage. Returns true when the final
     /// envelope is ready. A failed step leaves the last committed state.
     fn poll(
@@ -10524,7 +10546,7 @@ impl PendingCutover {
                         None => Some(Err(service_busy())),
                     };
                     let Some(result) = received else {
-                        return false;
+                        return self.ended_by_its_caller(journal);
                     };
                     self.validate = None;
                     if let Some(handle) = self.validate_handle.take() {
@@ -10583,7 +10605,7 @@ impl PendingCutover {
                         None => Some(Err(service_busy())),
                     };
                     let Some(result) = received else {
-                        return false;
+                        return self.ended_by_its_caller(journal);
                     };
                     self.scan = None;
                     if let Some(handle) = self.scan_handle.take() {
@@ -13880,6 +13902,14 @@ fn invalid_effect_state() -> ErrorBody {
     )
 }
 
+fn effect_still_claimed() -> ErrorBody {
+    ErrorBody::new(
+        "invalid_effect_state",
+        false,
+        "The server does not take a decision about this action while its message is claimed. Release the claim and try again.",
+    )
+}
+
 fn valid_effect_phase(phase: &str) -> bool {
     matches!(
         phase,
@@ -13942,12 +13972,15 @@ fn claim_command(
         if generation < 1 {
             return Err(invalid_request());
         }
-        if crate::claims::uncertain_blocks(journal.connection(), &context.channel_id, message_id)? {
+        if let Some((effect_id, effect_ref)) =
+            crate::claims::uncertain_effect(journal.connection(), &context.channel_id, message_id)?
+        {
             return Err(ErrorBody::new(
                 "effect_uncertain",
                 false,
                 "An unresolved external effect holds this work for review.",
-            ));
+            )
+            .with_details(json!({"effect_id": effect_id, "effect_ref": effect_ref})));
         }
         let receiver = workers
             .submit(
@@ -17463,14 +17496,25 @@ fn resolve_deferred(
                     )
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
-                    // It is settled there already, by somebody else or because
-                    // it was completed. Keeping it uncertain here would hold the
-                    // message for good.
-                    if code == "invalid_effect_state"
-                        && let Err(error) =
+                    if code == "invalid_effect_state" {
+                        // Under a live claim the action may still be open there,
+                        // and then this entry alone keeps it from being repeated.
+                        match crate::claims::held_by_active_lease(journal.connection(), &effect_id)
+                        {
+                            Ok(true) => {
+                                return failure(request_id, effect_still_claimed());
+                            }
+                            Ok(false) => {}
+                            Err(error) => return failure(request_id, error),
+                        }
+                        // Otherwise it is settled there already, by somebody else
+                        // or because it was completed. Keeping it uncertain here
+                        // would hold the message for good.
+                        if let Err(error) =
                             crate::claims::drop_uncertain_effect(journal.connection(), &effect_id)
-                    {
-                        return failure(request_id, error);
+                        {
+                            return failure(request_id, error);
+                        }
                     }
                     failure(
                         request_id,
@@ -21933,6 +21977,14 @@ fn service_busy() -> ErrorBody {
     )
 }
 
+fn import_running() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "An import or a cutover step of this channel is still running; retry when it is done.",
+    )
+}
+
 fn request_too_large() -> ErrorBody {
     ErrorBody::new(
         "request_too_large",
@@ -24237,6 +24289,99 @@ mod tests {
         copied.send(Err(FileFailure::Io)).expect("copy");
         assert!(import.poll(&mut harness.journal, &harness.files, &harness.spool_dir));
         assert_eq!(harness.spool_rows().len(), 0);
+    }
+
+    /// A share that answers slowly or not at all would keep the channel locked
+    /// long after its command was ended.
+    #[test]
+    fn a_step_that_only_reads_ends_with_its_command() {
+        let state = tempfile::tempdir().expect("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(state.path(), private).expect("private");
+        }
+        let (calls, received) = mpsc::channel();
+        let accept = AcceptLoop::start(state.path().to_path_buf(), calls).expect("accept");
+        let ask = || {
+            let mut client = ipc::connect(state.path()).expect("connect");
+            client.send(b"{\"command\":\"synthetic\"}").expect("send");
+            client.finish_send().expect("finish");
+            let call = received.recv_timeout(Duration::from_secs(20));
+            (client, call.expect("request").connection)
+        };
+        let mut harness = Harness::new();
+        let role_map =
+            crate::legacy::adapter::RoleMap::parse_cli("OWNER=owner,INFRA=infra").expect("roles");
+        let soon = Instant::now() + IMPORT_TIMEOUT;
+
+        let (client, connection) = ask();
+        let (_share, scan) = mpsc::channel();
+        let mut import = PendingImport {
+            request_id: Uuid::new_v4().to_string(),
+            connection: Some(connection),
+            deadline: soon,
+            stopping: None,
+            channel_id: Uuid::new_v4().to_string(),
+            channel: "local".into(),
+            role_map,
+            dry_run: false,
+            cutover_id: None,
+            scan: Some(scan),
+            scan_handle: None,
+            batch_id: None,
+            plan: None,
+            next_index: 0,
+            phase: ImportPhase::Reserve,
+            chunk: Vec::new(),
+            chunk_end: 0,
+            spool_ids: Vec::new(),
+            attachment_refs: Vec::new(),
+            inserted: 0,
+            attachments: 0,
+            bytes: 0,
+            skipped_extra: 0,
+            honoured_extra: 0,
+            outcome: None,
+        };
+        let mut poll = |harness: &mut Harness| {
+            import.poll(&mut harness.journal, &harness.files, &harness.spool_dir)
+        };
+        assert!(!poll(&mut harness), "the command waits");
+        drop(client);
+        assert!(poll(&mut harness), "nobody waits");
+
+        let (client, connection) = ask();
+        let (_share, scan) = mpsc::channel();
+        let mut step = PendingCutover {
+            request_id: Uuid::new_v4().to_string(),
+            connection: Some(connection),
+            deadline: soon,
+            timed_out: false,
+            channel_id: Uuid::new_v4().to_string(),
+            channel: "local".into(),
+            action: CutoverAction::Parity,
+            attachment: None,
+            cutover_id: None,
+            out: None,
+            accept_unresolved: None,
+            scan: Some(scan),
+            scan_handle: None,
+            validate: None,
+            validate_handle: None,
+            export_plan: None,
+            export: None,
+            export_handle: None,
+            outcome: None,
+            phase: CutoverPhase::Scan,
+        };
+        let mut poll =
+            |harness: &mut Harness| step.poll(&mut harness.journal, &harness.spool_dir, None, None);
+        assert!(!poll(&mut harness), "the command waits");
+        drop(client);
+        assert!(poll(&mut harness), "nobody waits");
+        accept.stop(state.path());
     }
 
     /// Whoever left on another computer cannot read that here. The refusals are
@@ -31262,8 +31407,10 @@ mod tests {
             )
             .unwrap();
         let blocks = |harness: &Harness| {
-            crate::claims::uncertain_blocks(harness.journal.connection(), &channel_id, &message_id)
-                .unwrap()
+            let connection = harness.journal.connection();
+            let blocking =
+                crate::claims::uncertain_effect(connection, &channel_id, &message_id).unwrap();
+            blocking.is_some_and(|(blocking, _)| blocking == effect_id)
         };
         // The lease ran out during the action. From then on the server waits
         // for a decision, and so does this computer.
@@ -31301,32 +31448,48 @@ mod tests {
             assert_eq!(answer.error.is_none(), settled, "{code}");
             assert_eq!(blocks(&harness), !settled, "{code}");
         }
-        // Somebody settled it on the server, which does not say how. It says
-        // whether the message is free, so nothing here may hold it any longer.
+        // The server refuses in the same words while the claim is live and the
+        // action open, and once somebody settled it. Only then it says whether
+        // the message is free, and nothing here may hold it any longer.
         harness
             .journal
             .connection()
             .execute("UPDATE claim_effect_intents SET resolution = NULL", [])
             .unwrap();
-        assert!(blocks(&harness));
-        let answer = harness.finish(
-            DeferredKind::EffectResolve {
-                effect_id: effect_id.clone(),
-                resolution: "completed".into(),
-                operation_id: Uuid::new_v4().to_string(),
-            },
-            "nobody",
-            WorkerReport {
-                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
-                    "invalid_effect_state".into(),
-                )),
-                status: WorkerStatus::Connected,
-                last_sync: None,
-            },
-            None,
-        );
-        assert_eq!(answer.error.expect("refused").code, "invalid_effect_state");
-        assert!(!blocks(&harness));
+        crate::claims::record_grant(
+            harness.journal.connection(),
+            &effect_id,
+            &channel_id,
+            &message_id,
+            1,
+            &message_id,
+            &message_id,
+            &message_id,
+            "2099-01-01T00:00:00Z",
+        )
+        .unwrap();
+        for state in [crate::claims::ACTIVE, crate::claims::RELEASED] {
+            crate::claims::set_state(harness.journal.connection(), &effect_id, state).unwrap();
+            assert!(blocks(&harness), "{state}");
+            let answer = harness.finish(
+                DeferredKind::EffectResolve {
+                    effect_id: effect_id.clone(),
+                    resolution: "completed".into(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                        "invalid_effect_state".into(),
+                    )),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(answer.error.expect("refused").code, "invalid_effect_state");
+            assert_eq!(blocks(&harness), state == crate::claims::ACTIVE, "{state}");
+        }
     }
 
     /// The last run may have sent it. An outage now says nothing about that.

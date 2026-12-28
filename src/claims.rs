@@ -253,6 +253,19 @@ pub fn forget_effect(connection: &Connection, effect_id: &str) -> Result<(), Err
     Ok(())
 }
 
+/// Whether the claim under which an action was recorded is still live here.
+pub fn held_by_active_lease(connection: &Connection, effect_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents e
+             JOIN claim_leases l ON l.lease_id = e.lease_id
+             WHERE e.effect_id = ?1 AND l.state = 'active')",
+            params![effect_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
 /// Drop an action that is uncertain here only: the server has it settled and does
 /// not say how. It alone decides from then on whether the message is free.
 pub fn drop_uncertain_effect(connection: &Connection, effect_id: &str) -> Result<(), ErrorBody> {
@@ -327,20 +340,23 @@ pub fn resolve_effect(
     Ok(())
 }
 
-/// True when an unresolved uncertain effect blocks a new claim on the message.
-pub fn uncertain_blocks(
+/// The ID and name of the oldest unresolved uncertain effect that blocks a new
+/// claim on the message.
+pub fn uncertain_effect(
     connection: &Connection,
     channel_id: &str,
     message_id: &str,
-) -> Result<bool, ErrorBody> {
+) -> Result<Option<(String, String)>, ErrorBody> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM claim_effect_intents
+            "SELECT effect_id, effect_ref FROM claim_effect_intents
              WHERE channel_id = ?1 AND message_id = ?2
-               AND phase = 'uncertain' AND resolution IS NULL)",
+               AND phase = 'uncertain' AND resolution IS NULL
+             ORDER BY created_at, effect_id LIMIT 1",
             params![channel_id, message_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()
         .map_err(|_| journal_error())
 }
 
@@ -499,7 +515,11 @@ mod tests {
         end_lapsed(connection, at(end + 3600)).expect("late");
         let lease = find_lease(connection, LEASE).expect("find").expect("lease");
         assert_eq!(lease.state, EXPIRED);
-        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
     }
 
     #[test]
@@ -518,16 +538,28 @@ mod tests {
             "deploy-1",
         )
         .expect("intent");
-        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
+        );
         assert_eq!(mark_interrupted_uncertain(connection).expect("promote"), 1);
-        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
         let effect = find_effect(connection, effect_id)
             .expect("find")
             .expect("effect");
         assert_eq!(effect.phase, PHASE_UNCERTAIN);
         assert_eq!(effect.effect_ref, "deploy-1");
         resolve_effect(connection, effect_id, RESOLUTION_NOT_STARTED).expect("resolve");
-        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
+        );
         assert_eq!(
             find_effect(connection, effect_id)
                 .expect("find")
@@ -565,7 +597,11 @@ mod tests {
         }
         // Nothing holds the message any more when its lease ends later.
         set_state(connection, LEASE, EXPIRED).expect("end");
-        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_none()
+        );
     }
 
     #[test]
@@ -593,7 +629,11 @@ mod tests {
             PHASE_UNCERTAIN,
             "a lease that leaves active promotes its interrupted effect"
         );
-        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
+        assert!(
+            uncertain_effect(connection, CHANNEL, MESSAGE)
+                .expect("block")
+                .is_some()
+        );
     }
 
     #[test]

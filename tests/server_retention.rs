@@ -491,6 +491,21 @@ fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
                 rusqlite::params![member_account],
             )
             .expect("backdate the member device");
+        // The member also signed in to the web app, which keeps no copy.
+        connection
+            .execute_batch(
+                "INSERT INTO devices
+                 SELECT '0eb00000-0000-4000-8000-000000000001', account_id, 'Web browser', 'web',
+                        created_at, updated_at, last_seen_at, NULL
+                 FROM devices WHERE last_seen_at = '2025-01-01T00:00:00Z';
+                 INSERT INTO device_org_grants
+                 SELECT '0eb00000-0000-4000-8000-000000000002',
+                        '0eb00000-0000-4000-8000-000000000001', g.org_id, g.account_id, 'active',
+                        g.created_at, NULL, NULL
+                 FROM device_org_grants g JOIN devices d ON d.device_id = g.device_id
+                 WHERE d.last_seen_at = '2025-01-01T00:00:00Z';",
+            )
+            .expect("add a browser");
     });
 
     let (status, preview) = history_preview(

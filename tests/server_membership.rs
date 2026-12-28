@@ -920,6 +920,14 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     assert!(listed["invitations"][0].get("secret").is_none());
     assert!(listed["invitations"][0].get("secret_hash").is_none());
 
+    // The two requests that carry it, by the wrong person and by the right one.
+    for ask in [preview, redeem] {
+        let (status, body) = ask(&server, &setup.a_token, &setup.invite_id, &secret);
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = ask(&server, &setup.b_token, &setup.invite_id, &secret);
+        assert_eq!(status, 200, "{body}");
+    }
+
     let (status, stderr, directory) = server.stop_keep_directory();
     #[cfg(unix)]
     {
@@ -930,6 +938,7 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     {
         let _ = status;
     }
+    assert!(!stderr.is_empty(), "there is a log to look at");
     assert!(
         !stderr.contains(&secret),
         "logs never carry the invite secret"

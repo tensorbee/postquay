@@ -23,7 +23,7 @@ use crate::threads;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
@@ -696,6 +696,64 @@ pub fn scan_share(share: &Path) -> Result<ShareScan, ErrorBody> {
     })
 }
 
+/// Where a message stands in its conversation.
+pub(super) struct Place<'a> {
+    pub created_at: &'a str,
+    pub message_id: &'a str,
+    pub parent_id: Option<&'a str>,
+    pub thread_id: &'a str,
+}
+
+/// The messages in order, each after its parent and the first of its thread,
+/// otherwise the oldest first. Then those that wait for one that is not there,
+/// and every ID that is known or in order. One pass, however many have to wait.
+pub(super) fn parents_first<T>(
+    messages: Vec<T>,
+    mut available: HashSet<String>,
+    place: impl Fn(&T) -> Place<'_>,
+) -> (Vec<T>, Vec<T>, HashSet<String>) {
+    type Key = (String, String);
+    let needs = |message: &T, available: &HashSet<String>| -> Option<String> {
+        let place = place(message);
+        let thread = (place.thread_id != place.message_id).then_some(place.thread_id);
+        [place.parent_id, thread]
+            .into_iter()
+            .flatten()
+            .find(|id| !available.contains(*id))
+            .map(str::to_owned)
+    };
+    let mut pending: BTreeMap<Key, T> = BTreeMap::new();
+    for message in messages {
+        let at = place(&message);
+        let key = (at.created_at.to_owned(), at.message_id.to_owned());
+        pending.insert(key, message);
+    }
+    let mut ready: BTreeSet<Key> = BTreeSet::new();
+    let mut waiting: HashMap<String, Vec<Key>> = HashMap::new();
+    for (key, message) in &pending {
+        match needs(message, &available) {
+            Some(id) => waiting.entry(id).or_default().push(key.clone()),
+            None => drop(ready.insert(key.clone())),
+        }
+    }
+    let mut ordered = Vec::new();
+    while let Some(key) = ready.pop_first() {
+        let Some(message) = pending.remove(&key) else {
+            continue;
+        };
+        let (_, message_id) = key;
+        available.insert(message_id.clone());
+        ordered.push(message);
+        for key in waiting.remove(&message_id).unwrap_or_default() {
+            match needs(&pending[&key], &available) {
+                Some(id) => waiting.entry(id).or_default().push(key),
+                None => drop(ready.insert(key)),
+            }
+        }
+    }
+    (ordered, pending.into_values().collect(), available)
+}
+
 /// Build the complete import plan from a verified scan and the journal. Only
 /// short journal reads and pure computation run here; the caller runs it on the
 /// service thread after the scan finished on a worker. Every refusal happens
@@ -774,41 +832,15 @@ pub fn build_plan(
     // Kahn's parent-first pass over the absent messages. An existing row (even
     // an evicted placeholder) and a message selected earlier in this run are
     // available as a parent or thread root.
-    let mut available: HashSet<String> = existing.keys().cloned().collect();
-    let mut pending: BTreeMap<(String, String), PlannedMessage> = candidates
+    let known: HashSet<String> = existing.keys().cloned().collect();
+    let (ordered, left, available) = parents_first(candidates, known, |message| Place {
+        created_at: &message.created_at,
+        message_id: &message.message_id,
+        parent_id: message.parent_id.as_deref(),
+        thread_id: &message.thread_id,
+    });
+    let mut unresolved: Vec<Unresolved> = left
         .into_iter()
-        .map(|message| {
-            (
-                (message.created_at.clone(), message.message_id.clone()),
-                message,
-            )
-        })
-        .collect();
-    let mut ordered: Vec<PlannedMessage> = Vec::new();
-    loop {
-        let ready = pending
-            .iter()
-            .find_map(|((created_at, message_id), message)| {
-                let parent_ready = message
-                    .parent_id
-                    .as_deref()
-                    .map(|parent| available.contains(parent))
-                    .unwrap_or(true);
-                let thread_ready = message.thread_id == message.message_id
-                    || available.contains(message.thread_id.as_str());
-                (parent_ready && thread_ready).then(|| (created_at.clone(), message_id.clone()))
-            });
-        let Some((created_at, message_id)) = ready else {
-            break;
-        };
-        let key = (created_at, message_id);
-        if let Some(message) = pending.remove(&key) {
-            available.insert(message.message_id.clone());
-            ordered.push(message);
-        }
-    }
-    let mut unresolved: Vec<Unresolved> = pending
-        .into_values()
         .map(|message| {
             let reason = if message
                 .parent_id
@@ -1632,6 +1664,59 @@ mod tests {
             owner: "owner".into(),
             infra: "infra".into(),
         }
+    }
+
+    #[test]
+    fn a_message_follows_its_parent_and_its_thread_and_else_its_age() {
+        // (time, ID, parent, thread)
+        let messages = vec![
+            ("1", "late-parent-reply", Some("root-b"), "root-b"),
+            ("2", "root-a", None, "root-a"),
+            ("3", "lost", Some("gone"), "gone"),
+            ("3", "after-lost", Some("lost"), "gone"),
+            ("4", "root-b", None, "root-b"),
+            ("5", "reply-known", Some("known"), "known"),
+            ("5", "deep", Some("late-parent-reply"), "root-b"),
+        ];
+        let known = HashSet::from(["known".to_owned()]);
+        let (ordered, left, available) = parents_first(messages, known, |message| Place {
+            created_at: message.0,
+            message_id: message.1,
+            parent_id: message.2,
+            thread_id: message.3,
+        });
+        let names = |list: &[(&'static str, &'static str, Option<&str>, &str)]| {
+            list.iter().map(|entry| entry.1).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&ordered),
+            [
+                "root-a",
+                "root-b",
+                "late-parent-reply",
+                "deep",
+                "reply-known"
+            ]
+        );
+        assert_eq!(names(&left), ["after-lost", "lost"]);
+        assert_eq!(available.len(), 6);
+
+        // Many that wait are not looked at again for every one that goes.
+        let many: Vec<(String, bool)> = (0..100_000)
+            .map(|number| (format!("{number:06}"), number < 50_000))
+            .collect();
+        let looked = std::cell::Cell::new(0);
+        let (ordered, left, _) = parents_first(many, HashSet::new(), |(id, lost)| {
+            looked.set(looked.get() + 1);
+            Place {
+                created_at: id,
+                message_id: id,
+                parent_id: lost.then_some("gone"),
+                thread_id: id,
+            }
+        });
+        assert_eq!((ordered.len(), left.len()), (50_000, 50_000));
+        assert_eq!(looked.get(), 200_000);
     }
 
     #[test]

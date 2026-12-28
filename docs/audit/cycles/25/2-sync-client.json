@@ -1,0 +1,200 @@
+{
+  "summary": "The client side of remote messaging is sound in what was read. The fix new in this area this cycle (SC24-001) holds. Two things still need a change: a proxy that answers the WebSocket upgrade with 403 takes the whole profile out of service although polling would work (P3), and the terminal still computes where a channel becomes visible in the old way (P4, SC15-001 incomplete). Both were found by reading; nothing was run.",
+  "findings": [
+    {
+      "id": "SC25-001",
+      "title": "A 403 from a proxy at the WebSocket upgrade signs the whole profile out, although polling would work",
+      "category": "Reliability and recovery",
+      "location": "src/client/ws.rs:280-283 (TungsteniteClient connect); src/workers.rs:1664-1694 (open_stream); src/service.rs:20553-20582 (drain_worker_events, StreamAuth)",
+      "evidence": "connect maps every 401 and 403 at the upgrade to StreamFailure::Auth{\"invalid_token\"} without looking at who answered. open_stream renews the token once; a second 403 is returned as Auth. try_open_stream then sends StreamAuth, and the service applies WorkerStatus::ReauthRequired, pauses the profile's channels, records note_stream_paused and stops the worker. Ordinary requests judge the same answer differently: call_with_token treats only 401 as a lost sign-in, and remote_failure turns a 403 without a server code into InvalidResponse, which signs nobody out. Every other refusal of the upgrade (400, 404, 426, 5xx) is Transport and leaves the polling fallback working.",
+      "reproduction": "By reading: 1. Put a reverse proxy or web filter in front of the server that answers WebSocket upgrades with 403 and passes ordinary HTTPS. 2. Sign in and start a remote channel; start_streams opens the socket. 3. The upgrade gets 403; the token is renewed (HTTP works); the second upgrade gets 403. 4. The profile becomes reauth_required with invalid_token and its channels pause. 5. Sign in again: the pause is cleared, the socket is opened again and step 3 repeats. Not run; the brief forbids running the product.",
+      "root_cause": "The status alone is taken as the server's verdict on the sign-in, even after a token that was renewed a moment before by the same server was refused only at the upgrade.",
+      "impact": "Behind such a proxy a profile cannot stay signed in: catch-up, sending and queued work stop within moments of each sign-in, and the person is told to sign in again, which does not help. The polling fallback, made for a socket that cannot be opened, is never used. The supplied Caddy file does not cause this, and only the one profile is affected.",
+      "recommendation": "When a freshly renewed token gets a 403 at the upgrade, pause only if the answer carries one of the server's own codes for an ended sign-in. Otherwise treat it as Transport, so that the backoff and polling continue; a sign-in that really ended is found by the next ordinary request, which reads the code.",
+      "tradeoffs": "A real 403 whose code cannot be read is noticed by the next poll instead of at once. docs/sprints/as-built/S04/F-025.md records that a 401 or 403 at the upgrade pauses the profile, so that sentence needs the same change.",
+      "verification": "A worker test with a stream client that answers 403 without a server code to a renewed token: expect Reconnecting or Polling and no StreamAuth. A second case with the server's code for a revoked device must still pause.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC25-002",
+      "title": "The terminal shows \"Visible from 1\" for a channel whose earlier history this person may not read (SC15-001 left one place out)",
+      "category": "Functional correctness and contracts",
+      "location": "src/snapshot.rs:334-335 (snapshot); shown by src/ui.rs:2688-2694",
+      "evidence": "The snapshot takes MIN(visible_from_seq) over all memberships of the channel. src/sync.rs:1577-1583 stores every colleague it learns of as remote_peer with visible_from_seq 1. The fix of SC15-001 added sync::first_visible, which looks at the person's own agents (remote_self) first, and uses it in plan, sync status, the regression quarantine and the cache reset, but not here.",
+      "reproduction": "By reading: 1. Join a channel by an invitation without earlier history, so the own membership has visible_from_seq 500. 2. Receive one message from a colleague; the colleague is stored with 1. 3. Open the channel in the terminal: it says Visible from 1, while sync status uses 500.",
+      "root_cause": "The query was written before first_visible existed and was not moved to it.",
+      "impact": "The terminal tells the person that they can read the channel from its first message when they cannot. Display only: fetching and access use the right number.",
+      "recommendation": "Use the rule of sync::first_visible here: the minimum over remote_self memberships, then over all, then 1.",
+      "tradeoffs": "None beyond one more condition in the query.",
+      "verification": "A snapshot test with an own agent at 3 and a remote peer at 1 that expects visible_from_seq 3.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "The server looks for the receipt before most refusals, and the client treats 5xx answers without a clear meaning as uncertain, so an accepted send is not called failed.",
+    "Pages, cursors and inbox rows commit in one transaction, and a removal feed that is not fully applied holds back both ingest and replay.",
+    "A restored server resets the removal numbers together with the cursor, so later removals are not missed.",
+    "Kinds of remote work are listed without a default, so a new one must be decided."
+  ],
+  "coverage": [
+    {
+      "module": "SC24-001",
+      "depth": "full",
+      "note": "Fixed: rehydrate_thread counts a message only when it was stored, and answers content_unavailable, without committing, when nothing is here. The test fails without the change. A wholly removed thread is answered 410 by the server, so it does not reach this code."
+    },
+    {
+      "module": "LC24-02",
+      "depth": "full",
+      "note": "move_to_held leaves a send that expired meanwhile as it is. The test was not read."
+    },
+    {
+      "module": "LC24B-01",
+      "depth": "partial",
+      "note": "Read in domain.rs through its test, which separates reads from changes."
+    },
+    {
+      "module": "LC24C-03",
+      "depth": "full",
+      "note": "operation_of lists every kind without a default; remote_timeout attaches the operation."
+    },
+    {
+      "module": "LC24D-01",
+      "depth": "full",
+      "note": "An unknown or already settled action is settled here, only for an uncertain entry; the test checks refusals that must not settle it."
+    },
+    {
+      "module": "SC18-003",
+      "depth": "full",
+      "note": "resume_after_break marks a send that an earlier run may have sent as uncertain; its test covers three cases. Other refusals of a publish come after the server looked for the receipt, so failed is right there."
+    },
+    {
+      "module": "SC18-001, SC18-002, ARCH18-001",
+      "depth": "partial",
+      "note": "Client code read and in place; test bodies not read."
+    },
+    {
+      "module": "SC17-001",
+      "depth": "full",
+      "note": "reserve_upload renews a closed session once; the test fails without it."
+    },
+    {
+      "module": "SC17-002, SC16-001",
+      "depth": "partial",
+      "note": "Code read and in place, with has_newer in drain_worker_events; test bodies not read."
+    },
+    {
+      "module": "SC15-001",
+      "depth": "partial",
+      "note": "Right in plan, sync status, the quarantine and the cache reset, with a test. The terminal snapshot was left out: SC25-002."
+    },
+    {
+      "module": "SC15-002, SC13-002, SC12-001, SC11-002",
+      "depth": "partial",
+      "note": "Code read and in place; test bodies not read."
+    },
+    {
+      "module": "SC10-001",
+      "depth": "full",
+      "note": "A token renewed by another thread is tried and then renewed; the test counts the tries."
+    },
+    {
+      "module": "SC10-002, SC10-003, SC9-002, SC9-003, SC9-004, SC8-004",
+      "depth": "partial",
+      "note": "Code read and in place; test bodies not read."
+    },
+    {
+      "module": "SC5-005, SC4-004",
+      "depth": "partial",
+      "note": "prepare_queue_entries and stop_unanswered read and in place; test bodies not read."
+    },
+    {
+      "module": "PQ-004, PQ-017, PQ-022, PQ-024, PQ-041, PQ-056, LC-001",
+      "depth": "partial",
+      "note": "The changes are in the current code; test bodies not read."
+    },
+    {
+      "module": "PQ-018, PQ-051, PQ-084, SC7-001, SC8-001 to SC8-003, SC9-001, SC11-001, SC13-001, SC17-003, SC20-001, SC22-001",
+      "depth": "not_read",
+      "note": "Not checked one by one against their rows; the code around them was read as part of the modules below."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "All code outside the tests read; of the tests only single ones."
+    },
+    {
+      "module": "src/client/mod.rs, src/client/credential.rs, src/client/ws.rs",
+      "depth": "full",
+      "note": "Read; the tests of credential.rs and ws.rs too."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read: daemon loop, downloads, uploads, late results, history retrieval, resubmit, worker status, the answers for create, join, publish, receipt, queue, sessions, action settlement, retrieval, tombstone, retirements and sync, and the schedulers from 18835 to 21490. Not read: the answers for claims, coordination, trims and lifecycle, most command handlers, and most tests."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Refused, unanswered, expired and held sends, and the barriers."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "The quarantine after a regression, including the reset of the removal numbers."
+    },
+    {
+      "module": "src/server/sync.rs, src/server/messages.rs, src/server/uploads.rs, src/server/routes/uploads.rs, src/server/http.rs",
+      "depth": "partial",
+      "note": "Only the contracts that the client relies on: page shapes, order of refusals and receipt, completion, time limits."
+    }
+  ],
+  "checks_run": [
+    "Reading and searching the checkout with sed, grep, awk and the file reader",
+    "Parsing this report and checking it against the required keys and allowed values of schema.json"
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, no server, no proxy. The findings follow from the code.",
+    "That the regression tests pass is taken from review-context/evidence.md, not observed.",
+    "Several earlier fixes were checked in the code only, and some not one by one; coverage says which.",
+    "One empty file, /tmp/.unused, was created and removed at once by mistake while this report was written, against the rule on scratch files. Nothing else was written."
+  ],
+  "release_blockers": []
+}

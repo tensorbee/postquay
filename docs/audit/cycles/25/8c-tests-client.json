@@ -1,0 +1,527 @@
+{
+  "summary": "The client-side tests, scripts and workflows are in good order: the earlier fixes that were checked hold, with one that was applied to only one of two copies. Two optional improvements (P4) remain, both about tests that depend on time. Nothing was built or run, and some suites were read only in part; see coverage.",
+  "findings": [
+    {
+      "id": "TESTB25-001",
+      "title": "A session of one second can still end before it is used, in the macOS copy of the test (TESTB22-006 fixed in one place only)",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "tests",
+      "location": "tests/native_macos.rs:728 (expiry_revocation_and_restart_fail_closed); fixed twin at tests/session.rs:730",
+      "evidence": "native_macos.rs launches SessionHandle::launch(&state, &home, &binding, 1), requires a `context` request to succeed, then sleeps a fixed 1,200 ms. The time runs from the grant (src/session.rs, expires_at: Instant::now() + Duration::from_secs(ttl_seconds)). Between the grant and the first request the launcher starts the child programs that hand over the capability, and the test reads it. tests/session.rs got five seconds and a sleep counted from the launch; this copy did not. A search for launch times below 60 seconds found only these two.",
+      "reproduction": "By reading, not run: on a loaded macOS machine where starting the child programs takes over one second, the first `context` answers session_expired and the assertion ok == true fails although the product is right. The macos-native job runs this file (.github/workflows/preview.yml:67).",
+      "root_cause": "The fix of TESTB22-006 was applied to tests/session.rs and not to the same test in tests/native_macos.rs.",
+      "impact": "An occasional false failure of a blocking macOS job. No effect on the product.",
+      "recommendation": "Use the same five seconds and the same sleep counted from the launch as in tests/session.rs.",
+      "tradeoffs": "The test takes about four seconds longer.",
+      "verification": "Run the test on macOS under load; or delay the first request by 1.5 s: it fails today and passes after the change.",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB25-002",
+      "title": "Three tests of work in progress guess with a fixed sleep that the other side has begun",
+      "severity": "P4",
+      "confidence": "medium",
+      "status": "suspected",
+      "category": "tests",
+      "location": "tests/legacy_import.rs:1658 (a_slow_preflight_keeps_the_daemon_answering), tests/legacy_import.rs:1722 (channel_mutations_are_refused_while_an_import_is_running), tests/service.rs:2145 (pending_waits_are_bounded_and_report_service_busy)",
+      "evidence": "Both import tests start `legacy import` in a thread and sleep 100 ms, with nothing that shows the service has the import. The first then only checks that `channel list` is quick and that the import thread has not finished; both also hold when the import has not reached the service. The second sends start, attach and detach, and each must meet an import that has begun and is not over; the attachment is 64 MiB and sha2 is built with opt-level 3 (Cargo.toml), so the window is limited at the other end too. In service.rs eight waits of 10 s are started, the test sleeps 6 s, and the ninth must arrive when all eight are registered and none has ended.",
+      "reproduction": "By reading, not run. Slow start: if the import program needs over 100 ms to reach the service, the first test passes without having tested anything, and in the second `channel start` succeeds, so the expected exit 6 is not met. Fast disk and processor: the import can end before the third command, with the same false failure. Busy machine: if a session launch takes over 6 s, the ninth wait is accepted and exit 4 is not met.",
+      "root_cause": "A sleep stands in for an observable sign that the work has begun; the same kind of defect as TESTB22-004 and TESTB23-005, which were fixed elsewhere.",
+      "impact": "Occasional false failures, and a check of a responsive service that can pass without an import running.",
+      "recommendation": "Wait for a sign. For the imports, repeat a harmless command (`legacy detach` on the channel) until it answers import_running, then make the checks, and use a larger sparse file. For the waits, repeat a ninth wait with a short timeout until it answers service_busy, within a deadline, and give the eight a longer timeout.",
+      "tradeoffs": "A little more test code; a larger attachment is also copied, so it costs some disk and time.",
+      "verification": "Delay the start of the import thread by 300 ms: today the first test still passes and the second fails; after the change both pass and both have seen the import running.",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Tests run the real program with disposable state and assert exact error codes and exit codes.",
+    "Checks that text is not stored or shown put the text there first, so they can fail.",
+    "Sign-in tests cannot be left out silently in CI on Linux.",
+    "Exit tests check the databases on both sides, not only what the program answers."
+  ],
+  "coverage": [
+    {
+      "module": "TEST-01",
+      "depth": "full",
+      "note": "Fix verified in the code: verify.py runs the web tests and compares the built web files."
+    },
+    {
+      "module": "TESTB22-001",
+      "depth": "full",
+      "note": "Fix verified in the code: leak.rs reads the -wal file too; profiles.rs uses it and auth.rs reads both."
+    },
+    {
+      "module": "TESTB22-002",
+      "depth": "full",
+      "note": "Fix verified in the code: skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set; preview.yml sets it on Linux; verify.py prints what did not run."
+    },
+    {
+      "module": "TESTB22-003",
+      "depth": "full",
+      "note": "Fix verified in the code: macos-native runs the whole suite plus the native ones; the suites have macOS handling."
+    },
+    {
+      "module": "TESTB22-004",
+      "depth": "full",
+      "note": "Fix verified in the code: attachments.rs asserts that the large send is still going on."
+    },
+    {
+      "module": "TESTB22-005",
+      "depth": "full",
+      "note": "Fix verified in the code: the host_pilot tests use a PATH that holds only stubs."
+    },
+    {
+      "module": "TESTA23-01",
+      "depth": "full",
+      "note": "Fix verified in the code: the seeded profiles are signed_out in the suites read."
+    },
+    {
+      "module": "TESTB23-001",
+      "depth": "full",
+      "note": "Fix verified in the code: signatures() skips the <command> placeholder; the test can fail."
+    },
+    {
+      "module": "TESTB23-002",
+      "depth": "full",
+      "note": "Fix verified in the code: tui_wake.rs waits for a text that 'unverified' cannot match."
+    },
+    {
+      "module": "TESTB23-003",
+      "depth": "full",
+      "note": "Fix verified in the code: tui_lifecycle.rs stores the subject and body first, then checks the screen."
+    },
+    {
+      "module": "TESTB23-004",
+      "depth": "full",
+      "note": "Fix verified in the code: wake.rs waits for two answered calls."
+    },
+    {
+      "module": "TESTB23-005",
+      "depth": "full",
+      "note": "Fix verified in the code: the wait tests see the waiting program first. The same kind of defect remains in service.rs and legacy_import.rs: TESTB25-002."
+    },
+    {
+      "module": "TESTA24-01",
+      "depth": "full",
+      "note": "Fix verified in the code: operational_drills.rs counts a sample only while the restore has not finished, and requires at least one."
+    },
+    {
+      "module": "TESTA24-02",
+      "depth": "full",
+      "note": "Fix verified in the code: scratch.rs removes its folders on drop."
+    },
+    {
+      "module": "TESTB24-001",
+      "depth": "full",
+      "note": "Fix verified in the code: tags are stripped before entities are decoded; the test can fail."
+    },
+    {
+      "module": "TESTB24-002",
+      "depth": "full",
+      "note": "Fix verified in the code: tui_coordination.rs reads the actions line itself, after the read has finished."
+    },
+    {
+      "module": "TESTB24-003",
+      "depth": "full",
+      "note": "Fix verified in the code: the removal tests have their own HOME and no XDG_CONFIG_HOME."
+    },
+    {
+      "module": "TESTB24-004",
+      "depth": "full",
+      "note": "Fix verified in the code: both colour depths are looked for, foreground and background."
+    },
+    {
+      "module": "TESTB22-006",
+      "depth": "full",
+      "note": "Fixed in tests/session.rs, not in tests/native_macos.rs: TESTB25-001."
+    },
+    {
+      "module": "TESTB24-005",
+      "depth": "partial",
+      "note": "Fixed where seen (status and preview answers); not every place was checked."
+    },
+    {
+      "module": "TESTA22-01",
+      "depth": "not_read",
+      "note": "Concerns the server tests; not verified in this pass."
+    },
+    {
+      "module": "TESTA22-02",
+      "depth": "not_read",
+      "note": "Concerns the server tests; not verified in this pass."
+    },
+    {
+      "module": "TESTA22-03",
+      "depth": "not_read",
+      "note": "Concerns the server tests; not verified in this pass."
+    },
+    {
+      "module": "TESTA22-04",
+      "depth": "not_read",
+      "note": "Concerns the server tests; not verified in this pass."
+    },
+    {
+      "module": "TESTA22-05",
+      "depth": "not_read",
+      "note": "Concerns the server tests; not verified in this pass."
+    },
+    {
+      "module": "tests/support/{leak,mod,scratch,skip,terminal,host,agent}.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/installer.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/linux_reboot/",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/detach.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/legacy_adapter.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/skills.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/wake.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/native_macos.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/credential_store.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/release.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/{release,verify,sprint_workflow,sync_agent_skills,host_pilot}.py and scripts/test_{host_pilot,sprint_workflow,sync_agent_skills}.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "partial",
+      "note": "Read: all but about 50-60 lines."
+    },
+    {
+      "module": "tests/service.rs",
+      "depth": "partial",
+      "note": "Read: all but the first 125 lines (helpers)."
+    },
+    {
+      "module": "tests/restore_regression.rs",
+      "depth": "partial",
+      "note": "Read: all but the first 80 lines (helpers)."
+    },
+    {
+      "module": "tests/tui.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 420-600."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 560-640."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-130."
+    },
+    {
+      "module": "tests/queue.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-100."
+    },
+    {
+      "module": "tests/profiles.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-200."
+    },
+    {
+      "module": "tests/auth.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-60."
+    },
+    {
+      "module": "tests/cli_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-100."
+    },
+    {
+      "module": "tests/trim_job.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-60."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-110."
+    },
+    {
+      "module": "tests/retention_eligibility.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 1-20."
+    },
+    {
+      "module": "tests/threads.rs",
+      "depth": "partial",
+      "note": "Read: lines 100 to about 1160."
+    },
+    {
+      "module": "tests/attachments.rs",
+      "depth": "partial",
+      "note": "Read: all but lines 130-400."
+    },
+    {
+      "module": "tests/local_trim.rs",
+      "depth": "partial",
+      "note": "Read: lines 200 to about 820."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "partial",
+      "note": "Read: lines 800-1054."
+    },
+    {
+      "module": "tests/tui_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read: lines 640-941."
+    },
+    {
+      "module": "tests/tui_retention.rs",
+      "depth": "partial",
+      "note": "Read: lines 440-560."
+    },
+    {
+      "module": "tests/tui_wake.rs",
+      "depth": "partial",
+      "note": "Read: lines 440-590."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read: lines 140-660."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "partial",
+      "note": "Read: lines 170-235 and 300-675."
+    },
+    {
+      "module": "tests/leave.rs",
+      "depth": "partial",
+      "note": "Read: lines 440 to the end."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "partial",
+      "note": "Read: lines 540 to the end."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "partial",
+      "note": "Read: lines 670 to the end."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "partial",
+      "note": "Read: lines 620-960."
+    },
+    {
+      "module": "tests/claims.rs",
+      "depth": "partial",
+      "note": "Read: lines 400-440 and 600 to the end."
+    },
+    {
+      "module": "tests/coordination.rs",
+      "depth": "partial",
+      "note": "Read: lines 440 to the end."
+    },
+    {
+      "module": "tests/journal_schema.rs",
+      "depth": "partial",
+      "note": "Read: lines 180-420."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "partial",
+      "note": "Read: lines 420 to the end."
+    },
+    {
+      "module": "tests/legacy_import.rs",
+      "depth": "partial",
+      "note": "Read: lines 1520 to the end."
+    },
+    {
+      "module": "tests/attribution.rs",
+      "depth": "skimmed",
+      "note": "Names of the tests and a pattern search only."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "skimmed",
+      "note": "Names of the tests and a pattern search only."
+    },
+    {
+      "module": "tests/legacy_inventory.rs",
+      "depth": "skimmed",
+      "note": "Names of the tests and a pattern search only."
+    },
+    {
+      "module": "tests/legacy_cutover.rs",
+      "depth": "skimmed",
+      "note": "Searched for sleeps and loose assertions only; bodies not read."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "skimmed",
+      "note": "Searched for sleeps and loose assertions only; bodies not read."
+    },
+    {
+      "module": "tests/retirement_convergence.rs",
+      "depth": "skimmed",
+      "note": "Searched for sleeps and loose assertions only; bodies not read."
+    },
+    {
+      "module": "tests/transitions.rs",
+      "depth": "skimmed",
+      "note": "Searched for sleeps and loose assertions only; bodies not read."
+    },
+    {
+      "module": "tests/server*.rs, tests/support/{proxy,server}.rs",
+      "depth": "not_read",
+      "note": "Not read in this pass."
+    }
+  ],
+  "checks_run": [
+    "Read and searched files of the review checkout (sed, grep, wc, ls)",
+    "Read-only Python one-liner listing the expectations of the 37 agent contract fixtures: every fixture with ok false names an error code",
+    "Search for session times below 60 seconds in the tests: two places",
+    "Search for fixed sleeps and loose assertions in 19 further suites",
+    "Parsed this report and compared its keys and values with schema.json"
+  ],
+  "limitations": [
+    "Nothing was built or run, so no test result is claimed and the timing findings come from reading.",
+    "Several suites were read in part or only searched, and the server suites not at all; coverage says which.",
+    "TESTA22-01 to TESTA22-05 were not verified."
+  ],
+  "release_blockers": []
+}

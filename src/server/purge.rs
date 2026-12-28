@@ -522,6 +522,7 @@ pub fn request(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["purge"],
     )? {
         let mut outcome: PurgeRequestOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;

@@ -313,6 +313,12 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
         status(&node, Some("cleanroom"))["data"]["attachments"][0]["state"] == "running"
     });
 
+    // Starting it again changes nothing: it holds the lock of its role itself.
+    let (again, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{again}");
+    let now = status(&node, Some("cleanroom"));
+    assert_eq!(now["data"]["attachments"][0]["state"], "running", "{now}");
+
     // The same channel cannot be attached twice in one home.
     let (already, code) = attach(
         &node,
@@ -588,6 +594,28 @@ fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
         value["data"]["attachments"][0]["last_error"],
         "legacy_channel_mismatch"
     );
+
+    // A start that fails for it leaves the channel stopped, and gives the role
+    // to whoever starts it next.
+    let (refused, code) = start_channel(&first, "cleanroom");
+    assert_ne!(code, Some(0), "{refused}");
+    assert_eq!(refused["error"]["code"], "legacy_channel_mismatch");
+    fs::write(share.join("channel.json"), channel_json(CHANNEL)).expect("restore channel");
+    let (detached, code) = run_json(
+        &second.home,
+        &["legacy", "detach", "--channel", "cleanroom", "--json"],
+    );
+    assert_eq!(code, Some(0), "{detached}");
+    let (attached, code) = attach(
+        &second,
+        &share,
+        "OWNER",
+        "cleanroom",
+        "OWNER=owner,INFRA=infra",
+    );
+    assert_eq!(code, Some(0), "{attached}");
+    let (started, code) = start_channel(&second, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
     fs::remove_dir_all(&root).ok();
 }
 

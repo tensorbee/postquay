@@ -338,7 +338,9 @@ test('an approval that was given is shown without asking the server again', asyn
     person: 'Alex',
     action: 'trim',
     summary: {},
-    expires_at: '2099-01-01T00:00:00Z',
+    // The clock of this computer is years ahead.
+    expires_at: '2001-01-01T00:00:00Z',
+    expired: false,
     approved: false,
     used: false,
   }
@@ -354,6 +356,51 @@ test('an approval that was given is shown without asking the server again', asyn
   })
   press('Approve')
   await screen.findByText('Approved.')
+})
+
+test('a request that expired says so and has no form', async () => {
+  answers['GET /approvals/p1'] = () => ({
+    approval_id: 'p1',
+    person: 'Alex',
+    action: 'trim',
+    summary: {},
+    expires_at: '2099-01-01T00:00:00Z',
+    expired: true,
+    approved: false,
+    used: false,
+  })
+  render(<Approve id="p1" me={me} state={state} />)
+  await screen.findByText(/This request expired/)
+  expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+})
+
+test.each([
+  ['wide', true],
+  ['narrow', false],
+])('on a %s screen the keyboard goes where the reader is', async (_name, both) => {
+  // A button that is not shown has no parent to be placed in.
+  const shown = vi
+    .spyOn(HTMLElement.prototype, 'offsetParent', 'get')
+    .mockImplementation(() => (both ? document.body : null))
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 2, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [written(1, 'first words'), written(2, 'second words')],
+    next_after_seq: 2,
+    visible_from_seq: 1,
+    head_seq: 2,
+    retention_revision: 0,
+    has_more: false,
+  })
+  render(<Channels />)
+  await screen.findByText('second words')
+  const entry = screen.getByRole('button', { name: /Synthetic 1/ })
+  entry.focus()
+  fireEvent.click(entry)
+  await screen.findByText('first words')
+  const pane = screen.getByRole('region', { name: 'Conversation' })
+  expect(document.activeElement).toBe(both ? entry : pane)
+  shown.mockRestore()
 })
 
 test('a page catches up when it connects, and once for a burst of hints', async () => {
@@ -460,6 +507,7 @@ test.each([
     action,
     summary: {},
     expires_at: '2099-01-01T00:00:00Z',
+    expired: false,
     approved: true,
     used: true,
   })

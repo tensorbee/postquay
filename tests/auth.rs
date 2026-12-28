@@ -337,10 +337,14 @@ fn secrets_never_appear_in_logs_or_the_server_database() {
     let (status, issued) = exchange(&server, &json!({"invite": code, "device": device()}));
     assert_eq!(status, 200, "{issued}");
     let created = operator(server.address, &["key", "create", "--user", "subject-1"]);
+    let (status, renewed) = refresh(&server, &text(&issued, "refresh_secret"));
+    assert_eq!(status, 200, "{renewed}");
     let secrets = [
         code,
         text(&issued, "access_token"),
         text(&issued, "refresh_secret"),
+        text(&renewed, "access_token"),
+        text(&renewed, "refresh_secret"),
         text(&created, "key"),
     ];
 

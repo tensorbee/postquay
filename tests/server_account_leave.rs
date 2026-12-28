@@ -902,17 +902,40 @@ fn a_non_member_and_another_organisation_get_the_uniform_not_found() {
     assert_eq!(status, 404, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("not_found"));
 
-    let other = start_two_orgs();
-    let other_admin = exchange(&other, "subject-e", "host-e", ORG_TWO);
-    let other_token = access(&other_admin);
-    let (status, refused) = account_leave(
-        &other,
-        &other_token,
+    // A member of the channel who is signed in to another organisation, where
+    // they belong too.
+    let server = &start_two_orgs();
+    let admin_token = access(&exchange(server, "subject-a", "host-a", ORG));
+    let channel = create_channel(server, &admin_token, "pilot", "infra");
+    let channel_id = channel["channel_id"].as_str().expect("channel id");
+    let (token, account_id, ..) = join(
+        server,
+        &admin_token,
         channel_id,
-        &leave_body(&uuid::Uuid::new_v4().to_string(), None),
+        "subject-b",
+        "builder",
+        "host-b",
     );
+    let other_admin = access(&exchange(server, "subject-e", "host-e", ORG_TWO));
+    let (status, added) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({"role": "member", "kind": "human", "account_id": account_id}),
+        Some(&other_admin),
+    );
+    assert_eq!(status, 201, "{added}");
+    let elsewhere = access(&exchange(server, "subject-b", "host-b", ORG_TWO));
+    let leave = leave_body(&uuid::Uuid::new_v4().to_string(), None);
+    let (status, refused) = account_leave(server, &elsewhere, channel_id, &leave);
     assert_eq!(status, 404, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("not_found"));
+    let (status, left) = account_leave(server, &token, channel_id, &leave);
+    assert_eq!(status, 200, "{left}");
+    // The stored answer is not given to the other organisation either.
+    let (status, refused) = account_leave(server, &elsewhere, channel_id, &leave);
+    assert_eq!(status, 404, "{refused}");
+    let (status, replayed) = account_leave(server, &token, channel_id, &leave);
+    assert_eq!(status, 200, "{replayed}");
 }
 
 #[test]

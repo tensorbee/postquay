@@ -331,7 +331,10 @@ pub fn snapshot(
             "SELECT c.channel_id, c.name, c.generation, c.desired_state,
                     c.observed_state, c.profile_id, p.name, c.remote_channel_id,
                     p.observed_state, p.account_id, p.device_id,
+                    -- As `sync::first_visible`: the person's own agents first.
                     COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
+                              WHERE m.channel_id = c.channel_id AND m.origin = 'remote_self'),
+                             (SELECT MIN(m.visible_from_seq) FROM memberships m
                               WHERE m.channel_id = c.channel_id), 1),
                     COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
                     s.snapshot_head, s.last_error, c.detached_at, c.cache_cleared_at
@@ -1855,6 +1858,40 @@ mod tests {
         assert_ne!(peer_row["account_id"].as_str(), Some(account_id));
         assert_ne!(peer_row["device_id"].as_str(), Some(device_id));
         assert_ne!(peer_row["account_id"].as_str(), Some("local"));
+    }
+
+    /// A colleague is stored with 1, which says nothing about this person.
+    #[test]
+    fn the_first_visible_message_is_that_of_the_own_agents() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, _) = insert_channel(journal.connection(), "remote");
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET visible_from_seq = 500, origin = 'remote_self'",
+                [],
+            )
+            .unwrap();
+        let peer = Uuid::new_v4().to_string();
+        for sql in [
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             SELECT ?1, 'builder', created_at FROM channels WHERE channel_id = ?2",
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             SELECT ?2, ?1, 'builder', created_at, 1, 'remote_peer'
+             FROM channels WHERE channel_id = ?2",
+        ] {
+            let values = params![&peer, &channel_id];
+            journal.connection().execute(sql, values).unwrap();
+        }
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
+        )
+        .unwrap();
+        assert_eq!(value["channels"][0]["visible_from_seq"], 500);
     }
 
     fn insert_channel(connection: &Connection, name: &str) -> (String, String) {

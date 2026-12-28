@@ -118,6 +118,7 @@ pub fn rename(
         &context.account_id,
         &receipt_id(&input.operation_id),
         &digest,
+        &[AGENT_RENAMED],
     )? {
         let stored: serde_json::Value =
             serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;
@@ -311,6 +312,7 @@ pub fn assign(
         &context.account_id,
         &receipt_id(&input.operation_id),
         &digest,
+        &[AGENT_ASSIGNED],
     )? {
         let stored: serde_json::Value =
             serde_json::from_str(&stored).map_err(|_| AuthError::Internal)?;

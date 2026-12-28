@@ -288,6 +288,7 @@ function ChannelView({
   }, [thread?.id])
   // On a narrow screen the list and the conversation replace each other. The
   // keyboard follows, or it would be left on something that is no longer shown.
+  // A wide one shows both, and the keyboard stays in the list.
   const pane = useRef<HTMLDivElement>(null)
   const pressed = useRef<HTMLButtonElement>(null)
   const wasReading = useRef(false)
@@ -295,6 +296,7 @@ function ChannelView({
     if (reading === wasReading.current) return
     wasReading.current = reading
     if (reading) {
+      if (pressed.current?.offsetParent) return
       pane.current?.focus({ preventScroll: true })
       pane.current?.scrollIntoView({ block: 'start' })
     } else pressed.current?.focus()

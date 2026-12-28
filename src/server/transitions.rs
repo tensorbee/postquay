@@ -72,6 +72,8 @@ pub const KIND_OVERRIDE: &str = "override";
 pub const KIND_TRANSFER: &str = "transfer";
 /// F-037: the committed departure receipt, readable by the departing account.
 pub const KIND_LEAVE: &str = "leave";
+/// What applying a preview may have recorded. Its digest names the action.
+const APPLIED_KINDS: &[&str] = &[KIND_PROPOSAL, KIND_TRANSFER, KIND_LEAVE];
 /// The most items a departure's receipt lists itself.
 const MAX_RECEIPT_ITEMS: usize = 25;
 /// How many items an answer lists. The counts beside them are always exact, and
@@ -3283,6 +3285,7 @@ pub fn apply(
             &context.account_id,
             &input.operation_id,
             &expected_digest,
+            APPLIED_KINDS,
         )? {
             let result = whole_result(&transaction, &input.channel_id, &result_json)?;
             let mut outcome: ApplyOutcome =
@@ -3318,6 +3321,7 @@ pub fn apply(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        APPLIED_KINDS,
     )? {
         let mut outcome: ApplyOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -3859,6 +3863,7 @@ pub fn override_proposal(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_OVERRIDE],
     )? {
         let mut outcome: OverrideOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;

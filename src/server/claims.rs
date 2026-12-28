@@ -15,6 +15,7 @@
 //! state words only; free text is never stored.
 
 use crate::server::context::AuthContext;
+use crate::server::coordination::stored_receipt;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
 use crate::server::is_uuid;
@@ -306,31 +307,6 @@ fn effect_resolve_digest(input: &EffectResolveInput) -> String {
     // Receipts from before this field keep their digest.
     parts.extend(input.agent_id.as_deref());
     digest(&parts)
-}
-
-/// The account-keyed receipt lookup. A stored receipt with a different digest is
-/// `operation_conflict` and writes nothing.
-fn stored_receipt(
-    transaction: &Transaction<'_>,
-    channel_id: &str,
-    account_id: &str,
-    operation_id: &str,
-    expected_digest: &str,
-) -> Result<Option<String>, AuthError> {
-    let row: Option<(String, String)> = transaction
-        .query_row(
-            "SELECT digest, result_json FROM mutation_receipts
-             WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
-            params![channel_id, account_id, operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    match row {
-        Some((stored, result)) if stored == expected_digest => Ok(Some(result)),
-        Some(_) => Err(AuthError::OperationConflict),
-        None => Ok(None),
-    }
 }
 
 #[allow(clippy::too_many_arguments)] // The receipt columns are explicit.
@@ -812,6 +788,7 @@ pub fn claim(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_CLAIM],
     )? {
         let mut outcome: ClaimOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1113,6 +1090,7 @@ pub fn renew(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_RENEW],
     )? {
         let mut outcome: RenewOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1213,6 +1191,7 @@ pub fn release(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_RELEASE],
     )? {
         let mut outcome: ReleaseOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1316,6 +1295,7 @@ pub fn record_effect(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_EFFECT_RECORD],
     )? {
         let mut outcome: EffectRecordOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1435,7 +1415,8 @@ pub fn record_effect(
 
 fn allowed_transition(from: &str, to: &str) -> bool {
     match from {
-        PHASE_INTENT => matches!(to, PHASE_STARTED),
+        // A computer that restarts cannot tell whether its action began.
+        PHASE_INTENT => matches!(to, PHASE_STARTED | PHASE_UNCERTAIN),
         PHASE_STARTED => matches!(to, PHASE_COMPLETED | PHASE_UNCERTAIN),
         _ => false,
     }
@@ -1474,6 +1455,7 @@ pub fn resolve_effect(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_EFFECT_RESOLVE],
     )? {
         let mut outcome: EffectResolveOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1957,6 +1939,40 @@ mod tests {
         );
     }
 
+    /// A renewal and a release take the same values. The ID of one does not
+    /// repeat the other.
+    #[test]
+    fn a_release_with_the_id_of_a_renewal_conflicts() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let now = FixedClock::at(T0 + 20).now();
+        let session_id = &fixture.member_session.session_id;
+        let input = claim_input(&fixture, &message_id, session_id);
+        let granted = claim(&mut connection, &fixture.member, &input, now).expect("claim");
+        let renewal = RenewInput {
+            channel_id: fixture.channel_id.clone(),
+            lease_id: granted.lease_id.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            fencing: granted.fencing,
+        };
+        renew(&mut connection, &fixture.member, &renewal, now).expect("renew");
+        let mut end = ReleaseInput {
+            channel_id: fixture.channel_id.clone(),
+            lease_id: granted.lease_id.clone(),
+            operation_id: renewal.operation_id.clone(),
+            session_id: session_id.clone(),
+            fencing: granted.fencing,
+        };
+        assert_eq!(
+            release(&mut connection, &fixture.member, &end, now).expect_err("another action"),
+            AuthError::OperationConflict
+        );
+        end.operation_id = Uuid::new_v4().to_string();
+        release(&mut connection, &fixture.member, &end, now).expect("release");
+    }
+
     #[test]
     fn a_second_grant_from_the_same_session_is_idempotent_without_fencing() {
         let mut connection = migrated_connection();
@@ -2140,6 +2156,46 @@ mod tests {
             )
             .expect("state");
         assert_eq!(state, "expired");
+    }
+
+    /// The computer restarted between the plan and the start of its action. It
+    /// can be settled at once, while the claim is still live.
+    #[test]
+    fn an_action_interrupted_before_its_start_can_be_reported_and_settled() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let now = FixedClock::at(T0).now();
+        let session_id = &fixture.member_session.session_id;
+        let granted = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &message_id, session_id),
+            now,
+        )
+        .expect("claim");
+        let effect_id = Uuid::new_v4().to_string();
+        for phase in [PHASE_INTENT, PHASE_UNCERTAIN] {
+            let input = EffectRecordInput {
+                channel_id: fixture.channel_id.clone(),
+                lease_id: granted.lease_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+                session_id: session_id.clone(),
+                fencing: granted.fencing,
+                effect_id: effect_id.clone(),
+                effect_ref: "deploy-1234".to_owned(),
+                phase: phase.to_owned(),
+            };
+            record_effect(&mut connection, &fixture.member, &input, now).expect(phase);
+        }
+        let input = EffectResolveInput {
+            channel_id: fixture.channel_id.clone(),
+            effect_id,
+            operation_id: Uuid::new_v4().to_string(),
+            resolution: RESOLUTION_NOT_STARTED.to_owned(),
+            agent_id: None,
+        };
+        resolve_effect(&mut connection, &fixture.admin, &input, now).expect("settled");
     }
 
     #[test]

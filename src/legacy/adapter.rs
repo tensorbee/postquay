@@ -664,6 +664,13 @@ fn start_adapter(
     request: StartRequest,
     adapters: &mut HashMap<String, Adapter>,
 ) -> Result<(), ErrorBody> {
+    // It holds the lock of its role itself, so a second start would refuse it.
+    // One that ran into trouble gives the lock back and begins again.
+    match adapters.get(&request.channel_id) {
+        Some(running) if running.frozen.is_none() => return Ok(()),
+        Some(_) => drop(adapters.remove(&request.channel_id)),
+        None => {}
+    }
     let share_root = match fs::symlink_metadata(&request.share_root) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {

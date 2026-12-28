@@ -126,6 +126,7 @@ pub fn create(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &[KIND_DUTY],
     )? {
         let mut outcome: DutyOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;

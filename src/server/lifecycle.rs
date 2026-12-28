@@ -296,36 +296,17 @@ fn impact(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
-    let devices: Vec<Value> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT DISTINCT d.device_id, d.last_seen_at
-                 FROM devices d
-                 JOIN channel_memberships m ON m.account_id = d.account_id
-                 JOIN channels c ON c.channel_id = m.channel_id
-                 WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
-                   -- One disconnected from the organisation may still hold a copy.
-                   AND EXISTS(SELECT 1 FROM device_org_grants g
-                              WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
-                 ORDER BY d.last_seen_at, d.device_id LIMIT 100",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.map(|row| {
-            let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
+    let devices: Vec<Value> = computers(transaction, channel_id)?
+        .into_iter()
+        .map(|(device_id, last_seen_at)| {
             let unconfirmed = unconfirmed(&last_seen_at);
-            Ok(json!({
+            json!({
                 "device_id": device_id,
                 "last_seen_at": last_seen_at,
                 "unconfirmed": unconfirmed,
-            }))
+            })
         })
-        .collect::<Result<Vec<_>, AuthError>>()?
-    };
+        .collect();
     Ok(json!({
         "participants": participants,
         "agents": agents,
@@ -683,6 +664,7 @@ pub fn archive(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["archive"],
     )? {
         let mut outcome: ArchiveOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -870,6 +852,7 @@ pub fn restore(
         &context.account_id,
         &input.operation_id,
         &expected_digest,
+        &["restore"],
     )? {
         let mut outcome: RestoreOutcome =
             serde_json::from_str(&result_json).map_err(|_| AuthError::Internal)?;
@@ -1340,11 +1323,12 @@ fn load_phase_read(
     }
 }
 
-fn devices_read(
+/// The computers of the members, which may hold a copy of the messages. A web
+/// browser keeps none, so its entry is left out.
+pub(crate) fn computers(
     connection: &Connection,
     channel_id: &str,
-    archived_at: Option<&str>,
-) -> Result<Vec<Value>, AuthError> {
+) -> Result<Vec<(String, String)>, AuthError> {
     let mut statement = connection
         .prepare(
             "SELECT DISTINCT d.device_id, d.last_seen_at
@@ -1352,27 +1336,37 @@ fn devices_read(
              JOIN channel_memberships m ON m.account_id = d.account_id
              JOIN channels c ON c.channel_id = m.channel_id
              WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+               AND COALESCE(d.platform, '') <> 'web'
                -- One disconnected from the organisation may still hold a copy.
                AND EXISTS(SELECT 1 FROM device_org_grants g
                           WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
              ORDER BY d.last_seen_at, d.device_id LIMIT 100",
         )
         .map_err(|_| AuthError::Internal)?;
-    let rows = statement
-        .query_map(params![channel_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    statement
+        .query_map(params![channel_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .and_then(Iterator::collect)
+        .map_err(|_| AuthError::Internal)
+}
+
+fn devices_read(
+    connection: &Connection,
+    channel_id: &str,
+    archived_at: Option<&str>,
+) -> Result<Vec<Value>, AuthError> {
+    let list = computers(connection, channel_id)?;
+    Ok(list
+        .into_iter()
+        .map(|(device_id, last_seen_at)| {
+            let unconfirmed =
+                matches!(archived_at, Some(archived) if last_seen_at.as_str() < archived);
+            json!({
+                "device_id": device_id,
+                "last_seen_at": last_seen_at,
+                "unconfirmed": unconfirmed,
+            })
         })
-        .map_err(|_| AuthError::Internal)?;
-    rows.map(|row| {
-        let (device_id, last_seen_at) = row.map_err(|_| AuthError::Internal)?;
-        let unconfirmed = matches!(archived_at, Some(archived) if last_seen_at.as_str() < archived);
-        Ok(json!({
-            "device_id": device_id,
-            "last_seen_at": last_seen_at,
-            "unconfirmed": unconfirmed,
-        }))
-    })
-    .collect::<Result<Vec<_>, AuthError>>()
+        .collect())
 }
 
 fn require_channel_admin_read(

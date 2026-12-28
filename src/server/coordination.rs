@@ -344,26 +344,32 @@ fn acknowledge_digest(input: &AcknowledgeInput) -> String {
     ])
 }
 
-/// The account-keyed receipt lookup. A stored receipt with a different digest is
-/// `operation_conflict` and writes nothing.
+/// The account-keyed receipt lookup. A stored receipt with a different digest,
+/// or of another action that takes the same values, is `operation_conflict` and
+/// writes nothing.
 pub(crate) fn stored_receipt(
     transaction: &Transaction<'_>,
     channel_id: &str,
     account_id: &str,
     operation_id: &str,
     expected_digest: &str,
+    kinds: &[&str],
 ) -> Result<Option<String>, AuthError> {
-    let row: Option<(String, String)> = transaction
+    let row: Option<(String, String, String)> = transaction
         .query_row(
-            "SELECT digest, result_json FROM mutation_receipts
+            "SELECT digest, kind, result_json FROM mutation_receipts
              WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
             params![channel_id, account_id, operation_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
     match row {
-        Some((stored, result)) if stored == expected_digest => Ok(Some(result)),
+        Some((stored, kind, result))
+            if stored == expected_digest && kinds.contains(&kind.as_str()) =>
+        {
+            Ok(Some(result))
+        }
         Some(_) => Err(AuthError::OperationConflict),
         None => Ok(None),
     }
@@ -944,6 +950,7 @@ pub fn request(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_REQUEST],
     )? {
         let mut outcome: RequestOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1071,6 +1078,7 @@ pub fn release(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_RELEASE],
     )? {
         let mut outcome: ReleaseOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1203,6 +1211,7 @@ pub fn grant(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_GRANT],
     )? {
         let mut outcome: GrantOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1308,6 +1317,7 @@ pub fn policy(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_POLICY],
     )? {
         let mut outcome: PolicyOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1388,6 +1398,7 @@ pub fn lease(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_LEASE],
     )? {
         let mut outcome: LeaseOutcome = parse_result(&result_json)?;
         outcome.replayed = true;
@@ -1508,6 +1519,7 @@ pub fn acknowledge(
         &context.account_id,
         &input.operation_id,
         &digest,
+        &[KIND_ACKNOWLEDGE],
     )? {
         let mut outcome: AcknowledgeOutcome = parse_result(&result_json)?;
         outcome.replayed = true;

@@ -6374,9 +6374,13 @@ All commands:
                                 is minted and echoed.
   postquay agent effect record --stdin --json
                                 Record an external-effect checkpoint on a
-                                remote lease.
+                                remote lease: operation_id, lease_id,
+                                effect_id, effect_ref and phase (intent,
+                                started, completed or uncertain).
   postquay agent effect resolve --stdin --json
-                                Resolve an uncertain external effect.
+                                Resolve an uncertain external effect:
+                                operation_id, effect_id and resolution
+                                (completed, not_started or unknown_accepted).
   postquay agent coordination --json
                                 Read the bounded coordinator view: holder, role
                                 revision, lease, eligible members, assignments,

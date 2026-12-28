@@ -1343,13 +1343,15 @@ async fn messages(
     })))
 }
 
-fn approval_json(view: &approvals::ApprovalView) -> Value {
+/// `expired` is decided here: the clock of the browser may be wrong.
+fn approval_json(view: &approvals::ApprovalView, now: &str) -> Value {
     json!({
         "approval_id": view.approval_id,
         "person": view.person,
         "action": view.action,
         "summary": view.summary,
         "expires_at": view.expires_at,
+        "expired": view.expires_at.as_str() <= now,
         "approved": view.approved,
         "used": view.used,
     })
@@ -1360,13 +1362,14 @@ async fn list_approvals(
     Extension(context): Extension<AuthContext>,
 ) -> Reply {
     let now = rfc3339_utc(state.clock().now());
+    let asked = now.clone();
     let waiting = runtime(&state)?
         .read(move |connection| {
-            approvals::waiting(connection, &context.org.org_id, &context.account_id, &now)
+            approvals::waiting(connection, &context.org.org_id, &context.account_id, &asked)
         })
         .await?;
     Ok(json_reply(json!({
-        "approvals": waiting.iter().map(approval_json).collect::<Vec<_>>(),
+        "approvals": waiting.iter().map(|view| approval_json(view, &now)).collect::<Vec<_>>(),
     })))
 }
 
@@ -1392,9 +1395,9 @@ async fn approval(
     Extension(context): Extension<AuthContext>,
     Path(approval_id): Path<String>,
 ) -> Reply {
-    Ok(json_reply(approval_json(
-        &own_approval(&state, &context, &approval_id).await?,
-    )))
+    let view = own_approval(&state, &context, &approval_id).await?;
+    let now = rfc3339_utc(state.clock().now());
+    Ok(json_reply(approval_json(&view, &now)))
 }
 
 async fn start_approval(
@@ -1439,6 +1442,7 @@ async fn approve(
     let guard = Guard::check(&state, &extensions, &headers)?;
     let context = session.context.clone();
     own_approval(&state, &context, &approval_id).await?;
+    let asked = rfc3339_utc(state.clock().now());
     let answer = match body.ok_or(AuthError::InvalidPayload)?.0 {
         Approval::Password { password } => {
             let checked = check_own_password(&state, &guard, &context, password).await?;
@@ -1453,7 +1457,7 @@ async fn approve(
                         now,
                     )
                 },
-                |view| json_reply(approval_json(&view)),
+                |view| json_reply(approval_json(&view, &asked)),
             )
             .await);
         }
@@ -1466,7 +1470,7 @@ async fn approve(
         move |connection, now| {
             sessions::approve(connection, &session, &approval_id, &assertion, &site, now)
         },
-        |view| json_reply(approval_json(&view)),
+        |view| json_reply(approval_json(&view, &asked)),
     )
     .await)
 }

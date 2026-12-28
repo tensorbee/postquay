@@ -1057,6 +1057,13 @@ fallback_uninstall() {
   for name in .unfinished-install updates/update.lock updates/state.json updates/pending.json; do
     rm -f "${INSTALL_ROOT:?}/${name:?}"
   done
+  # What a write that was cut off left.
+  for name in .current.tmp .install.json.tmp trust/.keys.tmp trust/.keys.json.tmp \
+    updates/.state.json.tmp updates/.pending.json.tmp; do
+    for file in "${INSTALL_ROOT:?}/${name:?}"[-.]*; do
+      if [ -L "$file" ] || [ -f "$file" ]; then rm -f "${file:?}"; fi
+    done
+  done
   for dir in "${INSTALL_ROOT:?}"/updates/staging-*; do
     if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
   done

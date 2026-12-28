@@ -23,8 +23,7 @@ export function Approve({ id, me, state }: { id: string; me: Me; state: ServerSt
     ) : null
   }
   const { title, effect } = describe(approval.data)
-  const expired = new Date(approval.data.expires_at).getTime() < Date.now()
-  if (approval.data.used || expired) {
+  if (approval.data.used || approval.data.expired) {
     return (
       <Page title={title}>
         <p>

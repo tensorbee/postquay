@@ -539,9 +539,11 @@ fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport,
         return Err(write_failed());
     }
 
-    copy_journal(&journal_path, &temp_path)?;
     let result = (|| -> Result<SnapshotReport, ErrorBody> {
-        set_mode(&temp_path, 0o600)?;
+        // The folder may be open to others. SQLite would make a file that they
+        // can read, and it keeps the mode of one that is there.
+        create_private(&temp_path, 0o600)?;
+        copy_journal(&journal_path, &temp_path)?;
         let sha256 = release::sha256_file(&temp_path)?;
         let size_bytes = fs::metadata(&temp_path).map_err(|_| write_failed())?.len();
         fs::rename(&temp_path, &final_path).map_err(|_| write_failed())?;
@@ -847,6 +849,7 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     for name in [UPDATE_LOCK, UPDATE_STATE, UPDATE_PENDING] {
         let _ = fs::remove_file(root.join(name));
     }
+    remove_unfinished_writes(&root);
     remove_empty_directories(&root);
     fs::remove_file(root.join(INSTALL_RECORD)).map_err(|_| ErrorBody::uninstall_conflict())?;
     remove_empty_directories(&root);
@@ -1025,6 +1028,31 @@ fn remove_unrecorded_release(directory: &Path) {
     let _ = fs::remove_dir(directory);
 }
 
+/// A write that was cut off leaves its temporary file, here or by
+/// `packaging/install.sh`. Only names that they use are removed.
+fn remove_unfinished_writes(root: &Path) {
+    for (directory, names) in [
+        ("", &["current", "install.json"][..]),
+        ("trust", &["keys", "keys.json"]),
+        ("updates", &["state.json", "pending.json"]),
+    ] {
+        let Ok(entries) = fs::read_dir(root.join(directory)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            let ours = names.iter().any(|name| {
+                file.strip_prefix(&format!(".{name}.tmp"))
+                    .is_some_and(|rest| rest.starts_with(['-', '.']))
+            });
+            if ours && entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn remove_empty_directories(root: &Path) {
     let releases = root.join("releases");
     if let Ok(entries) = fs::read_dir(&releases) {
@@ -1057,23 +1085,34 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ErrorBody> {
         .and_then(|name| name.to_str())
         .unwrap_or("file");
     let temp = parent.join(format!(".{name}.tmp-{}", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|_| write_failed())?;
-    file.write_all(bytes).map_err(|_| write_failed())?;
-    file.sync_all().map_err(|_| write_failed())?;
+    let mut file = create_private(&temp, mode)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    set_mode(&temp, mode)?;
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&temp, path).map_err(|_| {
+    let result = written
+        .map_err(|_| write_failed())
+        .and_then(|()| set_mode(&temp, mode))
+        .and_then(|()| {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&temp, path).map_err(|_| write_failed())
+        });
+    if result.is_err() {
         let _ = fs::remove_file(&temp);
-        write_failed()
-    })
+    }
+    result
+}
+
+/// A new file that never has more permissions than `mode`.
+fn create_private(path: &Path, mode: u32) -> Result<fs::File, ErrorBody> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path).map_err(|_| write_failed())
 }
 
 #[cfg(unix)]
@@ -4764,6 +4803,35 @@ mod tests {
         assert_eq!(mode(&new), 0o700);
         fs::write(base.path().join("file"), "synthetic").expect("file");
         assert!(prepare_chosen_directory(&base.path().join("file")).is_err());
+    }
+
+    /// A folder that others can enter must not show them the copy while it is
+    /// written, and a write that fails leaves nothing behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_private_from_its_first_moment() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("base");
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        let source = base.path().join("source.sqlite");
+        let connection = Connection::open(&source).expect("source");
+        connection
+            .execute_batch("CREATE TABLE synthetic (value TEXT)")
+            .expect("table");
+        let copy = base.path().join("copy.sqlite");
+        drop(create_private(&copy, 0o600).expect("new"));
+        assert_eq!(mode(&copy), 0o600);
+        assert!(create_private(&copy, 0o600).is_err(), "it is there");
+        copy_journal(&source, &copy).expect("copied");
+        assert_eq!(mode(&copy), 0o600);
+        // A folder of that name is in the way.
+        fs::create_dir_all(base.path().join("taken/inside")).expect("folder");
+        assert!(write_atomic(&base.path().join("taken"), b"synthetic", 0o600).is_err());
+        let left = fs::read_dir(base.path()).expect("folder").flatten();
+        assert!(!left.into_iter().any(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().contains(".tmp-")
+        }));
     }
 
     /// These are the lines and the record that `packaging/install.sh` writes.

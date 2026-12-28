@@ -1032,6 +1032,12 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
     let failed = root.join("releases/9.9.9");
     fs::create_dir_all(&failed).expect("failed release");
     fs::write(failed.join("postquay"), "synthetic").expect("program");
+    // So does a write that was cut off.
+    fs::create_dir_all(root.join("updates")).expect("updates");
+    for name in ["updates/.pending.json.tmp-0", "trust/.keys.tmp.1"] {
+        fs::write(root.join(name), "synthetic").expect("unfinished");
+    }
+    std::os::unix::fs::symlink("releases/9.9.9", root.join(".current.tmp.1")).expect("link");
     let output = run_install(
         &directory,
         &[
