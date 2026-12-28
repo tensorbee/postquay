@@ -1,0 +1,542 @@
+{
+ "summary": "No finding still needs a change in server identity, authorisation and data deletion. The earlier fixes checked in the code are in place, apart from four entries (three about document wording, one a duplicate) that I did not check again. The fresh reading of sign-in, sessions, tokens, membership, approvals, trim, purge, sweep, restore and the browser code gave no defect that I could prove. This rests on reading alone: nothing was built or run, and most regression tests were not read in full.",
+ "findings": [],
+ "strengths": [
+  "Mutations recheck membership, device and browser session inside the writing transaction, so a request that waited behind a revocation is refused.",
+  "A trim checks its operator or its policy again before each batch, and tells clients about what it deleted when it ends early.",
+  "A file is removed before its database row, and an unknown lease state blocks deletion.",
+  "A restore ends browser sessions, links, approvals, invitations and tickets, and pauses standing deletion policies.",
+  "The web app shows message text only through React, with no raw HTML, and binds each page to the sign-in it was loaded with."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "retirements_feed caps complete_through_revision at the published revision; a_running_trim_is_never_reported_complete exists. By reading; no test was run."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Retirements are deleted in the tombstone transaction. By reading; no test was run."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream calls sessions::goes_on for a browser download, every 16 MiB or 30 s and while the reader stands still. By reading; no test was run."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "An unreadable folder is an error in the file scan, not zero files. By reading; no test was run."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Challenge, session and membership are read again where the passkey is stored. By reading; no test was run."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "rename and assign read is_org_admin inside the IMMEDIATE transaction. By reading; no test was run."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "A resumed failed job takes the current revision and waits while another job is active. By reading; no test was run."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "check_deletion runs before any record is applied. By reading; no test was run."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "policy_change stores expires_at from the approved summary. By reading; no test was run."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "The restore deletes web sessions, links and approvals, revokes invites and invitations and consumes all tickets. By reading; no test was run."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "session.ts holds the token of the loaded sign-in and refuses stale requests; a change of identity remounts the pages. By reading; no test was run."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "channel_membership prefers the active row. By reading; no test was run."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Reservations and places are counted for direct joins. By reading; no test was run."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "useData and useMessages drop their data on not_found/forbidden, and a channel missing from the list is no longer shown. By reading; no test was run."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Password lookup and organisation choice handle several accounts. By reading; no test was run."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "The Argon2 gate holds its place until the work is done. By reading; no test was run."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "A per-source limit covers opening passkey sign-ins. By reading; no test was run."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "trim_cancel uses purge::job_status, so an outsider gets the uniform 404. By reading; no test was run."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "passwords::find looks up short and display names together. By reading; no test was run."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "trim_cancel and fail_trim_job both call announce_early_end, once; the test asserts records and a single hint. By reading; no test was run."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "settled_refresh answers unknown secrets from a reader. By reading; no test was run."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "no-store and the common headers are set by the server on /web/api. By reading; no test was run."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "approvals is in DELETE_TABLES and in revoke_all. By reading; no test was run."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Ended secrets are answered by a reader. By reading; no test was run."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "operator_qualifies prefers the admin row; the test tries both orders. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Pending items of an ended policy become skipped/policy_ended; a failed job can be cancelled. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "The restore pauses every enabled policy and skips pending items. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Unknown names have a separate table and blocked keys are kept. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "POLICY_DEFAULT_MIN_AGE_SECONDS is 7,776,000, that is 90 days. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "trim_files_done clears name and checksum for removed and deferred files; schema 018 clears old ones. By reading; no test was run."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "replay_membership returns nothing for an inactive membership. By reading; no test was run."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "record_policy_job_outcome keeps an existing pause reason. By reading; no test was run."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "retire_batch compares the cutoff with the current minimum age. By reading; no test was run."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "sweep_plan clears the names of retired messages in the same transaction. By reading; no test was run."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "A password change calls end_computer_links. By reading; no test was run."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "not_read",
+   "note": "Recorded as the same as 3SM7-01. I did not verify it separately."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Passkey removal and browser revocation end computer links. By reading; no test was run."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "retire_batch requires expires_at to be in the future. By reading; no test was run."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "lifecycle::computers requires a grant in the organisation. By reading; no test was run."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Message and frame limits are 4 KiB and any data frame ends the socket; the test covers a text frame and an unfinished one. By reading; no test was run."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "require_recent/still_recent guard links, keys and passkeys. By reading; no test was run."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "require_human_member is in purge preview, approve and request. By reading; no test was run."
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "not_read",
+   "note": "Documentation only. I did not compare the two places again."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "Giving admin or enabling somebody needs a recent sign-in. By reading; no test was run."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "remove_expired is called with a renewal and is bounded. By reading; no test was run."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "Joining with a password ends computer links. By reading; no test was run."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "remove_expired covers key_id. By reading; no test was run."
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "full",
+   "note": "list_keys combines key, device and grant revocation. By reading; no test was run."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "sessions::replace ends the earlier session. By reading; no test was run."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "not_read",
+   "note": "Documentation only. I did not check the wording again."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "not_read",
+   "note": "Documentation only. I did not check it separately."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "full",
+   "note": "sweep_plan reclaims in an archive only blobs whose uploads all belong to retired messages; the test covers purging, archived and open. By reading; no test was run."
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "partial",
+   "note": "the_documents_name_only_routes_that_exist is present in http.rs; its body was not analysed. By reading; no test was run."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "full",
+   "note": "Used invites and revoked keys are answered by a reader first. By reading; no test was run."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "limiter::address canonicalises mapped loopback addresses. By reading; no test was run."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "The sign-in is read again in the writing transaction. By reading; no test was run."
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "full",
+   "note": "Spellings are folded into one key. By reading; no test was run."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "Documented under Limits in docs/hld/17. I agree with the decision. By reading; no test was run."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "full",
+   "note": "The refusal depends on the key of the typed name. By reading; no test was run."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "full",
+   "note": "The refusal depends on the typed name alone. By reading; no test was run."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "full",
+   "note": "Gate::check counts before the slow work. As recorded, there is no test for a sender that hangs up. By reading; no test was run."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "full",
+   "note": "forget_device_credentials removes the old credentials. By reading; no test was run."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "full",
+   "note": "add_member reads kind and creation time from storage. By reading; no test was run."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "full",
+   "note": "operator_revoked marks the pending items skipped, for a policy and an operator job. By reading; no test was run."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "full",
+   "note": "The outcome is written only where the grant is not newer than the job. By reading; no test was run."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "require_active_member rechecks the device in the transaction. By reading; no test was run."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "The browser session is checked again in the transaction. By reading; no test was run."
+  },
+  {
+   "module": "4SS22-001",
+   "depth": "full",
+   "note": "Removing a person uses the same recheck. By reading; no test was run."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "full",
+   "note": "purge::step returns Held under a legal hold up to and including the deleting phase. By reading; no test was run."
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "full",
+   "note": "MAX_LIFECYCLE_SECONDS is 100 years. By reading; no test was run."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "Stage and unrecorded files of a channel with an unfinished purge job are left alone; the test covers deleting, failed and completed. By reading; no test was run."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "lifecycle::computers leaves out platform web. By reading; no test was run."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "full",
+   "note": "parse_exchange refuses the platform name web. By reading; no test was run."
+  },
+  {
+   "module": "4SS27-001",
+   "depth": "full",
+   "note": "validate_origin allows only letters, digits, dot, dash and underscore in a host name. By reading; no test was run."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "full",
+   "note": "assign excludes platform web when it picks the target device. By reading; no test was run."
+  },
+  {
+   "module": "4SS28-002",
+   "depth": "full",
+   "note": "limiter::address uses the last entry of the last X-Forwarded-For line. By reading; no test was run."
+  },
+  {
+   "module": "4SS29-001",
+   "depth": "full",
+   "note": "create_link checks the access token row inside the transaction. By reading; no test was run."
+  },
+  {
+   "module": "src/server/web/{mod,sessions,passwords,passkeys,api}.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/auth/{tokens,extractor,config,mod}.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/{people,tenancy,approvals,invitations,context,membership,lifecycle,account_leave,limiter,http,config}.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/routes/{admin,org,invitations,lifecycle,retention,messages,channels}.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only in part."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, statuses and most descriptions read (to line 620 of 1019). The rest, with the response conversion, was not read."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "partial",
+   "note": "Almost all non-test code read; about 50 lines before the tests were not."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, chunks, completion, publication, download, recheck and sweep read. Headroom, range parsing and attachment parsing were not."
+  },
+  {
+   "module": "src/server/routes/sessions.rs",
+   "depth": "full",
+   "note": "Handlers and parsers read."
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "partial",
+   "note": "First 200 lines: parsers and the read route."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Lines 150 to 620: session, membership, replay and reply checks of a publication."
+  },
+  {
+   "module": "src/server/routes/{claims,transitions}.rs",
+   "depth": "not_read",
+   "note": "Outside the files named for this pass."
+  },
+  {
+   "module": "src/server/{claims,transitions,coordination,sessions}.rs",
+   "depth": "not_read",
+   "note": "Only single functions seen where the area calls them."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Lines 80 to 842: state, startup, deletion reconciliation, sweep and shutdown."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Only the restore path from the digest checks to the pending deletion log, and one test."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "partial",
+   "note": "Only validate_origin and is_web_page."
+  },
+  {
+   "module": "src/server/schema/{013,014,018}",
+   "depth": "partial",
+   "note": "014 and 018 in full, 013 to line 60."
+  },
+  {
+   "module": "web/src/lib and web/src/main.tsx",
+   "depth": "full",
+   "note": "All non-test files read. The test files were not."
+  },
+  {
+   "module": "web/src/pages",
+   "depth": "full",
+   "note": "All six pages read. pages.test.tsx was not."
+  },
+  {
+   "module": "web/src/components",
+   "depth": "partial",
+   "note": "Layout, link, copy, password, confirm and recent-sign-in read. ui/ and logo were not."
+  },
+  {
+   "module": "deploy/Caddyfile.template",
+   "depth": "full",
+   "note": "Read; addresses and headers are kept out of both logs."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "full",
+   "note": "Read, with its Limits."
+  }
+ ],
+ "checks_run": [
+  "Read source, schemas, tests and documents in the exported directory with sed, cat and grep",
+  "Searched web/src for raw HTML, eval and localStorage: none outside tests",
+  "Traced file names and checksums of deleted messages through trim, sweep, purge and restore",
+  "Checked that this report parses and has the fields of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no server, tests, browser, network, git or docker.",
+  "Regression tests were judged by reading. Some were read in full, many only by name.",
+  "No vulnerability data was looked up for Rust or npm dependencies, and the lock files were not reviewed.",
+  "The implementer's claims about test results on Linux and macOS were not checked.",
+  "Performance was not measured."
+ ],
+ "release_blockers": []
+}

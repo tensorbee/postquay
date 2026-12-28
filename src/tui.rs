@@ -635,6 +635,11 @@ impl OperatorAction {
         matches!(self, Self::UpdateApply { .. } | Self::RollbackApply)
     }
 
+    /// A preview first finishes an update that was cut off.
+    fn may_exchange_the_program(&self) -> bool {
+        self.exchanges_the_program() || matches!(self, Self::RollbackPreview)
+    }
+
     fn changes_something(&self) -> bool {
         self.is_mutation() || self.exchanges_the_program()
     }
@@ -2886,7 +2891,7 @@ pub struct LiveState {
     pub asked_from: Option<(LiveView, Option<String>)>,
     /// The notice tells what a change did, and no key was pressed since.
     pub change_told: bool,
-    /// This process is exchanging the program right now.
+    /// This process may be exchanging the program right now.
     pub update_running: bool,
     /// How far a view that is longer than the window was scrolled, and how far
     /// it can be.
@@ -3226,14 +3231,14 @@ impl LiveState {
             self.set_action_notice("Sent · waiting for the result.", false, false);
             self.asked_from = Some((self.view, self.selected_channel.clone()));
         }
-        self.update_running |= action.exchanges_the_program();
+        self.update_running |= action.may_exchange_the_program();
     }
 
     /// One result came. A read that ends says nothing about a change that was
     /// sent after it, and only one change runs at a time.
     pub fn action_ended(&mut self, action: &OperatorAction) {
         self.action_pending &= !action.changes_something();
-        self.update_running &= !action.exchanges_the_program();
+        self.update_running &= !action.may_exchange_the_program();
     }
 
     /// Leaving would stop an update half-way, with the service switched off.
@@ -8778,6 +8783,12 @@ mod tests {
         for error in [silent("pause"), ended()] {
             assert!(outcome_from_error(&OperatorAction::Pause, error).uncertain);
         }
+        // A preview may first finish an update that was cut off.
+        let mut state = LiveState::default();
+        state.action_started(&OperatorAction::RollbackPreview);
+        assert!(matches!(state.quit(), KeyAction::Continue));
+        state.action_ended(&OperatorAction::RollbackPreview);
+        assert!(matches!(state.quit(), KeyAction::Quit));
         // What only reads has changed nothing.
         for error in [silent("status"), ended()] {
             let outcome = outcome_from_error(&OperatorAction::RollbackPreview, error);
@@ -11288,10 +11299,6 @@ mod tests {
             .lines()
             .find(|line| line.contains("Q Detach"))
             .expect("compact action bar");
-        assert!(
-            compact_bar.starts_with("  "),
-            "wide characters shifted the compact action bar: {compact_bar:?}"
-        );
         assert!(compact_bar.contains("Tab Pane"), "{compact_bar}");
         assert!(
             !compact.contains("^v Channel"),
@@ -11309,6 +11316,32 @@ mod tests {
         assert!(full.contains("^v Channel"), "{full}");
         assert!(full.contains("U Resume"), "{full}");
         assert!(full.contains("Q Detach"), "{full}");
+    }
+
+    /// Two wide characters and a combined one take five cells.
+    #[test]
+    fn what_follows_a_wide_name_stays_in_its_column() {
+        let draw = |name: &str| {
+            let mut state = LiveState::default();
+            state.apply(snapshot(vec![channel("c1", name, vec![])]));
+            render_with(&state, 100, 30, ui::RenderOptions::plain())
+        };
+        let wide = draw("東京e\u{301}");
+        let plain = draw("abcde");
+        let mut found = 0;
+        for y in 0..30 {
+            let row: Vec<&str> = (0..100).map(|x| plain[(x, y)].symbol()).collect();
+            let Some(at) = row.windows(5).position(|cells| cells.concat() == "abcde") else {
+                continue;
+            };
+            found += 1;
+            assert_eq!(wide[(at as u16, y)].symbol(), "東");
+            assert_eq!(wide[(at as u16 + 4, y)].symbol(), "e\u{301}");
+            for x in at as u16 + 5..100 {
+                assert_eq!(wide[(x, y)].symbol(), plain[(x, y)].symbol(), "{x} {y}");
+            }
+        }
+        assert!(found > 0);
     }
 
     #[test]

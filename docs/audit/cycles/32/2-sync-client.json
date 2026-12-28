@@ -1,0 +1,70 @@
+{
+"summary": "The conversation-order and set-aside fixes of cycles 29 to 31 hold in the current code: every sending path asks for older unsent messages, refused answers keep their text, and places in the queue survive being set aside. One new defect was found by tracing: while a message waits behind an unfinished upload, the end of every queue pass starts the next one at once, so the 30 second rest after a failed send is skipped and an overloaded server is asked again without a pause. Everything here is from reading; nothing was built or run.",
+"findings": [
+{
+"id": "SC32-001",
+"title": "The queue skips its rest after a failed send while another message waits behind an upload",
+"category": "reliability / bounded retries",
+"location": "src/service.rs:17149-17150 (resolve_deferred, QueueReconcile), src/service.rs:21603-21607 (background_queue_reconcile), src/sync.rs:471 (a_send_ended)",
+"evidence": "queue_pass returns again = QUEUE_BACKOFF (30 s) when the server answers queue_full, internal_error or too_many_attempts, or when a publish gets no clear answer. note_queue_pass stores that in reconcile_later. The next line calls a_send_ended, which puts the profile into reconcile_due if held_back contains it, and reconcile_due is not checked against reconcile_later. prepare_queue_entries returns again = true whenever a queued row stands behind an older row of its conversation whose files are not published yet, and background_queue_reconcile then inserts held_back in the same round in which it submits the pass. So held_back is set during every such pass and its end always makes the next pass due at once. The profile stays connected, because status_for maps these server codes to Connected and an ambiguous publish does not change the status, so the offline check does not stop it.",
+"reproduction": "By tracing, not run. 1. In one running remote channel, queue a message with a file (U) and an answer in the same conversation with allow_queue (R). 2. Queue a message of another conversation (W) with allow_queue. 3. Let the server answer reads but refuse writes with 503 queue_full. U cannot finish: it retries and then rests for 60 s at a time, and stays queued. 4. The pass skips U and R (again = true, held_back set) and sends W, which is refused; the pass asks for a rest of 30 s. 5. a_send_ended makes the profile due, and the same loop round submits the next pass with W. Steps 4 and 5 repeat as fast as the server answers, until U ends or W is accepted.",
+"root_cause": "held_back means 'start the queue when the send in front ends', but the end of the queue pass itself counts as such an end, even when that pass did not contain the message in front and asked for a rest.",
+"impact": "The client repeats a receipt lookup and a publish without a pause against a server that has just said it is overloaded, for as long as the overload and the unfinished upload last. The two causes tend to occur together, since the same overload keeps the upload from finishing. It costs processor time and traffic on both sides and slows the recovery for everybody. No message is lost or duplicated, because the operation ID stays the same.",
+"recommendation": "When a pass asks for a rest (again is QUEUE_BACKOFF), do not call a_send_ended for it; leave held_back set, so that the end of the upload or direct send still starts the queue. Alternatively let a_send_ended for a queue pass act only when the pass contained the message in front.",
+"tradeoffs": "A message behind one that this pass did send may then wait for the rest to end when another send of the same pass failed. That is what the rest is for.",
+"verification": "A service test: queue U with unfinished upload_progress, R behind it and W in another conversation; run background_queue_reconcile, finish the job through resolve_deferred with outcome Retry for W and again = Some(QUEUE_BACKOFF); assert that reconcile_due does not contain the profile and reconcile_later does. Then call note_upload_end for U and assert that the profile is due.",
+"severity": "P3",
+"confidence": "high",
+"status": "confirmed",
+"effort": "small",
+"regression_risk": "low"
+}
+],
+"strengths": [
+"One rule for the order within a conversation is used by direct sends, queue passes and uploads.",
+"Uncertain sends are settled by a receipt for the exact channel, agent, message and operation before anything is sent again.",
+"Pages are applied in one transaction with the cursor, gaps never advance it, and pages older than the known removals are discarded.",
+"Refresh of a one-time secret is serialised across the threads of a sign-in, and a stopped worker cannot touch a newer one."
+],
+"coverage": [
+{"module": "ARCH29-001", "depth": "full", "note": "waits_behind is used by deliver_staged, reply_refusal, is_behind and the start of an upload; prepare_queue_entries and queue_pass keep the order within a pass. The cause is gone. The wake-up added for it has the flaw reported as SC32-001."},
+{"module": "LC30-01", "depth": "full", "note": "NEXT_PLACE covers both tables and is used by the two inserts in messages.rs that create a new send; hold, resubmit and accept_held carry the rowid over. The test checks order after each step."},
+{"module": "SC30-001", "depth": "full", "note": "Fixed with LC30-01; hold_draft takes the answers to a held message with it."},
+{"module": "LC31-01", "depth": "full", "note": "held_reason maps invalid_parent, the schema accepts the reason, and the direct, queued and upload paths hold the message. Resubmit refuses it."},
+{"module": "SC31-001", "depth": "full", "note": "Fixed with LC31-01; a_refused_answer_is_set_aside_with_its_text also covers a journal that cannot be written."},
+{"module": "SC31-002", "depth": "full", "note": "queue_pass returns QUEUE_AFTER_HELD when something stood behind a held message; the test asserts that value and the number of publishes."},
+{"module": "LC31-02", "depth": "partial", "note": "being_sent is checked before the question to the server and again after its answer. The named test was not read."},
+{"module": "LC31D-02", "depth": "full", "note": "A failed hold_refused makes the profile due again; the test asserts it."},
+{"module": "LC31B-01", "depth": "full", "note": "The corrupt file is removed only after mark_hydrating succeeded. No test of its own, as stated."},
+{"module": "LC31C-01", "depth": "partial", "note": "checksum and is_gone tell a missing file from one that could not be read. The named test was not read."},
+{"module": "LC30C-02", "depth": "partial", "note": "Upload paths that cannot read or write the journal go through wait_for_journal and keep the row and its files. The named test was not read."},
+{"module": "ARCH30-001", "depth": "full", "note": "resume_uploads looks at the rest before the queue is read. No test of its own, as stated."},
+{"module": "ARCH31-001", "depth": "full", "note": "WAITING_OF_CHANNEL uses the outbox_due index; the test checks the query plan."},
+{"module": "ARCH31-002", "depth": "full", "note": "note_upload_end calls a_send_ended for a settled upload. Works; see SC32-001 for the same call after a queue pass."},
+{"module": "ARCH31-003", "depth": "full", "note": "The rest and was_behind are looked at before any read. No test of its own, as stated."},
+{"module": "PQ-089", "depth": "partial", "note": "record_claimed changes nothing when the channel cannot be read, and mark_refused errors make the profile due again."},
+{"module": "LC-001", "depth": "partial", "note": "Pause and resume leave purged, revoked, archived, detached and provisioning channels alone. The named test was not read."},
+{"module": "earlier findings of this area marked independently verified", "depth": "skimmed", "note": "Not checked one by one; their code was met while reading the paths below."},
+{"module": "src/workers.rs", "depth": "partial", "note": "Read: registry, worker loop, stream opening, tokens, sessions, publish, receipts, downloads, claim_lease and queue_pass. Not read: most of run_job, join and reconcile, coordination calls, upload requests, most tests."},
+{"module": "src/sync.rs", "depth": "partial", "note": "Read: runtime state, ingest of events and snapshots, retirements, rehydration, planning, status and repair. Not read: the page parsers and nearly all tests."},
+{"module": "src/service.rs", "depth": "partial", "note": "Read: most of the daemon loop, uploads, downloads, queue passes, sync scheduling, purge and retirement checks, profile state and the resolution of publish, receipt, queue, resubmit, tombstone, retirement and sync jobs. The rest belongs to other passes."},
+{"module": "src/messages.rs", "depth": "partial", "note": "Read: queue, hold, expiry and resubmit code. Not read: validation, inbox and thread listing beyond the start of inbox."},
+{"module": "src/client/ws.rs", "depth": "partial", "note": "Code read except the constants at the top; tests not read."},
+{"module": "src/client/http.rs", "depth": "partial", "note": "Read: agents, body limits, refusals, bearer requests and downloads. Not read: the single route functions and tests."},
+{"module": "src/client/mod.rs, src/client/credential.rs", "depth": "not_read", "note": "Not opened in this pass."},
+{"module": "src/wake.rs", "depth": "partial", "note": "Read: delivery stages, reports, supervisor, launch rules and sweep. Not read: configuration, status and tests."},
+{"module": "src/profiles.rs", "depth": "partial", "note": "Code read except the constants and error type; tests not read."},
+{"module": "src/snapshot.rs", "depth": "partial", "note": "Read: coordination cache, channel rows, queue counts and held drafts. Not read: roster, threads and the size limits."},
+{"module": "src/attachments.rs", "depth": "partial", "note": "Read: row loading and state changes. Not read: cache paths, name checks, digests and tests."}
+],
+"checks_run": [
+"Reading and text search of the checkout only",
+"The report was parsed as JSON after writing"
+],
+"limitations": [
+"Nothing was built, run or measured, as the brief requires. SC32-001 is confirmed by tracing the code, not by a run.",
+"The results in evidence.md were taken as given.",
+"Large parts of the area were read in part; see coverage."
+],
+"release_blockers": []
+}

@@ -5308,7 +5308,7 @@ impl PendingUpload {
         }
         // The same refusals as for a message without files keep the text and the
         // files for the person to decide (S4-R3).
-        if let Some((reason, _)) = crate::workers::held_reason(&failure) {
+        if let Some(reason) = reason_to_hold(journal, &self.operation_id, &failure) {
             // An archive refusal also records the channel's archived phase, so
             // the rest of its queue is held without more requests (F-040).
             let archived = crate::workers::archived_refusal(&failure);
@@ -7436,41 +7436,32 @@ fn dispatch_async(
                 if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(ErrorBody::legacy_conflict("import_running"));
                 }
-                let Some(_) =
+                let Some(att) =
                     crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                 else {
                     return Err(ErrorBody::legacy_conflict("not_attached"));
                 };
-                // While its writer may still run, nothing says that it is gone.
-                if let Some(runtime) = legacy {
-                    runtime.stop_channel(&resolved.channel_id)?;
-                }
                 // F-056: detaching abandons a non-terminal cutover without an
                 // export and stops the writer; the share is never modified.
-                let transaction = journal
-                    .connection_mut()
-                    .transaction()
-                    .map_err(|_| bindings::journal_error())?;
-                crate::legacy::cutover::close_on_detach(&transaction, &resolved.channel_id)?;
-                transaction
-                    .execute(
-                        "UPDATE legacy_publish
-                         SET state = 'failed', last_error = 'detached',
-                             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                         WHERE channel_id = ?1 AND state IN ('pending','held')",
-                        rusqlite::params![resolved.channel_id],
-                    )
-                    .map_err(|_| bindings::journal_error())?;
-                transaction
-                    .execute(
-                        "DELETE FROM legacy_attachments WHERE channel_id = ?1",
-                        rusqlite::params![resolved.channel_id],
-                    )
-                    .map_err(|_| bindings::journal_error())?;
-                bindings::set_resolved_state(&transaction, resolved.clone(), "stopped")?;
-                transaction
-                    .commit()
-                    .map_err(|_| bindings::journal_error())?;
+                stop_legacy_share(journal, legacy, &att, |transaction| {
+                    crate::legacy::cutover::close_on_detach(transaction, &resolved.channel_id)?;
+                    transaction
+                        .execute(
+                            "UPDATE legacy_publish
+                             SET state = 'failed', last_error = 'detached',
+                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                             WHERE channel_id = ?1 AND state IN ('pending','held')",
+                            rusqlite::params![resolved.channel_id],
+                        )
+                        .map_err(|_| bindings::journal_error())?;
+                    transaction
+                        .execute(
+                            "DELETE FROM legacy_attachments WHERE channel_id = ?1",
+                            rusqlite::params![resolved.channel_id],
+                        )
+                        .map_err(|_| bindings::journal_error())?;
+                    bindings::set_resolved_state(transaction, resolved.clone(), "stopped")
+                })?;
                 Ok(json!({
                     "channel_id": resolved.channel_id,
                     "channel": resolved.name,
@@ -8016,42 +8007,44 @@ fn dispatch_async(
                 }
                 // F-054: a cutover-frozen attachment refuses the start until
                 // F-056's rollback clears it.
-                if let Some(att) =
+                let share =
                     crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
-                    && att.state != crate::legacy::adapter::STATE_RETIRED
-                    && att.freeze_reason.as_deref() == Some(crate::legacy::adapter::FREEZE_CUTOVER)
-                {
+                        .filter(|att| att.state != crate::legacy::adapter::STATE_RETIRED);
+                if share.as_ref().is_some_and(|att| {
+                    att.freeze_reason.as_deref() == Some(crate::legacy::adapter::FREEZE_CUTOVER)
+                }) {
                     return Err(ErrorBody::legacy_conflict("cutover_frozen"));
                 }
+                // F-054: an attached legacy channel starts its adapter instead
+                // of a profile worker. A retired attachment is a plain local
+                // channel and takes the normal path. What the adapter needs is
+                // read before the channel counts as running.
+                let share = match share {
+                    Some(att) => Some((
+                        legacy.ok_or_else(service_busy)?,
+                        crate::legacy::adapter::StartRequest::read(journal.connection(), &att)?,
+                    )),
+                    None => None,
+                };
                 let data = bindings::set_resolved_state(
                     journal.connection(),
                     resolved.clone(),
                     "running",
                 )?;
-                // F-054: an attached legacy channel starts its adapter instead
-                // of a profile worker. A retired attachment is a plain local
-                // channel and takes the normal path.
-                if let Some(channel_id) = data.get("channel_id").and_then(Value::as_str)
-                    && let Some(att) =
-                        crate::legacy::adapter::attachment(journal.connection(), channel_id)?
-                    && att.state != crate::legacy::adapter::STATE_RETIRED
-                {
-                    let runtime = legacy.ok_or_else(service_busy)?;
-                    let request = crate::legacy::adapter::StartRequest {
-                        channel_id: channel_id.to_owned(),
-                        share_root: att.share_root.clone(),
-                        role: att.role.clone(),
-                        role_map: att.role_map.clone(),
-                        legacy_channel_id: att.legacy_channel_id.clone(),
-                        poll_interval_ms: att.poll_interval_ms,
-                        known: crate::legacy::adapter::known_ingest_ids(
+                if let Some((runtime, request)) = share {
+                    let channel_id = &*resolved.channel_id;
+                    if let Err(error) = runtime.start_channel(request.clone()) {
+                        if bindings::set_resolved_state(
                             journal.connection(),
-                            channel_id,
-                        )?,
-                    };
-                    if let Err(error) = runtime.start_channel(request) {
-                        let _ =
-                            bindings::set_resolved_state(journal.connection(), resolved, "stopped");
+                            resolved.clone(),
+                            "stopped",
+                        )
+                        .is_err()
+                        {
+                            // It still counts as running, so it is tried again.
+                            runtime.start_when_ready(request);
+                            return Err(error);
+                        }
                         let _ = journal.connection().execute(
                             "UPDATE legacy_attachments
                              SET state = 'idle', freeze_reason = NULL, last_error = ?2,
@@ -8061,6 +8054,7 @@ fn dispatch_async(
                         );
                         return Err(error);
                     }
+                    hand_over(journal, runtime, spool_dir, channel_id, None);
                     journal
                         .connection()
                         .execute(
@@ -8071,7 +8065,6 @@ fn dispatch_async(
                             rusqlite::params![channel_id],
                         )
                         .map_err(|_| bindings::journal_error())?;
-                    hand_over(journal, runtime, spool_dir, channel_id, None);
                 }
                 Ok(data)
             })();
@@ -8134,15 +8127,18 @@ fn dispatch_async(
                     crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                     && att.state != crate::legacy::adapter::STATE_RETIRED
                 {
-                    if let Some(runtime) = legacy {
-                        runtime.stop_channel(&resolved.channel_id)?;
-                    }
-                    let _ = journal.connection().execute(
-                        "UPDATE legacy_attachments
-                         SET state = 'idle', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                         WHERE channel_id = ?1",
-                        rusqlite::params![resolved.channel_id],
-                    );
+                    return stop_legacy_share(journal, legacy, &att, |transaction| {
+                        transaction
+                            .execute(
+                                "UPDATE legacy_attachments
+                                 SET state = 'idle',
+                                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                 WHERE channel_id = ?1",
+                                rusqlite::params![resolved.channel_id],
+                            )
+                            .map_err(|_| bindings::journal_error())?;
+                        bindings::set_resolved_state(transaction, resolved.clone(), "stopped")
+                    });
                 }
                 bindings::set_resolved_state(journal.connection(), resolved, "stopped")
             })();
@@ -9529,9 +9525,37 @@ fn hand_over(
     }
 }
 
-/// Record `received`/`notified` for a committed local message and request a
-/// wake for each enabled binding of its recipient. The envelope carries only
-/// IDs and state words, never content.
+/// Stop reading and writing an old share, and write that down in one step. While
+/// it cannot be written the channel still counts as running, and so it goes on.
+fn stop_legacy_share<T>(
+    journal: &mut Journal,
+    legacy: Option<&crate::legacy::LegacyRuntime>,
+    att: &crate::legacy::adapter::AttachmentRow,
+    write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, ErrorBody>,
+) -> Result<T, ErrorBody> {
+    let again = crate::legacy::adapter::StartRequest::if_running(journal.connection(), att)?;
+    if let Some(runtime) = legacy {
+        runtime.stop_channel(&att.channel_id)?;
+    }
+    let written = (|| {
+        let transaction = journal
+            .connection_mut()
+            .transaction()
+            .map_err(|_| bindings::journal_error())?;
+        let value = write(&transaction)?;
+        transaction
+            .commit()
+            .map_err(|_| bindings::journal_error())?;
+        Ok(value)
+    })();
+    if written.is_err()
+        && let (Some(runtime), Some(request)) = (legacy, again)
+    {
+        runtime.start_when_ready(request);
+    }
+    written
+}
+
 /// Resume the adapters of channels that were running before a restart (F-054).
 /// A held role lock or a missing share leaves the channel running but frozen
 /// with a content-free `last_error`; it is tried again until it works, as after
@@ -9543,22 +9567,9 @@ fn start_legacy_adapters(
     spool: &Spool,
 ) -> Result<(), ErrorBody> {
     for row in crate::legacy::adapter::all_attachments(journal.connection())? {
-        if row.state == crate::legacy::adapter::STATE_RETIRED
-            || row.freeze_reason.as_deref() == Some(crate::legacy::adapter::FREEZE_CUTOVER)
-        {
+        let request = crate::legacy::adapter::StartRequest::if_running(journal.connection(), &row)?;
+        let Some(request) = request else {
             continue;
-        }
-        if !crate::wake::channel_running(journal.connection(), &row.channel_id)? {
-            continue;
-        }
-        let request = crate::legacy::adapter::StartRequest {
-            channel_id: row.channel_id.clone(),
-            share_root: row.share_root.clone(),
-            role: row.role.clone(),
-            role_map: row.role_map.clone(),
-            legacy_channel_id: row.legacy_channel_id.clone(),
-            poll_interval_ms: row.poll_interval_ms,
-            known: crate::legacy::adapter::known_ingest_ids(journal.connection(), &row.channel_id)?,
         };
         match legacy.start_channel(request.clone()) {
             Ok(()) => {
@@ -9781,6 +9792,7 @@ fn apply_legacy_events(
                             // Content-free: a colliding ID with a different
                             // manifest digest is reported and never overwritten.
                             record_legacy_error(journal, &channel_id, "legacy_conflict");
+                            legacy.refused(&channel_id, &record.message_id, "legacy_conflict");
                         }
                         Err(error) => {
                             record_legacy_error(journal, &channel_id, error.code);
@@ -9926,7 +9938,7 @@ impl PendingIngest {
                 Some(Ok(copy)) => {
                     if copy.size != attachment.size_bytes || copy.sha256 != attachment.sha256 {
                         self.release(journal, files, spool_dir);
-                        record_legacy_error(journal, &self.channel_id, "digest_mismatch");
+                        self.refuse(journal, legacy, "digest_mismatch");
                         // A published message directory is immutable; a digest
                         // mismatch is permanent corruption and is never ingested.
                         return true;
@@ -9934,7 +9946,7 @@ impl PendingIngest {
                 }
                 Some(Err(FileFailure::Unsupported)) => {
                     self.release(journal, files, spool_dir);
-                    record_legacy_error(journal, &self.channel_id, "invalid_attachment_name");
+                    self.refuse(journal, legacy, "invalid_attachment_name");
                     return true;
                 }
                 Some(Err(FileFailure::Changed)) | Some(Err(FileFailure::Io)) | None => {
@@ -10009,6 +10021,12 @@ impl PendingIngest {
                 true
             }
         }
+    }
+
+    /// It is not read again, and the status goes on saying why.
+    fn refuse(&self, journal: &Journal, legacy: &crate::legacy::LegacyRuntime, code: &'static str) {
+        record_legacy_error(journal, &self.channel_id, code);
+        legacy.refused(&self.channel_id, &self.record.message_id, code);
     }
 
     fn release(&self, journal: &Journal, files: &FilePool, spool_dir: &Spool) {
@@ -11079,6 +11097,9 @@ impl PendingCutover {
     }
 }
 
+/// Record `received`/`notified` for a committed local message and request a
+/// wake for each enabled binding of its recipient. The envelope carries only
+/// IDs and state words, never content.
 fn wake_after_delivery(
     journal: &Journal,
     lifecycle: &Lifecycle,
@@ -17014,7 +17035,7 @@ fn resolve_deferred(
                     }
                 }
                 WorkerOutcome::Failed(worker_failure) if allow_queue => {
-                    if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
+                    if let Some(reason) = reason_to_hold(journal, &operation_id, &worker_failure) {
                         let archived = crate::workers::archived_refusal(&worker_failure);
                         if let Err(error) = hold_refused(journal, &operation_id, reason, archived) {
                             // What could not be written is looked at again.
@@ -17147,7 +17168,6 @@ fn resolve_deferred(
             match report.outcome {
                 WorkerOutcome::QueueReconciled { outcomes, again } => {
                     note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
-                    sync_runtime.a_send_ended(&profile_id);
                     // One agent was refused. Whether the person is still a
                     // member is asked separately.
                     for outcome in &outcomes {
@@ -19275,6 +19295,11 @@ fn set_profile_connected(
         .map(|entry| entry.status != profiles::CONNECTED)
         .unwrap_or(false);
     let now = last_sync.map(str::to_owned).unwrap_or_else(now_text);
+    if reconnected {
+        // First, so that all of it is done again after an error.
+        profiles::reopen_profile_channels(journal.connection(), profile_id, SystemTime::now())
+            .map_err(profile_error_body)?;
+    }
     profiles::set_observed(
         journal.connection(),
         profile_id,
@@ -19294,8 +19319,6 @@ fn set_profile_connected(
         // consented rows whose deadline passed while the profile was away. A
         // tombstone probe precedes every replay (F-042, S7-R8).
         let _ = messages::expire_queued(journal.connection());
-        profiles::reopen_profile_channels(journal.connection(), profile_id, SystemTime::now())
-            .map_err(profile_error_body)?;
         mark_purge_checks(journal, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
         sync_runtime.upload_retry_at.clear();
@@ -21672,12 +21695,14 @@ fn note_queue_pass(
     again: Option<Duration>,
 ) {
     let now = Instant::now();
+    let mut settled = again.is_none();
     for outcome in outcomes {
         match outcome {
             QueueOutcome::Uncertain { operation_id } => {
                 sync_runtime.unanswered.insert(operation_id.clone(), now);
+                settled = false;
             }
-            QueueOutcome::Retry { .. } => {}
+            QueueOutcome::Retry { .. } => settled = false,
             QueueOutcome::Accepted { operation_id, .. }
             | QueueOutcome::NotCommitted { operation_id }
             | QueueOutcome::Held { operation_id, .. }
@@ -21690,6 +21715,11 @@ fn note_queue_pass(
         sync_runtime
             .reconcile_later
             .insert(profile_id.to_owned(), now + delay);
+    }
+    // While something is left, what it held back waits for its usual time or the
+    // end of another send. Else the pass would start itself again at once.
+    if settled {
+        sync_runtime.a_send_ended(profile_id);
     }
 }
 
@@ -21738,8 +21768,15 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
                 reason,
                 archived,
                 ..
-            } => hold_refused(journal, operation_id, reason, *archived)?,
-            QueueOutcome::Failed { operation_id, code } => {
+            } if !answers_what_arrived(journal, operation_id, reason) => {
+                hold_refused(journal, operation_id, reason, *archived)?
+            }
+            QueueOutcome::Held {
+                operation_id,
+                reason: code,
+                ..
+            }
+            | QueueOutcome::Failed { operation_id, code } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
                     continue;
                 };
@@ -21769,6 +21806,31 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
         }
     }
     Ok(())
+}
+
+/// Whether this is an answer that the server refused although it has what it
+/// answers. It has the wrong kind then, or is not for this agent, and the sender
+/// is told so. While that cannot be read its text is kept.
+fn answers_what_arrived(journal: &Journal, operation_id: &str, reason: &str) -> bool {
+    reason == "invalid_parent"
+        && messages::queue_entry(journal.connection(), operation_id)
+            .and_then(|entry| {
+                entry.map_or(Ok(false), |entry| {
+                    messages::parent_arrived(journal.connection(), &entry)
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// Why a refused message is set aside with its text, if it is.
+fn reason_to_hold(
+    journal: &Journal,
+    operation_id: &str,
+    failure: &WorkerFailure,
+) -> Option<&'static str> {
+    crate::workers::held_reason(failure)
+        .map(|(reason, _)| reason)
+        .filter(|reason| !answers_what_arrived(journal, operation_id, reason))
 }
 
 /// Set a message aside that the server refused, unless it left the queue
@@ -23773,8 +23835,19 @@ mod tests {
             .expect("progress");
         sync_runtime.held_back.clear();
         assert_eq!(pass(&mut journal, &mut sync_runtime), [other.as_str()]);
-        // The end of the upload starts the queue again.
-        assert!(sync_runtime.held_back.contains(&profile_id));
+        // The end of the upload starts the queue again, and so does the end of
+        // the pass, unless the server needs a rest.
+        let left = [QueueOutcome::Retry {
+            operation_id: other.clone(),
+        }];
+        let rest = Some(crate::workers::QUEUE_BACKOFF);
+        for (outcomes, again) in [(&[][..], rest), (&left[..], None)] {
+            note_queue_pass(&mut sync_runtime, &profile_id, outcomes, again);
+            assert!(!sync_runtime.reconcile_due.contains(&profile_id));
+            assert!(sync_runtime.held_back.contains(&profile_id));
+        }
+        note_queue_pass(&mut sync_runtime, &profile_id, &[], None);
+        assert!(sync_runtime.reconcile_due.contains(&profile_id));
         workers.stop_all();
     }
 
@@ -24769,7 +24842,8 @@ mod tests {
             crate::legacy::adapter::RoleMap::parse_cli("OWNER=owner,INFRA=infra").expect("roles");
         let mut ingest = begin_legacy_ingest(&mut harness.journal, &channel_id, &role_map, record)
             .expect("reserve");
-        let legacy = crate::legacy::LegacyRuntime::start();
+        let (legacy, asked) = crate::legacy::LegacyRuntime::recording();
+        let refused = format!("digest_mismatch {}", ingest.record.message_id);
         let mut turn = || {
             let journal = &mut harness.journal;
             let (files, spool) = (&harness.files, &harness.spool_dir);
@@ -24793,6 +24867,8 @@ mod tests {
             assert!(Instant::now() < deadline, "{done} of 8");
             thread::sleep(Duration::from_millis(2));
         }
+        // Their contents are not what the message says. The status keeps that.
+        assert_eq!(asked(), [refused]);
     }
 
     /// The journal cannot be read for a moment. Nothing is forgotten.
@@ -24997,6 +25073,70 @@ mod tests {
             let done = harness.dispatch(&detach);
             assert!(done.error.is_none(), "{table}: {done:?}");
             assert_eq!(state(&harness), (0, "rolled_back".to_owned()), "{table}");
+        }
+    }
+
+    /// The channel still counts as running then.
+    #[test]
+    fn a_share_that_could_not_be_let_go_is_read_on() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for command in ["legacy_detach", "channel_stop"] {
+            for fails in [true, false] {
+                let mut harness = Harness::new();
+                let (channel_id, _) = attached(&mut harness, workspace.path(), "planned");
+                let connection = harness.journal.connection();
+                connection
+                    .execute_batch(
+                        "UPDATE channels SET desired_state = 'running', observed_state = 'running';
+                         UPDATE legacy_attachments SET state = 'running';",
+                    )
+                    .expect("running");
+                if fails {
+                    connection
+                        .execute_batch(
+                            "CREATE TRIGGER full BEFORE UPDATE ON channels
+                             BEGIN SELECT RAISE(ABORT, 'full'); END",
+                        )
+                        .expect("trigger");
+                }
+                let (legacy, asked) = crate::legacy::LegacyRuntime::recording();
+                let mut step = request(command);
+                step["channel"] = json!("local");
+                let answer = dispatch_async(
+                    &step,
+                    &mut harness.journal,
+                    &mut harness.lifecycle,
+                    &mut harness.sessions,
+                    harness.store.as_ref(),
+                    &mut harness.runtime,
+                    &mut harness.workers,
+                    &mut harness.preflight,
+                    &mut harness.sync_runtime,
+                    &harness.files,
+                    &harness.spool_dir,
+                    &mut harness.coordination,
+                    None,
+                    Some(&legacy),
+                    &HashSet::new(),
+                );
+                let answer = match answer {
+                    DispatchResult::Reply(answer, _)
+                    | DispatchResult::ReplyThenBackground(answer, ..) => answer,
+                    _ => panic!("{command} waits"),
+                };
+                assert_eq!(answer.error.is_some(), fails, "{command}: {answer:?}");
+                let mut expected = vec!["stop".to_owned()];
+                if fails {
+                    expected.push(format!("start {channel_id}"));
+                    let state: String = harness
+                        .journal
+                        .connection()
+                        .query_row("SELECT state FROM legacy_attachments", [], |row| row.get(0))
+                        .expect("state");
+                    assert_eq!(state, "running");
+                }
+                assert_eq!(asked(), expected, "{command}");
+            }
         }
     }
 
@@ -33685,6 +33825,115 @@ mod tests {
                 .unwrap();
             assert_eq!(state, expected, "{told}");
             assert_eq!(answer.error.is_none(), expected == "queued", "{told}");
+        }
+    }
+
+    /// It has the wrong kind, or is not for this agent. Its sender is told so.
+    #[test]
+    fn an_answer_that_is_refused_for_its_kind_is_not_set_aside() {
+        for direct in [true, false] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let operation_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let parent = Uuid::new_v4().to_string();
+            let connection = harness.journal.connection();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at, remote_seq)
+                     VALUES (?1, ?2, ?2, ?3, 'answer', 0, '', 'synthetic',
+                             '2026-01-01T00:00:00Z', 4)",
+                    [&channel_id, &parent, &agent_id],
+                )
+                .expect("parent");
+            connection
+                .execute(
+                    "UPDATE outbox SET payload = json_set(payload, '$.reply_to', ?1)",
+                    [&parent],
+                )
+                .expect("answer");
+            if direct {
+                let kind = DeferredKind::Publish {
+                    channel_id,
+                    agent_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    operation_id,
+                    allow_queue: true,
+                    thread_id: parent,
+                    kind: "ack".into(),
+                };
+                let report = WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote("invalid_parent".into())),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                };
+                let refused = harness.finish(kind, &profile_id, report, None);
+                let refused = refused.error.expect("refused");
+                assert_eq!(refused.code, "invalid_parent");
+                assert!(!refused.description.contains("never reached"));
+            } else {
+                let refused = QueueOutcome::Held {
+                    operation_id,
+                    channel_id,
+                    reason: "invalid_parent".into(),
+                    archived: false,
+                };
+                apply_queue_outcomes(&mut harness.journal, &[refused]).expect("applied");
+            }
+            assert_eq!(harness.count("held_drafts"), 0);
+            let state: (String, String) = harness
+                .journal
+                .connection()
+                .query_row("SELECT state, result FROM outbox", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("row");
+            assert_eq!(state, ("failed".into(), "invalid_parent".into()));
+        }
+    }
+
+    /// All that a reconnect starts again is done, or the next one does it.
+    #[test]
+    fn a_reconnect_that_cannot_be_written_is_seen_again() {
+        let mut harness = Harness::new();
+        let (journal, profile_id, _, _) = queue_environment();
+        harness.journal = journal;
+        harness.runtime = ProfileRuntime::restore(
+            harness.journal.connection_mut(),
+            harness.store.as_ref(),
+            SystemTime::now(),
+        )
+        .expect("restore");
+        let connection = harness.journal.connection();
+        connection
+            .execute_batch(
+                "UPDATE channels SET observed_state = 'reauth_required';
+                 CREATE TRIGGER full BEFORE UPDATE ON channels
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .expect("trigger");
+        harness
+            .runtime
+            .by_id_mut(&profile_id)
+            .expect("profile")
+            .status = profiles::OFFLINE.to_owned();
+        for fails in [true, false] {
+            if !fails {
+                let connection = harness.journal.connection();
+                connection.execute_batch("DROP TRIGGER full").expect("room");
+            }
+            let done = set_profile_connected(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                None,
+            );
+            assert_eq!(done.is_err(), fails);
+            let due = harness.sync_runtime.reconcile_due.contains(&profile_id);
+            assert_eq!(due, !fails);
         }
     }
 

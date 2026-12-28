@@ -690,6 +690,33 @@ fn legal_hold_and_second_approver_refuse_the_request_without_writing() {
     assert_eq!(blocked["reason"].as_str(), Some("legal_hold"));
     assert!(blocked["earliest_purge_at"].is_null());
 
+    // A hold that begins after the preview refuses the request as well.
+    let server = start("");
+    let admin = exchange(&server, "subject-a", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    archive_channel(&server, &token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let (status, body) = preview(&server, &token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    let (_, _, directory) = server.stop_keep_directory();
+    let config = directory.path().join("server.toml");
+    let text = std::fs::read_to_string(&config).expect("configuration");
+    let held = format!("{text}\n[lifecycle]\nlegal_hold = true\n");
+    std::fs::write(&config, held).expect("hold");
+    let server = TestServer::start(&config, directory);
+    wait_until_ready(server.address);
+    let (status, blocked) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["reason"].as_str(), Some("legal_hold"));
+    assert_eq!(phase_of(&server, &channel_id), "archived");
+
     let server = start("second_approver = true\n");
     let admin = exchange(&server, "subject-a", ORG);
     let token = access(&admin);

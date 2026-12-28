@@ -69,7 +69,7 @@ beforeEach(() => {
     async (url: string, { method, body }: { method: string; body?: string }) => {
       const path = url.replace('/web/api', '')
       asked.push(`${method} ${path}`)
-      sent.push(String(body))
+      if (body !== undefined) sent.push(String(body))
       const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
       if (answer instanceof Refusal) {
         return Response.json({ error: { code: answer.code } }, { status: answer.status })
@@ -636,6 +636,7 @@ test('an administrator is asked before giving up their own rights', async () => 
   press('Make me a member')
   // The page then offers nothing that would be refused.
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Add person' })).toBeNull())
+  expect(sent.map((body) => JSON.parse(body))).toEqual([{ role: 'member' }])
   expect(screen.queryByRole('dialog')).toBeNull()
   history.pushState(null, '', '/')
 })
@@ -853,6 +854,7 @@ test('making an administrator after an old sign-in asks who is there', async () 
   fireEvent.keyDown(menu, { key: 'Enter' })
   fireEvent.click(await screen.findByRole('menuitem', { name: /administrator/ }))
   await screen.findByText('Confirm it is you')
+  expect(sent.map((body) => JSON.parse(body))).toEqual([{ role: 'admin' }])
 })
 
 test('a question over a dialog gives the keyboard back to that dialog', async () => {

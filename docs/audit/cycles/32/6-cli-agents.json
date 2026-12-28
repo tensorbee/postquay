@@ -1,0 +1,74 @@
+{
+ "summary": "The CLI and agent area is sound. Both fixes of cycle 31 (CLI31-001, CLI31-002) remove their cause and have tests that can fail. The earlier fixes looked at in current code are still in place. One new P4 remains: the built-in help lists only two of the three answers of `agent wait`.",
+ "findings": [
+  {
+   "id": "CLI32-001",
+   "title": "The help of `agent wait` leaves out the answer `position_lost`",
+   "category": "CLI contracts",
+   "location": "src/cli.rs:6455-6461",
+   "evidence": "The help says \"The answer is reason new_item or timeout with IDs only\". PendingWait::poll in src/service.rs (about line 4465) also answers ok with reason `position_lost` when the addressed head is below --after-seq. docs/agents.md:130, docs/guide/operator-reference.html:578 and skills/postquay/SKILL.md:37 name all three. A search for `position_lost` in src/cli.rs finds nothing.",
+   "reproduction": "By reading, not run: 1. An agent has seen sequence N. 2. The server is restored to an earlier time, so the addressed head is below N. 3. `postquay agent wait --after-seq N --json` succeeds at once with reason `position_lost`. 4. `postquay --help` gives new_item and timeout as the only reasons.",
+   "root_cause": "The answer was added for LC27-01 in the service, the documents and the skill, but not in the help text.",
+   "impact": "Somebody who writes a monitor from the help alone does not know the third answer. A loop that treats every reason other than new_item as a timeout, and keeps its number, asks again at once and gets the same answer without a pause, and does not read the inbox again. Agents that use the shipped skill are told what to do.",
+   "recommendation": "Name `position_lost` in this help entry: the server was restored, so read `inbox --open` again and go on from its head_seq.",
+   "tradeoffs": "Two more lines of help.",
+   "verification": "Assert in the existing help tests that the text names all three reasons, or read the output of `postquay --help`.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Commands that may have happened answer with the operation ID and say how to check, both after a timeout and when the service ends mid-command.",
+  "The skill installer recovers from an interrupted install, refuses symbolic links and keeps edited files.",
+  "The fields that both skills name match the field lists the service accepts, including the rules for leave, accept and status markers."
+ ],
+ "coverage": [
+  {"module": "CLI31-001", "depth": "full", "note": "Cause gone. The worker takes a lease up first when the view shows none, then releases with that lease and its fencing. can_release depends on the holder only. a_holder_without_a_lease_can_release_the_role asserts the order lease, release, the revision, the fencing and the refusal of another agent. The help still says 'with the acting device's live lease', which remains true in effect."},
+  {"module": "CLI31-002", "depth": "full", "note": "Cause gone. An empty answer or a broken read becomes ServiceError::Ended with command and operation ID, answered like a timeout. change_lifecycle, service_answers and the TUI handle it. a_line_closed_without_an_answer_is_a_broken_one asserts command and ID."},
+  {"module": "CLI30-001", "depth": "full", "note": "The worked example takes the role first and offers the role alone. Text only, no test."},
+  {"module": "CLI29-001", "depth": "full", "note": "service_answers treats Unavailable, Io, Ended and service_unavailable as not running; ensure_service waits long enough for a stopping service."},
+  {"module": "CLI29-002", "depth": "full", "note": "The runuser sentence is in section 2.3 of the operator reference."},
+  {"module": "CLI28-001", "depth": "full", "note": "The coordinator skill describes taking and giving up the role alone."},
+  {"module": "CLI28-002", "depth": "full", "note": "Checked together with CLI29-001 in src/cli/onboard.rs."},
+  {"module": "CLI27-001", "depth": "partial", "note": "stdin_required is answered for the commands that need input; seen in code, tests not traced."},
+  {"module": "CLI27-002", "depth": "partial", "note": "run without a program answers missing_command; seen in code, tests not traced."},
+  {"module": "CLI25-001", "depth": "partial", "note": "The skill names the fields of the apply step and they match transition_apply_command; tests not traced."},
+  {"module": "CLI25-002", "depth": "partial", "note": "The skill describes effects; tests not traced."},
+  {"module": "CLI22-001", "depth": "partial", "note": "auth_server_error still separates proxy answers and marks too_many_attempts, queue_full and internal_error retryable; tests not traced."},
+  {"module": "CLI21-001", "depth": "partial", "note": "Checked together with CLI22-001."},
+  {"module": "CLI21-002", "depth": "partial", "note": "here still asks before it moves a folder to another channel; tests not traced."},
+  {"module": "Other ids CLI15 to CLI26", "depth": "skimmed", "note": "The fixed texts or code of CLI15-003, CLI16-001, CLI17-001/002, CLI18-001 to 003, CLI19-001 to 003, CLI20-002/003/005, CLI21-004, CLI23-002, CLI24-001/002 and CLI26-002 were seen in place while reading the area; their tests were not traced. Ids not named here were not checked one by one."},
+  {"module": "src/main.rs", "depth": "full", "note": "Read whole."},
+  {"module": "src/cli.rs", "depth": "partial", "note": "Read from line 1 to about 6520 except 901-934: routing, handlers and most help text. The end of the help and the unit tests were not read."},
+  {"module": "src/cli/onboard.rs", "depth": "full", "note": "Read whole."},
+  {"module": "src/cli/server_admin.rs", "depth": "full", "note": "Read whole."},
+  {"module": "src/skills.rs", "depth": "full", "note": "Read whole."},
+  {"module": "src/session.rs", "depth": "partial", "note": "Lines 1-1010."},
+  {"module": "src/contract.rs", "depth": "partial", "note": "Lines 1-420; field lists compared with both skills."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Only the paths behind the commands: request and lifecycle, session launch and revoke, bind, folder_binding, remote create and join, wait, transition preview and apply."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Folder lookup, session context, resting, left and pending remote channels."},
+  {"module": "src/domain.rs", "depth": "partial", "note": "remote_pending and exit_code_for."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Coordination transition, grant and session start, with their tests."},
+  {"module": "src/server/coordination.rs, sessions.rs, transitions.rs", "depth": "partial", "note": "Coordination view, lease and release; create_session; validation of transition input."},
+  {"module": "src/messages.rs", "depth": "skimmed", "note": "Only the subject limits of status, question and reply, by search."},
+  {"module": "skills/, prompts/", "depth": "full", "note": "Both skills, their agents/openai.yaml and prompts/README.md."},
+  {"module": "README.md, docs/agents.md", "depth": "full", "note": "Read whole and compared with the code."},
+  {"module": "docs/guide/", "depth": "partial", "note": "Text of index.html and operator-reference.html, apart from a short stretch near the end of the reference; layout and images not looked at."},
+  {"module": "review-context/", "depth": "partial", "note": "findings.md: headings and the rows of this area. evidence.md: only the start. changes.diff, baseline.md and coverage.md were not studied."}
+ ],
+ "checks_run": [
+  "Read and searched the snapshot with shell commands; extracted the text of the guide in memory.",
+  "Compared the fields named in the skills with the fields the service and server accept.",
+  "Traced the answers of agent wait through service, help, documents and skill.",
+  "Checked that this report parses and has the required fields."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no product commands, no server. Statements about tests come from reading them.",
+  "No live run with Codex, Claude Code or another agent host, and no look at the guide in a browser.",
+  "The finding was reproduced by reading only."
+ ],
+ "release_blockers": []
+}

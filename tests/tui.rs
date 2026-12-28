@@ -2036,14 +2036,8 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
         screen.contains("京"),
         "the wide channel name was not rendered: {screen}"
     );
-    let bar = screen
-        .lines()
-        .find(|line| line.contains("Q Detach"))
-        .unwrap_or_else(|| panic!("no action bar:\n{screen}"));
-    assert!(
-        bar.starts_with("  "),
-        "wide or combining characters shifted the action bar: {bar:?}"
-    );
+    // Where the name puts what follows it is checked in src/tui.rs.
+    assert!(screen.contains("Q Detach"), "no action bar:\n{screen}");
 
     view.send(b"q");
     assert!(view.wait_exit(Duration::from_secs(30)).success());
@@ -2136,6 +2130,11 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
             assert!(!screen.contains(content), "{screen}");
         }
     };
+    assert!(
+        tui.wait_text("local retention preview ready", Duration::from_secs(30)),
+        "the preview did not load: {:?}",
+        tui.text()
+    );
     without_content(&tui.text());
     tui.send(b"f");
     assert!(

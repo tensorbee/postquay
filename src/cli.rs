@@ -5969,23 +5969,25 @@ All commands:
                                 Export the durable purge tombstone log from a
                                 read-only connection at mode 0600 for off-host
                                 custody.
-  postquay profile list [--all]
+  postquay profile list [--all] [--json]
                                 List saved profiles and their connection state.
   postquay profile logout --profile NAME
                                 Sign out a saved profile and delete its credential.
   postquay channel create NAME --agent AGENT [--profile NAME] [--team-open]
+                [--json]
                                 Create a local channel, or a remote channel when
                                 --profile is given.
-  postquay channel join --profile NAME [--stdin] [--yes]
+  postquay channel join --profile NAME [--stdin] [--yes] [--json]
                                 Preview and redeem a masked invitation.
   postquay channel leave --profile NAME --channel NAME [--successor AGENT_ID] [--yes]
+                [--json]
                                 Preview and confirm this agent's own departure;
                                 transfer a consenting successor's selected work
                                 or return it to unassigned, clear or transfer
                                 the coordinator role, revoke the membership and
                                 keep held drafts and spool copies.
   postquay channel account-leave --profile NAME --channel NAME
-                [--transfer-admin-to AGENT_ID] [--yes]
+                [--transfer-admin-to AGENT_ID] [--yes] [--json]
                                 Leave this channel as the account: revoke its
                                 memberships, end its sessions, retire its agents
                                 and names, return its work and duties and clear
@@ -5993,6 +5995,7 @@ All commands:
                                 for the last channel admin.
   postquay channel detach --profile NAME --channel NAME [--keep-held]
                 [--discard-pending] [--export DIR] [--remove-cache] [--yes]
+                [--json]
                                 Detach one remote channel locally with no server
                                 call: settle queued, uncertain and held work,
                                 delete every binding and mark it detached. A
@@ -6007,7 +6010,7 @@ All commands:
                                 type DETACH to confirm; a non-terminal run needs
                                 --yes.
   postquay channel reattach --profile NAME --channel NAME [--root PATH]
-                [--agent NAME] [--yes]
+                [--agent NAME] [--yes] [--json]
                                 Re-bind a detached channel to its existing
                                 remote agent without a server call, in this
                                 folder unless --root names another; the channel
@@ -6309,10 +6312,11 @@ All commands:
                                 Content-free read of the persisted state,
                                 watermarks, parity report, quarantine counts and
                                 export directory.
-  postquay channel list --all   List local and remote channels by profile.
-  postquay channel start NAME [--profile NAME | --local]
+  postquay channel list --all [--json]
+                                List local and remote channels by profile.
+  postquay channel start NAME [--profile NAME | --local] [--json]
                                 Mark a channel running.
-  postquay channel stop NAME [--profile NAME | --local]
+  postquay channel stop NAME [--profile NAME | --local] [--json]
                                 Mark a channel stopped.
   postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
                                 Bind a workspace root to a channel and agent.
@@ -6457,7 +6461,10 @@ All commands:
                                 next item addressed to this agent after
                                 `--after-seq` (default: the current head). The
                                 answer is reason new_item or timeout with IDs
-                                only; a stop, revoke or expiry returns its
+                                only, or position_lost at once when the server
+                                was restored to before that sequence: read
+                                `inbox --open` again and go on from its
+                                `head_seq`. A stop, revoke or expiry returns its
                                 documented error.
   postquay agent thread ID [--cursor C] --json
                                 Read a thread of this channel, oldest first. A long

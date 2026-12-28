@@ -1,0 +1,202 @@
+{
+ "summary": "Structure, dependencies, performance and resource use, read from source only. The queue and upload fixes of cycles 29 to 31 are in place, but the wake-up added for ARCH31-002 has a side effect: while a reply waits behind an upload, a queue pass that ends with a 30-second backoff starts the next pass at once, so a server that has just said it is overloaded is asked again without a pause. No other defect was found in what was read.",
+ "findings": [
+  {
+   "id": "ARCH32-001",
+   "title": "While a reply waits behind an upload, the queue ignores its 30-second backoff and asks a struggling server again and again",
+   "category": "performance and resource lifecycle (incomplete fix of ARCH31-002)",
+   "location": "src/service.rs:17148-17150 (DeferredKind::QueueReconcile), src/service.rs:21601-21607 and 21566-21570 (background_queue_reconcile), src/sync.rs:471-475 (a_send_ended)",
+   "evidence": "background_queue_reconcile puts the profile into `held_back` whenever prepare_queue_entries returns `again`, which it does when a row stands behind an older row of its conversation whose files are not uploaded (service.rs:21195-21227), and also when a row is in `being_sent`. It then still submits the other prepared rows. When that same job returns, the handler calls note_queue_pass, which stores the backoff only in `reconcile_later`, and directly afterwards a_send_ended. That finds the mark the pass itself had set, removes it and inserts the profile into `reconcile_due`. The next loop round takes everything in `reconcile_due` without looking at `reconcile_later`, so the pass starts again at once, sets the mark again, and so on. The worker asks for QUEUE_BACKOFF (30 s) after `queue_full`, `too_many_attempts`, `internal_error`, an unreadable answer or an ambiguous publish (workers.rs, queue_pass). In all of these except an unreachable server on a lookup or session, the status stays Connected (status_for; the Ambiguous arm does not merge a status at all), so the check for an OFFLINE profile does not stop the loop.",
+   "reproduction": "By reading, not run. One profile, connected. 1) Send a message with a large file, so its upload lasts a while (or rests in its 60-second cooldown). 2) Send a reply to it with allow_queue: true; it is queued behind it. 3) Have a third queued message in another conversation whose publish the server answers with 503 `queue_full` or with a 500. The pass returns Retry or Uncertain with again = 30 s; a_send_ended makes the profile due immediately; the next pass repeats the receipt lookup and the publish. This continues until the upload ends or the server recovers.",
+   "root_cause": "`held_back` means 'wake the queue when another send ends', but the end of the queue pass that set the mark counts as such an end too.",
+   "impact": "Instead of one attempt in 30 seconds, each affected computer sends a receipt lookup and a publish per round trip, plus a 10 ms service poll, to a server that is refusing for lack of capacity. The profile's worker stays busy, and each round writes the profile state, and for an uncertain send its row, to the local journal. The operation and message IDs stay the same, so no message is lost or duplicated by this.",
+   "recommendation": "Do not let a pass consume the mark it set. For example, call a_send_ended after a queue pass only when the worker returned no delay (`again` is None or zero), and leave the mark in place otherwise, so the end of the upload still starts the queue. Another way is to have only the ends of uploads and direct sends clear marks set by an upload.",
+   "tradeoffs": "A reply whose predecessor was settled in a pass that also ended with a backoff waits for that backoff, which is the purpose of the backoff.",
+   "verification": "Extend the test a_queue_pass_keeps_the_order_of_a_conversation: with the question's files still uploading, resolve the QueueReconcile job with a Retry for the other message and again = QUEUE_BACKOFF, then assert that reconcile_due is empty, reconcile_later holds the profile and held_back is still set; then end the upload and assert that the profile is due. The present test only checks that the mark is set, and calls a_send_ended by hand.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One service thread owns the local journal and one writer thread owns the server database; network and file work run elsewhere with bounded numbers of pending jobs.",
+  "A message keeps one place across outbox and held_drafts, and no VACUUM of the local journal was found in src that could renumber it.",
+  "Change hints are bounded per organisation, a slow subscriber is closed and catches up from the durable feed, and connections per account are limited.",
+  "Release jobs pin their actions and downloads by hash, and publishing depends on every check."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH31-001",
+   "depth": "full",
+   "note": "WAITING_OF_CHANNEL avoids the channel index; its test checks the query plan by text and can fail. Plan not run here."
+  },
+  {
+   "module": "ARCH31-002",
+   "depth": "full",
+   "note": "The end of an upload or direct send wakes the queue. Incomplete: see ARCH32-001."
+  },
+  {
+   "module": "ARCH31-003",
+   "depth": "full",
+   "note": "resume_uploads looks at retry times and was_behind before the per-upload journal reads. No own test, as stated."
+  },
+  {
+   "module": "ARCH31-004",
+   "depth": "partial",
+   "note": "The refusal in refuse_before_older says what discarding means."
+  },
+  {
+   "module": "ARCH30-001",
+   "depth": "full",
+   "note": "The rest of an upload is checked before the queue is read."
+  },
+  {
+   "module": "ARCH29-001",
+   "depth": "partial",
+   "note": "Order checked in prepare_queue_entries, queue_pass, deliver_staged, reply_refusal and resume_uploads. Tests only partly read."
+  },
+  {
+   "module": "LC30-01",
+   "depth": "partial",
+   "note": "move_to_held, resubmit_commit and accept_held carry the row place over; tests not read."
+  },
+  {
+   "module": "LC31-01",
+   "depth": "partial",
+   "note": "invalid_parent is a hold reason and hold_draft takes the answers along; tests not read."
+  },
+  {
+   "module": "LC31-02",
+   "depth": "partial",
+   "note": "being_sent is checked before the lookup and again when its answer is applied; test not read."
+  },
+  {
+   "module": "LC31D-02",
+   "depth": "partial",
+   "note": "A failed hold makes the profile due again in the QueueReconcile handler; test not read."
+  },
+  {
+   "module": "SC31-002",
+   "depth": "partial",
+   "note": "queue_pass asks for another pass after one second; test not read."
+  },
+  {
+   "module": "3SM31-01",
+   "depth": "partial",
+   "note": "The name is looked up before the limit in insert_channel; test only located."
+  },
+  {
+   "module": "CLI31-001",
+   "depth": "partial",
+   "note": "coordination_transition takes a lease up before a release; server side and test not read."
+  },
+  {
+   "module": "C31-OPS-002",
+   "depth": "partial",
+   "note": "sign and publish depend on a push event, and pushes are limited to version tags; test not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the service loop and its bounds, answer and accept threads, uploads (large parts), waits, queue scheduling, delivery and results of queue jobs, worker status, poll_sync. The rest, most of the file, was not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Read: outbox states, queue order, holds, resubmit, upload rows. Inbox, threads and most tests not read."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read: worker loop, queue_pass, failure mapping, coordination transitions. Transfers and most tests not read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Read: SyncRuntime. Applying pages and snapshots not read."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "Only the counts and the thread listing."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Product code read except the last send helpers; tests not read."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Request types, readers and the start of the writer loop."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "partial",
+   "note": "Append path read."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Maintenance sweep and shutdown."
+  },
+  {
+   "module": "src/server/limiter.rs",
+   "depth": "partial",
+   "note": "Product code read; most tests not."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Only the start of insert_channel."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read, not run."
+  },
+  {
+   "module": ".github/workflows",
+   "depth": "full",
+   "note": "Both files read, not run."
+  },
+  {
+   "module": "tests/ and test modules in src/",
+   "depth": "skimmed",
+   "note": "Another reviewer has them. Only the tests named above as read were opened."
+  },
+  {
+   "module": "Remaining server modules, src/cli*, src/tui.rs, src/ui.rs, src/client, src/ipc, src/legacy, web/",
+   "depth": "not_read",
+   "note": "Not read, apart from names and lines met in searches."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "evidence.md read; baseline.md from line 60; findings.md in part, mainly the last cycles and this area; changes.diff only searched; coverage.md not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell commands only. No build, test, benchmark or SQLite query plan was run.",
+  "Parsed this report as JSON and compared its keys and enumerated values with the schema."
+ ],
+ "limitations": [
+  "ARCH32-001 was found by tracing the code and was not reproduced; its request rate was not measured.",
+  "Large parts of the repository were not read in this pass, so silence about them is not a clean result.",
+  "evidence.md and baseline.md say that performance was not measured on this commit; nothing was measured here either.",
+  "Some search output was too large and was cut off in the tool result; it was searched again more narrowly where it mattered."
+ ],
+ "release_blockers": []
+}

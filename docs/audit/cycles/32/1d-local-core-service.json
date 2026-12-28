@@ -1,0 +1,130 @@
+{
+ "summary": "Lines 12926-22282 of src/service.rs were read in full, and calls were followed where they lead. The fixes of cycle 31 that belong to this code are in place. One small new finding: a journal write that fails during a reconnect loses the work owed after it.",
+ "findings": [
+  {
+   "id": "LC32D-01",
+   "title": "A failed journal write while a profile reconnects loses the reconnect: the queue and the paused channels wait for the next outage or restart",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:19266-19304 set_profile_connected",
+   "evidence": "The function computes `reconnected` from the in-memory status (19273-19276), then sets that status to CONNECTED (19287-19291), and only afterwards runs `reopen_profile_channels(...)?` (19297), `mark_purge_checks` (19299) and `reconcile_due.insert` (19300). If the UPDATE at 19297 fails, the function returns the error with the status already CONNECTED, so every later Connected report computes `reconnected == false` and skips the whole block. The callers only return or drop the error (for example 18788-18798, 18900). background_queue_reconcile removes the due flag of an OFFLINE profile and relies on this block: 'A reconnect or re-login sets the due flag again' (21525, 21537-21545). The sibling reopen_profile (19149-19162) does it in the safe order: it writes first and changes the in-memory status last.",
+   "reproduction": "By reading, not run. 1. A profile is OFFLINE with a consented message in the queue; its reconcile_due flag has been removed by background_queue_reconcile. 2. The connection returns and a worker reports Connected. 3. `profiles::set_observed` succeeds, and the UPDATE of `channels` that follows fails (the journal is locked for longer than the 5 second busy timeout, or an I/O error). 4. The next Connected report finds status CONNECTED, so no pass is scheduled. A channel that was still paused as reauth_required also stays paused.",
+   "root_cause": "The in-memory status is the only record that the work of a reconnect is still owed, and it is changed before that work has succeeded.",
+   "impact": "Queued messages stay on this computer, and a paused channel stays paused, while the profile shows as connected. It lasts until another trigger: another send that sets the flag, a new disconnect and reconnect, a sign-in or a restart. Nothing is lost unless the queue expiry of the message passes meanwhile. The trigger is rare.",
+   "recommendation": "Call reopen_profile_channels before the entry is set to CONNECTED, as reopen_profile does, so that a failure leaves the old status and the next report repeats all of it.",
+   "tradeoffs": "None of note; the next report repeats an idempotent UPDATE.",
+   "verification": "Set a profile OFFLINE in memory, add a trigger that aborts UPDATE on channels (with a channel paused as reauth_required, so that a row matches), apply a Connected report, drop the trigger, apply another one, and expect reconcile_due to contain the profile and the channel to be reopened.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every result of a remote job is applied on the one service thread, and an unclear outcome of a send becomes uncertain and is settled by its receipt.",
+  "An answer of a proxy without an error code of the server never counts as a lost membership or a deleted channel (client/http.rs decided_elsewhere).",
+  "Pages fetched before a detach, a repair or a retirement feed are discarded before anything is written.",
+  "The lists of which jobs change the server and which have a receipt have no default, so a new kind must be decided."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs 12826-22285",
+   "depth": "full",
+   "note": "Read in full, in pieces; the assigned range is 12926-22282."
+  },
+  {
+   "module": "src/service.rs, rest",
+   "depth": "partial",
+   "note": "Only 1040-1330, 4395-4560, 6595-6760 and the tests named below. Everything else was not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only the functions reached from the range: hold_draft, hold_answer, hold_agent_drafts, hold_channel_drafts, hold_profile_drafts, move_to_held, mark_*, expire_queued, barrier_for, waits_behind, refuse_before_older, resubmit_commit, accept_held."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "queue_pass, Blocked, held_reason, remote_failure, call_with_token, fetch_events, fetch_tombstone, fetch_operation."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "How refusals and pages of a proxy are told apart (84-300, 867-892)."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime 440-860, targets and require_snapshot 2700-2830."
+  },
+  {
+   "module": "src/bindings.rs, src/profiles.rs, src/claims.rs, src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Only the functions the range calls: adoption and completion of remote channels, pause and reopen, uncertain effects, quarantine."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Outside this part of the area, apart from single searched lines."
+  },
+  {
+   "module": "LC31-01",
+   "depth": "partial",
+   "note": "Service side seen: a direct publish with consent and a queue pass both hold invalid_parent with its text (17016-17025, 21736-21741), hold_draft takes the answers with it, and resubmit refuses such a draft. The service test compares the kept payload and can fail. The body of the messages test was not read."
+  },
+  {
+   "module": "LC31-02",
+   "depth": "full",
+   "note": "being_sent is checked before the question to the server (13922) and after its answer, for a missing receipt and for a failure (17232-17236). The test covers the check before and the missing receipt."
+  },
+  {
+   "module": "LC31D-01",
+   "depth": "full",
+   "note": "Same code as LC31-01 for a send that waits for its answer."
+  },
+  {
+   "module": "LC31D-02",
+   "depth": "full",
+   "note": "A failed hold sets reconcile_due (17019-17023); the test makes the insert fail and looks at the flag."
+  },
+  {
+   "module": "SC31-001",
+   "depth": "full",
+   "note": "queue_pass holds invalid_parent for that conversation only; the tests assert both."
+  },
+  {
+   "module": "SC31-002",
+   "depth": "full",
+   "note": "queue_pass asks for another pass after one second when something stands behind a held message, and note_queue_pass schedules it. The worker test asserts the delay."
+  },
+  {
+   "module": "LC30-01",
+   "depth": "partial",
+   "note": "move_to_held, resubmit_commit and accept_held keep the rowid, and new rows take the next one over both tables, so they cannot collide. The test was not read."
+  },
+  {
+   "module": "ARCH31-002",
+   "depth": "full",
+   "note": "A pass that leaves something behind sets held_back, and the end of an upload calls a_send_ended (5773). The test looks at held_back after an unfinished upload."
+  },
+  {
+   "module": "PQ-089",
+   "depth": "partial",
+   "note": "Only the refused send: mark_refused that cannot be written leads to another look (17027-17038, 17043-17054). No test, as findings.md says."
+  },
+  {
+   "module": "LC25D-01, LC26D-01, LC27D-01",
+   "depth": "partial",
+   "note": "Code still as described: end_lapsed before the decision, held_by_active_lease keeps the lock, and only a first record refused for an ended lease is forgotten (17576-17586, 17662-17684). Tests not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only. The report was parsed as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; the finding rests on reading the code.",
+  "Regression tests were judged by reading, and only those named as read in the coverage.",
+  "The other parts of the area belong to other passes."
+ ],
+ "release_blockers": []
+}

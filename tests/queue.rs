@@ -582,8 +582,13 @@ fn run_flow() {
             )
             .expect("flip consent");
     }
-    assert!(!queue_text(home.path()).contains("Synthetic B"));
-    assert!(!queue_text(home.path()).contains("Synthetic C"));
+    let listed = queue_text(home.path());
+    for shown in [&operation_b, &operation_c] {
+        assert!(listed.contains(&**shown), "{listed}");
+    }
+    for content in ["Synthetic B", "Synthetic C", "Kill before send"] {
+        assert!(!listed.contains(content), "{listed}");
+    }
     daemon.kill();
     server = TestServer::start(&config_path, directory);
     wait_until_ready(server.address);

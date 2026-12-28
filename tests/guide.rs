@@ -92,7 +92,9 @@ fn parse_signature(text: &str) -> Signature {
                 || c == ';'
         });
         if trimmed.starts_with('-') {
-            flags.insert(trimmed.to_owned());
+            // `--one|--two` names two of them.
+            let named = trimmed.split('|').filter(|flag| flag.starts_with('-'));
+            flags.extend(named.map(str::to_owned));
             building_path = false;
             continue;
         }
@@ -336,6 +338,17 @@ fn needs_json(signature: &Signature) -> bool {
         depth -= word.matches([']', ')']).count().min(depth);
         outside && word == "--json"
     })
+}
+
+/// `[--a|--b VALUE]...` as one command that gives all of them, and the first of
+/// `one|two`.
+fn without_choices(code: &str) -> String {
+    let code = code
+        .replace("|--", " --")
+        .replace(['[', ']', '(', ')'], " ");
+    let words = code.split_whitespace().filter(|word| *word != "...");
+    let words = words.map(|word| word.split('|').next().unwrap_or(word));
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
@@ -671,14 +684,17 @@ fn documents_show_only_commands_that_work() {
                 commands.push(block);
             }
         }
-        // The deploy documents name whole commands in their steps.
+        // The text names commands too. One with an option is a whole one.
         let deploy = path.starts_with(root.join("deploy"));
-        if deploy {
-            let prose = text.split("```").step_by(2);
-            let inline = prose.flat_map(|prose| prose.split('`').skip(1).step_by(2));
-            commands
-                .extend(inline.filter(|code| code.contains("postquay ") && code.contains(" --")));
-        }
+        let prose = text.split("```").step_by(2);
+        let inline = prose.flat_map(|prose| prose.split('`').skip(1).step_by(2));
+        let inline: Vec<String> = inline
+            .filter(|code| code.contains("postquay ") && code.contains(" --"))
+            // The pilot asks for one that does not exist.
+            .filter(|code| !code.contains("unknown-verb"))
+            .map(without_choices)
+            .collect();
+        commands.extend(inline.iter().map(String::as_str));
         let before = checked;
         for command in commands {
             let command = command

@@ -1572,6 +1572,24 @@ pub fn waits_behind(
     }))
 }
 
+/// Whether the server has the message that this one answers. It then refused the
+/// answer for what it is, and no later moment changes that.
+pub fn parent_arrived(connection: &Connection, entry: &QueueEntry) -> Result<bool, ErrorBody> {
+    let Some(parent) = reply_to(entry.payload.as_deref()) else {
+        return Ok(false);
+    };
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages
+                           WHERE channel_id = ?1 AND message_id = ?2 AND remote_seq IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM outbox
+                           WHERE channel_id = ?1 AND message_id = ?2 AND state = 'accepted')",
+            params![entry.channel_id, parent],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
 /// One stored queued or uncertain row by operation ID, or `None`.
 pub fn queue_entry(
     connection: &Connection,
@@ -2390,7 +2408,9 @@ pub fn channel_queue_entries(
 }
 
 fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
-    let seconds = crate::server::sessions::parse_rfc3339_seconds(timestamp?)?;
+    // Some times are stored with milliseconds.
+    let whole = format!("{}Z", timestamp?.get(..19)?);
+    let seconds = crate::server::sessions::parse_rfc3339_seconds(&whole)?;
     let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
     let now = crate::server::sessions::parse_rfc3339_seconds(&now)?;
     Some((now - seconds).max(0))
@@ -7331,6 +7351,14 @@ mod tests {
                 .description
                 .contains("`allow_queue` must be true or false")
         );
+    }
+
+    #[test]
+    fn a_time_with_milliseconds_has_an_age_too() {
+        for time in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00.123Z"] {
+            assert!(age_seconds(Some(time)).is_some_and(|age| age > 0), "{time}");
+        }
+        assert_eq!(age_seconds(Some("synthetic")), None);
     }
 
     /// What was sent long ago stays in this table.

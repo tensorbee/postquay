@@ -325,6 +325,34 @@ pub struct StartRequest {
     pub known: Vec<String>,
 }
 
+impl StartRequest {
+    pub fn read(connection: &Connection, row: &AttachmentRow) -> Result<Self, ErrorBody> {
+        Ok(Self {
+            channel_id: row.channel_id.clone(),
+            share_root: row.share_root.clone(),
+            role: row.role.clone(),
+            role_map: row.role_map.clone(),
+            legacy_channel_id: row.legacy_channel_id.clone(),
+            poll_interval_ms: row.poll_interval_ms,
+            known: known_ingest_ids(connection, &row.channel_id)?,
+        })
+    }
+
+    /// The same for a channel that reads and writes its share, and else nothing.
+    pub fn if_running(
+        connection: &Connection,
+        row: &AttachmentRow,
+    ) -> Result<Option<Self>, ErrorBody> {
+        if row.state == STATE_RETIRED
+            || row.freeze_reason.as_deref() == Some(FREEZE_CUTOVER)
+            || !crate::wake::channel_running(connection, &row.channel_id)?
+        {
+            return Ok(None);
+        }
+        Self::read(connection, row).map(Some)
+    }
+}
+
 enum Command {
     Attach {
         share: PathBuf,
@@ -346,6 +374,11 @@ enum Command {
     Reconcile {
         channel_id: String,
         jobs: Vec<PublishJob>,
+    },
+    Refused {
+        channel_id: String,
+        message_id: String,
+        code: &'static str,
     },
     Retry {
         channel_id: String,
@@ -374,6 +407,8 @@ struct Adapter {
     /// How many times each deferred name has been retried.
     retry_attempts: HashMap<String, u32>,
     last_problem: HashMap<String, &'static str>,
+    /// Messages in `seen` that the service refused.
+    refused: HashMap<String, &'static str>,
     /// The last reported count of non-UTF-8 peer entries, so a problem is
     /// reported once per change and never once per scan.
     invalid_names_reported: usize,
@@ -533,6 +568,48 @@ impl LegacyRuntime {
             ids.flatten().collect()
         };
         (runtime, retried)
+    }
+
+    /// The service refused this message for good. The adapter tells it again with
+    /// its own problems.
+    pub fn refused(&self, channel_id: &str, message_id: &str, code: &'static str) {
+        let _ = self.commands.send(Command::Refused {
+            channel_id: channel_id.to_owned(),
+            message_id: message_id.to_owned(),
+            code,
+        });
+    }
+
+    /// One that agrees to every stop, and what it is asked in the end.
+    #[cfg(test)]
+    pub fn recording() -> (Self, impl FnOnce() -> Vec<String>) {
+        let (mut runtime, _) = Self::with_events(Vec::new());
+        let (commands, received) = mpsc::channel();
+        let recorder = thread::spawn(move || {
+            let mut asked = Vec::new();
+            for command in received {
+                asked.push(match command {
+                    Command::Stop { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                        "stop".to_owned()
+                    }
+                    Command::StartWhenReady(request) => format!("start {}", request.channel_id),
+                    Command::Refused {
+                        message_id, code, ..
+                    } => format!("{code} {message_id}"),
+                    Command::Shutdown => break,
+                    _ => "other".to_owned(),
+                });
+            }
+            asked
+        });
+        let end = commands.clone();
+        let asked = move || {
+            let _ = end.send(Command::Shutdown);
+            recorder.join().expect("recorder")
+        };
+        runtime.commands = commands;
+        (runtime, asked)
     }
 
     pub fn retry(&self, channel_id: &str, message_ids: Vec<String>) {
@@ -731,6 +808,15 @@ fn handle_command(
                 }
             }
         }
+        Command::Refused {
+            channel_id,
+            message_id,
+            code,
+        } => {
+            if let Some(adapter) = adapters.get_mut(&channel_id) {
+                adapter.refused.insert(message_id, code);
+            }
+        }
         Command::Progress {
             channel_id,
             completed,
@@ -813,6 +899,7 @@ fn start_adapter(
             deferred: HashMap::new(),
             retry_attempts: HashMap::new(),
             last_problem: HashMap::new(),
+            refused: HashMap::new(),
             invalid_names_reported: 0,
             publishes: VecDeque::new(),
             processed,
@@ -953,6 +1040,23 @@ fn tell_problems_again(adapter: &mut Adapter) {
     adapter.invalid_names_reported = 0;
 }
 
+/// Tell what is wrong with a message of the peer, unless that was said last.
+fn tell_problem(
+    adapter: &mut Adapter,
+    events: &SyncSender<Event>,
+    name: String,
+    code: &'static str,
+) {
+    if adapter.last_problem.insert(name.clone(), code) != Some(code) {
+        let _ = events.send(Event::Problem {
+            channel_id: adapter.channel_id.clone(),
+            code,
+            role: Some(adapter.peer_role),
+            relative_dir: Some(format!("{}/{}", adapter.peer_role, name)),
+        });
+    }
+}
+
 /// Look for new messages of the peer. It answers false when it left some of them
 /// for a command that waits; the ones it read are told.
 fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize) -> bool {
@@ -1012,11 +1116,13 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize
     let mut records = Vec::new();
     let mut complete = true;
     for name in listing.names {
-        if name == writer::LOCK_FILE
-            || name == writer::STATE_FILE
-            || share::is_temporary(&name)
-            || adapter.seen.contains(&name)
-        {
+        if name == writer::LOCK_FILE || name == writer::STATE_FILE || share::is_temporary(&name) {
+            continue;
+        }
+        if adapter.seen.contains(&name) {
+            if let Some(code) = adapter.refused.get(&name).copied() {
+                tell_problem(adapter, events, name, code);
+            }
             continue;
         }
         if adapter
@@ -1042,16 +1148,7 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize
                 records.push(record);
             }
             Err(code) => {
-                let previous = adapter.last_problem.get(&name).copied();
-                if previous != Some(code) {
-                    adapter.last_problem.insert(name.clone(), code);
-                    let _ = events.send(Event::Problem {
-                        channel_id: adapter.channel_id.clone(),
-                        code,
-                        role: Some(adapter.peer_role),
-                        relative_dir: Some(format!("{}/{}", adapter.peer_role, name)),
-                    });
-                }
+                tell_problem(adapter, events, name, code);
             }
         }
     }
@@ -3456,6 +3553,36 @@ mod tests {
                 ..
             })
         ));
+        // One that the service refused is not read again, and is told again too.
+        fs::remove_file(&peer).expect("removed");
+        fs::create_dir(&peer).expect("the folder");
+        fs::create_dir(peer.join(MESSAGE)).expect("a message");
+        adapter.seen.insert(MESSAGE.to_owned());
+        let channel_id = adapter.channel_id.clone();
+        let mut adapters = HashMap::from([(channel_id.clone(), adapter)]);
+        let refused = Command::Refused {
+            channel_id: channel_id.clone(),
+            message_id: MESSAGE.to_owned(),
+            code: "digest_mismatch",
+        };
+        handle_command(refused, &mut adapters, &mut HashMap::new(), &events);
+        let adapter = adapters.get_mut(&channel_id).expect("adapter");
+        for expected in [1, 0, 1] {
+            if expected == 1 {
+                tell_problems_again(adapter);
+            }
+            assert!(scan(adapter, &events, &AtomicUsize::new(0)));
+            let told = receiver.try_iter().filter(|event| {
+                matches!(
+                    event,
+                    Event::Problem {
+                        code: "digest_mismatch",
+                        ..
+                    }
+                )
+            });
+            assert_eq!(told.count(), expected);
+        }
     }
 
     fn test_adapter(share: &Path, role: &str, peer_role: &'static str) -> Adapter {
@@ -3472,6 +3599,7 @@ mod tests {
             deferred: HashMap::new(),
             retry_attempts: HashMap::new(),
             last_problem: HashMap::new(),
+            refused: HashMap::new(),
             invalid_names_reported: 0,
             publishes: VecDeque::new(),
             processed: Vec::new(),

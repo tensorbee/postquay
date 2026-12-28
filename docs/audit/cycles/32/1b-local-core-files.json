@@ -1,0 +1,265 @@
+{
+ "strengths": [
+  "Each thread of a local trim has its own savepoint, and a commit covers at most 500 threads, so a refused thread leaves the finished ones and their file list correct.",
+  "A download that ends after a detach, a trim or a deletion is not written down, and its file is removed.",
+  "A file that could not be read is told apart from one that is gone or changed, so a momentary error no longer marks good data as missing.",
+  "Exported pending messages are synced, file and folders, before the originals may be deleted.",
+  "An operation ID is refused when any outbox, held or quarantined row already has it, so exported files named by operation ID do not overwrite each other.",
+  "Every schema step is one transaction, and the journal tests cover upgrades, incomplete schemas and failed steps with seeded rows."
+ ],
+ "coverage": [
+  {
+   "module": "LC-002",
+   "depth": "partial",
+   "note": "Cache files are removed only if the caller asked for it (bindings.rs). tests/detach.rs now checks both cases."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Hashing is a job of the file pool. The attachment and evidence commands use its result; other callers were not all traced."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "The column order of the roster agrees with the tuple; only_this_computers_agent_stands_for_a_remote_channel would fail on a swap."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Counts, export and discard include quarantined rows; the test covers export, file modes and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "The second private fallback folder for sockets is tried in the same order by both sides; a test is present."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "full",
+   "note": "settle_hydration returns false after a detach or trim, and the caller removes the file."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "Quarantine keeps the staged files of held drafts, and the sweep of staged files looks at quarantined rows."
+  },
+  {
+   "module": "PQ-014, LC20B-02, LC21B-01",
+   "depth": "full",
+   "note": "A trim frees only messages the present share holds; an_attached_share_only_frees_messages_it_holds."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Reads go in slices of 100 ms; a_missed_wake_up_does_not_lose_a_complete_message."
+  },
+  {
+   "module": "LC10-04, LC11-03",
+   "depth": "full",
+   "note": "The exported files and all folders above them are synced; this was read in the code."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative export path; its test was not read."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Unfinished rows and temporary files are removed at the start; the sweep tests were read."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "The table of server errors and its test agree."
+  },
+  {
+   "module": "LC12B-002, LC13B-02",
+   "depth": "full",
+   "note": "A reattach chooses only this person's agent and refuses when there are several."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "Stopped trims report what was done; the test with a refused second thread was read."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only new folders get mode 0700; tested."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "A detached channel cannot be bound."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "An adopted agent gets a free name; the test was read."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "A trim clears the file names in the outbox, and schema 20 cleans old rows; both tests were read."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "The policy and its audit row are one transaction; a_policy_change_and_its_record_go_together makes the audit insert fail."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "full",
+   "note": "Interrupted trims are ended at the start and at an import."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "The cache of a detached channel can still be removed; tested in tests/detach.rs."
+  },
+  {
+   "module": "LC22B-01, LC28B-01",
+   "depth": "full",
+   "note": "The purged mark survives detach, stop and later status changes; the tests were read."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "Messages that may have arrived are counted and exported as such."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "The list of pending remote messages includes what the finding named; the test was read."
+  },
+  {
+   "module": "LC26B-01, ARCH26-003",
+   "depth": "full",
+   "note": "A commit covers at most 500 threads; the test counts the commits."
+  },
+  {
+   "module": "LC27B-01",
+   "depth": "full",
+   "note": "The first visible place is used in the channel list."
+  },
+  {
+   "module": "LC30B-01",
+   "depth": "full",
+   "note": "An answer never counts as a message that stands alone; the test includes an answer whose question cannot be read."
+  },
+  {
+   "module": "LC29C-02, LC31C-01",
+   "depth": "full",
+   "note": "Read errors answer an error and change nothing; a_file_that_was_not_looked_at_is_not_missing covers a file that was not read, a missing file and a journal that fails."
+  },
+  {
+   "module": "LC31B-01",
+   "depth": "full",
+   "note": "start_hydration removes the old corrupt file only after mark_hydrating succeeded. With LC31C-01 a failed read no longer reaches that state."
+  },
+  {
+   "module": "LC31B-02",
+   "depth": "full",
+   "note": "tests/detach.rs stops the service, which ends its file work, and then requires that the downloaded file exists. It would fail if a plain detach removed files."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read; Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the calls that were followed: start-up, attachments, detach and reattach, local history and policy, lifecycle results, tombstones."
+  },
+  {
+   "module": "src/attachments.rs, src/messages.rs, src/workers.rs, src/sync.rs, src/sync_quarantine.rs, src/legacy/adapter.rs, src/legacy/import.rs, src/server/sessions.rs",
+   "depth": "partial",
+   "note": "Only where a call from the reviewed files led there."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "001, 007 to 015, 017, 018 and 020 were read; 002 to 006, 016 and 019 only by search and through the journal tests."
+  },
+  {
+   "module": "tests/detach.rs",
+   "depth": "partial",
+   "note": "The tests of cache removal, revoked and purged channels, and parts of the others."
+  },
+  {
+   "module": "docs/retention.md, docs/removal.md, review-context/findings.md",
+   "depth": "partial",
+   "note": "Read in parts and by search."
+  },
+  {
+   "module": "review-context/coverage.md",
+   "depth": "skimmed",
+   "note": "The output was cut off."
+  },
+  {
+   "module": "review-context/evidence.md, review-context/baseline.md, review-context/changes.diff",
+   "depth": "not_read",
+   "note": "Not opened."
+  }
+ ],
+ "findings": [],
+ "summary": "No change is needed in the second half of the local core, as far as reading can show. The earlier fixes looked at are in the code, including the two of cycle 31 (LC31B-01 and LC31B-02), and the fresh review found no defect that could be proven. Nothing was built or run. One possible cost of a query is named under limitations because it was not measured and is not proven to matter.",
+ "release_blockers": [],
+ "checks_run": [
+  "Reading of the source, its tests and the schemas, and text search. No build, test, product run or measurement.",
+  "The report was parsed as JSON after it was written, and its top-level fields were compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. That the regression tests can fail was judged by reading them.",
+  "Not measured: spool::unreferenced_staged (src/spool.rs) looks for each staged file in message_attachments by spool_id, and no schema has an index on that column. It runs on the service thread at the start and for the queue list and discard commands. With very many local attachments this may become slow. It is not reported as a finding because no slow case was shown.",
+  "Behaviour on Linux and on Windows was judged from the code only.",
+  "Earlier findings of this area that are not listed under coverage were not verified one by one."
+ ]
+}
