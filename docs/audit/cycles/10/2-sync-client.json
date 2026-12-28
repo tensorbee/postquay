@@ -1,0 +1,290 @@
+{
+ "summary": "The client side is sound in its main paths: one journal writer, receipts before replays, bounded passes and queues. Three changes are needed, all about what counts as a lost sign-in. Two earlier fixes are incomplete (SYNC-007, SYNC-002): an expired token taken from another thread, and a download longer than two token lives, both end a valid sign-in until a person connects again. A third, suspected, is a narrow race from the fix of ARCH8-001. All results come from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "SC10-001",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability / sign-in lifecycle",
+   "title": "A transfer thread that takes over an already expired shared token signs the computer out",
+   "location": "src/workers.rs: refresh (2874-2890), call_with_token (from 2935), refused_twice (2978), open_stream (~1620); TokenCache in start_transfers (~1190)",
+   "evidence": "Incomplete fix of SYNC-007. Each of the four threads of a profile has its own TokenCache {access_token, refused}; SignIn.token holds the newest token of the profile, without its expiry. refresh() returns the shared token whenever it differs from cache.refused ('Another thread of this profile renewed it already') and does not know whether that token still works. call_with_token allows one forget + acquire_token; a second 401 goes to refused_twice, which returns ReauthRequired for token_expired and invalid_token. The refresh secret is never tried on this path. src/server/auth/tokens.rs:539 answers TokenExpired for an expired token. The resulting status is ReauthRequired{invalid_token}; mark_profile_reauth (src/service.rs:18372) pauses every channel of the profile, and profiles::ended_by_server (src/profiles.rs:119) keeps that across a restart. No guard was found: the same logic is in open_stream and in download_attachment. The existing test two_threads_of_a_profile_renew_a_refused_token_once covers only a shared token that is still good.",
+   "reproduction": "1. Sign in and open an attachment, so the downloads thread caches token T1 (life 900 s). 2. After T1 expires the main worker renews; the shared token is T2. The downloads thread is idle and still holds T1. 3. T2 expires while the main worker has not renewed yet: the computer slept, or the websocket is down and the next 30 s heartbeat or poll is not due. 4. Open another attachment (or send a file, or run history retrieve, for the uploads and histories threads). T1 gets 401; refresh hands out T2; T2 gets 401; the job ends with ReauthRequired. Derived from the code, not run.",
+   "root_cause": "'Differs from the token I was refused' is taken to mean 'is valid', and the single retry is spent on that assumption instead of on a real renewal.",
+   "impact": "A valid sign-in is recorded as ended by the server. All remote channels of the profile stop sending and receiving until a person connects the computer again; a restart does not help. Waking a laptop and at once opening a file is an ordinary way to meet it.",
+   "recommendation": "Only a refusal of a token this thread has just renewed, or of the renewal itself, should end the sign-in. For example: after a 401 on a token taken from the shared slot, forget it and acquire once more, which then renews because refused equals the shared token. Alternatively keep the expiry with the shared token and do not hand out an expired one. Put this in one helper used by call_with_token, open_stream and download_attachment.",
+   "tradeoffs": "At most one more request in a rare case. Storing the expiry depends on the local clock, so the retry is the more robust form.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Unit test: cache.access_token = T1, shared token = T2, a remote that answers 401 to both and accepts only the token from refresh. Expect success with exactly one refresh, for call_with_token, open_stream and download_attachment. It must fail on the current code."
+  },
+  {
+   "id": "SC10-002",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability / downloads",
+   "title": "A download that outlives two access tokens signs the computer out, and progress never resets its attempts",
+   "location": "src/workers.rs: download_attachment (4253-4467), token_renewed and attempts; MAX_DOWNLOAD_ATTEMPTS (62)",
+   "evidence": "Incomplete fix of SYNC-002. token_renewed is set at the first 401 and never cleared; the next 401 removes the temp file and returns refused_twice, which is ReauthRequired for token_expired. The server ends an open download when its token expires (src/server/uploads.rs recheck_stream: context.expires_at <= now gives TokenExpired; default life 900 s), so a long download must renew more than once. attempts is raised at every break and never reset when bytes arrived, so the third break of any kind deletes the partial file, however far it got. The client has no overall limit that would end the transfer earlier: the streaming agent has only an idle timeout, and the 600 s deadline of PendingHydration only tells the caller that it is late. a_download_renews_a_token_that_ran_out covers one renewal without progress in between.",
+   "reproduction": "1. Download a 256 MiB attachment over a link of about 1 Mbit/s (about 36 minutes). 2. At the first expiry the server cuts the stream; the client resumes with Range, gets 401, renews, continues (token_renewed = true, attempts = 1). 3. At the next expiry, 900 s later, it is cut again (attempts = 2), resumes and gets 401. 4. token_renewed is already true, so the job ends with ReauthRequired and the partial file is deleted. The same happens below roughly 2.4 Mbit/s when the first token was already near its end, and below roughly 1.2 Mbit/s in any case. Derived from the code and arithmetic, not run.",
+   "root_cause": "Both limits count over the whole transfer instead of since the last progress.",
+   "impact": "Large files cannot be fetched on slow links, and trying pauses every channel of the profile until a new sign-in, which also survives a restart. On a link that breaks three times the download starts again from zero each time.",
+   "recommendation": "When next > written after a request, reset token_renewed and attempts. Two refusals without a byte in between still end the sign-in, and a dead link still ends after three attempts.",
+   "tradeoffs": "A link that delivers a little before each break keeps the downloads thread busy longer; it always moves forward, and the file size is bounded.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Unit test with a remote that sends one chunk, breaks, answers 401 until renewed, and repeats this three times: expect Verified and three renewals. A second test without progress must still return ReauthRequired after two 401s and Failed after three breaks."
+  },
+  {
+   "id": "SC10-003",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "category": "concurrency / recovery",
+   "title": "A background job dropped as overdue can be read as a lost sign-in",
+   "location": "src/workers.rs: run_worker (`if job.is_overdue() { continue; }`, ~1313), WorkerJob::is_overdue (1049); src/service.rs: DeferredRemote::poll (3521-3541), pending loop in daemon_loop (~905); src/profiles.rs: ended_by_server (119)",
+   "evidence": "Side effect of the fix of ARCH8-001. The worker drops an overdue job without an answer, which closes its reply channel. DeferredRemote::poll turns Disconnected into Panicked with ReauthRequired{worker_unavailable}. The daemon loop polls each entry before it looks at the deadline of the same entry. The job counts as overdue from 75 s after submit, and the deadline is set to 75 s slightly after submit. If the worker drops the job between the last poll before the deadline and the next one, the service sees Disconnected and not the deadline. DeferredKind::Session and the sync kinds apply that status, which pauses the profile. ended_by_server lists worker_panic but not worker_unavailable as a passing reason, so a restart does not repair it. only_a_background_read_becomes_overdue checks only is_overdue, not what the service makes of the dropped job.",
+   "reproduction": "The server accepts connections and does not answer, so the worker is held for 30 s by each request while heartbeats and reads queue up. A request ends within about one loop turn (10 ms, longer while the service thread is busy) after a queued heartbeat became 75 s old; the worker drops it in that moment and the next poll finds the channel closed. The window is narrow and was not reproduced; the path was followed in the code.",
+   "root_cause": "A closed channel means 'the worker died' to the service, but the worker also uses it for 'no longer wanted'.",
+   "impact": "Rare, but expensive: a server that hangs, which should only make the profile offline, stops all its channels until a new sign-in.",
+   "recommendation": "Answer a dropped job with WorkerReport::failed(WorkerFailure::Unavailable) instead of nothing. Also list worker_unavailable next to worker_panic in ended_by_server, because it says nothing about the server's decision.",
+   "tradeoffs": "None of note; an answer that nobody waits for is discarded.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Unit test: give run_worker a heartbeat job that is 76 s old and expect an Unavailable report on its channel. Add (worker_unavailable, false) to restore_remembers_that_the_server_ended_a_sign_in."
+  }
+ ],
+ "strengths": [
+  "Only the service thread writes the journal; workers and the wake supervisor report over channels.",
+  "Unclear publishes are settled by operation id and receipt before anything is sent again.",
+  "A stopped worker can neither use nor replace the stored secret of a newer sign-in (SignIn::while_current).",
+  "Regression and purge move unsent work to quarantine in one transaction, and nothing there is replayed by itself.",
+  "Downloaded files are hashed before use and checked again on each read; mismatches go to quarantine."
+ ],
+ "coverage": [
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "All non-test code read; of the tests only a few."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "All non-test code read; tests in part."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "ws.rs and mod.rs non-test code read, credential.rs 1-200, http.rs 14-160, 827-1060 and the download call; the remaining thin request wrappers in http.rs were not read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Lines 1-574 read, tests in part."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "All non-test code read; no defect found."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "All non-test code read; no defect found."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "All non-test code read; no defect found."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "All non-test code read; no defect found."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read the daemon loop, deferred and transfer state machines, hydration, sign-in, sign-out, resubmit, retrieve, sync scheduling and status handling. The rest of this large file was not read."
+  },
+  {
+   "module": "src/server/",
+   "depth": "skimmed",
+   "note": "Only what the client depends on: recheck_stream and the download route in uploads, token life and expiry."
+  },
+  {
+   "module": "src/bindings.rs, src/messages.rs",
+   "depth": "skimmed",
+   "note": "Only functions called from the paths above."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "full",
+   "note": "Error bodies are no longer written to the file and one renewal works. Incomplete for a second renewal: SC10-002."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "full",
+   "note": "Downloads, uploads and histories have their own threads and share a token. Incomplete when the shared token has expired too: SC10-001."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "Overdue background reads are dropped. The silent drop has a side effect: SC10-003."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. queue_pass renews a closed session."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. reconcile_publish checks the receipt after a refusal."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. Download progress is matched by the local channel id."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. settle_hydration checks for deleted and detached channels."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. A partial thread is refused and removed messages stay placeholders."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. A page that cannot be parsed is retried after 30 s."
+  },
+  {
+   "module": "LC-001",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. Pausing and resuming leave final channel states alone."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. end_retirement_pass is in place."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. apply_worker_status ignores late reports after a revocation."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. retry_fetch is in place."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. Brackets of IPv6 addresses are trimmed."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. wake_once_each is in place."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. The publish arm keeps a consented row queued."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. wait_for_journal is in place."
+  },
+  {
+   "module": "LC8-04",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. follow_assignment is in place."
+  },
+  {
+   "module": "LC9-01",
+   "depth": "partial",
+   "note": "Seen in the current code. The test body was not read. UnsettledHydrations writes the end again until it is stored."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "full",
+   "note": "A disabled account and a busy server are told apart; a_download_understands_why_it_was_refused covers both and can fail."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "full",
+   "note": "refused_twice uses the server's code; the same test covers it."
+  },
+  {
+   "module": "SC8-001",
+   "depth": "partial",
+   "note": "Client side only: a lost answer to a renewal is Unavailable and the secret is kept. The server side was not verified."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "full",
+   "note": "Attempts are reset only by progress; the test checks both directions and can fail."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "full",
+   "note": "The stream maps a locked store to Locked; the test compares it with grant_revoked and can fail."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "full",
+   "note": "Retired messages stay placeholders; the test covers a retired and a stale page and can fail."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "full",
+   "note": "StoreCheck and reopen_profile start a new worker, channels and queue again; the test covers locked, asked and opened, and can fail."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "A channel whose roster cannot be read is skipped and found later; the first of the two named tests was read and can fail."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "follow_owners uses own_agents of the snapshot and an older server changes nothing; the client test can fail. The server test was not read."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "full",
+   "note": "is_undone compares generations; the test covers an undone and a current archive and can fail."
+  },
+  {
+   "module": "ARCH9-001",
+   "depth": "full",
+   "note": "An entry whose upload rows are missing or unreadable is not published; the test covers both and can fail."
+  },
+  {
+   "module": "ARCH4-004",
+   "depth": "partial",
+   "note": "Rejection accepted on the measurements recorded in findings.md; the per-message and per-thread reads of a snapshot are bounded. Not measured here."
+  }
+ ],
+ "checks_run": [
+  "Read the source with sed and grep, following calls from the client modules into src/service.rs and the server's token and download checks.",
+  "Read the regression tests named in the coverage notes and judged whether they could fail.",
+  "Parsed this report with Python's json module and compared its fields with the schema by script."
+ ],
+ "limitations": [
+  "No build, test, benchmark, network, git, docker or process inspection, as the brief requires. No finding was reproduced by running it.",
+  "Most test bodies were not read; coverage notes say so where a fix was checked in the code only.",
+  "Earlier findings of this area without an entry in coverage were not individually verified.",
+  "changes.diff was not reviewed line by line; the current code was read instead."
+ ],
+ "release_blockers": []
+}

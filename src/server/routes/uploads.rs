@@ -129,6 +129,13 @@ fn takes_chunk(status: &uploads::UploadStatus, offset: u64) -> Result<(), AuthEr
     }
 }
 
+/// Bring everything to the disk. The error of the last write is told only by
+/// `flush`; `sync_all` alone would hide it.
+async fn finish_writes(file: &mut tokio::fs::File) -> std::io::Result<()> {
+    tokio::io::AsyncWriteExt::flush(file).await?;
+    file.sync_all().await
+}
+
 /// Append one chunk: `PATCH /v1/uploads/{upload_id}?offset=N`.
 pub async fn upload_chunk(
     State(state): State<AppState>,
@@ -240,7 +247,7 @@ pub async fn upload_chunk(
     if written == 0 {
         return AuthError::InvalidPayload.into_response();
     }
-    if let Err(error) = file.sync_all().await {
+    if let Err(error) = finish_writes(&mut file).await {
         tracing::error!(error = %error, "upload stage could not be synced");
         let _ = file.set_len(status.offset).await;
         return AuthError::Internal.into_response();
@@ -931,11 +938,23 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{disposition, settle};
+    use super::{disposition, finish_writes, settle};
     use crate::server::uploads::UploadLocks;
     use axum::response::IntoResponse;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_chunk_that_was_not_written_is_an_error() {
+        let directory = tempfile::tempdir().expect("folder");
+        let path = directory.path().join("stage");
+        std::fs::write(&path, b"").expect("stage");
+        // Open for reading only: the disk refuses the write, as a full one does.
+        let mut file = tokio::fs::File::open(&path).await.expect("open");
+        // tokio writes in the background and tells the error afterwards.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut file, b"synthetic").await;
+        assert!(finish_writes(&mut file).await.is_err());
+    }
 
     #[tokio::test]
     async fn a_request_that_timed_out_keeps_its_upload_until_the_writer_answered() {

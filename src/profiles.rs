@@ -121,7 +121,12 @@ fn ended_by_server(row: &ProfileRow) -> bool {
     row.observed_state == REAUTH_REQUIRED
         && !matches!(
             row.last_error.as_deref(),
-            None | Some("credential_not_found" | "credential_store_unavailable" | "worker_panic")
+            None | Some(
+                "credential_not_found"
+                    | "credential_store_unavailable"
+                    | "worker_panic"
+                    | "worker_unavailable"
+            )
         )
 }
 
@@ -380,6 +385,10 @@ impl ProfileRuntime {
             );
         }
         Ok(runtime)
+    }
+
+    pub fn status(&self, profile_id: &str) -> Option<&str> {
+        self.by_id(profile_id).map(|entry| entry.status.as_str())
     }
 
     /// Somebody may have opened the credential store, so do not wait to ask it.

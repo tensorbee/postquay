@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react'
 import { PasswordForm } from '@/components/password'
+import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
-import { api, ApiError, type Me, type ServerState } from '@/lib/api'
+import { Problem } from '@/components/ui/field'
+import { api, ApiError, useAction, type Me, type ServerState } from '@/lib/api'
 import { signWithPasskey } from '@/lib/passkeys'
 import { IDENTITY_CHANGED } from '@/lib/session'
 
@@ -23,6 +25,27 @@ async function usePasskey(me: Me) {
     window.dispatchEvent(new Event(IDENTITY_CHANGED))
     throw new Error('That passkey belongs to someone else, who is now signed in.')
   }
+}
+
+function PasskeyInstead({ me, onDone }: { me: Me; onDone: () => void }) {
+  const { busy, error, run } = useAction()
+  return (
+    <div className="mt-4 grid gap-2">
+      <Problem>{error}</Problem>
+      <Button
+        variant="outline"
+        disabled={busy}
+        onClick={() =>
+          run(async () => {
+            await usePasskey(me)
+            onDone()
+          })
+        }
+      >
+        Use a passkey instead
+      </Button>
+    </div>
+  )
 }
 
 interface Question {
@@ -57,11 +80,11 @@ export function useRecentSignIn(me: Me): {
     <Dialog
       open={asked !== undefined}
       onClose={() => {
-        asked?.refused(new Error('Nothing was changed. Enter your password to go on.'))
+        asked?.refused(new Error('Nothing was changed. Confirm that it is you to go on.'))
         setAsked(undefined)
       }}
       title="Confirm it is you"
-      description="You signed in a while ago. Enter your password to go on."
+      description="You signed in a while ago. Confirm that it is you to go on."
     >
       <PasswordForm
         kind="current"
@@ -73,6 +96,15 @@ export function useRecentSignIn(me: Me): {
           asked?.answered()
         }}
       />
+      {me.has_passkey && 'PublicKeyCredential' in window ? (
+        <PasskeyInstead
+          me={me}
+          onDone={() => {
+            setAsked(undefined)
+            asked?.answered()
+          }}
+        />
+      ) : null}
     </Dialog>
   )
   return { recently, question }

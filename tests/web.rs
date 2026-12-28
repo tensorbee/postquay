@@ -135,9 +135,13 @@ impl Browser {
     }
 
     fn post(&self, path: &str, body: Value) -> Reply {
+        self.change("POST", path, body)
+    }
+
+    fn change(&self, method: &str, path: &str, body: Value) -> Reply {
         send(
             agent()
-                .post(&format!("{}{path}", self.origin))
+                .request(method, &format!("{}{path}", self.origin))
                 .set("cookie", &self.cookies())
                 .set("origin", &self.origin)
                 .set("x-postquay-csrf", &self.csrf),
@@ -517,11 +521,35 @@ fn a_link_or_key_needs_a_recent_sign_in() {
         let refused = browser.post(path, body.clone());
         assert_eq!(code_of(&refused), Some("passkey_required"), "{path}");
     }
+    // Nor more rights. Taking them away needs no question.
+    operator(server.address, &["invite", "ravi"]);
+    let people = browser.get("/web/api/people").body;
+    let ravi = people["people"]
+        .as_array()
+        .expect("people")
+        .iter()
+        .find(|person| person["handle"] == "ravi")
+        .expect("ravi");
+    let ravi = format!(
+        "/web/api/people/{}",
+        ravi["account_id"].as_str().expect("account")
+    );
+    let state = |browser: &Browser, body: Value| {
+        let reply = browser.change("PATCH", &ravi, body);
+        (reply.status, code_of(&reply).map(str::to_owned))
+    };
+    let asked = (403, Some("passkey_required".to_owned()));
+    assert_eq!(state(&browser, json!({"state": "disabled"})), (200, None));
+    assert_eq!(state(&browser, json!({"state": "active"})), asked);
+    assert_eq!(state(&browser, json!({"role": "admin"})), asked);
     let confirmed = browser.post("/web/api/password/confirm", json!({"password": password}));
     let browser = password_browser(&server, &confirmed);
     for (path, body) in &asks {
         let made = browser.post(path, body.clone());
         assert_eq!(made.status, 200, "{path} {}", made.body);
+    }
+    for body in [json!({"state": "active"}), json!({"role": "admin"})] {
+        assert_eq!(state(&browser, body), (200, None));
     }
 }
 

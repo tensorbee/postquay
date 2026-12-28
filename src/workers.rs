@@ -896,6 +896,9 @@ struct TokenCache {
     access_token: Option<Zeroizing<String>>,
     /// The token this thread last saw refused, so it is not taken again.
     refused: Option<Zeroizing<String>>,
+    /// The token comes from a renewal by this thread. One that another thread
+    /// renewed may have run out since.
+    renewed: bool,
     shared: SharedToken,
 }
 
@@ -941,6 +944,7 @@ impl TokenCache {
         Self {
             access_token,
             refused: None,
+            renewed: false,
             shared,
         }
     }
@@ -1311,6 +1315,11 @@ fn run_worker(
         match receiver.recv_timeout(WORKER_SOCKET_POLL) {
             Ok(job) => {
                 if job.is_overdue() {
+                    // Without an answer the service would take the worker for
+                    // broken, and the sign-in with it.
+                    let _ = job
+                        .reply
+                        .send(WorkerReport::failed(WorkerFailure::Unavailable));
                     continue;
                 }
                 let WorkerJob { request, reply, .. } = job;
@@ -1615,8 +1624,8 @@ fn reconnect_delay(
 
 /// Acquire a token and open the profile's hint socket. The token stays in
 /// worker memory; the error carries only a bounded `Retry-After`. A 401/403 at
-/// the upgrade may mean the cached access token expired, so the worker forces
-/// exactly one refresh before it treats the credential as lapsed.
+/// the upgrade may mean the cached access token expired, so the worker renews it
+/// before it treats the credential as lapsed.
 fn open_stream(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -1624,25 +1633,28 @@ fn open_stream(
     remote: &dyn RemoteApi,
     stream_client: &dyn StreamClient,
 ) -> Result<Box<dyn StreamTransport>, ws::StreamError> {
-    let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
-    match stream_client.connect(&identity.origin, &token) {
-        Ok(transport) => Ok(transport),
-        // Only a 401/403 at the upgrade may mean the cached access token
-        // expired; a 1008 close means the grant or membership lapsed and a
-        // refresh cannot help.
-        Err(error)
-            if matches!(
-                error.failure,
-                ws::StreamFailure::Auth {
-                    code: "invalid_token"
-                }
-            ) =>
-        {
-            cache.forget();
-            let token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
-            stream_client.connect(&identity.origin, &token)
+    let mut token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+    let mut renewed = false;
+    loop {
+        match stream_client.connect(&identity.origin, &token) {
+            // Only a 401/403 at the upgrade may mean the cached access token
+            // expired; a 1008 close means the grant or membership lapsed and a
+            // refresh cannot help.
+            Err(error)
+                if !renewed
+                    && matches!(
+                        error.failure,
+                        ws::StreamFailure::Auth {
+                            code: "invalid_token"
+                        }
+                    ) =>
+            {
+                cache.forget();
+                token = acquire_token(cache, identity, store, remote).map_err(stream_error)?;
+                renewed = cache.renewed;
+            }
+            answer => return answer,
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -2884,6 +2896,7 @@ fn refresh(
     {
         // Another thread of this profile renewed it already.
         cache.access_token = Some(token.clone());
+        cache.renewed = false;
         return Ok(token.to_string());
     }
     let Some(reference) = identity.credential_ref.as_deref() else {
@@ -2912,6 +2925,7 @@ fn refresh(
             }
             let token = credentials.access_token.to_string();
             cache.access_token = Some(Zeroizing::new(token.clone()));
+            cache.renewed = true;
             *newest = Some(Zeroizing::new(token.clone()));
             Ok(token)
         }
@@ -2930,8 +2944,9 @@ fn refresh(
     }
 }
 
-/// Call one remote operation with the cached token. A 401 forces exactly one
-/// refresh and retry; a second 401 marks only this profile reauthentication.
+/// Call one remote operation with the cached token. A 401 forces a refresh and
+/// another try; a 401 for a token that was renewed for it marks only this
+/// profile reauthentication.
 fn call_with_token<F>(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -2956,21 +2971,21 @@ where
         }
         Ok::<_, ClientError>(response)
     };
-    let token = acquire_token(cache, identity, store, remote)?;
-    let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
-    if response.status != 401 {
-        return Ok(response);
-    }
-    // The cached token was rejected: force exactly one refresh before the
-    // retry. Without clearing it, `acquire_token` would return the same token.
-    cache.forget();
-    let token = acquire_token(cache, identity, store, remote)?;
-    let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
-    if response.status == 401 {
+    let mut token = acquire_token(cache, identity, store, remote)?;
+    let mut renewed = false;
+    loop {
+        let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
+        if response.status != 401 {
+            return Ok(response);
+        }
+        // Without clearing it, `acquire_token` would return the same token.
         cache.forget();
-        return Err(refused_twice(&response));
+        if renewed {
+            return Err(refused_twice(&response));
+        }
+        token = acquire_token(cache, identity, store, remote)?;
+        renewed = cache.renewed;
     }
-    Ok(response)
 }
 
 /// A renewed token was refused as well. The server's code says whether somebody
@@ -4272,6 +4287,7 @@ fn download_attachment(
     let mut token_renewed = false;
     let mut written = offset;
     let mut attempts = 0;
+    let mut restarts = 0;
     loop {
         let range = (written > 0).then(|| format!("bytes={written}-"));
         let mut file_error = false;
@@ -4322,6 +4338,12 @@ fn download_attachment(
             }
             result => result,
         };
+        if next > written {
+            // It got further. A large file may outlive several tokens and
+            // several breaks of a slow link.
+            token_renewed = false;
+            attempts = 0;
+        }
         match result {
             Ok(meta) => {
                 if file_error {
@@ -4351,8 +4373,8 @@ fn download_attachment(
                                 return Err(WorkerFailure::Unavailable);
                             }
                             written = 0;
-                            attempts += 1;
-                            if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                            restarts += 1;
+                            if restarts >= MAX_DOWNLOAD_ATTEMPTS {
                                 files.remove(temp);
                                 return Err(WorkerFailure::Unavailable);
                             }
@@ -4364,7 +4386,6 @@ fn download_attachment(
                     401 if !token_renewed => {
                         // The short-lived token ran out. Renew it once, as every
                         // other request does; nothing was written to the file.
-                        token_renewed = true;
                         cache.forget();
                         token = match acquire_token(cache, identity, store, remote) {
                             Ok(token) => token,
@@ -4373,6 +4394,7 @@ fn download_attachment(
                                 return Err(failure);
                             }
                         };
+                        token_renewed = cache.renewed;
                     }
                     401 => {
                         cache.forget();
@@ -5634,6 +5656,44 @@ mod tests {
         assert_eq!(remote.refreshes(), 1, "each stored secret works once");
     }
 
+    /// The computer slept: what the other thread renewed has run out as well.
+    #[test]
+    fn a_token_that_another_thread_renewed_may_have_run_out_too() {
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let caches = || {
+            let shared = SignIn::new(Some(Zeroizing::new("pqa_SECOND".to_owned())));
+            TokenCache::new(Some(Zeroizing::new("pqa_FIRST".to_owned())), shared)
+        };
+        let remote = RefreshOnce::default();
+        let mut seen = Vec::new();
+        let answer = call_with_token(&mut caches(), &identity(), &store, &remote, |token| {
+            seen.push(token.to_owned());
+            Ok(if token == "pqa_ROTATED" {
+                session_response()
+            } else {
+                refusal(401, "token_expired")
+            })
+        });
+        assert_eq!(answer.expect("a valid sign-in").status, 201);
+        assert_eq!(seen, ["pqa_FIRST", "pqa_SECOND", "pqa_ROTATED"]);
+
+        // A token renewed for this request is the last one tried.
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        let mut tries = 0;
+        let remote = RefreshOnce::default();
+        let answer = call_with_token(&mut caches(), &identity(), &store, &remote, |_| {
+            tries += 1;
+            Ok(refusal(401, "token_expired"))
+        });
+        assert_eq!(answer.err(), Some(WorkerFailure::ReauthRequired));
+        assert_eq!(tries, 3);
+    }
+
     /// Answers a renewal, and may see its worker stopped in the meantime.
     struct RenewalAnswer {
         response: HttpResponse,
@@ -5834,6 +5894,30 @@ mod tests {
             job.since -= Duration::from_secs(age);
             assert_eq!(job.is_overdue(), overdue);
         }
+    }
+
+    #[test]
+    fn a_read_that_is_not_made_is_answered() {
+        let (jobs, _events, handle) = spawn_stream_worker_with(
+            identity_without_secret(),
+            Arc::new(crate::client::credential::MemoryStore::new()),
+            Arc::new(NoAuth),
+            Arc::new(NeverRemote),
+            Arc::new(crate::client::ws::TungsteniteStreamClient::new()),
+            Some("pqa_SYNTHETIC".to_owned()),
+        );
+        let (reply, answer) = mpsc::channel();
+        let request = WorkerRequest::HeartbeatSession {
+            channel_id: String::new(),
+            agent_id: String::new(),
+        };
+        let mut job = WorkerJob::new(request, reply);
+        job.since -= Duration::from_secs(76);
+        jobs.send(job).expect("job");
+        let report = answer.recv_timeout(Duration::from_secs(5)).expect("answer");
+        assert!(matches!(report.status, WorkerStatus::Offline { .. }));
+        drop(jobs);
+        handle.join().expect("worker");
     }
 
     #[test]
@@ -8044,6 +8128,8 @@ mod tests {
         ignore_range: bool,
         /// The access token ran out: the first request is refused.
         expired: bool,
+        /// Each token is good for one byte, and then the link breaks.
+        trickle: bool,
         /// The answer to the first request, instead of the file.
         refusal: Option<(u16, &'static str)>,
     }
@@ -8057,6 +8143,7 @@ mod tests {
                 fail_all: false,
                 ignore_range: false,
                 expired: false,
+                trickle: false,
                 refusal: None,
             }
         }
@@ -8064,7 +8151,10 @@ mod tests {
 
     impl RemoteApi for DownloadRemote {
         fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
-            assert!(self.expired, "a cached token needs no refresh");
+            assert!(
+                self.expired || self.trickle,
+                "a cached token needs no refresh"
+            );
             refresh_ok()
         }
         fn create_channel(&self, _: &str, _: &str, _: &Value) -> Result<HttpResponse, ClientError> {
@@ -8102,7 +8192,7 @@ mod tests {
             if self.fail_all {
                 return Err(ClientError::ServiceUnavailable);
             }
-            if self.expired && call == 0 {
+            if (self.expired && call == 0) || (self.trickle && call.is_multiple_of(2)) {
                 return Ok(DownloadMeta {
                     status: 401,
                     content_range: None,
@@ -8136,6 +8226,10 @@ mod tests {
             } else {
                 self.payload.len()
             };
+            if self.trickle && start + 1 < end {
+                sink(&self.payload[start..=start])?;
+                return Err(ClientError::ServiceUnavailable);
+            }
             for chunk in self.payload[start..end].chunks(crate::client::http::DOWNLOAD_CHUNK_BYTES)
             {
                 sink(chunk)?;
@@ -8305,6 +8399,24 @@ mod tests {
         let (_directory, temp, final_path, quarantine) = download_paths();
         let outcome = run_download(&remote, &temp, &final_path, &quarantine, 8, &expected);
         assert!(matches!(outcome, DownloadOutcome::Verified { .. }));
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    }
+
+    /// A large file outlives several tokens and several breaks of a slow link.
+    #[test]
+    fn a_download_that_gets_further_goes_on() {
+        let payload: Vec<u8> = (0..12u8).collect();
+        let expected = digest(&payload);
+        let remote = DownloadRemote {
+            trickle: true,
+            ..DownloadRemote::new(payload.clone())
+        };
+        let (_directory, temp, final_path, quarantine) = download_paths();
+        let outcome = run_download(&remote, &temp, &final_path, &quarantine, 12, &expected);
+        assert!(
+            matches!(outcome, DownloadOutcome::Verified { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     }
 

@@ -53,6 +53,9 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
    access history. An older binary refuses a newer schema with
    `unsupported_schema`; restoring the database backup is the only correct
    downgrade. Never run a migration down.
+   People, computers, keys, passwords and passkeys return as they were when the
+   backup was made. List those removed since then, and remove them again after
+   step 5 before you let anybody else reach the server.
 5. Start the unit:
    `systemctl start postquay.service`
 6. Validate the restored state:
@@ -73,7 +76,10 @@ replacement host. Copy the newest completed backup set (the directory carrying
 `postquay` and mode `0640`, so that the service can read it. It names an absent
 or empty `data_dir`. Then run
 `postquay backup restore --config /etc/postquay/server.toml --set <set> --deletions <log>`
-as root, then `chown -R postquay:postquay` on the `data_dir`. Start the unit, run `--check-config`, verify `/livez` and
+as root, then `chown -R postquay:postquay` on the `data_dir`. People, computers,
+keys, passwords and passkeys return as they were when the backup was made: list
+those removed since then and remove them again before you let anybody else reach
+the server. Start the unit, run `--check-config`, verify `/livez` and
 `/readyz`, then a synthetic sign-in, the message and attachment digests, the
 refused revoked device and disabled membership, and `recovery_ms` from the
 restore output. Run `deploy/pilot-check.sh --restore-host` and record the

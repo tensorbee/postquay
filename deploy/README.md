@@ -170,7 +170,10 @@ Use synthetic data only:
    the backup then come back.
    The restore verifies every digest and the SQLite integrity, applies the
    exported revocations, ends sessions and expires interrupted uploads before
-   it renames the tree into place; it never binds. Start the unit and verify a
+   it renames the tree into place; it never binds. **People, computers, keys,
+   passwords and passkeys return as they were when the backup was made. List
+   those removed since then and remove them again before you let anybody else
+   reach the server.** Start the unit and verify a
    synthetic sign-in, the message and attachment digests, the refused revoked
    device and disabled membership, and the `recovery_ms` the command printed.
    Record the measured recovery time and the data gap. Sets are plaintext by

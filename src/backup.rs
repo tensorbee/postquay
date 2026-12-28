@@ -2520,6 +2520,12 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), BackupError> {
     let temporary = directory.join(format!("{name}.tmp"));
     write_file(&temporary, body, true)?;
     std::fs::rename(&temporary, path).map_err(|_| BackupError::write_failed())?;
+    // The parent of a bare file name is empty.
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
     sync_dir(directory).map_err(|_| BackupError::write_failed())?;
     Ok(())
 }
@@ -2544,12 +2550,12 @@ fn restrict_umask() {
 fn restrict_umask() {}
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

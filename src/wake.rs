@@ -798,14 +798,36 @@ pub enum WakeReport {
         channel_id: String,
         message_id: String,
     },
-    /// The child exited (`launched`) or was killed at `max_runtime` (`timeout`),
-    /// or the spawn failed (`failed`).
+    /// The child exited (`launched`), was killed at `max_runtime` (`timeout`),
+    /// or could not be started or ended with an error (`failed`).
     Finished {
         binding_id: String,
         channel_id: String,
         message_id: String,
         outcome: &'static str,
     },
+}
+
+fn session_started(connection: &Connection, report: &WakeReport) -> bool {
+    let (WakeReport::Started {
+        binding_id,
+        channel_id,
+        message_id,
+    }
+    | WakeReport::Finished {
+        binding_id,
+        channel_id,
+        message_id,
+        ..
+    }) = report;
+    connection
+        .query_row(
+            "SELECT session_started_at IS NOT NULL FROM wake_records
+             WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+            params![channel_id, message_id, binding_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
 }
 
 pub fn apply_report(connection: &Connection, report: &WakeReport) {
@@ -849,7 +871,10 @@ pub fn apply_report(connection: &Connection, report: &WakeReport) {
         } => {
             let (state, class) = match *outcome {
                 OUTCOME_TIMEOUT => (OUTCOME_TIMEOUT, Some(CLASS_TIMEOUT)),
-                OUTCOME_FAILED => (OUTCOME_FAILED, Some(CLASS_LAUNCH_FAILED)),
+                // An agent that read its messages was launched, however it ended.
+                OUTCOME_FAILED if !session_started(connection, report) => {
+                    (OUTCOME_FAILED, Some(CLASS_LAUNCH_FAILED))
+                }
                 _ => (OUTCOME_LAUNCHED, None),
             };
             let _ = connection.execute(
@@ -1068,12 +1093,16 @@ fn supervise(
                 continue;
             }
             match entry.child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
                     let _ = reports.send(WakeReport::Finished {
                         binding_id: entry.binding_id.clone(),
                         channel_id: entry.channel_id.clone(),
                         message_id: entry.message_id.clone(),
-                        outcome: OUTCOME_LAUNCHED,
+                        outcome: if status.success() {
+                            OUTCOME_LAUNCHED
+                        } else {
+                            OUTCOME_FAILED
+                        },
                     });
                     entry.ended = true;
                 }
@@ -2179,6 +2208,58 @@ mod tests {
         assert_eq!(lines.next(), Some("two words"));
         assert_eq!(lines.next(), None);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_ends_with_an_error_is_reported() {
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "exit 3".to_owned()],
+            cwd: std::env::temp_dir(),
+            max_runtime: Duration::from_secs(5),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            assert!(Instant::now() < deadline, "no report");
+            match supervisor.try_report() {
+                Some(report @ WakeReport::Finished { .. }) => break report,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        supervisor.stop();
+
+        let journal = journal();
+        let connection = journal.connection();
+        let outcome = |started: Option<&str>| -> (String, Option<String>) {
+            connection
+                .execute("DELETE FROM wake_records", [])
+                .expect("clear");
+            connection
+                .execute(
+                    "INSERT INTO wake_records (channel_id, message_id, agent_id, binding_id,
+                         received_at, wake_requested_at, session_started_at, updated_at)
+                     VALUES (?1, ?2, 'infra', ?3, '2026', '2026', ?4, '2026')",
+                    params![CHANNEL, MESSAGE, BINDING, started],
+                )
+                .expect("record");
+            apply_report(connection, &report);
+            connection
+                .query_row(
+                    "SELECT wake_outcome, failure_class FROM wake_records",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("outcome")
+        };
+        let class = Some(CLASS_LAUNCH_FAILED.to_owned());
+        assert_eq!(outcome(None), (OUTCOME_FAILED.to_owned(), class));
+        // It read its messages, so it was there.
+        assert_eq!(outcome(Some("2026")), (OUTCOME_LAUNCHED.to_owned(), None));
     }
 
     #[test]

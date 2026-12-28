@@ -5202,7 +5202,7 @@ fn session_launch(
     }
 
     let ended = session::run_to_end(&program, &args, capability, folder.unwrap_or(root));
-    let _ = service::session_revoke(session_id);
+    let _ = service::session_ended(session_id);
     match ended {
         Ok(Ok(status)) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
         Err(HandleError::Unsupported) => failure(ErrorBody::unsupported_platform()),
@@ -5936,8 +5936,8 @@ All commands:
                                 session of its own, so let postquay open one:
                                 --launcher /PATH/TO/postquay and one
                                 --launcher-arg for each word of `session launch
-                                --binding UUID -- TOOL ARG...`, where TOOL does
-                                one fixed task and ends. Enabling shows the exact
+                                --binding UUID -- /PATH/TO/TOOL ARG...`, where
+                                TOOL does one fixed task and ends. Enabling shows the exact
                                 launcher and cwd and needs a terminal
                                 confirmation or --yes (confirmation_required,
                                 exit 2 otherwise); --disable needs neither and

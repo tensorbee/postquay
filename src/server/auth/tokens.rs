@@ -736,6 +736,8 @@ fn issue_credentials(
         )
         .map_err(|_| AuthError::Internal)?;
 
+    remove_expired(transaction, now)?;
+
     let access_token = new_secret(ACCESS_TOKEN_PREFIX);
     let access_hash = hash_secret(&access_token);
     transaction
@@ -770,6 +772,39 @@ fn issue_credentials(
         organisation_id: Some(org.org_id.clone()),
         organisation_name: Some(org.name.clone()),
     })
+}
+
+/// How long a token is still known after it ran out.
+const KEEP_EXPIRED: Duration = Duration::from_secs(24 * 60 * 60);
+/// More than one renewal adds, so that an older server catches up as well.
+const REMOVE_AT_ONCE: usize = 100;
+
+/// Remove access tokens and used secrets that ran out long ago. The last secret
+/// of each computer stays: it still says why a sign-in ended.
+fn remove_expired(
+    transaction: &rusqlite::Transaction<'_>,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let before = rfc3339_utc(
+        now.checked_sub(KEEP_EXPIRED)
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    for (table, which) in [
+        ("access_tokens", ""),
+        ("refresh_credentials", "consumed_at IS NOT NULL AND "),
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN
+                         (SELECT rowid FROM {table} WHERE {which}expires_at < ?1
+                          ORDER BY expires_at LIMIT {REMOVE_AT_ONCE})"
+                ),
+                params![before],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
+    Ok(())
 }
 
 fn revoke_device_credentials(
@@ -1233,6 +1268,57 @@ mod tests {
             AuthError::RefreshReuse
         );
         drop(lost);
+    }
+
+    #[test]
+    fn what_ran_out_long_ago_is_removed() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let day = 86_400;
+        let (access, refresh_ttl) = (Duration::from_secs(900), Duration::from_secs(3 * day));
+        // This one is never used again. Its secret still says why it ended.
+        connect(&mut connection, 1_000, None).expect("another computer");
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
+        let mut secret = issued.refresh_secret.to_string();
+        for renewal in 1..=80 {
+            let next = refresh(
+                &mut connection,
+                &secret,
+                at(1_000 + renewal * day),
+                access,
+                refresh_ttl,
+            )
+            .expect("renewal");
+            secret = next.refresh_secret.to_string();
+        }
+        let count = |sql: &str| -> i64 {
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count")
+        };
+        assert!(count("SELECT count(*) FROM access_tokens") <= 3);
+        assert!(count("SELECT count(*) FROM refresh_credentials") <= 7);
+        assert_eq!(
+            count("SELECT count(*) FROM refresh_credentials WHERE consumed_at IS NULL"),
+            2
+        );
+        for (table, which) in [
+            ("access_tokens", ""),
+            ("refresh_credentials", "consumed_at IS NOT NULL AND "),
+        ] {
+            let plan: String = connection
+                .query_row(
+                    &format!(
+                        "EXPLAIN QUERY PLAN SELECT rowid FROM {table}
+                         WHERE {which}expires_at < '2026' ORDER BY expires_at"
+                    ),
+                    [],
+                    |row| row.get(3),
+                )
+                .expect("plan");
+            assert!(plan.contains("_by_expiry"), "{plan}");
+        }
     }
 
     #[test]

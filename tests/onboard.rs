@@ -349,6 +349,22 @@ fn a_new_person_needs_one_link_and_two_commands() {
     );
     text(&output);
 
+    // A private channel is made first, and then a folder is connected to it.
+    text(&sam.run(&[
+        "channel",
+        "create",
+        "secrets",
+        "--profile",
+        after[0]["name"].as_str().expect("profile"),
+        "--agent",
+        "api",
+    ]));
+    let private = private_tempdir();
+    let connect = ["here", "--channel", "secrets", "--agent", "api", "--yes"];
+    let ready = text(&sam.run_in(private.path(), &connect, ""));
+    assert!(ready.contains("agent api in channel secrets"), "{ready}");
+    text(&sam.run_in(private.path(), &["run", "true"], ""));
+
     // A folder nobody set up says what to do.
     let empty = private_tempdir();
     let refused = sam.run_in(empty.path(), &["run", "true"], "");

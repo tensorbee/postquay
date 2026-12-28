@@ -650,9 +650,12 @@ fn export_pending(
             .open(&path)
             .map_err(|_| ErrorBody::export_failed())?;
         let text = Value::Object(object).to_string();
+        // The originals may be deleted next.
         file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
             .map_err(|_| ErrorBody::export_failed())?;
     }
+    crate::backup::sync_dir(directory).map_err(|_| ErrorBody::export_failed())?;
     Ok(rows.len())
 }
 

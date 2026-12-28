@@ -55,7 +55,9 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       await people.reload()
     }, what)
   const change = (person: Person, body: object) =>
-    act(`Change ${person.name}`, () => api('PATCH', `/people/${person.account_id}`, body))
+    act(`Change ${person.name}`, () =>
+      recently(() => api('PATCH', `/people/${person.account_id}`, body)),
+    )
   const link = (person: Person, purpose: 'person' | 'passkey') =>
     act(`Make a link for ${person.name}`, async () => {
       const made = await recently(() =>

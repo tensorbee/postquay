@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -248,6 +249,13 @@ fn a_session_reaches_commands_of_programs_that_close_the_handle() {
     };
     let refused = stranger(&["agent", "context", "--json"]);
     assert!(refused.contains("session_required"), "{refused}");
+    // A sandbox that keeps a program from asking does not make it the operator.
+    let socket = home.join(format!("r{launcher}"));
+    let modes = |mode| fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
+    modes(0o000);
+    let unanswered = stranger(&["channel", "list", "--all"]);
+    modes(0o600);
+    assert!(unanswered.contains("operator_forbidden"), "{unanswered}");
     session.finish();
     // The session is over, and so is what it forbade.
     let listed = stranger(&["channel", "list", "--all"]);

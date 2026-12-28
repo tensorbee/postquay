@@ -3960,6 +3960,8 @@ impl LiveState {
                             if apply {
                                 self.history_apply_after_preview = false;
                                 if let Some(preview_id) = preview_id {
+                                    // It takes the place of a waiting policy read.
+                                    self.history_policy_loading = false;
                                     self.pending_action =
                                         Some(OperatorAction::HistoryApply { preview_id });
                                 }
@@ -4325,7 +4327,12 @@ impl LiveState {
             OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
                 self.lifecycle_loading = false;
             }
-            OperatorAction::HistoryPreview { .. } => self.history_loading = false,
+            OperatorAction::HistoryPreview { .. } => {
+                self.history_loading = false;
+                // Whoever asks for the next preview may only want to look.
+                self.history_apply_after_preview = false;
+                self.history_trim_after_preview = false;
+            }
             OperatorAction::HistoryPolicyStatus { .. } => {
                 self.history_policy_loading = false;
                 self.policy_form_says(reason);
@@ -8919,6 +8926,16 @@ mod tests {
             };
             submit_action(&mut state, &busy, action);
             assert_eq!(state.action_notice.as_deref(), Some(BUSY));
+            if key == 'z' {
+                // F removes something once its preview is there. This one never
+                // comes, and the next may only be meant to look.
+                let KeyAction::Submit(action) = state.handle_key(KeyCode::Char('f')) else {
+                    panic!("F previews first");
+                };
+                assert!(state.history_apply_after_preview);
+                submit_action(&mut state, &busy, action);
+                assert!(!state.history_apply_after_preview);
+            }
             let waits = [
                 state.update_loading,
                 state.coord_loading,

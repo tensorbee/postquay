@@ -37,7 +37,7 @@ const MAX_PASSKEYS: i64 = 20;
 /// left open cannot be given a permanent way in.
 const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
 
-/// Refuse a new passkey, password, link or key from a browser whose person
+/// Refuse a new passkey, password, link, key or administrator from a browser whose person
 /// signed in too long ago.
 pub fn require_recent(session: &WebSession, now: SystemTime) -> Result<(), AuthError> {
     if session.strong && session.started_at > rfc3339_utc(now - RECENT_SIGN_IN) {
@@ -558,7 +558,8 @@ pub fn join_with_password(
     let now_text = rfc3339_utc(now);
     let transaction = begin(connection)?;
     let person = registrant(&transaction, &Registrant::Invite(code), now)?;
-    // Replacing a password always ends the browsers the old one opened.
+    // Replacing a password always ends the browsers the old one opened and the
+    // links it made.
     if person.replaces {
         forget_ways_in(&transaction, &person.org_id, &person.account_id, &now_text)?;
     } else if passwords::of(&transaction, &person.org_id, &person.account_id)?.is_some() {
@@ -569,6 +570,7 @@ pub fn join_with_password(
             None,
             &now_text,
         )?;
+        end_computer_links(&transaction, &person.org_id, &person.account_id, &now_text)?;
     }
     save_password(
         &transaction,
@@ -1420,6 +1422,28 @@ mod tests {
             change_password(&mut connection, &session, Some(&second), "third", at(7)),
             Err(AuthError::SignInRequired)
         );
+    }
+
+    /// The operator can make a join link for somebody who has a password.
+    #[test]
+    fn a_password_replaced_by_a_link_ends_what_the_old_one_opened() {
+        let (mut connection, outcome) = set_up();
+        let old = joined(&mut connection, &outcome);
+        let mut link = |purpose| {
+            let transaction = begin(&mut connection).expect("transaction");
+            let (org_id, account_id) = (&outcome.org_id, &outcome.account_id);
+            let code =
+                people::create_invite(&transaction, org_id, account_id, purpose, None, at(3))
+                    .expect("link");
+            transaction.commit().expect("commit");
+            code
+        };
+        let computer = link(InvitePurpose::Computer);
+        let person = link(InvitePurpose::Person);
+        assert!(people::view_invite(&connection, &computer, at(4)).is_ok());
+        join_with_password(&mut connection, person, "new", at(5)).expect("new password");
+        assert!(lookup(&connection, &old.session, at(6)).is_err());
+        assert!(people::view_invite(&connection, &computer, at(6)).is_err());
     }
 
     #[test]

@@ -1,0 +1,584 @@
+{
+ "summary": "The area is in good order: earlier fixes are present in the code, and signatures, checksums, pinning, backup and restore hold up on reading. One earlier fix (C5-OPS-002) is incomplete: when a new release fails its check and its service does not stop, the updater goes on and replaces the journal underneath it (P2). Two smaller points remain, one in the restore runbooks (P3) and one in a backup command (P4). Everything rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C10-OPS-001",
+   "title": "A failed update replaces the journal and the program while the new service may still be running",
+   "category": "reliability and recovery",
+   "location": "src/self_update.rs:2372-2391 (finish_replacement, health failure), 3184-3208 (stop_service_and_hold), 3784-3812 (restore_snapshot); same pattern without the journal at 2753 (rollback)",
+   "evidence": "When the check of the new release fails, the code runs `let held = if spawn_service { stop_service_and_hold(state_dir).ok().flatten() } else { None };`. An error there means that another process still holds service.lock after STOP_TIMEOUT (30 s); its own text says 'The local service did not stop in time, so no program was changed'. The error is dropped and the code continues: restore_current(), and, when the journal schema is now above state.current_schema_max, restore_snapshot(), which deletes journal -wal and -shm and renames the old copy over the journal. restore_snapshot has no lock check. The forward path (line 2256) and stop_for_rollback return the same error instead and change nothing. The window is real because run_daemon (src/service.rs) opens and migrates the journal first, then runs the spool sweep, cache clean-up and ProfileRuntime::restore, which loads every sign-in from the operating system's credential store, and only then calls AcceptLoop::start. Until then the process holds the lock, the schema is already the new one, and `service::stop()` cannot reach it because stopping works over IPC only.",
+   "reproduction": "By reading, not run. 1. A service runs with journal schema N. 2. `postquay self update` installs a release with schema N+1; a snapshot is taken because may_migrate is true. 3. The new service takes the lock, migrates to N+1 and then stays more than 60 s in the work before AcceptLoop::start, for example in a credential store call that does not return, or in a slow sweep. 4. wait_service_running gives up after SERVICE_TIMEOUT (30 s), stop_service_and_hold after another 30 s, and its error is ignored. 5. restore_snapshot removes the WAL and replaces the journal while the new process has the old file open. 6. restart_prior_service starts the old program, which cannot take the lock; when the survivor begins to answer, wait_service_running takes it for the old service and service::resume() lets it accept messages.",
+   "root_cause": "`.ok().flatten()` makes 'the service did not stop' look the same as 'no service ever ran here'. The rule from C5-OPS-002, that only the lock proves that the process has ended, is not applied in the failure branch.",
+   "impact": "The surviving new service works on a deleted journal file. What it accepts, sends or marks as received after that is lost when it ends, although the sender was told that it was saved. Connections opened later by path see the other, restored file. The update reports that the previous release is active while the new program is the one that runs. It needs a release with a newer journal schema and a start that takes over a minute, so it is rare, but the loss is silent.",
+   "recommendation": "Treat an error of stop_service_and_hold in the health failure branch as a stop condition: do not call restore_current, restore_snapshot, restart_prior_service, remove_unrecorded_release or end_pending. Leave pending.json at its phase, so that the next start or update settles it under the lock, and return an error that says that the new service still runs and what to do. Do the same in the failure branch of rollback(). As a second guard, let restore_snapshot take the held lock as an argument, with an explicit case for a folder where no service ever ran.",
+   "tradeoffs": "The computer stays on the unfinished update until that process ends. That is a visible state which recovery already handles, instead of a lost journal.",
+   "verification": "Add a test in which the new release takes the lock, raises user_version and does not answer (with short timeouts for the test). Assert that the journal keeps its inode and its newer schema, that pending.json is not failed, and that after the process ends the next start settles the update. No present test covers it: a_failed_update_starts_the_previous_service_again uses a program that exits at once.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C10-OPS-002",
+   "title": "The deployment runbooks do not say that a restore brings back access removed after the backup",
+   "category": "operations and security documentation",
+   "location": "deploy/README.md:171-194 (section 5, step 8); deploy/rollback.md:66-82",
+   "evidence": "A set carries the revocations of its own snapshot (src/backup.rs, revocations.jsonl), so a restore cannot know a person, computer or script key that was removed later. docs/guide/operator-reference.html:265 says so: 'People, computers, keys, passwords and passkeys return as they were when the backup was made. If you removed any since then, remove them again before you start the server for everyone.' Neither runbook in deploy/ has that step or a link to it. deploy/README.md says only 'applies the exported revocations' and 'Script keys go on working'; both files ask the operator to verify 'the refused revoked device', which passes for one removed before the backup.",
+   "reproduction": "Make a backup. Remove a script key or a person. Restore the set by following deploy/README.md or deploy/rollback.md only. No step tells the operator that the removed key or person is active again.",
+   "root_cause": "The warning was added to the operator guide only.",
+   "impact": "After a recovery, a key or person that was removed, perhaps because a key leaked, has access again and the operator who follows the runbook is not told. It needs a removal between the backup and the restore.",
+   "recommendation": "Add the sentence of the operator guide to both restore procedures, before the step that starts the unit, and list the removals since the backup in the drill record.",
+   "tradeoffs": "None; text only.",
+   "verification": "Read both runbooks: the step stands before the start of the restored server.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C10-OPS-003",
+   "title": "`backup deletions --out NAME` reports a failure after it has written the file",
+   "category": "correctness",
+   "location": "src/backup.rs:2514-2525 (write_atomic), 2547-2549 (sync_dir), called from run_deletions at 2058",
+   "evidence": "For a bare file name, Path::parent() is the empty path. run_deletions allows for that when it creates the folder (`!parent.as_os_str().is_empty()`), but write_atomic passes the empty path to sync_dir, which calls File::open(\"\"). That fails with 'not found' and becomes BackupError::write_failed(), after the rename has succeeded. src/cli.rs passes --out on unchanged.",
+   "reproduction": "By reading, not run: `postquay backup deletions --config /etc/postquay/server.toml --out deletions.jsonl` in a writable folder. The command fails, but deletions.jsonl is there and complete.",
+   "root_cause": "write_atomic does not treat an empty parent as the current folder.",
+   "impact": "The operator is told that the log could not be written although it was. A script stops there. The runbooks use absolute paths, so few people meet it.",
+   "recommendation": "In write_atomic, use `.` when the parent is empty.",
+   "tradeoffs": "None.",
+   "verification": "Run the command with a bare name in a temporary working folder and expect exit 0 and the file with mode 0600. The present tests in src/backup.rs and tests/backup.rs pass a full path.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Archives are checked against a signed manifest before they are unpacked, and again from disk before an interrupted update is finished.",
+  "CI actions, images and the compiler are pinned; every crates.io package in Cargo.lock has a checksum.",
+  "A restore checks all digests, the integrity of the database and every file before one rename puts it in place, and it ends sessions, links and leases.",
+  "Updates and rollbacks write down each phase, and the next start can settle one that was cut off.",
+  "The legacy adapter writes only in its own role folder, under a lock, and never overwrites a message."
+ ],
+ "coverage": [
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "Production code and update_tests read in full; the last test module only in part."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Production code read; tests not."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Production code (1-2617) read; tests only searched."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Lines 1-1390 read."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Lines 1-352 read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "macOS and Linux modules with their tests."
+  },
+  {
+   "module": "src/lifecycle.rs",
+   "depth": "partial",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, accept loop, stop, pause and resume only; the rest belongs to other passes."
+  },
+  {
+   "module": "src/legacy/ (adapter, cutover, import, inventory, protocol, share, writer)",
+   "depth": "partial",
+   "note": "Production code of all seven files read; of the tests only some in writer.rs. No defect found."
+  },
+  {
+   "module": "packaging/install.sh, scripts/release.py, scripts/verify.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/host_pilot.py, scripts/sprint_workflow.py, scripts/sync_agent_skills.py",
+   "depth": "partial",
+   "note": "host_pilot.py not completely; the other two read. Developer tools. Their tests were not read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files read."
+  },
+  {
+   "module": ".github/workflows/release.yml, preview.yml",
+   "depth": "full",
+   "note": "Read. Whether they run on GitHub cannot be seen here."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Checked by a read-only script: 377 Rust packages, every one except postquay itself from crates.io with a checksum; duplicate versions listed. In the npm lock the first five entries flagged as lacking a registry address or checksum are nested in @tailwindcss/oxide-wasm32-wasi; the rest of that list was not printed. fsevents is the only package with an install script. No advisory database was consulted."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/RELEASE_DECISION.md",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/release/RELEASE_CANDIDATE.md",
+   "depth": "partial",
+   "note": "Read to the start of the reproduction section, long lines cut. It says itself that its schema numbers are those of the day of the check."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Backup, restore and update parts only."
+  },
+  {
+   "module": "tests/self_update.rs",
+   "depth": "partial",
+   "note": "The tests named for earlier fixes; not the whole file."
+  },
+  {
+   "module": "tests/legacy_adapter.rs, tests/doctor.rs, tests/installer.rs, tests/backup.rs",
+   "depth": "skimmed",
+   "note": "Searched for the named regression tests; only the publication test in legacy_adapter.rs was read."
+  },
+  {
+   "module": "tests/deploy.rs, tests/test_release.py, tests/exit_s11.rs, tests/native_macos.rs, tests/release.rs",
+   "depth": "not_read",
+   "note": "Not read in this pass."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "Cause gone in the code read. doctor reads install.json and updates/state.json of the install; the named test exists."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "Cause gone in the code read. doctor_check_bounds reads the envelope's data and checks protocol, schema and each check; the named test exists."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "Cause gone in the code read. The named test exists; metadata is verified before 'current' is reported."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "Cause gone in the code read. The Linux path goes through login_executable; the named test exists."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "full",
+   "note": "Cause gone in the code read. peer_role and recipient_role_for return the other role for each side; the named test exists."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "Cause gone in the code read. Address characters are checked and install.sh keeps the replay floor."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "Cause gone in the code read. The install record is read again after recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "Cause gone in the code read. 30 s busy limit and rare lease renewal."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "Cause gone in the code read. The schema constant and the pilot script agree on 18."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "Cause gone in the code read. Actions and images are pinned by digest, Rust by version and checksum."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "full",
+   "note": "Cause gone in the code read. The build needs the check job; SOURCE_DATE_EPOCH is set."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "Cause gone in the code read. events_work_transferred is in the list in src/server/migrate.rs:711."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "tungstenite has one version in Cargo.lock. The other duplicates come from other crates; leaving them is reasonable. The cargo tree statement was not repeated."
+  },
+  {
+   "module": "PQ-079",
+   "depth": "full",
+   "note": "The deferral is reasonable: the store opens a new entry for each use, and deny.toml names the advisory and the reason."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "full",
+   "note": "Cause gone in the code read. continue_as_current replaces the process."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "full",
+   "note": "Cause gone in the code read. follow_installer and the seen version; the_updater_knows_what_the_installer_did read and able to fail."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "full",
+   "note": "Cause gone in the code read. doctor reports an unfinished update."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "full",
+   "note": "Cause gone in the code read. The lease is renewed at most once a minute."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "full",
+   "note": "The copy's checksum is compared before the journal is replaced. The caller can still replace it under a running service: C10-OPS-001."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "full",
+   "note": "Cause gone in the code read. The lock is held through the uninstall."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "full",
+   "note": "Cause gone in the code read. Export is parent first and uses evidence from the share."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "full",
+   "note": "Cause gone in the code read. The cargo deny job and pinned compiler are there."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "full",
+   "note": "Cause gone in the code read. New keys are kept only after the health check; the test on a failed update with new keys was read and can fail."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "Cause gone in the code read. Restore ends claims and coordinator leases."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "full",
+   "note": "Cause gone in the code read. Exact path compare on Linux, macOS and in the shell; the tests use names that begin alike."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "full",
+   "note": "Cause gone in the code read. Help text and script agree with the schema."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "full",
+   "note": "Cause gone in the code read. The same evidence decides for the export."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "full",
+   "note": "Cause gone in the code read. The lock decides."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "full",
+   "note": "Cause gone in the code read. expires_at is updated with the record."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "full",
+   "note": "Cause gone in the code read. Rotation files stay in the published set."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-070",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-071",
+   "depth": "full",
+   "note": "Cause gone in the code read. See OPS2-01."
+  },
+  {
+   "module": "PQ-072",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-073",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "PQ-078",
+   "depth": "full",
+   "note": "Cause gone in the code read. The release that was left can be installed again; test read."
+  },
+  {
+   "module": "PQ-081",
+   "depth": "full",
+   "note": "Cause gone in the code read. Seen in the code."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "full",
+   "note": "Cause gone in the code read. The fingerprint is compared again under the lock."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "partial",
+   "note": "Incomplete. The lock decides on the way forward and in stop_for_rollback, but both failure branches ignore that the service did not stop: C10-OPS-001."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "full",
+   "note": "Cause gone in the code read. fail_pending ends the update."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "full",
+   "note": "Cause gone in the code read. Schema bounds are checked for the release that starts."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "full",
+   "note": "Cause gone in the code read. The lock is held through the uninstall."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "full",
+   "note": "Cause gone in the code read. backup.lock decides, not the lease file."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "full",
+   "note": "Cause gone in the code read. The candidate is checked first."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "full",
+   "note": "Cause gone in the code read. Publishing can be repeated and the Pages build is requested."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "full",
+   "note": "Cause gone in the code read. The invocation ID and the exact number are used."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "full",
+   "note": "Cause gone in the code read. The snapshot is held while the files are copied."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "Cause gone in the code read. safe.directory is set; provable only on GitHub."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "full",
+   "note": "Cause gone in the code read. cannot_resume is there."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "full",
+   "note": "Cause gone in the code read. The marked PATH blocks and links are handled."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "full",
+   "note": "Cause gone in the code read. 45 s stop limit in the unit."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "full",
+   "note": "Cause gone in the code read. Connection 15 s, read 60 s."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "full",
+   "note": "Cause gone in the code read. Copy and write errors are told apart."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "full",
+   "note": "Cause gone in the code read. finish_rollback records a rollback that was cut off."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "full",
+   "note": "Cause gone in the code read. The last line end is kept."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "full",
+   "note": "Cause gone in the code read. An update that can no longer be verified ends."
+  },
+  {
+   "module": "C7-OPS-004",
+   "depth": "full",
+   "note": "Cause gone in the code read. Read; no remaining cause seen."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "full",
+   "note": "Cause gone in the code read. Links are followed."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "full",
+   "note": "Cause gone in the code read. The runbook makes the firewall permanent."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "full",
+   "note": "Cause gone in the code read. The proxy log leaves out address and headers."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "full",
+   "note": "Cause gone in the code read. Links are followed one at a time."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "full",
+   "note": "Cause gone in the code read. Both uninstall paths remove the updater's notes."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "full",
+   "note": "Cause gone in the code read. The .unfinished-install mark is used."
+  },
+  {
+   "module": "C8-OPS-004",
+   "depth": "full",
+   "note": "Cause gone in the code read. record_release settles both records; test read."
+  },
+  {
+   "module": "C8-OPS-005",
+   "depth": "full",
+   "note": "Cause gone in the code read. manual_stop is cleared after a stop that the update asked for."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "full",
+   "note": "Cause gone in the code read. remove_unrecorded_release and its counterpart in the shell; tests/self_update.rs checks the failed release and one that was cut off, and keeps other files."
+  },
+  {
+   "module": "C9-OPS-002",
+   "depth": "full",
+   "note": "Cause gone in the code read. Guide and README now say that every computer used after the backup must connect again."
+  },
+  {
+   "module": "C9-OPS-003",
+   "depth": "partial",
+   "note": "Cause gone in the code read. provision.sh validates as the user caddy and sets the owner of the log. Not run."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "full",
+   "note": "Cause gone in the code read. holds_state ignores service.lock, lifecycle.json and updates; the test in tests/doctor.rs runs pause, resume and stop first."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "full",
+   "note": "Cause gone in the code read. On a collision same_manifest compares the two manifests. The test in tests/legacy_adapter.rs covers its own message and a different one, so it can fail."
+  },
+  {
+   "module": "C9-OPS-006",
+   "depth": "full",
+   "note": "Cause gone in the code read. cut_off_rollback is read before recovery; test read and able to fail."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, wc and short read-only Python scripts, among them one over Cargo.lock and web/package-lock.json.",
+  "This report was parsed and its keys compared with the schema."
+ ],
+ "limitations": [
+  "The product, its tests, the installer, the workflows and the deployment scripts were not run, as the brief requires; test results in review-context/evidence.md are the implementer's.",
+  "C10-OPS-001 was traced in the code, not reproduced. How often a credential store or a sweep holds up a start for more than a minute was not measured.",
+  "No network, so no check of advisories, of the pinned digests or of the live release address.",
+  "Many regression tests were only located by name, not read; a coverage note says when a test was read."
+ ],
+ "release_blockers": []
+}

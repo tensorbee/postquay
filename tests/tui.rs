@@ -697,6 +697,19 @@ impl Pty {
         }
     }
 
+    /// Whether the program wrote this. What it wrote last may still be on its
+    /// way through the reader when it has ended.
+    fn wrote(&self, bytes: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.raw().contains(bytes) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -770,7 +783,7 @@ fn two_live_views_and_detaching_one_keeps_the_service() {
     let status = first.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "first view exited with {status:?}");
     assert!(
-        first.raw().contains("\u{1b}[?1049l"),
+        first.wrote("\u{1b}[?1049l"),
         "the terminal was not restored: {:?}",
         first.raw()
     );
@@ -1844,8 +1857,8 @@ fn help_overlay_plain_mode_and_no_color_match() {
     plain.send(b"q");
     assert!(plain.wait_exit(Duration::from_secs(30)).success());
     assert!(!plain.raw_mode(), "raw mode was not restored");
-    assert!(plain.raw().contains("\u{1b}[?1049l"));
-    assert!(plain.raw().contains("\u{1b}[?25h"));
+    assert!(plain.wrote("\u{1b}[?1049l"));
+    assert!(plain.wrote("\u{1b}[?25h"));
 
     let mut flag = Pty::spawn_with(&home, 100, 30, false, &["--no-color"], "xterm-256color");
     assert!(flag.wait_text("cleanroom", Duration::from_secs(30)));
@@ -1889,9 +1902,8 @@ fn ctrl_c_restores_the_terminal_and_keeps_the_service() {
     let status = view.wait_exit(Duration::from_secs(30));
     assert!(status.success(), "Ctrl-C exited with {status:?}");
     assert!(!view.raw_mode(), "Ctrl-C left raw mode enabled");
-    let raw = view.raw();
-    assert!(raw.contains("\u{1b}[?1049l"), "alternate screen not left");
-    assert!(raw.contains("\u{1b}[?25h"), "cursor not shown");
+    assert!(view.wrote("\u{1b}[?1049l"), "alternate screen not left");
+    assert!(view.wrote("\u{1b}[?25h"), "cursor not shown");
 
     assert!(
         run(&home, &["service", "status"]).status.success(),
@@ -1915,8 +1927,8 @@ fn sigterm_and_sighup_restore_the_terminal() {
     let status = term.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(143), "SIGTERM exited with {status:?}");
     assert!(!term.raw_mode(), "SIGTERM left raw mode enabled");
-    assert!(term.raw().contains("\u{1b}[?1049l"));
-    assert!(term.raw().contains("\u{1b}[?25h"));
+    assert!(term.wrote("\u{1b}[?1049l"));
+    assert!(term.wrote("\u{1b}[?25h"));
 
     let mut hup = Pty::spawn(&home, 100, 30, false);
     assert!(hup.wait_text("cleanroom", Duration::from_secs(30)));
@@ -1924,7 +1936,7 @@ fn sigterm_and_sighup_restore_the_terminal() {
     let status = hup.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(129), "SIGHUP exited with {status:?}");
     assert!(!hup.raw_mode(), "SIGHUP left raw mode enabled");
-    assert!(hup.raw().contains("\u{1b}[?1049l"));
+    assert!(hup.wrote("\u{1b}[?1049l"));
 
     assert!(run(&home, &["service", "status"]).status.success());
     assert!(run(&home, &["service", "stop"]).status.success());

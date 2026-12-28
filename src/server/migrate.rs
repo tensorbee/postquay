@@ -712,6 +712,9 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             "events_by_thread",
             "uploads_by_blob",
             "claim_effects_by_phase",
+            "message_receipts_by_operation",
+            "access_tokens_by_expiry",
+            "refresh_used_by_expiry",
         ] {
             if !object_exists(connection, "index", index)? {
                 missing.push(format!("index {index}"));
@@ -962,6 +965,35 @@ mod tests {
         assert_eq!(read_user_version(&connection).unwrap(), 4);
         assert!(!object_exists(&connection, "table", "partial_sessions").expect("lookup"));
         assert!(!object_exists(&connection, "table", "agent_sessions").expect("lookup"));
+    }
+
+    #[test]
+    fn every_index_belongs_to_the_schema_check() {
+        let mut connection = Connection::open_in_memory().expect("open");
+        run(&mut connection).expect("migrated");
+        let version = read_user_version(&connection).expect("version");
+        let names: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .expect("indexes")
+            .collect::<Result<_, _>>()
+            .expect("names");
+        assert!(names.len() > 40);
+        let unchecked: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                connection
+                    .execute_batch(&format!("SAVEPOINT one; DROP INDEX \"{name}\""))
+                    .expect("drop");
+                let accepted = validate_objects(&connection, version).is_ok();
+                connection
+                    .execute_batch("ROLLBACK TO one; RELEASE one")
+                    .expect("restore");
+                accepted
+            })
+            .collect();
+        assert!(unchecked.is_empty(), "{unchecked:?}");
     }
 
     #[test]

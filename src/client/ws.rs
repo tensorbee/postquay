@@ -774,7 +774,7 @@ mod tests {
             return;
         };
         let address = listener.local_addr().expect("address");
-        let accepted = std::thread::spawn(move || listener.accept().is_ok());
+        let accepted = std::thread::spawn(move || listener.accept().map(|(_, peer)| peer));
         let short = Duration::from_millis(500);
         let client = TungsteniteStreamClient::with_timeouts(short, short);
         assert!(
@@ -783,9 +783,8 @@ mod tests {
                 .is_err()
         );
         // Wakes the listener if nobody came.
-        let came = accepted.is_finished();
-        let _ = TcpStream::connect(address);
-        let _ = accepted.join();
-        assert!(came, "no connection was made");
+        let waking = TcpStream::connect(address).and_then(|stream| stream.local_addr());
+        let first = accepted.join().expect("listener").expect("accepted");
+        assert_ne!(Some(first), waking.ok(), "no connection was made");
     }
 }

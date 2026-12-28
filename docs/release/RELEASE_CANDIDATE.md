@@ -142,7 +142,7 @@ Commands:
 cargo test --locked --test exit_s08
 ```
 
-The drill starts one real `postquay serve`, two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a fresh sign-in, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
+The drill starts one real `postquay serve`, two disposable homes (`desk` and `laptop`) in one channel holding old resolved threads, a recent open thread and new work. The laptop trims its local cache while offline; the desk trims the server with a person's approval, preview ticket and `TRIM` phrase. A pre-trim backup is restored with the exported deletion log, and the returning laptop clears retired bodies, holds its queued reply as `thread_retired` and delivers a legitimate new message exactly once. Time moves only through a stopped server's SQLite fixture.
 
 Latest local result: 1 passed, 0 failed; the inner test finished in 4.75 s (5.14 s wall). No daemon survived the test.
 

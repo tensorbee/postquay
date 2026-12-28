@@ -95,7 +95,7 @@ The approval covers exactly the action shown: another action, another person or 
 - A new link cancels the older unused one for the same person and purpose.
 - A `postquay web` session cannot approve, change or add anything. Otherwise a stolen credential could give itself that power.
 - A passkey or password belongs to one person in one organisation. Another organisation's administrator cannot add, replace or use it.
-- Removing a passkey signs out every browser it opened. Adding one needs a sign-in, or the password again, in the last 10 minutes. So does making a link for a computer or a person, or a script key, because a browser that somebody left open must not hand out a lasting way in. The last way to sign in cannot be removed.
+- Removing a passkey signs out every browser it opened. Adding one needs a sign-in, or the password again, in the last 10 minutes. So does making a link for a computer or a person, or a script key, making somebody an administrator and turning a person on again, because a browser that somebody left open must not hand out a lasting way in. The last way to sign in cannot be removed.
 - An administrator cannot make a key, or a join link once the person has joined, for somebody else. They can reset how someone signs in, but the person notices: the old password and passkeys stop working, their browsers are signed out and it is in their activity. Someone who never set up signing in gets a link from the server operator.
 - A script key cannot open the web app. Signing a computer out also closes the browser that `postquay web` opened from it.
 - Every change from a browser needs a matching `Origin`, a CSRF token and a strict same-site cookie.

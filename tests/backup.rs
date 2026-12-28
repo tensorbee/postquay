@@ -534,6 +534,17 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
     let log_dir = private_tempdir();
     let independent = log_dir.path().join("deletions.jsonl");
     let exported = backup_deletions(&pilot.config, &independent);
+    // A bare file name means the folder one is in.
+    let here = tempfile::tempdir().expect("folder");
+    let bare = Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["backup", "deletions", "--config"])
+        .arg(&pilot.config)
+        .args(["--out", "log.jsonl", "--json"])
+        .current_dir(here.path())
+        .output()
+        .expect("run the postquay binary");
+    assert_eq!(envelope(&bare)["ok"].as_bool(), Some(true));
+    assert!(here.path().join("log.jsonl").is_file());
     assert_eq!(
         exported.status.code(),
         Some(0),
@@ -769,6 +780,9 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         connection
             .execute_batch(
                 "DROP INDEX events_work_transferred;
+                 DROP INDEX access_tokens_by_expiry;
+                 DROP INDEX refresh_used_by_expiry;
+                 DROP INDEX message_receipts_by_operation;
                  DROP INDEX events_by_thread;
                  DROP TABLE passwords;
                  DROP TABLE approvals;

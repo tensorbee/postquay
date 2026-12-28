@@ -54,7 +54,7 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/people", get(list_people).post(add_person))
         .route(
             "/web/api/people/{account_id}",
-            patch(routes::admin::patch_member).delete(routes::admin::delete_member),
+            patch(change_person).delete(routes::admin::delete_member),
         )
         .route("/web/api/people/{account_id}/link", post(person_link))
         .route("/web/api/computers", get(list_computers).post(add_computer))
@@ -881,6 +881,22 @@ async fn person_link(
         })
     })
     .await
+}
+
+/// Taking access away needs nothing more. Giving a person more of it is as
+/// lasting as a link or a key.
+async fn change_person(
+    state: State<AppState>,
+    context: Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
+    account_id: Path<String>,
+    change: Json<Value>,
+) -> Response {
+    let gives = change["role"] == "admin" || change["state"] == "active";
+    if gives && let Err(error) = sessions::require_recent(&session, SystemTime::now()) {
+        return error.into_response();
+    }
+    routes::admin::patch_member(state, context, account_id, Ok(change)).await
 }
 
 async fn list_computers(

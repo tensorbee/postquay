@@ -389,8 +389,13 @@ pub fn inherited() -> Option<&'static Inherited> {
 fn ask_launcher() -> Option<Inherited> {
     let process = std::env::var(LAUNCHER).ok()?.parse().ok()?;
     let state = crate::service::state_dir().ok()?;
-    // Without an answer at this place the session is over.
-    let mut connection = crate::ipc::connect_run(&state, process).ok()?;
+    let mut connection = match crate::ipc::connect_run(&state, process) {
+        Ok(connection) => connection,
+        // Nobody answers at this place any more: the session is over.
+        Err(crate::ipc::Error::Unavailable) => return None,
+        // A launcher that cannot be reached is still there.
+        Err(_) => return Some(Inherited { capability: None }),
+    };
     let answer = connection.recv(128).unwrap_or_default();
     let capability = std::str::from_utf8(&answer)
         .ok()

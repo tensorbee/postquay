@@ -1,0 +1,392 @@
+{
+ "summary": "Two findings. 3SM10-01 (P3, suspected): a failed last disk write of an upload chunk is not noticed, the server records more bytes than it holds, and the client later gives the message up. 3SM10-02 (P4, confirmed by reading): the schema check misses the index added for ARCH9-002, the same omission as OPS-11. The other earlier fixes that could be checked are present in the code and I found none that is wrong; the few not checked fully are named in the coverage. Everything was established by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "3SM10-01",
+   "title": "A failed last disk write of an upload chunk is recorded as stored, and the message is later given up",
+   "category": "messaging integrity / durability",
+   "location": "src/server/routes/uploads.rs, upload_chunk (write_all loop, then file.sync_all, then try_commit_upload_chunk)",
+   "evidence": "Each body frame is written with tokio::io::AsyncWriteExt::write_all on a tokio::fs::File. After the loop only file.sync_all() is awaited; there is no flush() in the function and no comparison of the file's length with offset + written. A tokio file write returns once the bytes were handed to the blocking pool. The error of that write is kept and returned by the next write or by flush(); sync_all waits for the pending write but does not return its error. So the error of the last frame, or of the only frame, is lost. The offset is then committed as offset + written. At the next chunk file.set_len(status.offset) silently extends the short file with zeros. verify_and_rename later reports Size or Digest, the stage is removed and the upload discarded. In src/service.rs (upload failure handling, about lines 5097-5112) upload_size_mismatch and upload_digest_mismatch go to self.fail, which marks the message failed and removes its spooled files; src/domain.rs marks both codes as not retryable. The storage check applies at reservation, not to each chunk. The behaviour of tokio 1.55.0 (Cargo.lock) is stated from knowledge of the library: its source is not in the checkout.",
+   "reproduction": "Not run. 1. Put the server's data directory on a small file system or under a quota, with the database still able to commit (for example room left in its existing WAL file). 2. Reserve an upload and send a chunk whose last body frame does not fit; a chunk that arrives as one frame is the simplest case. 3. Expected: a 5xx and an unchanged offset. By reading: 200 with the advanced offset, while the stage file is shorter. 4. Free space, send the remaining chunks and complete. The answer is upload_size_mismatch or upload_digest_mismatch, and the client marks the message failed and deletes its spooled copy.",
+   "root_cause": "sync_all is taken as proof that all earlier writes succeeded, which does not hold for a buffered asynchronous file.",
+   "impact": "A short disk fault on the server (full disk, quota, I/O error) that should be retried ends the message with files for good, and the sender is told that the bytes did not match. Damaged bytes are never published, because size and digest are checked before the rename. It needs a fault that hits exactly the last write of a chunk while the database can still commit, so it is rare.",
+   "recommendation": "Await file.flush() before sync_all() and treat its error like a write error: truncate to the old offset and answer Internal. As a second guard, compare file.metadata().len() with status.offset + written before committing, and refuse to extend a stage that is shorter than the recorded offset.",
+   "tradeoffs": "flush only waits for a write that sync_all waits for anyway, so it costs practically nothing. The length check is one more metadata call for each chunk.",
+   "verification": "Move the write, flush and sync steps into a function that takes the file, and test it with a file whose write fails (for example a handle opened read-only, or /dev/full on Linux) and a single frame: it must return an error. The same test without the flush must fail, which also confirms the library's behaviour. Then check that the offset is unchanged and a retry succeeds.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM10-02",
+   "title": "The schema check does not know the new index message_receipts_by_operation (OPS-11 again)",
+   "category": "reliability / recovery",
+   "location": "src/server/migrate.rs, validate_objects, version >= 18 (about line 709); src/server/schema/018_transfer_index.sql, last statement",
+   "evidence": "018_transfer_index.sql creates five indexes. validate_objects checks four of them: events_work_transferred, events_by_thread, uploads_by_blob and claim_effects_by_phase. message_receipts_by_operation, which belongs to the fix of ARCH9-002, is missing; a search of src, tests and docs finds its name only in the schema file. OPS-11 was the same omission for events_work_transferred.",
+   "reproduction": "Not run. Take a database that reached version 18 from a build made before the index was added to file 018, or drop the index by hand. Start this build: the version is 18, so no migration runs, validate_objects reports nothing missing, and the receipt lookup works without its index.",
+   "root_cause": "The list of expected objects is kept by hand beside the schema file, and nothing compares the two.",
+   "impact": "Speed only: on such a database the lookup of a receipt by operation id is slow again, and nobody is told. The documents say that no release has been published, so this concerns development and trial databases, and databases damaged by hand.",
+   "recommendation": "Add message_receipts_by_operation to the list for version 18. Add a test that takes the names of all indexes in a freshly migrated database and requires the check to refuse when any one of them is missing.",
+   "tradeoffs": "A trial database already at version 18 without the index will then be refused with invalid_schema and must be repaired or created again. If such databases must keep working, put the index into a schema 19 instead.",
+   "verification": "Migrate a database, drop message_receipts_by_operation and run the migration again: it must answer invalid_schema and name the index. Today it passes, by reading.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "All mutations of the area go through one writer and one immediate transaction each, with the receipt written in the same transaction as the change.",
+  "Replays are answered from the receipt before lifecycle checks, and a reused operation id with other content is refused.",
+  "Hints carry no content, and sockets and the web feed check the session again on hints and at least every 30 seconds.",
+  "Slow readers are bounded on both live feeds, and a stopping server waits for neither.",
+  "The upload lock is held until the writer has answered, even when the HTTP request timed out.",
+  "Archive ends sessions, claims, leases and open proposals in the same transaction and keeps unfinished actions as uncertain."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Production code read in full; only some tests read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests mostly not read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Production code read in full; some tests read."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests not read."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests mostly not read."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests mostly not read."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests mostly not read."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "partial",
+   "note": "Production code read from about line 230; the input structs above were skipped. One test read."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Production code read from about line 330; constants and structs above only outlined. Tests not read. By my estimate 50 items fit the 4096 and 16384 byte columns."
+  },
+  {
+   "module": "src/server/duties.rs, work.rs, roster.rs, src/threads.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests mostly not read."
+  },
+  {
+   "module": "src/server/uploads.rs and routes/uploads.rs",
+   "depth": "partial",
+   "note": "Production code read in full; the tests of routes/uploads.rs read, those of uploads.rs mostly not."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, readers and shutdown read; the try_* helpers only outlined."
+  },
+  {
+   "module": "src/server/mod.rs, shutdown.rs",
+   "depth": "partial",
+   "note": "Production code read; tests not read."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "First 22 KB of the production code, the version 17 and 18 checks and the last tests read."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006 to 010 and 018 read; 002 to 005 and 011 to 017 not read."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests not read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Redeem, join and the membership helpers read; create, invitations and listing not read."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Archive and restore read; preview, tickets and status not read."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed and its first tests."
+  },
+  {
+   "module": "src/server/routes/messages.rs, sessions.rs, coordination.rs",
+   "depth": "partial",
+   "note": "messages.rs read, sessions.rs for the most part, coordination.rs only the last 220 production lines."
+  },
+  {
+   "module": "src/server/routes/claims.rs, channels.rs, transitions.rs",
+   "depth": "not_read",
+   "note": "Only the functions they call were read."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "skimmed",
+   "note": "Time and size limits only."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the handling of upload failures."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "A reset is counted once in the quota. Seen in code."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "A failed completion renames the file back; a missing stage becomes expired. Seen in code."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "Open sockets check the web session again. Seen in code."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "The administrator role is read again inside the transaction. Seen in code."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Receipts are found by channel and sender. Seen in code; the named test exists, not read."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "A message carries the agent of its session. Seen in code; the named test exists, not read."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Claims and open actions count for the whole thread. Code read; read the test for claims, which asserts the refusal."
+  },
+  {
+   "module": "PQ-044, 3SM2-01, 3SM3-01",
+   "depth": "partial",
+   "note": "A change that changed nothing also leaves a receipt. Seen in code."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Archive and restore both close open proposals in their transaction. Seen in code; the named test exists, not read."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Consent counts only while its account is an active member. Seen in code."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "Commit and override both check that the new holder can answer. Seen in code."
+  },
+  {
+   "module": "PQ-048, 3SM2-06, 3SM3-07, 3SM5-05",
+   "depth": "partial",
+   "note": "Large departures keep their lists in events and the receipt names them; account leave does the same above 50 agents. Seen in code."
+  },
+  {
+   "module": "PQ-049, 3SM2-05",
+   "depth": "partial",
+   "note": "The view is bounded and counts what it leaves out. Seen in code."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Only notices on the page are marked delivered. Seen in code."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "An error while reading attachments fails the page. Seen in code."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "The sweep looks again under the lock. Seen in code."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Files without a record are removed after the grace period. Seen in code."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Sends have a time limit. Code and test read; the test's peer never becomes ready, so without the limit it fails."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "A server fault closes with a code that asks for no sign-in. Code and test read."
+  },
+  {
+   "module": "PQ-056, 3SM5-06",
+   "depth": "partial",
+   "note": "The roster is limited and says when it is cut. Seen in code."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "partial",
+   "note": "Changes of members are announced. Seen in code."
+  },
+  {
+   "module": "PERF-03, WT-05, WT-06, WT-12, ARCH3-004",
+   "depth": "partial",
+   "note": "Reader pool, thread index, download headers and short use of readers by sockets seen in code. No measurement made."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "The index it named is now checked, but the same gap is open again for message_receipts_by_operation: 3SM10-02."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Chunk commit and completion check the open channel and the active member. Seen in code."
+  },
+  {
+   "module": "3SM2-03, 3SM2-09",
+   "depth": "partial",
+   "note": "The state is read again under the lock; an early completion is refused and keeps its bytes. Seen in code."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Closing a session ends its claims; archive does the same. Seen in code."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Background work stops, sockets get 1012, readers close before the writer. Seen in code."
+  },
+  {
+   "module": "3SM2-08, 3SM3-08",
+   "depth": "partial",
+   "note": "Web feed read: hidden channels are remembered, sends are limited and end when the server stops. The stop test fails without the stop branch, by reading."
+  },
+  {
+   "module": "3SM3-02, 3SM3-03, 3SM3-04, 3SM3-05, 3SM3-06",
+   "depth": "partial",
+   "note": "All seen in code, including the check of each agent's own actions in account_leave.rs and the end of sessions at archive."
+  },
+  {
+   "module": "3SM4-01, 3SM7-03",
+   "depth": "partial",
+   "note": "Publish and claim use the same rule for returned work. Seen in code."
+  },
+  {
+   "module": "3SM4-02, 3SM4-03, 3SM4-04, 3SM4-05",
+   "depth": "partial",
+   "note": "Abandoned actions, silent sessions, one queue per organisation and the check before bytes are written seen in code."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "The lock is kept until the writer answered. Code and test read; the test covers settle itself, not the route."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "not_read",
+   "note": "Client side. The named test exists in src/sync.rs; the fix was not read."
+  },
+  {
+   "module": "3SM5-03, 3SM6-01, 3SM8-01, 3SM8-02",
+   "depth": "partial",
+   "note": "reply_recipient read with its callers; the cases agree with each other."
+  },
+  {
+   "module": "3SM5-04, 3SM5-07",
+   "depth": "partial",
+   "note": "Open actions come first and are counted; the largest cursor does not overflow. Seen in code."
+  },
+  {
+   "module": "3SM6-02, 3SM6-03, 3SM6-04",
+   "depth": "partial",
+   "note": "Seen in code; the refusal names at most 500 items."
+  },
+  {
+   "module": "3SM7-01, 4SS7-005",
+   "depth": "partial",
+   "note": "Only active agents and pending invitations take places, with a limit for all there ever were. Read in membership.rs."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "A writer that ends by itself ends the server. Seen in code."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "Ids are accepted only in the 36 character form. Seen in code."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "newest_open is used by the view, by latest_live_session and by has_open_session. The register speaks of four places; I found three callers and did not identify the fourth. The test covers the first two and by reading can fail."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "partial",
+   "note": "Incoming frames are limited to 4 KiB and a data frame ends the connection. Seen in code."
+  },
+  {
+   "module": "ARCH9-002",
+   "depth": "partial",
+   "note": "The index is in schema 018 and the test asks for the query plan, so it fails without the index. The schema check does not know the index: 3SM10-02."
+  }
+ ],
+ "checks_run": [
+  "Read the files listed in the coverage with cat, sed, head and tail.",
+  "Searched for flush, sync_all and set_len in src: upload_chunk has no flush.",
+  "Searched for the regression test names given in review-context/findings.md in the rows that mention a 3SM id: each name my search extracted exists as a function. Most were not read.",
+  "Compared the indexes created in schema 018 with the list in validate_objects: one is missing.",
+  "Compared the 50 item limit of proposals with the column limits in the schema, by estimate.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested; no regression test was seen to pass or fail.",
+  "The source of tokio is not in the checkout, so the library behaviour behind 3SM10-01 could not be confirmed there.",
+  "Most tests of the area were not read, so whether they can fail was judged only for the few named in the coverage.",
+  "review-context/findings.md was read with long rows shortened, except for cycle 9.",
+  "No performance was measured."
+ ],
+ "release_blockers": []
+}

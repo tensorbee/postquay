@@ -2338,6 +2338,42 @@ fn rotation_from_staging(staging: &Path) -> Result<RotationFiles, ErrorBody> {
     Ok(Some((rotation, signature)))
 }
 
+/// After a failed check, return to the release and the journal before. While
+/// the new service may still run nothing is touched: it would go on writing to a
+/// journal that is no longer there. The update stays open then, and the next
+/// start of the service or the next update finishes it.
+fn put_previous_back(
+    root: &Path,
+    state_dir: &Path,
+    readable_schema: i64,
+    pending: &mut PendingUpdate,
+    stopped: Result<Option<fs::File>, ErrorBody>,
+) -> Result<(), ErrorBody> {
+    let held = stopped.map_err(|_| still_running(&pending.to_version))?;
+    let _ = restore_current(root, &pending.from_version);
+    // The previous program must be able to read the journal it gets back.
+    let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
+    if schema_now > readable_schema
+        && let Some(snapshot_id) = pending.snapshot_id.as_deref()
+        && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
+    {
+        pending.phase = PHASE_FAILED.to_owned();
+        return Err(restore_error);
+    }
+    drop(held);
+    Ok(())
+}
+
+fn still_running(version: &str) -> ErrorBody {
+    ErrorBody::new(
+        "service_still_running",
+        true,
+        format!(
+            "The service of release {version} did not pass its check and did not stop in time. It may still run, so release {version} and its data stay in place. Look with `postquay service status`. Once it runs or has stopped, run `postquay self update` again."
+        ),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_replacement(
     root: &Path,
@@ -2371,22 +2407,12 @@ fn finish_replacement(
     if let Err(error) = health {
         // In `service start` recovery no daemon is running, and the state lock
         // is already held by this process, so never send a stop request there.
-        let held = if spawn_service {
-            stop_service_and_hold(state_dir).ok().flatten()
+        let stopped = if spawn_service {
+            stop_service_and_hold(state_dir)
         } else {
-            None
+            Ok(None)
         };
-        let _ = restore_current(root, &pending.from_version);
-        // The previous program must be able to read the journal it gets back.
-        let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
-        if schema_now > state.current_schema_max
-            && let Some(snapshot_id) = pending.snapshot_id.as_deref()
-            && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
-        {
-            pending.phase = PHASE_FAILED.to_owned();
-            return Err(restore_error);
-        }
-        drop(held);
+        put_previous_back(root, state_dir, state.current_schema_max, pending, stopped)?;
         let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         let mut failed = error.clone();
         failed.description = format!(
@@ -2750,7 +2776,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         })();
         if let Err(error) = health {
             // Best effort: keep the current release active again.
-            let held = stop_service_and_hold(&state_dir).ok().flatten();
+            // While its service may still run, the release that was put in place
+            // stays. It is written down as the current one already.
+            let held = stop_service_and_hold(&state_dir).map_err(|_| still_running(&previous))?;
             let _ = activate_release(
                 &root,
                 &state.current_version,
@@ -4189,6 +4217,24 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_owned(),
         };
         (root, pending)
+    }
+
+    /// A new service that hangs has the journal open.
+    #[test]
+    fn a_failed_update_changes_nothing_under_a_service_that_still_runs() {
+        let (root, mut pending) = stopped(PHASE_SERVICE_STARTED, "2", true);
+        let state = tempfile::tempdir().expect("state");
+        let journal = state.path().join(crate::ipc::JOURNAL_FILE);
+        fs::write(&journal, "in use").expect("journal");
+        let hangs = Err(still_running("2"));
+        let refused = put_previous_back(root.path(), state.path(), 1, &mut pending, hangs);
+        assert_eq!(refused.unwrap_err().code, "service_still_running");
+        assert_eq!(active_release(root.path()).as_deref(), Some("2"));
+        assert_eq!(pending.phase, PHASE_SERVICE_STARTED);
+        assert_eq!(fs::read(&journal).expect("journal"), b"in use");
+
+        let _ = put_previous_back(root.path(), state.path(), i64::MAX, &mut pending, Ok(None));
+        assert_eq!(active_release(root.path()).as_deref(), Some("1"));
     }
 
     /// The service starts with the release that is there, whatever an

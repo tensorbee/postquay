@@ -7,6 +7,7 @@ import { App } from '../main'
 import { Approve } from './approve'
 import { Channels } from './channels'
 import { Computers } from './computers'
+import { People } from './people'
 import { Settings } from './settings'
 import { Setup } from './welcome'
 
@@ -543,4 +544,44 @@ test('a link or key after an old sign-in asks for the password first', async () 
   fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
   await confirm()
   await screen.findByText('Copy the key now')
+})
+
+test('a passkey may confirm it as well, where there is one', async () => {
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['POST /computers'] = () => new Refusal(403, 'passkey_required')
+  answers['POST /sign-in/start'] = () => new Refusal(429, 'too_many_attempts')
+  vi.stubGlobal('PublicKeyCredential', class {})
+  const { unmount } = render(<Computers me={{ ...me, has_passkey: true }} />)
+  press('Connect a computer')
+  fireEvent.click(await screen.findByRole('button', { name: 'Use a passkey instead' }))
+  await waitFor(() => expect(asked).toContain('POST /sign-in/start'))
+  await isAccessible()
+  unmount()
+  render(<Computers me={me} />)
+  press('Connect a computer')
+  await screen.findByText('Confirm it is you')
+  expect(screen.queryByText('Use a passkey instead')).toBeNull()
+})
+
+test('making an administrator after an old sign-in asks who is there', async () => {
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'a2',
+        handle: 'ravi',
+        name: 'Ravi',
+        role: 'member',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: true,
+        workload: false,
+      },
+    ],
+  })
+  answers['PATCH /people/a2'] = () => new Refusal(403, 'passkey_required')
+  render(<People me={{ ...me, admin: true }} onChanged={async () => {}} />)
+  const menu = await screen.findByRole('button', { name: 'Change Ravi' })
+  fireEvent.keyDown(menu, { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: /administrator/ }))
+  await screen.findByText('Confirm it is you')
 })

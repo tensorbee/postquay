@@ -2492,6 +2492,12 @@ pub fn session_revoke(session_id: &str) -> Result<Value, ServiceError> {
     request_with("session_revoke", json!({"session_id": session_id}), false)
 }
 
+/// The program of a session ended by itself.
+pub fn session_ended(session_id: &str) -> Result<Value, ServiceError> {
+    let fields = json!({"session_id": session_id, "ended": true});
+    request_with("session_revoke", fields, false)
+}
+
 pub fn context(session: &str) -> Result<Value, ServiceError> {
     request_with("context", json!({"session": session}), false)
 }
@@ -4667,9 +4673,10 @@ impl PendingUpload {
                 self.phase = UploadPhase::Reserve;
                 return false;
             }
-            let entry = messages::queue_entry(journal.connection(), &self.operation_id)
-                .ok()
-                .flatten();
+            // As above: what cannot be read now is read again.
+            let Ok(entry) = messages::queue_entry(journal.connection(), &self.operation_id) else {
+                return false;
+            };
             let fields = entry.as_ref().and_then(messages::replay_fields);
             let (kind, recipient, reply_to, subject, body, lease_id, fencing) = match fields {
                 Some(fields) => (
@@ -6898,13 +6905,21 @@ fn dispatch_async(
                 if !cfg!(any(target_os = "linux", target_os = "macos")) {
                     return Err(ErrorBody::unsupported_platform());
                 }
-                reject_fields(value, &["version", "request_id", "command", "session_id"])?;
+                reject_fields(
+                    value,
+                    &["version", "request_id", "command", "session_id", "ended"],
+                )?;
                 let session_id = field(value, "session_id")?;
+                let ended = value.get("ended").and_then(Value::as_bool) == Some(true);
                 let binding = sessions.binding_for(session_id);
                 let changed = sessions.revoke(session_id)?;
                 // F-051: a revoke cancels pending wakes of that binding and
-                // stops an in-flight launcher (finding 1).
-                if changed && let Some(binding) = binding {
+                // stops an in-flight launcher (finding 1). A session that only
+                // ended says nothing about the others of its folder.
+                if changed
+                    && !ended
+                    && let Some(binding) = binding
+                {
                     let _ = crate::wake::cancel_binding(
                         journal.connection(),
                         &binding,
@@ -15562,6 +15577,19 @@ fn apply_worker_status(
     {
         return Ok(());
     }
+    // Jobs that waited behind the one that found the store locked, or the
+    // sign-in over, still report. Only the check of the store ends a lock,
+    // because it also lets the channels go on.
+    match (status, profiles.status(profile_id)) {
+        (WorkerStatus::Connected, Some(profiles::LOCKED)) => {
+            profiles.look_for_open_store();
+            return Ok(());
+        }
+        (WorkerStatus::Offline { .. }, Some(profiles::LOCKED | profiles::REAUTH_REQUIRED)) => {
+            return Ok(());
+        }
+        _ => {}
+    }
     match status {
         WorkerStatus::Connected => {
             set_profile_connected(journal, profiles, sync_runtime, profile_id, last_sync)?;
@@ -15598,7 +15626,10 @@ fn apply_worker_status_guarded(
     last_sync: Option<&str>,
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
-    if matches!(status, WorkerStatus::Connected) && sync_runtime.stream_paused(profile_id) {
+    if matches!(status, WorkerStatus::Connected)
+        && sync_runtime.stream_paused(profile_id)
+        && profiles.status(profile_id) != Some(profiles::LOCKED)
+    {
         // Keep the pause and its original error (a 1008 close or a refused
         // upgrade) rather than letting a late `Connected` report clear it.
         return Ok(());
@@ -18490,6 +18521,8 @@ fn set_profile_connected(
         // consented rows whose deadline passed while the profile was away. A
         // tombstone probe precedes every replay (F-042, S7-R8).
         let _ = messages::expire_queued(journal.connection());
+        profiles::reopen_profile_channels(journal.connection(), profile_id, SystemTime::now())
+            .map_err(profile_error_body)?;
         mark_purge_checks(journal, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
         sync_runtime.upload_retry_at.clear();
@@ -18578,13 +18611,12 @@ fn remote_profile(
         .by_id(&profile_id)
         .map(|entry| entry.status.clone())
         .or_else(|| row.map(|row| row.observed_state));
-    if signed_out
-        || matches!(
-            status.as_deref(),
-            Some(profiles::REAUTH_REQUIRED | profiles::LOCKED)
-        )
-    {
+    if signed_out || status.as_deref() == Some(profiles::REAUTH_REQUIRED) {
         return Err(ErrorBody::reauth_required());
+    }
+    if status.as_deref() == Some(profiles::LOCKED) {
+        profiles.look_for_open_store();
+        return Err(credential_store_unavailable());
     }
     Ok(Some(profile_id))
 }
@@ -18621,7 +18653,10 @@ fn worker_profile(
     if let Some(entry) = profiles.by_id(profile_id) {
         match entry.status.as_str() {
             profiles::REAUTH_REQUIRED => return Err(ErrorBody::reauth_required()),
-            profiles::LOCKED => return Err(credential_store_unavailable()),
+            profiles::LOCKED => {
+                profiles.look_for_open_store();
+                return Err(credential_store_unavailable());
+            }
             _ => {}
         }
     }
@@ -31141,6 +31176,40 @@ mod tests {
             check.next.is_some_and(|at| at > Instant::now()),
             "not at once"
         );
+        // What waited behind the job that found it locked still reports.
+        let late = [
+            WorkerStatus::Offline {
+                error: "remote_unavailable".into(),
+            },
+            WorkerStatus::Connected,
+        ];
+        harness.sync_runtime.note_stream_paused(&profile_id);
+        for status in late {
+            apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &status,
+                None,
+                None,
+            )
+            .expect("report");
+            assert_eq!(observed(&harness), ("locked".into(), "locked".into()));
+        }
+        assert!(harness.runtime.take_look_for_open_store(), "worth a look");
+        // An agent's command asks too, and says what has to be done.
+        let binding: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT binding_id FROM bindings", [], |row| row.get(0))
+            .expect("binding");
+        let context =
+            bindings::binding_context(harness.journal.connection(), &binding).expect("context");
+        let refused = remote_profile(harness.journal.connection(), &harness.runtime, &context)
+            .expect_err("locked");
+        assert_eq!(refused.code, "credential_store_unavailable");
+        assert!(harness.runtime.take_look_for_open_store());
         // A command needs the secret, so it is asked for now.
         harness.sync_runtime.note_stream_paused(&profile_id);
         harness.runtime.look_for_open_store();

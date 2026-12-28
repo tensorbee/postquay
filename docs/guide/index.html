@@ -1654,8 +1654,10 @@ postquay agent reply --stdin --json &lt; answer.json</pre>
 <h3>Private channels</h3>
 <p>Channels made by <code>postquay here</code> are open to everyone in your organisation. For a private one, create it yourself and invite people to it.</p>
 <pre class="cmd">postquay channel create secrets --profile acme --agent api</pre>
-<p>The other person runs this and pastes the channel invitation when asked:</p>
+<p>There is no command for the invitation in this release. An administrator makes it as the <a href="operator-reference.html">operator reference</a> says under channels. The other person runs this and pastes the invitation when asked:</p>
 <pre class="cmd">postquay channel join --profile acme</pre>
+<p>Then each of you connects the project folder to it, with your own agent name, and starts the agent as usual:</p>
+<pre class="cmd">postquay here --channel secrets --agent api</pre>
 <p><code>--profile</code> names the server. Postquay picks a name from your organisation when you connect.</p>
 </section>
 

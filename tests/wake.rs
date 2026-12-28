@@ -654,8 +654,8 @@ fn stop_revoke_and_disable_cancel_pending_wakes_and_prevent_a_launch() {
 
     // A session authenticates first and stays open, so the wake requested
     // afterwards stays pending until the session is revoked. An `agent wait`
-    // session would return as soon as the message arrives and `session launch`
-    // revokes its session on exit, which made this test timing-dependent.
+    // session would return as soon as the message arrives, and with the program
+    // its session ends.
     let stop = harness.home.join("revoke-session.stop");
     let script = harness.home.join("revoke-session.sh");
     fs::write(
@@ -860,6 +860,21 @@ fn a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher() {
     let revoked_message = sent["message_id"].as_str().expect("message id").to_owned();
     let (pid, child) = wait_pids(&pid_file, &child_file);
     assert!(process_running(pid), "the launcher is in flight");
+
+    // Another session of this folder that only ends leaves it alone.
+    let (mut other, _) = spawn_program_session(
+        &harness.home,
+        &harness.owner_ws,
+        &harness.owner_binding,
+        Path::new("/bin/ls"),
+    );
+    assert!(other.wait().expect("other session").success());
+    sleep(Duration::from_millis(250));
+    assert!(process_running(pid), "the launcher goes on");
+    assert_eq!(
+        harness.record(&revoked_message).outcome.as_deref(),
+        Some("launched")
+    );
     let revoked = agent::run(&harness.home, &["session", "revoke", &session_id]);
     assert!(
         revoked.status.success(),
