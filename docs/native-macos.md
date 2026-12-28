@@ -37,6 +37,10 @@ question and answer recovered after a service restart, and one real `postquay
 tui` PTY view with keyboard onboarding, narrow resize, `NO_COLOR` and detach.
 The portable suite also runs the macOS IPC, terminal and session tests.
 
+A coding tool may close the handle that carries the session. The launcher then
+answers its commands on a private socket in the state directory. It checks the
+user and the process ancestry with `LOCAL_PEERPID` and `proc_pidinfo`.
+
 The macOS session capability lives in an unlinked POSIX shared-memory object.
 The launcher creates it with a random `O_EXCL` name and mode 0600, reopens it
 read-only, unlinks the name immediately and writes the capability through

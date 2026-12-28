@@ -1096,6 +1096,36 @@ fn wrong_expired_and_aged_confirmations_write_nothing() {
     });
 }
 
+/// Only a person may delete a channel for good, as only a person may trim one.
+#[test]
+fn a_workload_administrator_cannot_purge() {
+    let server = start("");
+    let token = access(&exchange(&server, "subject-a", ORG));
+    let (status, body) = post(
+        server.address,
+        "/v1/admin/members",
+        &json!({"role": "admin", "kind": "workload", "name": "subject-w"}),
+        Some(&token),
+    );
+    assert_eq!(status, 201, "{body}");
+    let workload = access(&exchange(&server, "subject-w", ORG));
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    archive_channel(&server, &token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let phrase = format!("PURGE pilot {}", &channel_id[..8]);
+    let ticket = uuid::Uuid::new_v4().to_string();
+    for (status, refused) in [
+        preview(&server, &workload, &channel_id, "purge"),
+        purge(&server, &workload, &channel_id, &ticket, &phrase),
+    ] {
+        assert_eq!(status, 403, "{refused}");
+        let code = refused["error"]["code"].as_str();
+        assert_eq!(code, Some("operator_forbidden"));
+    }
+    let _ = server.stop_gracefully();
+}
+
 #[test]
 fn authority_and_privacy_are_enforced() {
     let server = start("");

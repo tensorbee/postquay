@@ -121,13 +121,30 @@ test('a password dialog opens without the problem of the last time', async () =>
 })
 
 test('a channel that failed to load starts with its newest messages', async () => {
-  const channel = { channel_id: 'c1', name: 'checkout', display_name: 'checkout', phase: 'open', visibility: 'team' }
+  const channel = {
+    channel_id: 'c1',
+    name: 'checkout',
+    display_name: 'checkout',
+    phase: 'open',
+    visibility: 'team',
+  }
   let works = false
   answers['GET /channels'] = () => ({ channels: [channel] })
-  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 5000, agents: [] })
+  answers['GET /channels/c1'] = () => ({
+    ...channel,
+    head_seq: 5000,
+    agents: [],
+  })
   answers['GET /channels/c1/messages'] = () =>
     works
-      ? { messages: [], next_after_seq: 5000, visible_from_seq: 1, head_seq: 5000, retention_revision: 3, has_more: false }
+      ? {
+          messages: [],
+          next_after_seq: 5000,
+          visible_from_seq: 1,
+          head_seq: 5000,
+          retention_revision: 3,
+          has_more: false,
+        }
       : new Refusal(503, 'service_unavailable')
   render(<Channels />)
   const reads = () => asked.filter((path) => path.includes('/messages'))
@@ -180,7 +197,9 @@ test('a deletion between two pages leaves nothing of the first one', async () =>
     reads += 1
     const more = asked[asked.length - 1]!.includes('after_seq=0')
     return {
-      messages: more ? [written(1, reads === 1 ? 'deleted words' : '')] : [written(2, 'kept words')],
+      messages: more
+        ? [written(1, reads === 1 ? 'deleted words' : '')]
+        : [written(2, 'kept words')],
       next_after_seq: more ? 1 : 2,
       visible_from_seq: 1,
       head_seq: 2,
@@ -243,7 +262,9 @@ test('a refusal that comes late does not appear in the next dialog', async () =>
     mine: true,
     person: 'Alex',
   })
-  answers['GET /computers'] = () => ({ computers: [computer('north'), computer('south')] })
+  answers['GET /computers'] = () => ({
+    computers: [computer('north'), computer('south')],
+  })
   answers['GET /keys'] = () => ({ keys: [] })
   answers['GET /people'] = () => ({ people: [] })
   let refuse = () => {}
@@ -264,7 +285,12 @@ test('a refusal that comes late does not appear in the next dialog', async () =>
 test('a form is not kept for another person, whoever finds out first', async () => {
   history.replaceState(null, '', '/settings')
   const admin = { ...me, admin: true }
-  const other = { ...admin, account_id: 'b1', organisation_id: 'o2', organisation: 'Elsewhere' }
+  const other = {
+    ...admin,
+    account_id: 'b1',
+    organisation_id: 'o2',
+    organisation: 'Elsewhere',
+  }
   let now = admin
   answers['GET /state'] = () => ({ ...state, me: now })
   answers['GET /approvals'] = () => ({ approvals: [] })
@@ -421,7 +447,11 @@ test('a page that nobody sees gives its connection back', async () => {
 })
 
 test('a passkey that could not be removed is named after its dialog was closed', async () => {
-  const passkey = { passkey_id: 'p1', label: 'Old phone', created_at: '2026-01-01T00:00:00Z' }
+  const passkey = {
+    passkey_id: 'p1',
+    label: 'Old phone',
+    created_at: '2026-01-01T00:00:00Z',
+  }
   answers['GET /passkeys'] = () => ({ passkeys: [passkey] })
   answers['GET /activity'] = () => ({ activity: [] })
   let refuse = () => {}
@@ -454,11 +484,63 @@ test('a new key is shown although its dialog was closed', async () => {
   render(<Computers me={{ ...me, admin: true }} />)
   await screen.findByText('Script keys')
   press('Create key')
-  fireEvent.change(screen.getByLabelText('What is it for?'), { target: { value: 'nightly' } })
+  fireEvent.change(screen.getByLabelText('What is it for?'), {
+    target: { value: 'nightly' },
+  })
   fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
   await waitFor(() => expect(asked).toContain('POST /keys'))
   fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   made()
+  await screen.findByText('Copy the key now')
+})
+
+test('a link or key after an old sign-in asks for the password first', async () => {
+  let recent = false
+  const guarded = (answer: object) => () => (recent ? answer : new Refusal(403, 'passkey_required'))
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['GET /people'] = () => ({ people: [] })
+  answers['POST /password/confirm'] = () => {
+    recent = true
+    return {}
+  }
+  answers['POST /computers'] = guarded({
+    link: 'https://example.test/join/synthetic',
+  })
+  answers['POST /keys'] = guarded({
+    key_id: 'k1',
+    label: 'nightly',
+    person: 'Alex',
+    last_used_at: null,
+    expires_at: '2027-01-01T00:00:00Z',
+    key: 'synthetic-key',
+  })
+  render(<Computers me={{ ...me, admin: true, has_password: true }} />)
+  const confirm = async () => {
+    await screen.findByText('Confirm it is you')
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'synthetic words' },
+    })
+    press('Continue')
+  }
+  press('Connect a computer')
+  await confirm()
+  await screen.findByText(/postquay connect https:/)
+  press('Done')
+
+  recent = false
+  await screen.findByText('Script keys')
+  press('Create key')
+  fireEvent.change(screen.getByLabelText('What is it for?'), {
+    target: { value: 'nightly' },
+  })
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await screen.findByText('Confirm it is you')
+  await isAccessible()
+  fireEvent.keyDown(screen.getByLabelText('Password'), { key: 'Escape' })
+  await screen.findByText(/Nothing was changed/)
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await confirm()
   await screen.findByText('Copy the key now')
 })

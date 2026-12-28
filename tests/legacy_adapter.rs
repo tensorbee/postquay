@@ -1570,6 +1570,33 @@ mod linux {
                 .join("body.txt")
                 .is_file()
         );
+
+        // The service ended before it could write that down. It finds its own
+        // message there, not a collision.
+        let publish_again = || {
+            let (stopped, code) = stop_channel(&node, "cleanroom");
+            assert_eq!(code, Some(0), "{stopped}");
+            journal(&node.home)
+                .execute(
+                    "UPDATE legacy_publish SET state = 'pending', last_error = NULL",
+                    [],
+                )
+                .expect("not written down");
+            let (started, code) = start_channel(&node, "cleanroom");
+            assert_eq!(code, Some(0), "{started}");
+            let mut state = String::new();
+            wait_for("second publication", || {
+                state = journal(&node.home)
+                    .query_row("SELECT state FROM legacy_publish", [], |row| row.get(0))
+                    .expect("state");
+                state != "pending"
+            });
+            state
+        };
+        assert_eq!(publish_again(), "published");
+        let manifest = share.join("OWNER").join(&message_id).join("manifest.json");
+        fs::write(manifest, "{}").expect("another message");
+        assert_eq!(publish_again(), "failed");
         fs::remove_dir_all(&root).ok();
     }
 

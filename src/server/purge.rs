@@ -1,7 +1,7 @@
 //! Resumable purge job, purge approval and job status (F-041).
 //!
 //! The purge request is one `BEGIN IMMEDIATE` transaction: it re-checks
-//! authority, fresh sign-in, the archived phase, the purge ticket, the restore
+//! authority, a person's approval, the archived phase, the purge ticket, the restore
 //! deadline, legal hold, retention and the second approval, then compare-and-
 //! sets `channel_lifecycle` from `archived` to `purging`. Restore uses the same
 //! CAS, so exactly one of restore and purge wins. The request advances
@@ -31,7 +31,7 @@ use crate::server::lifecycle::{
 };
 use crate::server::membership::{
     ChannelRole, channel_membership, require_active_member, require_channel_admin,
-    resolve_channel_any,
+    require_human_member, resolve_channel_any,
 };
 use crate::server::retention::{delete_for_messages, messages_of_thread};
 use crate::server::stream::StreamHub;
@@ -374,6 +374,7 @@ pub fn approve(
         return Err(AuthError::NotFound);
     }
     require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;
@@ -523,6 +524,7 @@ pub fn request(
         return Ok(outcome);
     }
     require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
     let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
         .ok_or(AuthError::NotFound)?;
     require_channel_admin(&transaction, context, &channel.channel_id)?;

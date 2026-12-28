@@ -1551,7 +1551,34 @@ pub struct HistoryPolicyView {
     pub fetched_at: Instant,
 }
 
+/// What a person decides about a policy, without its runs and estimates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyTerms {
+    enabled: bool,
+    limits: [i64; 4],
+    granted_at: Option<String>,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    pause_reason: Option<String>,
+}
+
 impl HistoryPolicyView {
+    fn terms(&self) -> PolicyTerms {
+        PolicyTerms {
+            enabled: self.enabled,
+            limits: [
+                self.older_than_seconds,
+                self.interval_seconds,
+                self.max_batch_threads,
+                self.max_batch_bytes,
+            ],
+            granted_at: self.granted_at.clone(),
+            expires_at: self.expires_at.clone(),
+            revoked_at: self.revoked_at.clone(),
+            pause_reason: self.pause_reason.clone(),
+        }
+    }
+
     fn from_value(value: &Value) -> Option<Self> {
         let estimate = value.get("estimate");
         let text = |key: &str, max: usize| {
@@ -2093,6 +2120,8 @@ pub enum CoordFormKind {
         server_channel: String,
         /// The channel's ID on the server, not the one this computer uses.
         server_channel_id: String,
+        /// The policy that the fields were filled from.
+        basis: Option<PolicyTerms>,
     },
     /// W: the typed DISABLE confirmation for one binding's host wake (F-051).
     WakeDisableConfirm { binding_id: String },
@@ -2144,6 +2173,7 @@ impl CoordForm {
         let CoordFormKind::HistoryPolicy {
             server_channel,
             server_channel_id,
+            ..
         } = &self.kind
         else {
             return None;
@@ -3038,6 +3068,7 @@ pub struct RollbackPreviewView {
     pub queued: i64,
     pub held: i64,
     pub newer_writes: bool,
+    pub finished: bool,
 }
 
 impl RollbackPreviewView {
@@ -3063,6 +3094,7 @@ impl RollbackPreviewView {
                 .get("newer_writes")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            finished: value["finished"].as_bool() == Some(true),
         })
     }
 }
@@ -3167,6 +3199,8 @@ impl LiveState {
     pub fn action_started(&mut self, action: &OperatorAction) {
         self.action_pending |= action.changes_something();
         if action.changes_something() {
+            // The last notice asked for the confirmation that was just given.
+            self.set_action_notice("Sent · waiting for the result.", false, false);
             self.asked_from = Some((self.view, self.selected_channel.clone()));
         }
         self.update_running |= action.exchanges_the_program();
@@ -4061,6 +4095,9 @@ impl LiveState {
                             policy.scope = scope.clone();
                             self.history_policy = Some(policy);
                             self.history_policy_error = None;
+                            self.policy_form_says(
+                                "The policy was read again · press Enter to go on.",
+                            );
                         }
                         None => {
                             self.history_policy_error =
@@ -4069,6 +4106,7 @@ impl LiveState {
                     }
                 } else {
                     self.history_policy_error = Some(outcome.message.clone());
+                    self.policy_form_says(&outcome.message);
                 }
             }
             OperatorAction::HistoryCancel { .. } => {
@@ -4178,7 +4216,16 @@ impl LiveState {
                         Some(preview) => {
                             self.update_preview = Some(preview.clone());
                             self.update_error = None;
-                            if preview.newer_writes {
+                            if preview.finished {
+                                // Another one would go forward again.
+                                self.update_preview = None;
+                                self.pending_action = Some(OperatorAction::UpdateStatus);
+                                self.set_action_notice(
+                                    "The rollback that was cut off is finished now.",
+                                    false,
+                                    false,
+                                );
+                            } else if preview.newer_writes {
                                 self.set_action_notice(
                                     "The journal has newer writes; rollback is refused.",
                                     true,
@@ -4267,12 +4314,41 @@ impl LiveState {
         self.action_uncertain = uncertain;
     }
 
-    pub fn action_busy(&mut self) {
-        self.set_action_notice(
-            "Another action is still running · wait for its result.",
-            true,
-            false,
-        );
+    /// The action did not start, so no result will come for it. Its view must
+    /// not wait for one.
+    fn action_refused(&mut self, action: &OperatorAction, reason: &str) {
+        self.set_action_notice(reason, true, self.reconcile_required);
+        match action {
+            OperatorAction::CoordinationRead { .. } | OperatorAction::LeavePreview { .. } => {
+                self.coord_loading = false;
+            }
+            OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
+                self.lifecycle_loading = false;
+            }
+            OperatorAction::HistoryPreview { .. } => self.history_loading = false,
+            OperatorAction::HistoryPolicyStatus { .. } => {
+                self.history_policy_loading = false;
+                self.policy_form_says(reason);
+            }
+            OperatorAction::UpdateStatus
+            | OperatorAction::UpdateCheck
+            | OperatorAction::UpdateApply
+            | OperatorAction::RollbackPreview
+            | OperatorAction::RollbackApply => self.update_loading = false,
+            OperatorAction::JoinPreview { .. } | OperatorAction::Join { .. } => {
+                self.join_again(reason);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tell something in the open policy form, if there is one.
+    fn policy_form_says(&mut self, text: &str) {
+        if let Some(form) = self.coord_form.as_mut()
+            && matches!(form.kind, CoordFormKind::HistoryPolicy { .. })
+        {
+            form.error = text.to_owned();
+        }
     }
 
     /// The selected channel's bounded coordination block, when it has one.
@@ -5177,6 +5253,7 @@ impl LiveState {
             .history_policy
             .as_ref()
             .filter(|policy| policy.scope == self.history_scope);
+        let basis = policy.map(HistoryPolicyView::terms);
         let scope = self.history_scope.clone();
         let active = policy.is_some_and(|policy| {
             policy.enabled
@@ -5225,10 +5302,11 @@ impl LiveState {
             kind: CoordFormKind::HistoryPolicy {
                 server_channel,
                 server_channel_id,
+                basis,
             },
             fields: vec![
                 CoordField {
-                    label: "Scope (local/server)",
+                    label: "Scope (S or L chooses it before G)",
                     value: scope,
                     masked: false,
                 },
@@ -5263,7 +5341,7 @@ impl LiveState {
                     masked: false,
                 },
             ],
-            focus: 0,
+            focus: 1,
             channel_id,
             channel_name: channel,
             profile,
@@ -5732,6 +5810,15 @@ impl LiveState {
                 self.coord_form = Some(form);
                 KeyAction::Continue
             }
+            KeyCode::Backspace | KeyCode::Char(_)
+                if form.focus == 0 && matches!(form.kind, CoordFormKind::HistoryPolicy { .. }) =>
+            {
+                form.error =
+                    "To change the scope press Esc, S for the server or L for this computer, then G."
+                        .to_owned();
+                self.coord_form = Some(form);
+                KeyAction::Continue
+            }
             KeyCode::Backspace => {
                 form.active_mut().pop();
                 form.error.clear();
@@ -5966,22 +6053,39 @@ impl LiveState {
                     confirm: phrase.clone(),
                 })
             }
-            CoordFormKind::HistoryPolicy { .. } => {
-                if let Some(reason) = self.history_policy_mutation_block() {
+            CoordFormKind::HistoryPolicy { basis, .. } => {
+                if let Some(reason) = self.mutation_block() {
                     form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
-                let scope = form.fields[0].value.trim().to_lowercase();
-                if !matches!(scope.as_str(), "local" | "server") {
-                    form.error = "Scope must be local or server.".to_owned();
-                    self.coord_form = Some(form);
-                    return KeyAction::Continue;
-                }
+                let scope = form.fields[0].value.clone();
                 if self.history_policy_scope_is_stale(&scope) {
-                    form.error = format!(
-                        "The {scope} policy read is stale · press R to re-read before changing."
-                    );
+                    // Filling in the form may take longer than a read is valid.
+                    form.error = "Reading the policy again before it is changed…".to_owned();
+                    let read = OperatorAction::HistoryPolicyStatus {
+                        channel: if scope == "server" {
+                            form.channel_name.clone()
+                        } else {
+                            form.channel_id.clone()
+                        },
+                        profile: (scope == "server").then(|| form.profile.clone()),
+                        scope,
+                    };
+                    self.coord_form = Some(form);
+                    if self.history_policy_loading {
+                        return KeyAction::Continue;
+                    }
+                    self.history_policy_loading = true;
+                    return KeyAction::Submit(read);
+                }
+                let now = self.history_policy.as_ref().map(HistoryPolicyView::terms);
+                if *basis != now {
+                    if let CoordFormKind::HistoryPolicy { basis, .. } = &mut form.kind {
+                        *basis = now;
+                    }
+                    form.fields[6].value.clear();
+                    form.error = "Somebody changed the policy meanwhile · check every field, then confirm again.".to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
@@ -6371,12 +6475,14 @@ enum Request {
 
 /// Hand an action to the worker. A change needs a fresh, settled snapshot,
 /// whether a key or an earlier result asked for it.
+const BUSY: &str = "Another action is still running · try again when it has ended.";
+
 fn submit_action(state: &mut LiveState, actions: &ActionWorker, action: OperatorAction) {
     let started = action.clone();
     if let Some(reason) = state.block_for(&action) {
-        state.set_action_notice(reason, true, state.reconcile_required);
+        state.action_refused(&started, reason);
     } else if actions.submit(action).is_err() {
-        state.action_busy();
+        state.action_refused(&started, BUSY);
     } else {
         state.action_started(&started);
     }
@@ -8799,6 +8905,95 @@ mod tests {
         assert!(state.awaits(&leave("b")));
     }
 
+    /// Without a result nothing else would ever end the waiting.
+    #[test]
+    fn a_read_that_finds_no_room_leaves_its_view_usable() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let (requests, _kept) = mpsc::sync_channel(0);
+        let (_results, results) = mpsc::sync_channel(1);
+        let busy = ActionWorker { requests, results };
+        for key in [',', 'c', 'y', 'z'] {
+            let KeyAction::Submit(action) = state.handle_key(KeyCode::Char(key)) else {
+                panic!("{key} reads something");
+            };
+            submit_action(&mut state, &busy, action);
+            assert_eq!(state.action_notice.as_deref(), Some(BUSY));
+            let waits = [
+                state.update_loading,
+                state.coord_loading,
+                state.lifecycle_loading,
+                state.history_loading,
+            ];
+            assert_eq!(waits, [false; 4], "{key}");
+            state.handle_key(KeyCode::Esc);
+        }
+        let action = join_preview_action(&mut state, "postquay://invite#secret");
+        submit_action(&mut state, &busy, action);
+        let form = state.coord_form.as_ref().expect("a field for the next one");
+        assert_eq!(form.error, BUSY);
+        assert!(state.pending_join.is_none());
+    }
+
+    #[test]
+    fn a_policy_form_outlives_the_read_it_was_filled_from() {
+        let mut state = history_state();
+        state.history_scope = "local".into();
+        let mut policy = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "local", "channel": "remote", "enabled": true,
+            "older_than_seconds": 7_776_000, "interval_seconds": 604_800,
+            "max_batch_threads": 100, "max_batch_bytes": 536_870_912,
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("policy");
+        policy.fetched_at = Instant::now();
+        state.history_policy = Some(policy.clone());
+        state.history_policy_loading = false;
+        assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        let fields = |state: &LiveState| state.coord_form.as_ref().expect("form").fields.clone();
+        let error = |state: &LiveState| state.coord_form.as_ref().expect("form").error.clone();
+
+        // The scope belongs to the policy that was read.
+        state.coord_form.as_mut().expect("form").focus = 0;
+        state.handle_key(KeyCode::Char('x'));
+        assert_eq!(fields(&state)[0].value, "local");
+        assert!(error(&state).contains("S for the server"));
+
+        state.coord_form.as_mut().expect("form").fields[4].value = "7".into();
+        let read = |state: &mut LiveState, policy: &HistoryPolicyView| {
+            state.history_policy.as_mut().expect("policy").fetched_at =
+                Instant::now() - COORDINATION_STALE_AFTER - Duration::from_secs(1);
+            let KeyAction::Submit(read) = state.handle_key(KeyCode::Enter) else {
+                panic!("the policy is read again: {}", error(state));
+            };
+            assert!(matches!(read, OperatorAction::HistoryPolicyStatus { .. }));
+            assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+            state.history_policy = Some(HistoryPolicyView {
+                fetched_at: Instant::now(),
+                ..policy.clone()
+            });
+            state.history_policy_loading = false;
+        };
+        // Somebody else changed it.
+        let changed = HistoryPolicyView {
+            older_than_seconds: 86_400,
+            ..policy
+        };
+        read(&mut state, &changed);
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(error(&state).contains("changed the policy meanwhile"));
+        // Nobody did.
+        read(&mut state, &changed);
+        assert_eq!(fields(&state)[4].value, "7", "what was typed stays");
+        let KeyAction::Submit(action) = state.handle_key(KeyCode::Enter) else {
+            panic!("the change is sent: {}", error(&state));
+        };
+        state.action_started(&action);
+        let notice = state.action_notice.as_deref();
+        assert_eq!(notice, Some("Sent · waiting for the result."));
+    }
+
     /// Another channel on this computer may have the same name.
     #[test]
     fn a_local_policy_names_its_channel_by_id() {
@@ -10709,6 +10904,7 @@ mod tests {
             queued: 1,
             held: 0,
             newer_writes: true,
+            finished: false,
         });
         let rollback = CoordForm {
             kind: CoordFormKind::RollbackConfirm,
@@ -10752,6 +10948,7 @@ mod tests {
             queued: 1,
             held: 0,
             newer_writes: false,
+            finished: false,
         }
     }
 

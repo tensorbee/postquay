@@ -110,6 +110,8 @@ pub struct StreamHub {
     stopping: watch::Sender<bool>,
 }
 
+/// The most one incoming message may hold. Clients send only control frames.
+const MAX_INCOMING: usize = 4 * 1024;
 /// How many live connections one account may hold at once: every computer, key
 /// and browser tab of that person. Each one costs the server memory and work.
 pub const MAX_STREAMS_PER_ACCOUNT: usize = 100;
@@ -448,6 +450,10 @@ pub async fn events(
     let Some(open) = hub.open(&context.account_id) else {
         return AuthError::TooManyAttempts.into_response();
     };
+    // The body limit of the other routes does not reach an upgraded connection.
+    let ws = ws
+        .max_message_size(MAX_INCOMING)
+        .max_frame_size(MAX_INCOMING);
     ws.on_upgrade(async move |socket| {
         handle_socket(socket, runtime, hub, context, token_hash).await;
         drop(open);
@@ -535,8 +541,9 @@ async fn handle_socket(
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {}
+                    // A client has nothing to say here.
+                    Some(Ok(_)) | Some(Err(_)) => break,
                 }
             }
             hint = receiver.recv() => {

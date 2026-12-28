@@ -37,6 +37,16 @@ const MAX_PASSKEYS: i64 = 20;
 /// left open cannot be given a permanent way in.
 const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
 
+/// Refuse a new passkey, password, link or key from a browser whose person
+/// signed in too long ago.
+pub fn require_recent(session: &WebSession, now: SystemTime) -> Result<(), AuthError> {
+    if session.strong && session.started_at > rfc3339_utc(now - RECENT_SIGN_IN) {
+        Ok(())
+    } else {
+        Err(AuthError::PasskeyRequired)
+    }
+}
+
 /// One signed-in browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSession {
@@ -384,9 +394,7 @@ fn registrant(
         }
         Registrant::Session(session_hash) => {
             let session = lookup_hash(connection, session_hash, now)?;
-            if !session.strong || session.started_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
-                return Err(AuthError::PasskeyRequired);
-            }
+            require_recent(&session, now)?;
             Ok(Registering {
                 org_id: session.context.org.org_id,
                 account_id: session.context.account_id,
@@ -646,8 +654,8 @@ pub fn change_password(
         {
             return Err(AuthError::WrongPassword);
         }
-    } else if session.started_at <= rfc3339_utc(now - RECENT_SIGN_IN) {
-        return Err(AuthError::PasskeyRequired);
+    } else {
+        require_recent(session, now)?;
     }
     save_password(&transaction, org_id, account_id, hash, &now_text)?;
     end_computer_links(&transaction, org_id, account_id, &now_text)?;

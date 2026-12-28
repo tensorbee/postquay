@@ -318,7 +318,15 @@ fn doctor_accepts_a_computer_that_was_only_updated() {
     std::fs::write(home.join("updates/health.json"), "{}").expect("health");
     let output = run(&home, &["doctor", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    std::fs::write(home.join("service.lock"), "").expect("lock");
+    // Asked to pause before its first start.
+    for command in ["pause", "resume", "stop"] {
+        let _ = run(&home, &["service", command]);
+        let output = run(&home, &["doctor", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+    }
+    assert!(home.join("lifecycle.json").exists());
+    // The service makes this folder, so its journal was lost.
+    std::fs::create_dir(home.join("spool")).expect("spool");
     let output = run(&home, &["doctor", "--json"]);
     assert_eq!(output.status.code(), Some(3), "{output:?}");
 }

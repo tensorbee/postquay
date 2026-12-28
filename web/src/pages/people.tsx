@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Copy } from '@/components/copy'
 import { Page, Row, Rows } from '@/components/layout'
+import { useRecentSignIn } from '@/components/recent-sign-in'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
@@ -40,6 +41,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
   const [open, setOpen] = useState<Open>()
   const [name, setName] = useState('')
   const [admin, setAdmin] = useState(false)
+  const { recently, question } = useRecentSignIn(me)
   const { busy, error, late, run, clear } = useAction()
   // Each dialog starts without the error of the one before it.
   const show = (next?: Open) => {
@@ -56,9 +58,11 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
     act(`Change ${person.name}`, () => api('PATCH', `/people/${person.account_id}`, body))
   const link = (person: Person, purpose: 'person' | 'passkey') =>
     act(`Make a link for ${person.name}`, async () => {
-      const made = await api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
-        purpose,
-      })
+      const made = await recently(() =>
+        api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
+          purpose,
+        }),
+      )
       setOpen({
         kind: 'link',
         title: `Send this link to ${person.name}`,
@@ -72,11 +76,9 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
   const add = (returning?: 'restore' | 'new') =>
     act(`Add ${name.trim()}`, async () => {
       try {
-        const made = await api<{ link: string }>('POST', '/people', {
-          name,
-          admin,
-          returning,
-        })
+        const made = await recently(() =>
+          api<{ link: string }>('POST', '/people', { name, admin, returning }),
+        )
         setOpen({
           kind: 'link',
           title: `Send this link to ${name.trim()}`,
@@ -242,7 +244,9 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
               if (open?.kind !== 'step-down') return
               const { person } = open
               act(`Change ${person.name}`, async () => {
-                await api('PATCH', `/people/${person.account_id}`, { role: 'member' })
+                await api('PATCH', `/people/${person.account_id}`, {
+                  role: 'member',
+                })
                 setOpen((now) => (now === open ? undefined : now))
                 await onChanged()
               })
@@ -283,6 +287,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
           </Button>
         </div>
       </Dialog>
+      {question}
     </Page>
   )
 }

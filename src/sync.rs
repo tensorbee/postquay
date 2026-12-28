@@ -112,6 +112,15 @@ pub struct SnapshotPage {
     pub has_more: bool,
     /// The server's published retention revision (F-044).
     pub retention_revision: i64,
+    /// The caller's own agents. An older server does not say.
+    pub own_agents: Option<Vec<OwnAgent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnAgent {
+    pub agent_id: String,
+    pub name: String,
+    pub visible_from_seq: i64,
 }
 
 /// One content-free retirement record from the member-only feed (F-047). IDs
@@ -914,6 +923,22 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
         next_after_seq: integer(value, "next_after_seq")?,
         has_more: boolean(value, "has_more")?,
         retention_revision: retention_revision(value)?,
+        own_agents: value
+            .get("own_agents")
+            .and_then(Value::as_array)
+            .map(|agents| {
+                agents
+                    .iter()
+                    .map(|agent| {
+                        Ok(OwnAgent {
+                            agent_id: string(agent, "agent_id")?,
+                            name: string(agent, "name")?,
+                            visible_from_seq: integer(agent, "visible_from_seq")?,
+                        })
+                    })
+                    .collect::<Result<_, ErrorBody>>()
+            })
+            .transpose()?,
     })
 }
 
@@ -1290,6 +1315,43 @@ fn own_agents(connection: &Connection, channel_id: &str) -> Result<Vec<String>, 
         .map_err(|_| journal_error())
 }
 
+/// Whether the channel was restored after the archive that this event is about.
+fn is_undone(payload: &str, generation: i64) -> bool {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|payload| payload["generation"].as_i64())
+        .is_some_and(|archived| archived < generation)
+}
+
+/// Whose agents they are, as a rebuilt channel learns it. The events that told
+/// it are older than the snapshot and are never read.
+fn follow_owners(
+    connection: &Connection,
+    channel_id: &str,
+    owned: &[OwnAgent],
+) -> Result<(), ErrorBody> {
+    for agent in owned {
+        ensure_actor(connection, channel_id, &[], &agent.agent_id, &agent.name)?;
+        connection
+            .execute(
+                "UPDATE memberships SET origin = 'remote_self', visible_from_seq = ?3
+                 WHERE channel_id = ?1 AND agent_id = ?2 AND origin LIKE 'remote_%'",
+                params![channel_id, agent.agent_id, agent.visible_from_seq],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    let owned: Vec<&str> = owned.iter().map(|agent| agent.agent_id.as_str()).collect();
+    connection
+        .execute(
+            "UPDATE memberships SET origin = 'remote_peer'
+             WHERE channel_id = ?1 AND origin = 'remote_self'
+               AND agent_id NOT IN (SELECT value FROM json_each(?2))",
+            params![channel_id, json!(owned).to_string()],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 /// An agent changed hands. Only the person it belongs to may bind and use it, and
 /// which agents these are is known here from `origin`.
 fn follow_assignment(
@@ -1645,6 +1707,11 @@ pub fn ingest_events_notifying(
     let mut lifecycle = None;
     for event in &page.events {
         match event.kind.as_str() {
+            // Old history. The page says how the channel is now, and an archive
+            // before the last restore counts for nothing.
+            "channel_archived" if is_undone(&event.payload, page.generation) => {
+                lifecycle = Some("restored");
+            }
             "channel_archived" => lifecycle = Some("archived"),
             "channel_restored" => lifecycle = Some("restored"),
             _ => {}
@@ -1752,11 +1819,14 @@ pub fn ingest_snapshot(
     )? {
         return Ok(result);
     }
-    let own = own_agents(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     if bindings::channel_detached(&transaction, channel_id)? {
         return Ok(SnapshotResult::Detached);
     }
+    if let Some(owned) = &page.own_agents {
+        follow_owners(&transaction, channel_id, owned)?;
+    }
+    let own = own_agents(&transaction, channel_id)?;
     let mut addressed = Vec::new();
     for message in &page.messages {
         let inserted = insert_message(
@@ -2483,13 +2553,12 @@ pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTa
 }
 
 /// The same for the question whether a channel was deleted, which is also asked
-/// about an archived one.
+/// about one that does not run.
 pub fn purge_target(
     connection: &Connection,
     channel_id: &str,
 ) -> Result<Option<SyncTarget>, ErrorBody> {
-    let wanted = "(c.desired_state = 'running' OR c.observed_state = 'archived')";
-    target_where(connection, channel_id, wanted)
+    target_where(connection, channel_id, "TRUE")
 }
 
 fn target_where(
@@ -3141,6 +3210,7 @@ mod tests {
             next_after_seq: 2,
             has_more: false,
             retention_revision: 0,
+            own_agents: None,
         };
         ingest_snapshot(
             journal.connection_mut(),
@@ -3315,6 +3385,7 @@ mod tests {
             next_after_seq: 4,
             has_more: false,
             retention_revision: 0,
+            own_agents: None,
         };
         let result = ingest_snapshot(
             journal.connection_mut(),
@@ -3502,6 +3573,7 @@ mod tests {
             next_after_seq: 1,
             has_more: true,
             retention_revision: 0,
+            own_agents: None,
         };
         ingest_snapshot(
             journal.connection_mut(),
@@ -3598,6 +3670,69 @@ mod tests {
             has_more: false,
             retention_revision: 0,
         }
+    }
+
+    /// The events that changed the owner are older than the snapshot.
+    #[test]
+    fn a_rebuilt_channel_learns_whose_agents_they_are() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let before = own_agents(journal.connection(), &channel_id).unwrap();
+        let given = Uuid::new_v4().to_string();
+        let page = parse_snapshot_page(&json!({
+            "channel_id": channel_id, "phase": "open", "generation": 1, "snapshot_head": 9,
+            "visible_from_seq": 1, "messages": [], "next_after_seq": 9, "has_more": false,
+            "own_agents": [{"agent_id": given, "name": "builder", "visible_from_seq": 5}],
+        }))
+        .unwrap();
+        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &page, true).unwrap();
+        let own = own_agents(journal.connection(), &channel_id).unwrap();
+        assert_eq!(own, [given]);
+        assert_ne!(own, before);
+        // An older server does not say, and nothing changes.
+        let page = SnapshotPage {
+            own_agents: None,
+            ..page
+        };
+        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &page, true).unwrap();
+        assert_eq!(own_agents(journal.connection(), &channel_id).unwrap(), own);
+    }
+
+    /// A new member reads the whole history of a channel that was archived and
+    /// restored long ago, and the page ends between the two.
+    #[test]
+    fn an_archive_that_was_undone_does_not_stop_an_open_channel() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET generation = 3, desired_state = 'running',
+                 observed_state = 'running'",
+                [],
+            )
+            .unwrap();
+        let mut old = lifecycle_page(
+            3,
+            lifecycle_event(1, "channel_archived", "{\"generation\":2}"),
+        );
+        old.has_more = true;
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &old).unwrap();
+        let state = |journal: &Journal| -> String {
+            journal
+                .connection()
+                .query_row("SELECT observed_state FROM channels", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(state(&journal), "running");
+        let mut now = lifecycle_page(
+            4,
+            lifecycle_event(2, "channel_archived", "{\"generation\":4}"),
+        );
+        now.next_after_seq = 2;
+        now.head_seq = 2;
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &now).unwrap();
+        assert_eq!(state(&journal), "archived");
     }
 
     /// The agent of somebody else becomes ours, and later goes back.
@@ -3941,6 +4076,7 @@ mod tests {
             next_after_seq: 2,
             has_more: false,
             retention_revision: 0,
+            own_agents: None,
         };
         let mut read =
             || ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &page, true).unwrap();
@@ -3987,6 +4123,7 @@ mod tests {
                 next_after_seq: 5,
                 has_more: false,
                 retention_revision: 0,
+                own_agents: None,
             },
             true,
         )
@@ -4046,6 +4183,7 @@ mod tests {
                 next_after_seq: 6,
                 has_more: false,
                 retention_revision: 0,
+                own_agents: None,
             },
             true,
         )
@@ -4188,6 +4326,7 @@ mod tests {
                 next_after_seq: 3,
                 has_more: false,
                 retention_revision: 0,
+                own_agents: None,
             },
             true,
         )
@@ -4233,6 +4372,7 @@ mod tests {
                 next_after_seq: 1,
                 has_more: false,
                 retention_revision: 0,
+                own_agents: None,
             },
             true,
         )
@@ -4286,6 +4426,7 @@ mod tests {
                 next_after_seq: 1,
                 has_more: false,
                 retention_revision: 0,
+                own_agents: None,
             },
             true,
         )
@@ -4680,6 +4821,7 @@ mod tests {
             next_after_seq: 2,
             has_more: false,
             retention_revision: 1,
+            own_agents: None,
         };
         let result = ingest_snapshot(connection, &channel_id, DEVICE, &snapshot, true).unwrap();
         assert!(matches!(result, SnapshotResult::Complete { .. }));

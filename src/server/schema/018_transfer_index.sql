@@ -20,3 +20,6 @@ UPDATE uploads SET name = 'deleted', sha256 = printf('%064d', 0)
 WHERE state = 'expired' AND EXISTS(
     SELECT 1 FROM message_retirements r
     WHERE r.channel_id = uploads.channel_id AND r.message_id = uploads.message_id);
+
+-- A computer that returns asks for the receipt of every message it still holds.
+CREATE INDEX message_receipts_by_operation ON message_receipts(operation_id);

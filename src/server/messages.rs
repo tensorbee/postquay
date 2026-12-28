@@ -787,6 +787,15 @@ pub struct ReceiptScope {
     pub agent_id: Option<String>,
 }
 
+const RECEIPT_SQL: &str = "SELECT r.operation_id, r.channel_id, r.message_id, r.seq, r.created_at
+     FROM message_receipts r
+     JOIN channels c ON c.channel_id = r.channel_id
+     JOIN channel_agents a ON a.agent_id = r.sender_agent_id
+     WHERE r.operation_id = ?1 AND c.org_id = ?2 AND a.account_id = ?3
+       AND (?4 IS NULL OR r.channel_id = ?4)
+       AND (?5 IS NULL OR r.sender_agent_id = ?5)
+     ORDER BY r.created_at, r.channel_id LIMIT 1";
+
 /// Read one receipt for its authorised submitter. The caller's account and
 /// pinned organisation must own the submitting agent; anything else is the
 /// uniform 404.
@@ -801,14 +810,7 @@ pub fn receipt(
     }
     connection
         .query_row(
-            "SELECT r.operation_id, r.channel_id, r.message_id, r.seq, r.created_at
-             FROM message_receipts r
-             JOIN channels c ON c.channel_id = r.channel_id
-             JOIN channel_agents a ON a.agent_id = r.sender_agent_id
-             WHERE r.operation_id = ?1 AND c.org_id = ?2 AND a.account_id = ?3
-               AND (?4 IS NULL OR r.channel_id = ?4)
-               AND (?5 IS NULL OR r.sender_agent_id = ?5)
-             ORDER BY r.created_at, r.channel_id LIMIT 1",
+            RECEIPT_SQL,
             params![
                 operation_id,
                 context.org.org_id,
@@ -1651,6 +1653,28 @@ mod tests {
                 .any(|detail| detail.contains("message_receipts")),
             "the sequence comes from the receipt index: {plan:?}"
         );
+    }
+
+    #[test]
+    fn a_receipt_is_found_without_reading_the_others() {
+        let connection = migrated_connection();
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {RECEIPT_SQL}"))
+            .expect("prepare");
+        let none = None::<String>;
+        let plan = statement
+            .query_map(params!["o", "g", "a", none, none], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan rows");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH r") && step.contains("operation_id=?")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
     }
 
     #[test]

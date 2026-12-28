@@ -1026,6 +1026,10 @@ fn fallback_uninstall_removes_only_owned_files_when_binary_is_missing() {
     // Simulate a missing installed binary so the installer uses its
     // manifest-based fallback instead of delegating.
     fs::remove_file(&binary).expect("remove binary");
+    // A failed update leaves a program that the record does not know.
+    let failed = root.join("releases/9.9.9");
+    fs::create_dir_all(&failed).expect("failed release");
+    fs::write(failed.join("postquay"), "synthetic").expect("program");
     let output = run_install(
         &directory,
         &[

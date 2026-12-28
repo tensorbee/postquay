@@ -666,11 +666,9 @@ fn stage_remote(
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if let Some((message_id, stored_digest, stored_allow_queue, stored_payload, stored_files)) =
-        existing
-    {
+    let digest_as = |message_id: &str| {
         let base = remote_digest(
-            &message_id,
+            message_id,
             kind,
             recipient.as_deref(),
             reply_to.as_deref(),
@@ -684,8 +682,12 @@ fn stage_remote(
             _ => base,
         };
         let base = attachments::evidence_digest(&base, evidence);
-        let digest = attachments::outbox_digest(&base, staged);
-        if stored_digest != digest {
+        attachments::outbox_digest(&base, staged)
+    };
+    if let Some((message_id, stored_digest, stored_allow_queue, stored_payload, stored_files)) =
+        existing
+    {
+        if stored_digest != digest_as(&message_id) {
             return Err(operation_conflict());
         }
         let stored_manifest = manifest_from_json(&stored_files);
@@ -713,6 +715,14 @@ fn stage_remote(
         });
     }
 
+    if let Some(waiting) = set_aside(&transaction, context, operation_id)? {
+        return Err(if waiting.digest == digest_as(&waiting.message_id) {
+            send_held(&waiting)
+        } else {
+            operation_conflict()
+        });
+    }
+
     // Commands such as resubmit and discard name a send by this ID alone, and so
     // does the queue. It may therefore stand for one send on this computer.
     if operation_in_use(&transaction, operation_id)? {
@@ -720,22 +730,7 @@ fn stage_remote(
     }
 
     let message_id = Uuid::new_v4().to_string();
-    let base = remote_digest(
-        &message_id,
-        kind,
-        recipient.as_deref(),
-        reply_to.as_deref(),
-        &subject,
-        &body,
-    );
-    let base = match (&lease_id, fencing) {
-        (Some(lease_id), Some(fencing)) => {
-            crate::server::messages::lease_digest(&base, lease_id, fencing)
-        }
-        _ => base,
-    };
-    let base = attachments::evidence_digest(&base, evidence);
-    let digest = attachments::outbox_digest(&base, staged);
+    let digest = digest_as(&message_id);
     let staged_files = attachments::staged_files(staged);
     if !staged.is_empty() {
         spool::stage_rows(
@@ -1232,6 +1227,61 @@ pub fn sent_message_id(
         .ok_or_else(unknown_receipt)
 }
 
+/// A send of this agent that left the queue and waits for a person to decide.
+struct SetAside {
+    operation_id: String,
+    message_id: String,
+    generation: i64,
+    digest: String,
+    state: String,
+    reason: String,
+}
+
+fn set_aside(
+    connection: &Connection,
+    context: &Context,
+    operation_id: &str,
+) -> Result<Option<SetAside>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT operation_id, message_id, generation, digest, 'held', reason
+             FROM held_drafts
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+             UNION ALL
+             SELECT operation_id, message_id, generation, digest, 'quarantined', reason
+             FROM sync_quarantine
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+             LIMIT 1",
+            params![&context.channel_id, &context.agent_id, operation_id],
+            |row| {
+                Ok(SetAside {
+                    operation_id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    generation: row.get(2)?,
+                    digest: row.get(3)?,
+                    state: row.get(4)?,
+                    reason: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+fn send_held(waiting: &SetAside) -> ErrorBody {
+    ErrorBody::new(
+        "send_held",
+        false,
+        "This message was not sent and waits for a person, who sends it with `postquay queue resubmit OPERATION_ID` or drops it with `postquay queue discard OPERATION_ID`. Do not send it again with another ID.",
+    )
+    .with_details(json!({
+        "operation_id": waiting.operation_id,
+        "message_id": waiting.message_id,
+        "state": waiting.state,
+        "reason": waiting.reason,
+    }))
+}
+
 const OPERATION_IN_USE: &str = "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
      OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)
      OR EXISTS(SELECT 1 FROM sync_quarantine WHERE operation_id = ?1)";
@@ -1399,6 +1449,13 @@ pub struct ReplayFields {
     pub evidence: Vec<attachments::EvidenceRef>,
     pub lease_id: Option<String>,
     pub fencing: Option<i64>,
+}
+
+/// How many files a queued message has. `None` when the row is damaged.
+pub fn staged_file_count(entry: &QueueEntry) -> Option<usize> {
+    serde_json::from_str::<Vec<Value>>(&entry.staged_files)
+        .ok()
+        .map(|files| files.len())
 }
 
 /// Recover the exact send fields of a queued row for a replay. Returns `None`
@@ -3090,7 +3147,22 @@ pub fn receipt(
     let operation_id = Uuid::parse_str(operation_id)
         .map(|uuid| uuid.to_string())
         .map_err(|_| invalid_payload())?;
-    receipt_for_operation(connection, context, &operation_id)
+    match receipt_for_operation(connection, context, &operation_id) {
+        Err(error) if error.code == "unknown_receipt" => {
+            let Some(waiting) = set_aside(connection, context, &operation_id)? else {
+                return Err(error);
+            };
+            Ok(json!({
+                "operation_id": waiting.operation_id,
+                "message_id": waiting.message_id,
+                "state": waiting.state,
+                "generation": waiting.generation,
+                "remote_seq": null,
+                "result": waiting.reason,
+            }))
+        }
+        found => found,
+    }
 }
 
 struct Prepared {
@@ -4942,6 +5014,32 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(refused.code, operation_conflict().code);
+    }
+
+    /// The agent does as the guide says: it asks for the receipt and repeats the
+    /// same request. Neither may lead it to send the text under a new ID.
+    #[test]
+    fn a_held_send_says_that_it_waits_for_a_person() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let fields = send_fields(&operation_id, true, "one");
+        send_remote(journal.connection_mut(), &context, &fields).unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .unwrap();
+        hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
+
+        let found = receipt(journal.connection(), &context, &operation_id).unwrap();
+        assert_eq!(found["state"], "held");
+        assert_eq!(found["result"], "profile_logged_out");
+        assert_eq!(found["message_id"], entry.message_id.as_str());
+        let repeated = send_remote(journal.connection_mut(), &context, &fields).unwrap_err();
+        assert_eq!(repeated.code, "send_held");
+        assert_eq!(repeated.details.unwrap()["reason"], "profile_logged_out");
+        let other = send_fields(&operation_id, true, "two");
+        let refused = send_remote(journal.connection_mut(), &context, &other).unwrap_err();
+        assert_eq!(refused.code, "operation_conflict");
     }
 
     #[test]

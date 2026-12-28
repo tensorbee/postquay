@@ -1120,9 +1120,11 @@ fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             "   Expires  ".fg(MUTED),
             fit(&preview.expires_at, 24).fg(TEXT),
         ]));
-        lines.push(Line::from(
-            "Enter opened the confirmation · type JOIN there".fg(MUTED),
-        ));
+        if state.coord_form.is_some() {
+            lines.push(Line::from(
+                "Enter opened the confirmation · type JOIN there".fg(MUTED),
+            ));
+        }
     } else if let Some(error) = &state.coord_error {
         lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
     } else {
@@ -1733,7 +1735,7 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
     } else {
         lines.push(Line::from(
-            "G edits the local or server standing policy and schedule · C cancels a running job."
+            "S or L chooses the server or this computer · G edits its policy · C cancels a running job."
                 .fg(MUTED),
         ));
     }

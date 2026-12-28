@@ -634,6 +634,8 @@ fn daemon_loop(
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
+    let mut unsettled_hydrations = UnsettledHydrations::default();
+    let mut store_check = StoreCheck::default();
     let mut pending_checksums: Vec<PendingChecksums> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut pending_legacy_ingests: Vec<PendingIngest> = Vec::new();
@@ -845,6 +847,7 @@ fn daemon_loop(
             let done = pending_hydrations[hydration_index].poll(journal, files);
             if done {
                 let entry = pending_hydrations.remove(hydration_index);
+                unsettled_hydrations.add(journal, &entry);
                 if let Some(status) = &entry.sign_in_lost {
                     let _ = apply_worker_status_guarded(
                         journal,
@@ -870,6 +873,10 @@ fn daemon_loop(
                 hydration_index += 1;
             }
         }
+
+        unsettled_hydrations.settle(journal);
+
+        store_check.run(journal, profiles, workers, sync_runtime, Some(wake));
 
         // Bounded waits (F-049): recheck the live session, channel state and
         // the caller's addressed head on every pass while the accept loop keeps
@@ -4271,6 +4278,45 @@ impl PendingWait {
             ));
         }
         WaitPoll::Pending
+    }
+}
+
+/// Downloads that ended when the journal could not be written. Their rows still
+/// say `hydrating`, which refuses another download.
+#[derive(Default)]
+struct UnsettledHydrations {
+    rows: Vec<(String, String, i64)>,
+    next_try: Option<Instant>,
+}
+
+impl UnsettledHydrations {
+    fn add(&mut self, journal: &Journal, ended: &PendingHydration) {
+        let row = attachments::load_attachment(
+            journal.connection(),
+            &ended.channel_id,
+            &ended.message_id,
+            ended.attachment_index,
+        );
+        let settled =
+            matches!(&row, Ok(None)) || matches!(&row, Ok(Some(row)) if row.state != "hydrating");
+        if !settled {
+            self.rows.push((
+                ended.channel_id.clone(),
+                ended.message_id.clone(),
+                ended.attachment_index,
+            ));
+        }
+    }
+
+    fn settle(&mut self, journal: &Journal) {
+        if self.rows.is_empty() || self.next_try.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.rows.retain(|(channel_id, message_id, index)| {
+            attachments::reset_hydration(journal.connection(), channel_id, message_id, *index)
+                .is_err()
+        });
+        self.next_try = Some(Instant::now() + Duration::from_secs(1));
     }
 }
 
@@ -8144,6 +8190,7 @@ fn dispatch_async(
                     .as_ref()
                     .is_some_and(profiles::ProfileRow::is_connected)
                 {
+                    profiles.look_for_open_store();
                     return Err(ClientError::ProfileExists.to_error_body());
                 }
                 // Offer the previous device only for the same origin. The
@@ -11122,16 +11169,16 @@ fn channel_create_remote_command(
         let row = profile_access(journal, profiles, workers, profile)?;
         let visibility = if team_open { "team_open" } else { "private" };
         let operation_id = Uuid::new_v4().to_string();
-        // An archived channel is asked about only when it is started. Its name is
-        // free once it was deleted, so this computer has to find out.
-        if let Some(archived) =
-            bindings::archived_remote_channel(journal.connection(), &row.profile_id, channel)?
+        // A channel that does not run is asked about only when it is started. Its
+        // name is free once it was deleted, so this computer has to find out.
+        if let Some(resting) =
+            bindings::resting_remote_channel(journal.connection(), &row.profile_id, channel)?
         {
-            sync_runtime.require_purge_check(&archived);
+            sync_runtime.require_purge_check(&resting);
             return Err(ErrorBody::new(
                 "channel_exists",
                 true,
-                "This computer still keeps an archived channel with that name, and asks the server now whether it was deleted. Try again in a few seconds. If this answer stays, the channel can still be restored and keeps its name.",
+                "This computer already has a channel with that name, and asks the server now whether it was deleted. Try again in a few seconds. If this answer stays, the channel still exists and keeps its name.",
             ));
         }
         // Persist the provisioning request before any network call. A retry
@@ -15684,10 +15731,7 @@ fn apply_reconcile(
             &channel.name,
             channel.generation,
             channel.visible_from_seq,
-            channel
-                .agent
-                .as_ref()
-                .map(|(agent_id, agent_name)| (agent_id.as_str(), agent_name.as_str())),
+            &channel.agents,
         );
         match adopted {
             Ok(_) => {}
@@ -18210,8 +18254,118 @@ fn credential_store_unavailable() -> ErrorBody {
     ErrorBody::new(
         "credential_store_unavailable",
         false,
-        "The OS credential store is locked or unavailable; no plaintext fallback is used.",
+        "The OS credential store is locked or unavailable; no plaintext fallback is used. Unlock it: the service looks again within minutes, and at once when a command needs it.",
     )
+}
+
+/// How soon a locked store is asked again. The time doubles with every attempt,
+/// because some systems ask the person to unlock it each time.
+const FIRST_STORE_CHECK: Duration = Duration::from_secs(60);
+const LONGEST_STORE_CHECK: Duration = Duration::from_secs(15 * 60);
+
+/// The question whether a locked credential store opened again.
+#[derive(Default)]
+struct StoreCheck {
+    answer: Option<Receiver<Vec<crate::workers::StoredSecret>>>,
+    next: Option<Instant>,
+    wait: Duration,
+}
+
+impl StoreCheck {
+    /// Sign the profiles in again whose secret can be read now. The store may
+    /// wait for a person, so another thread asks it.
+    fn run(
+        &mut self,
+        journal: &mut Journal,
+        profiles: &mut ProfileRuntime,
+        workers: &mut WorkerRegistry,
+        sync_runtime: &mut SyncRuntime,
+        wake: Option<&crate::wake::WakeSupervisor>,
+    ) {
+        if let Some(answer) = &self.answer {
+            let secrets = match answer.try_recv() {
+                Ok(secrets) => secrets,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Vec::new(),
+            };
+            self.answer = None;
+            for (profile_id, state) in secrets {
+                let locked = profiles
+                    .by_id(&profile_id)
+                    .is_some_and(|entry| entry.status == profiles::LOCKED);
+                if !locked {
+                    continue;
+                }
+                let _ = match state {
+                    Ok(()) => reopen_profile(journal, profiles, workers, sync_runtime, &profile_id),
+                    Err(crate::client::credential::CredentialError::NotFound) => {
+                        let error = "credential_not_found";
+                        mark_profile_reauth(journal, profiles, &profile_id, error, wake)
+                    }
+                    Err(_) => Ok(()),
+                };
+            }
+        }
+        let asked = profiles.take_look_for_open_store();
+        let locked: Vec<(String, String)> = profiles
+            .profiles()
+            .filter(|entry| entry.status == profiles::LOCKED)
+            .filter_map(|entry| Some((entry.profile_id.clone(), entry.credential_ref.clone()?)))
+            .collect();
+        if locked.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        let now = Instant::now();
+        let next = *self.next.get_or_insert(now + FIRST_STORE_CHECK);
+        if !asked && now < next {
+            return;
+        }
+        self.wait = (self.wait * 2).clamp(FIRST_STORE_CHECK, LONGEST_STORE_CHECK);
+        self.next = Some(now + self.wait);
+        self.answer = workers.read_secrets(locked);
+    }
+}
+
+/// The credential store is open again. Everything that rested goes on.
+fn reopen_profile(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+) -> Result<(), ErrorBody> {
+    let now = SystemTime::now();
+    let Some(row) =
+        profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
+    else {
+        return Ok(());
+    };
+    let connection = journal.connection();
+    profiles::set_observed(
+        connection,
+        profile_id,
+        profiles::SIGNED_IN,
+        profiles::OFFLINE,
+        None,
+        now,
+    )
+    .map_err(profile_error_body)?;
+    profiles::reopen_profile_channels(connection, profile_id, now).map_err(profile_error_body)?;
+    if let Some(entry) = profiles.by_id_mut(profile_id) {
+        entry.status = profiles::OFFLINE.to_owned();
+        entry.last_error = None;
+    }
+    // The old worker still remembers that it could not read the secret.
+    workers.stop(profile_id);
+    sync_runtime.stream_started.remove(profile_id);
+    sync_runtime.clear_stream_paused(profile_id);
+    workers.ensure(WorkerIdentity::from_row(&row), None);
+    let _ = messages::expire_queued(journal.connection());
+    mark_purge_checks(journal, sync_runtime);
+    sync_runtime.reconcile_due.insert(profile_id.to_owned());
+    sync_runtime.upload_retry_at.clear();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // The injected daemon state is explicit.
@@ -18364,7 +18518,10 @@ fn profile_access(
     if let Some(entry) = profiles.by_id(&row.profile_id) {
         match entry.status.as_str() {
             profiles::REAUTH_REQUIRED => return Err(ErrorBody::reauth_required()),
-            profiles::LOCKED => return Err(credential_store_unavailable()),
+            profiles::LOCKED => {
+                profiles.look_for_open_store();
+                return Err(credential_store_unavailable());
+            }
             _ => {}
         }
     }
@@ -18389,7 +18546,7 @@ fn complete_join(
         &membership.name,
         membership.generation,
         membership.visible_from_seq,
-        Some((&membership.agent_id, &membership.agent_name)),
+        &[(membership.agent_id.clone(), membership.agent_name.clone())],
     )
     .map_err(|_| ErrorBody::local_record_failed())
 }
@@ -19950,45 +20107,44 @@ fn follow_up_sync(
 /// and gets a replay request only when its stored payload can be reproduced
 /// exactly; a row with a missing, damaged or digest-mismatched payload is
 /// receipt-only and can never publish default content.
+/// `progress` has the uploads of its files, all of them complete.
 fn queue_request(
-    connection: &rusqlite::Connection,
     entry: messages::QueueEntry,
+    progress: Vec<messages::UploadProgress>,
 ) -> QueueReconcileEntry {
-    let attachments = messages::upload_progress_rows(
-        connection,
-        &entry.channel_id,
-        &entry.sender_agent_id,
-        &entry.operation_id,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|progress| progress.state == "complete")
-    .filter_map(|progress| {
-        Some(AttachmentRef {
-            upload_id: progress.upload_id?,
-            manifest_index: progress.manifest_index,
-            name: progress.name,
-            size_bytes: progress.size_bytes,
-            sha256: progress.sha256,
+    let attachments: Vec<AttachmentRef> = progress
+        .into_iter()
+        .filter(|progress| progress.state == "complete")
+        .filter_map(|progress| {
+            Some(AttachmentRef {
+                upload_id: progress.upload_id?,
+                manifest_index: progress.manifest_index,
+                name: progress.name,
+                size_bytes: progress.size_bytes,
+                sha256: progress.sha256,
+            })
         })
-    })
-    .collect();
-    let replay = messages::replay_fields(&entry).map(|fields| PublishRequest {
-        channel_id: entry.remote_channel_id.clone(),
-        agent_id: entry.sender_agent_id.clone(),
-        message_id: entry.message_id.clone(),
-        operation_id: entry.operation_id.clone(),
-        generation: entry.generation,
-        kind: fields.kind,
-        recipient: fields.recipient,
-        reply_to: fields.reply_to,
-        subject: fields.subject,
-        body: fields.body,
-        attachments,
-        evidence: fields.evidence,
-        lease_id: fields.lease_id,
-        fencing: fields.fencing,
-    });
+        .collect();
+    // Never publish a message without some of its files.
+    let whole = messages::staged_file_count(&entry) == Some(attachments.len());
+    let replay = messages::replay_fields(&entry)
+        .filter(|_| whole)
+        .map(|fields| PublishRequest {
+            channel_id: entry.remote_channel_id.clone(),
+            agent_id: entry.sender_agent_id.clone(),
+            message_id: entry.message_id.clone(),
+            operation_id: entry.operation_id.clone(),
+            generation: entry.generation,
+            kind: fields.kind,
+            recipient: fields.recipient,
+            reply_to: fields.reply_to,
+            subject: fields.subject,
+            body: fields.body,
+            attachments,
+            evidence: fields.evidence,
+            lease_id: fields.lease_id,
+            fencing: fields.fencing,
+        });
     QueueReconcileEntry {
         channel_id: entry.remote_channel_id,
         agent_id: entry.sender_agent_id,
@@ -20014,14 +20170,16 @@ fn prepare_queue_entries(
         // is published, also after a restart. Asking for its receipt here would
         // find none and give the message and its files up. The server knows the
         // operation, so publishing it once more is safe. An uncertain row is
-        // settled here once all its files are there.
-        let progress = messages::upload_progress_rows(
+        // settled here once all its files are there. Without an answer nobody
+        // knows whether it has files, so it waits for the next pass.
+        let Ok(progress) = messages::upload_progress_rows(
             journal.connection(),
             &entry.channel_id,
             &entry.sender_agent_id,
             &entry.operation_id,
-        )
-        .unwrap_or_default();
+        ) else {
+            continue;
+        };
         let is_ready =
             |item: &messages::UploadProgress| item.state == "complete" && item.upload_id.is_some();
         if !progress.is_empty() && (entry.state == "queued" || !progress.iter().all(is_ready)) {
@@ -20044,7 +20202,7 @@ fn prepare_queue_entries(
                     continue;
                 }
                 // A barred row without consent is reconciled by receipt only.
-                let mut prepared_entry = queue_request(journal.connection(), entry);
+                let mut prepared_entry = queue_request(entry, progress);
                 prepared_entry.replay = None;
                 prepared.push(prepared_entry);
             }
@@ -20054,7 +20212,7 @@ fn prepare_queue_entries(
                     // reconciliation pass; `channel start` schedules it again.
                     continue;
                 }
-                prepared.push(queue_request(journal.connection(), entry));
+                prepared.push(queue_request(entry, progress));
             }
             Err(_) => continue,
         }
@@ -20105,7 +20263,7 @@ fn background_purge_checks(
             continue;
         }
         let Ok(Some(target)) = sync::purge_target(journal.connection(), &channel_id) else {
-            // It neither runs nor was archived: nothing can replay from it.
+            // Nobody is signed in who could ask.
             sync_runtime.mark_purge_checked(&channel_id);
             continue;
         };
@@ -21545,7 +21703,7 @@ mod tests {
             generation: 1,
             visible_from_seq: 1,
             known: false,
-            agent: Some((agent_id.to_owned(), agent_name.to_owned())),
+            agents: vec![(agent_id.to_owned(), agent_name.to_owned())],
         };
         let outcome = ReconcileOutcome {
             replay: Vec::new(),
@@ -21606,7 +21764,7 @@ mod tests {
             "pilot",
             1,
             5,
-            Some((agent_id, "infra")),
+            &[(agent_id.to_string(), "infra".to_string())],
         )
         .expect("remote channel");
         let remote = bindings::Context {
@@ -23262,7 +23420,7 @@ mod tests {
                 "remote",
                 1,
                 1,
-                Some((&agent_id, "alpha")),
+                &[(agent_id.to_string(), "alpha".to_string())],
             )
             .expect("remote channel");
             bindings::set_channel_state(
@@ -25371,6 +25529,27 @@ mod tests {
         let replay = prepared[0].replay.as_ref().expect("replay");
         assert_eq!(replay.attachments.len(), 1);
         assert_eq!(replay.attachments[0].upload_id, upload_id);
+
+        // Without its rows, or when they cannot be read, nothing may publish
+        // the message without its files.
+        let entry = messages::queue_entry(harness.journal.connection(), &operation_id)
+            .expect("queue lookup")
+            .expect("row");
+        let entry = messages::QueueEntry {
+            state: "uncertain".into(),
+            ..entry
+        };
+        let connection = harness.journal.connection();
+        connection
+            .execute("DELETE FROM upload_progress", [])
+            .expect("no rows");
+        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        assert!(prepared.iter().all(|entry| entry.replay.is_none()));
+        let connection = harness.journal.connection();
+        connection
+            .execute("ALTER TABLE upload_progress RENAME TO unreadable", [])
+            .expect("unreadable");
+        assert!(prepare_queue_entries(&mut harness.journal, vec![entry]).is_empty());
     }
 
     #[test]
@@ -26802,7 +26981,7 @@ mod tests {
                 "remote",
                 1,
                 1,
-                Some((agent_id, "infra")),
+                &[(agent_id.to_string(), "infra".to_string())],
             )
             .expect("remote channel");
             bindings::set_channel_state(
@@ -28073,7 +28252,7 @@ mod tests {
                 "remote",
                 1,
                 1,
-                Some((&agent_id, "alpha")),
+                &[(agent_id.to_string(), "alpha".to_string())],
             )
             .expect("remote channel");
             bindings::set_channel_state(
@@ -28751,7 +28930,7 @@ mod tests {
                     name,
                     1,
                     1,
-                    Some((&agent_id, name)),
+                    &[(agent_id.to_string(), name.to_string())],
                 )
                 .expect("remote channel");
                 local_ids.push(channel_id);
@@ -29658,6 +29837,29 @@ mod tests {
         );
         assert_eq!(state(&journal), "remote");
         assert!(hydration.sign_in_lost.is_some(), "the profile hears of it");
+
+        // The end of a download could not be written. Nothing else would let
+        // the file be fetched again before a restart.
+        assert!(start(&journal));
+        let refuse = "CREATE TRIGGER full BEFORE UPDATE ON message_attachments
+                      BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        journal.connection().execute_batch(refuse).unwrap();
+        hydration.outcome = None;
+        hydration.apply(&mut journal, &files, report(DownloadOutcome::Failed));
+        let mut unsettled = UnsettledHydrations::default();
+        unsettled.add(&journal, &hydration);
+        unsettled.settle(&journal);
+        assert_eq!(unsettled.rows.len(), 1);
+        journal
+            .connection()
+            .execute_batch("DROP TRIGGER full")
+            .unwrap();
+        unsettled.next_try = None;
+        unsettled.settle(&journal);
+        assert!(unsettled.rows.is_empty());
+        assert_eq!(state(&journal), "remote");
+        unsettled.add(&journal, &hydration);
+        assert!(unsettled.rows.is_empty(), "this one is settled");
 
         // A caller who waited too long is answered, and the download goes on:
         // asking again must not start a second one.
@@ -30844,13 +31046,23 @@ mod tests {
 
     /// The name may be free on the server by now, so it is asked.
     #[test]
-    fn a_name_kept_by_an_archived_channel_is_asked_about() {
+    fn a_name_kept_by_a_channel_that_does_not_run_is_asked_about() {
+        for observed in ["archived", "stopped"] {
+            asks_about_the_name_of(observed);
+        }
+    }
+
+    fn asks_about_the_name_of(observed: &str) {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
         harness.remote_capability(workspace.path());
         let connection = harness.journal.connection();
-        let archived = "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'";
-        connection.execute(archived, []).expect("archived");
+        connection
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = ?1",
+                [observed],
+            )
+            .expect("at rest");
         let channel_id: String = connection
             .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
             .expect("channel");
@@ -30869,6 +31081,78 @@ mod tests {
                 .is_none(),
             "nothing else is asked about it"
         );
+    }
+
+    /// The keychain was closed for a moment. Nothing but the service itself
+    /// notices that it is open again.
+    #[test]
+    fn everything_goes_on_once_the_credential_store_opens() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let row = profiles::find_by_name(harness.journal.connection(), "engineering")
+            .expect("lookup")
+            .expect("profile");
+        let profile_id = row.profile_id.clone();
+        harness
+            .store
+            .store("synthetic", "pqr_SYNTHETIC")
+            .expect("secret");
+        harness.store.lock();
+        harness.runtime = ProfileRuntime::restore(
+            harness.journal.connection_mut(),
+            harness.store.as_ref(),
+            SystemTime::now(),
+        )
+        .expect("restore");
+        let observed = |harness: &Harness| -> (String, String) {
+            harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT p.observed_state, c.observed_state FROM channels c
+                     JOIN profiles p ON p.profile_id = c.profile_id",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("state")
+        };
+        assert_eq!(observed(&harness), ("locked".into(), "locked".into()));
+
+        let mut check = StoreCheck::default();
+        let run = |check: &mut StoreCheck, harness: &mut Harness| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                check.run(
+                    &mut harness.journal,
+                    &mut harness.runtime,
+                    &mut harness.workers,
+                    &mut harness.sync_runtime,
+                    None,
+                );
+                if check.answer.is_none() || Instant::now() > deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        run(&mut check, &mut harness);
+        assert!(
+            check.next.is_some_and(|at| at > Instant::now()),
+            "not at once"
+        );
+        // A command needs the secret, so it is asked for now.
+        harness.sync_runtime.note_stream_paused(&profile_id);
+        harness.runtime.look_for_open_store();
+        run(&mut check, &mut harness);
+        assert_eq!(observed(&harness).0, "locked");
+        harness.store.unlock();
+        check.next = Some(Instant::now());
+        run(&mut check, &mut harness);
+        assert_eq!(observed(&harness), ("offline".into(), "running".into()));
+        assert!(!harness.sync_runtime.stream_paused(&profile_id));
+        assert!(harness.sync_runtime.reconcile_due.contains(&profile_id));
+        harness.workers.stop_all();
     }
 
     #[test]
@@ -31371,7 +31655,7 @@ mod tests {
             "remote",
             1,
             1,
-            Some((&new_agent_id, "alpha")),
+            &[(new_agent_id.to_string(), "alpha".to_string())],
         )
         .expect("a purged row must not block the same-name adopt");
         assert_ne!(new_channel_id, old_channel_id);
@@ -31432,7 +31716,7 @@ mod tests {
             long_name,
             1,
             1,
-            None,
+            &[],
         )
         .expect("long channel");
         bindings::apply_purged(harness.journal.connection_mut(), &long_channel_id, 2)
@@ -32020,7 +32304,10 @@ mod tests {
             "remote",
             1,
             1,
-            Some(("00000000-0000-4000-8000-0000000000a2", "alpha")),
+            &[(
+                "00000000-0000-4000-8000-0000000000a2".to_string(),
+                "alpha".to_string(),
+            )],
         )
         .expect("remote channel");
         harness

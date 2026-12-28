@@ -17,6 +17,10 @@ use support::server::{
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 use tungstenite::protocol::Message;
+use tungstenite::protocol::frame::{
+    Frame,
+    coding::{Data, OpCode},
+};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, WebSocket};
 
@@ -213,6 +217,43 @@ fn an_unauthenticated_upgrade_is_refused() {
         }
         other => panic!("expected a 401 handshake refusal, got {other:?}"),
     }
+    let _ = server.stop_gracefully();
+}
+
+/// Nothing a client sends here is kept, so it cannot fill the server's memory.
+#[test]
+fn a_client_that_sends_data_is_disconnected() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", ORG_A));
+    let open = || {
+        let mut socket = connect(&server, Some(&token)).expect("connect");
+        set_read_timeout(&mut socket, Duration::from_secs(10));
+        assert_eq!(read_json(&mut socket)["type"].as_str(), Some("ready"));
+        socket
+    };
+    let ended = |socket: &mut WebSocket<MaybeTlsStream<TcpStream>>| loop {
+        match socket.read() {
+            Ok(Message::Close(_)) => return true,
+            Ok(_) => {}
+            Err(WsError::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return false;
+            }
+            Err(_) => return true,
+        }
+    };
+    let mut asks = open();
+    asks.send(Message::Ping(Default::default())).expect("ping");
+    assert!(matches!(asks.read(), Ok(Message::Pong(_))));
+    asks.send(Message::Text("synthetic".into())).expect("send");
+    assert!(ended(&mut asks));
+
+    // The start of a message that never ends.
+    let mut fills = open();
+    let part = Frame::message(vec![b'x'; 8 * 1024], OpCode::Data(Data::Text), false);
+    let _ = fills.send(Message::Frame(part));
+    assert!(ended(&mut fills));
     let _ = server.stop_gracefully();
 }
 

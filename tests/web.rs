@@ -472,6 +472,59 @@ fn password_browser(server: &TestServer, reply: &Reply) -> Browser {
     }
 }
 
+/// A browser somebody left open must not hand out a lasting way in.
+#[test]
+fn a_link_or_key_needs_a_recent_sign_in() {
+    let server = start();
+    let password = "a synthetic pass phrase";
+    let origin = format!("http://{}", server.address);
+    let code = invite(server.address, "sam", None);
+    let enter = |path: &str, body: Value| {
+        send(
+            agent()
+                .post(&format!("{origin}/web/api{path}"))
+                .set("origin", &origin),
+            Some(body),
+        )
+    };
+    let joined = enter(
+        "/join/password",
+        json!({"code": code, "password": password}),
+    );
+    let browser = password_browser(&server, &joined);
+    let person = browser.get("/web/api/state").body["me"]["account_id"].clone();
+    let link = format!("/web/api/people/{}/link", person.as_str().expect("account"));
+    let asks = [
+        ("/web/api/computers", json!({})),
+        (
+            "/web/api/keys",
+            json!({"account_id": person, "label": "ci", "days": 30}),
+        ),
+        ("/web/api/people", json!({"name": "maya", "admin": false})),
+        (link.as_str(), json!({"purpose": "passkey"})),
+    ];
+    let database = rusqlite::Connection::open(server.database()).expect("database");
+    database
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    database
+        .execute(
+            "UPDATE web_sessions SET created_at = '2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .expect("an old sign-in");
+    for (path, body) in &asks {
+        let refused = browser.post(path, body.clone());
+        assert_eq!(code_of(&refused), Some("passkey_required"), "{path}");
+    }
+    let confirmed = browser.post("/web/api/password/confirm", json!({"password": password}));
+    let browser = password_browser(&server, &confirmed);
+    for (path, body) in &asks {
+        let made = browser.post(path, body.clone());
+        assert_eq!(made.status, 200, "{path} {}", made.body);
+    }
+}
+
 /// The whole life of a password: chosen from a link, used to sign in and change
 /// things, changed, and replaced by an administrator's link.
 #[test]

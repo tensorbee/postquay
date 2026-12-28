@@ -1,13 +1,13 @@
 import { Confirm } from '@/components/confirm'
 import { useState } from 'react'
 import { Page, Row, Rows, Section } from '@/components/layout'
-import { AccountName, PasswordField, PasswordForm } from '@/components/password'
+import { AccountName, PasswordField } from '@/components/password'
+import { useRecentSignIn } from '@/components/recent-sign-in'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
-import { api, ApiError, useAction, useData, type Me, type ServerState } from '@/lib/api'
-import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
-import { IDENTITY_CHANGED } from '@/lib/session'
+import { api, useAction, useData, type Me, type ServerState } from '@/lib/api'
+import { createPasskey, deviceName, type CreateOptions } from '@/lib/passkeys'
 import { ago, clock, day } from '@/lib/utils'
 
 interface Passkey {
@@ -23,30 +23,6 @@ interface Activity {
   person: string | null
   computer: string | null
   at: string
-}
-
-function signInAgain(cause: unknown): boolean {
-  return cause instanceof ApiError && cause.code === 'passkey_required'
-}
-
-/** Prove with a passkey that the person this page shows is still here. */
-async function usePasskey(me: Me) {
-  const options = await api<{ challenge: string; site: string }>('POST', '/sign-in/start')
-  await api('POST', '/sign-in', await signWithPasskey(options))
-  // The browser offers every passkey it has, also another person's.
-  const now = await api<ServerState>('GET', '/state').then(
-    (state) => state.me,
-    () => undefined,
-  )
-  if (now === undefined) {
-    // Nobody knows for whom this page would act now, so it loads again.
-    window.dispatchEvent(new Event(IDENTITY_CHANGED))
-    throw new Error('The server did not say who is signed in. Try again.')
-  }
-  if (now?.account_id !== me.account_id || now.organisation_id !== me.organisation_id) {
-    window.dispatchEvent(new Event(IDENTITY_CHANGED))
-    throw new Error('That passkey belongs to someone else, who is now signed in.')
-  }
 }
 
 export function Settings({
@@ -65,21 +41,9 @@ export function Settings({
   const keys = useAction()
   const organisation = useAction()
   const leave = useAction()
-  const [asking, setAsking] = useState(false)
-  /** Adding a passkey needs a sign-in from the last few minutes. */
+  const { recently, question } = useRecentSignIn(me)
   const addPasskey = async () => {
-    let options: CreateOptions
-    try {
-      options = await api<CreateOptions>('POST', '/passkeys/start')
-    } catch (cause) {
-      if (!signInAgain(cause)) throw cause
-      if (me.has_password) {
-        setAsking(true)
-        return
-      }
-      await usePasskey(me)
-      options = await api<CreateOptions>('POST', '/passkeys/start')
-    }
+    const options = await recently(() => api<CreateOptions>('POST', '/passkeys/start'))
     await api('POST', '/passkeys', {
       label: deviceName(),
       passkey: await createPasskey(options),
@@ -105,6 +69,7 @@ export function Settings({
       }
     >
       <Problem>{leave.error}</Problem>
+      {question}
       <PasswordSection me={me} onChanged={onChanged} />
       <Section
         title="Your passkeys"
@@ -145,23 +110,6 @@ export function Settings({
         {state.passkeys_work ? null : (
           <p className="text-quiet">Passkeys need an https:// address with a name, not a number.</p>
         )}
-        <Dialog
-          open={asking}
-          onClose={() => setAsking(false)}
-          title="Confirm it is you"
-          description="You signed in a while ago. Enter your password to add a passkey."
-        >
-          <PasswordForm
-            kind="current"
-            handle={me.handle}
-            action="Continue"
-            onSubmit={async (password) => {
-              await api('POST', '/password/confirm', { password })
-              setAsking(false)
-              void keys.run(addPasskey)
-            }}
-          />
-        </Dialog>
         {passkeys.data?.passkeys.length ? (
           <Rows>
             {passkeys.data.passkeys.map((passkey) => (
@@ -265,17 +213,12 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
   const [password, setPassword] = useState('')
   const [saved, setSaved] = useState(false)
   const { busy, error, late, run, clear } = useAction()
+  const { recently, question } = useRecentSignIn(me)
   const verb = me.has_password ? 'Change password' : 'Set a password'
   const save = async () => {
-    const send = () =>
-      api('POST', '/password', me.has_password ? { current, password } : { password })
-    try {
-      await send()
-    } catch (cause) {
-      if (me.has_password || !signInAgain(cause)) throw cause
-      await usePasskey(me)
-      await send()
-    }
+    await recently(() =>
+      api('POST', '/password', me.has_password ? { current, password } : { password }),
+    )
     setOpen(false)
     setSaved(true)
     await onChanged()
@@ -306,6 +249,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
       }
     >
       <Problem>{late}</Problem>
+      {question}
       <p role="status">{saved ? 'Password saved. Your other browsers were signed out.' : ''}</p>
       <Dialog
         open={open}

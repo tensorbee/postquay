@@ -993,6 +993,27 @@ fn an_interrupted_rollback_is_recorded_at_the_next_start() {
     fs::remove_file(root.join("current")).expect("unlink");
     std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).expect("link");
 
+    // Asked again, it finishes that one and does not go forward.
+    let state_path = root.join("updates/state.json");
+    let before = fs::read(&state_path).expect("state");
+    let output = Command::new(root.join("releases/0.1.0/postquay"))
+        .args(["self", "rollback", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .stdin(Stdio::null())
+        .output()
+        .expect("roll back");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let current = fs::read_link(root.join("current")).expect("current");
+    assert_eq!(current, PathBuf::from("releases/0.1.0"));
+    let state = read_json(&state_path);
+    assert_eq!(state["current_version"], "0.1.0", "{state}");
+    fs::write(&state_path, before).expect("as before");
+    fs::write(&path, pending.to_string()).expect("pending");
+    let record_path = root.join("install.json");
+    let mut record = read_json(&record_path);
+    record["release_version"] = "0.1.1".into();
+    fs::write(&record_path, record.to_string()).expect("record");
+
     let guard = start_service(&directory);
     stop_service(&directory, guard);
     let state = read_json(&root.join("updates/state.json"));
@@ -1144,11 +1165,25 @@ fn a_failed_update_with_new_keys_can_be_repeated_and_uninstalled() {
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_error(&output, "update_health_failed", 8);
     assert_eq!(fs::read(&keys).expect("keys"), before);
+    let root = install_root(&directory);
+    assert!(!root.join("releases/0.1.1").exists(), "the failed release");
 
     publish(3, "0.1.2", &binary);
     let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(read_json(&keys)["rotation_seq"].as_u64(), Some(1));
+    // One that was cut off leaves its program too, and a new install needs the
+    // folder. Whatever else is there stays.
+    let cut_off = root.join("releases/0.1.3");
+    let other = root.join("releases/notes");
+    for folder in [&cut_off, &other] {
+        fs::create_dir(folder).expect("folder");
+        fs::write(folder.join("postquay"), "synthetic").expect("program");
+    }
+    fs::write(other.join("mine.txt"), "synthetic").expect("a file of the person");
     let output = run_installed(&directory, &["uninstall", "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!cut_off.exists());
+    assert_eq!(fs::read_dir(&other).expect("kept").count(), 2);
+    assert_eq!(fs::read_dir(&root).expect("root").count(), 1);
 }

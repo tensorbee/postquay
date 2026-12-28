@@ -937,12 +937,37 @@ fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
     Ok(true)
 }
 
+/// An update that failed or was cut off leaves a program that no record knows.
+/// A folder that holds anything else is not touched.
+fn remove_unrecorded_release(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut programs = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return };
+        let name = entry.file_name();
+        let ours = name == BIN_NAME
+            || name
+                .to_string_lossy()
+                .starts_with(&format!(".{BIN_NAME}.tmp-"));
+        if !ours || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            return;
+        }
+        programs.push(entry.path());
+    }
+    for program in programs {
+        let _ = fs::remove_file(program);
+    }
+    let _ = fs::remove_dir(directory);
+}
+
 fn remove_empty_directories(root: &Path) {
     let releases = root.join("releases");
     if let Ok(entries) = fs::read_dir(&releases) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = fs::remove_dir(entry.path());
+                remove_unrecorded_release(&entry.path());
             }
         }
     }
@@ -2369,6 +2394,13 @@ fn finish_replacement(
             error.description, pending.from_version
         );
         let _ = write_health(state_dir, manifest, "failed", Some(&error));
+        // The install record does not know it, so an uninstall would leave it.
+        let failed_release = format!("releases/{}/{}", manifest.version, BIN_NAME);
+        if owned_digest(record, &failed_release).is_none()
+            && active_release(root).as_ref() != Some(&manifest.version)
+        {
+            remove_unrecorded_release(&root.join("releases").join(&manifest.version));
+        }
         end_pending(root, pending);
         return Err(failed);
     }
@@ -2473,6 +2505,9 @@ pub struct RollbackPreview {
     pub queued: i64,
     pub held: i64,
     pub newer_writes: bool,
+    /// An earlier rollback was cut off, and this finished it. Another one would
+    /// go forward again.
+    pub finished: bool,
 }
 
 impl RollbackPreview {
@@ -2485,6 +2520,7 @@ impl RollbackPreview {
             "queued": self.queued,
             "held": self.held,
             "newer_writes": self.newer_writes,
+            "finished": self.finished,
             "confirmation": "ROLLBACK",
         })
     }
@@ -2498,10 +2534,12 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
     }
     let state_dir = service::state_dir().map_err(|_| invalid_record())?;
     let lock = acquire_update_lock(&root)?;
+    let cut_off = cut_off_rollback(&root)?;
     recover_pending_locked(&root, &state_dir, true)?;
     drop(lock);
     let record = read_install_record(&root)?;
     let state = read_update_state(&root, &record)?;
+    let finished = cut_off.as_ref() == Some(&state.current_version);
     let previous = state
         .previous_version
         .clone()
@@ -2534,7 +2572,18 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
         queued,
         held,
         newer_writes,
+        finished,
     })
+}
+
+/// The release that a rollback was going to when it was cut off. Unlike an
+/// update it knows from the start what the service was doing.
+fn cut_off_rollback(root: &Path) -> Result<Option<String>, ErrorBody> {
+    Ok(read_pending(root)?
+        .filter(|pending| {
+            pending.phase == PHASE_REQUESTED && pending.prior_service_state != "unknown"
+        })
+        .map(|pending| pending.to_version))
 }
 
 /// `self rollback`: preview and restore the previous verified release. It never
@@ -2548,10 +2597,26 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     }
     let state_dir = service::state_dir().map_err(|_| invalid_record())?;
     let lock = acquire_update_lock(&root)?;
-    let _recovered = recover_pending_locked(&root, &state_dir, true)?;
+    let cut_off = cut_off_rollback(&root)?;
+    recover_pending_locked(&root, &state_dir, true)?;
     // Recovery may have finished an interrupted update, so read this again.
     let record = read_install_record(&root)?;
     let state = read_update_state(&root, &record)?;
+    if cut_off.as_ref() == Some(&state.current_version) {
+        let (queued, held) = journal_counts(&state_dir)?;
+        return Ok(RollbackReport {
+            outcome: "rolled_back".to_owned(),
+            from_version: state.previous_version.unwrap_or_default(),
+            to_version: state.current_version,
+            release_seq: state.current_seq,
+            schema_version: journal_schema(&state_dir)?,
+            queued,
+            held,
+            newer_writes: false,
+            snapshot_restored: false,
+            service_state: state.last_service_state,
+        });
+    }
     let previous = state
         .previous_version
         .clone()

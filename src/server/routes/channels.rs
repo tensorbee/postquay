@@ -334,6 +334,11 @@ pub async fn snapshot(
                 "next_after_seq": page.next_after_seq,
                 "has_more": page.has_more,
                 "retention_revision": page.retention_revision,
+                "own_agents": page.own_agents.iter().map(|(agent_id, name, visible_from_seq)| json!({
+                    "agent_id": agent_id,
+                    "name": name,
+                    "visible_from_seq": visible_from_seq,
+                })).collect::<Vec<_>>(),
             }))
             .into_response()
         }

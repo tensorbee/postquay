@@ -266,7 +266,7 @@ chown -R postquay:postquay /var/lib/postquay</pre>
 
 <p>Restore verifies the manifest format and completeness, the stored and plaintext digests, the versioned revocation/audit/deletion logs, the SQLite application ID, schema and integrity, and every blob size and SHA-256. It builds the tree in a sibling temporary directory and renames it into an absent or empty data directory only after every check passes. It applies the exported revocations, ends sessions and expires interrupted uploads, and never binds or serves. An encrypted set needs <code>--decrypt-with IDENTITY</code>; the optional <code>--encrypt-to RECIPIENT</code> uses an operator-installed <code>age</code> from <code>PATH</code>. The explicit <code>--no-independent-deletions</code> accepts a history only as complete as the set and prints a warning.</p>
 
-<p><strong>Restore drill.</strong> On a replacement host with its own configuration naming an absent or empty <code>data_dir</code>, copy the newest complete set and run the same restore. Start the unit, validate the configuration and liveness, then sign in with a synthetic account and verify a synthetic message and attachment digest. Record <code>recovery_ms</code>, the data gap and the restored schema and build. A restore with a data gap leaves existing devices ahead of the restored server; the client quarantines and rebuilds affected cursors, but the operator must fence the old instance before moving DNS or the reserved IP. The live off-host drill is operator-run and is the external gap S5-O1.</p>
+<p><strong>Restore drill.</strong> On a replacement host with its own configuration naming an absent or empty <code>data_dir</code>, copy the newest complete set and run the same restore. Start the unit, validate the configuration and liveness, then sign in with a synthetic account and verify a synthetic message and attachment digest. Record <code>recovery_ms</code>, the data gap and the restored schema and build. Every computer that was used after the backup has to be connected again with a new link, because the restored server does not know the sign-in it renewed since then. Its unsent work is kept, and script keys go on working. A restore with a data gap leaves existing devices ahead of the restored server; the client quarantines and rebuilds affected cursors, but the operator must fence the old instance before moving DNS or the reserved IP. The live off-host drill is operator-run and is the external gap S5-O1.</p>
 
 <h3>2.5 Server upgrades and rollback</h3>
 
@@ -559,7 +559,7 @@ postquay demo --no-color</pre>
 postquay session launch --binding BINDING_UUID --ttl 3600 -- claude
 postquay session revoke SESSION_ID</pre>
 
-<p>The session capability is passed through a protected inherited handle, never argv, environment or logs. It pins one binding, channel generation, agent, instance, allowed actions and expiry. Restart or revoke invalidates it; launch a new session to continue. A direct agent command without a session fails with <code>session_required</code>. There is no ambient current-directory fallback.</p>
+<p>The session capability is passed through a protected inherited handle, never argv, environment or logs. For coding tools that close inherited handles, the launcher also answers on a private socket, and only to programs that the launched tool started. It pins one binding, channel generation, agent, instance, allowed actions and expiry. Restart or revoke invalidates it; launch a new session to continue. A direct agent command without a session fails with <code>session_required</code>. There is no ambient current-directory fallback.</p>
 
 <table>
   <caption>Agent command contract</caption>
@@ -594,10 +594,12 @@ postquay skills uninstall --host codex --project /path/to/project --json</pre>
 
 <h3>7.3 Wake configuration and its safety rules</h3>
 
-<p>Local notification is the default. Host wake is opt-in per binding and needs a fixed absolute launcher that exists on this machine. Enabling shows the exact launcher and working directory and requires a terminal confirmation or <code>--yes</code>. The host is one of <code>codex</code>, <code>claude-code</code>, <code>antigravity</code>, <code>opencode</code> or <code>omp</code>.</p>
+<p>Local notification is the default. Host wake is opt-in per binding and needs a fixed absolute launcher that exists on this machine. The launcher is <code>postquay session launch</code>, which gives the coding tool its session; a tool started without it cannot read its messages. After <code>--launcher-arg --</code> come the tool and the arguments with which it does one fixed task and ends. There is no terminal and nobody to ask, so use the tool’s own non-interactive mode and allow it to run <code>postquay</code> beforehand. PROMPT is one fixed text, for example <code>Use the postquay skill: read your inbox, answer what you can, then stop.</code> Where ARGUMENT is shown, see the tool’s own help. Enabling shows the exact launcher and working directory and requires a terminal confirmation or <code>--yes</code>. The host is one of <code>codex</code>, <code>claude-code</code>, <code>antigravity</code>, <code>opencode</code> or <code>omp</code>.</p>
 
 <pre class="cmd">postquay wake status --binding BINDING_UUID --json
-postquay wake configure --binding BINDING_UUID --enable --host codex --launcher /absolute/path/to/codex --yes --json
+postquay wake configure --binding BINDING_UUID --enable --host codex --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg codex --launcher-arg exec --launcher-arg "PROMPT" --yes --json
 postquay wake configure --binding BINDING_UUID --disable --yes --json</pre>
 
 <p>Coalescing defaults to 60 seconds, the rate limit to 6 wakes per hour and the maximum runtime to 300 seconds, all within fixed bounds. Disabling cancels pending wakes with <code>binding_disabled</code> and keeps the content-free records and failure log. A stopped channel cancels a pending wake with <code>channel_stopped</code> and never launches it. Message text is never passed to a shell; the launcher is fixed. This release does not launch a real coding host in automated tests and does not spend model credits (S9-O1). Live host runs are operator-owned and recorded as external gaps.</p>
@@ -610,7 +612,9 @@ postquay wake configure --binding BINDING_UUID --disable --yes --json</pre>
 
 <pre class="cmd">postquay skills install --host codex --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- codex
-postquay wake configure --binding BINDING_UUID --enable --host codex --launcher /absolute/path/to/codex --yes --json</pre>
+postquay wake configure --binding BINDING_UUID --enable --host codex --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg codex --launcher-arg exec --launcher-arg "PROMPT" --yes --json</pre>
 
 <h3>7.5 Claude Code</h3>
 
@@ -618,7 +622,9 @@ postquay wake configure --binding BINDING_UUID --enable --host codex --launcher 
 
 <pre class="cmd">postquay skills install --host claude-code --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- claude
-postquay wake configure --binding BINDING_UUID --enable --host claude-code --launcher /absolute/path/to/claude --yes --json</pre>
+postquay wake configure --binding BINDING_UUID --enable --host claude-code --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg claude --launcher-arg -p --launcher-arg "PROMPT" --yes --json</pre>
 
 <h3>7.6 Antigravity</h3>
 
@@ -626,7 +632,9 @@ postquay wake configure --binding BINDING_UUID --enable --host claude-code --lau
 
 <pre class="cmd">postquay skills install --host antigravity --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- antigravity
-postquay wake configure --binding BINDING_UUID --enable --host antigravity --launcher /absolute/path/to/antigravity --yes --json</pre>
+postquay wake configure --binding BINDING_UUID --enable --host antigravity --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg antigravity --launcher-arg ARGUMENT --yes --json</pre>
 
 <h3>7.7 OpenCode</h3>
 
@@ -634,7 +642,9 @@ postquay wake configure --binding BINDING_UUID --enable --host antigravity --lau
 
 <pre class="cmd">postquay skills install --host opencode --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- opencode
-postquay wake configure --binding BINDING_UUID --enable --host opencode --launcher /absolute/path/to/opencode --yes --json</pre>
+postquay wake configure --binding BINDING_UUID --enable --host opencode --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg opencode --launcher-arg run --launcher-arg "PROMPT" --yes --json</pre>
 
 <h3>7.8 OMP</h3>
 
@@ -642,7 +652,9 @@ postquay wake configure --binding BINDING_UUID --enable --host opencode --launch
 
 <pre class="cmd">postquay skills install --host omp --project /path/to/project --json
 postquay session launch --binding BINDING_UUID -- omp
-postquay wake configure --binding BINDING_UUID --enable --host omp --launcher /absolute/path/to/omp --yes --json</pre>
+postquay wake configure --binding BINDING_UUID --enable --host omp --launcher /absolute/path/to/postquay \
+  --launcher-arg session --launcher-arg launch --launcher-arg --binding --launcher-arg BINDING_UUID --launcher-arg -- \
+  --launcher-arg omp --launcher-arg ARGUMENT --yes --json</pre>
 
 <h3>7.9 Worked ask, answer and handover example</h3>
 

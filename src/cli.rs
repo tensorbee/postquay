@@ -478,8 +478,9 @@ struct UninstallOptions {
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
-    let session = session::read_handle();
-    match route(&args, session.is_some()) {
+    let inherited = session::inherited();
+    let session = inherited.and_then(|session| session.capability.clone());
+    match route(&args, inherited.is_some()) {
         Route::Demo(flags) => demo(flags),
         Route::Tui(flags) => tui(flags),
         Route::Help => {
@@ -3893,7 +3894,7 @@ pub fn refuse_arguments() -> ExitCode {
 /// get the one-line envelope on standard output.
 fn for_a_person() -> bool {
     io::stdout().is_terminal()
-        && session::read_handle().is_none()
+        && session::inherited().is_none()
         && !wants_json(&own_arguments().unwrap_or_default())
 }
 
@@ -4351,6 +4352,33 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
         Ok(preview) => preview,
         Err(error) => return failure(error),
     };
+    if preview.finished {
+        // It was cut off before. Going on would bring the newer release back.
+        if json {
+            println!(
+                "{}",
+                Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    json!({
+                        "command": "rollback",
+                        "outcome": "rolled_back",
+                        "from_version": preview.previous_version,
+                        "to_version": preview.current_version,
+                        "schema_version": preview.schema_version,
+                        "queued": preview.queued,
+                        "held": preview.held,
+                    })
+                )
+            );
+        } else {
+            println!(
+                "finished the rollback that was cut off: postquay {} -> {}",
+                preview.previous_version, preview.current_version
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
     if preview.newer_writes {
         return failure(ErrorBody::rollback_would_lose_writes().with_details(json!({
             "current_release": preview.current_version,
@@ -5775,8 +5803,10 @@ All commands:
                 [--confirm \"PURGE NAME ID8\"]
                                 Request the irreversible purge job after the
                                 restore deadline, legal hold and retention
-                                checks. Requires the exact phrase, a fresh
-                                sign-in and the second approval when configured;
+                                checks. Requires the exact phrase, a person's
+                                approval (approval_required gives the link) and
+                                a second one from another administrator when
+                                configured;
                                 returns the durable job ID. A lost response is
                                 uncertain_outcome (exit 7) with the operation ID.
   postquay channel purge-approve --profile NAME --channel NAME --ticket TICKET
@@ -5902,7 +5932,12 @@ All commands:
                                 Enable, update or disable one binding's fixed
                                 launcher. The host is one of codex, claude-code,
                                 antigravity, opencode or omp; the launcher must
-                                be absolute and exist. Enabling shows the exact
+                                be absolute and exist. It has no terminal and no
+                                session of its own, so let postquay open one:
+                                --launcher /PATH/TO/postquay and one
+                                --launcher-arg for each word of `session launch
+                                --binding UUID -- TOOL ARG...`, where TOOL does
+                                one fixed task and ends. Enabling shows the exact
                                 launcher and cwd and needs a terminal
                                 confirmation or --yes (confirmation_required,
                                 exit 2 otherwise); --disable needs neither and
@@ -6508,6 +6543,18 @@ mod tests {
         assert!(wants_json(&words("doctor --json")));
         assert!(!wants_json(&words("run my-tool --json")));
         assert!(!wants_json(&words("session launch -- tool --json")));
+        // What the guide shows for a wake.
+        let guide = "configure --binding 11111111-0000-4000-8000-000000000001 --enable --host codex \
+                     --launcher /opt/postquay --launcher-arg session --launcher-arg launch \
+                     --launcher-arg --binding --launcher-arg UUID --launcher-arg -- \
+                     --launcher-arg codex --launcher-arg exec --launcher-arg PROMPT --yes --json";
+        match route_wake(&words(guide)) {
+            Route::Wake(WakeCommand::Configure { launcher_args, .. }) => assert_eq!(
+                launcher_args,
+                words("session launch --binding UUID -- codex exec PROMPT")
+            ),
+            _ => panic!("the guide's command is understood"),
+        }
         // The launcher's own words, and one of ours after them.
         assert!(!wants_json(&words("wake configure --launcher-arg --json")));
         assert!(wants_json(&words(

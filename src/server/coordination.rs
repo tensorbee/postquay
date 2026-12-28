@@ -1810,14 +1810,15 @@ pub fn coordination_view_with(
         for row in rows {
             let (agent_id, agent_name, account_id, username, device_id) =
                 row.map_err(|_| AuthError::Internal)?;
-            let status = session_status_for(
-                connection,
-                channel_id,
-                &agent_id,
-                &device_id,
-                &account_id,
-                now,
-            )?;
+            // An agent may work from another computer than the one it joined on.
+            let (status, device_id) =
+                match sessions::newest_open(connection, channel_id, &agent_id)? {
+                    Some(open) => (
+                        sessions::status_at(now, &open.last_seen, None, None, None),
+                        open.device_id,
+                    ),
+                    None => (SessionStatus::Offline, device_id),
+                };
             let item = json!({
                 "agent_id": agent_id,
                 "agent_name": agent_name,
@@ -2018,41 +2019,6 @@ pub fn coordination_view_with(
         "omitted": omitted,
         "permissions": permissions,
     }))
-}
-
-type SessionStatusRow = (String, Option<String>, Option<String>, Option<String>);
-
-fn session_status_for(
-    connection: &Connection,
-    channel_id: &str,
-    agent_id: &str,
-    device_id: &str,
-    account_id: &str,
-    now: SystemTime,
-) -> Result<SessionStatus, AuthError> {
-    let row: Option<SessionStatusRow> = connection
-        .query_row(
-            "SELECT s.last_seen, s.ended_at, s.revoked_at, d.revoked_at
-             FROM agent_sessions s
-             LEFT JOIN devices d ON d.device_id = s.device_id
-             WHERE s.channel_id = ?1 AND s.agent_id = ?2 AND s.device_id = ?3
-               AND s.account_id = ?4
-             ORDER BY s.started_at DESC, s.session_id LIMIT 1",
-            params![channel_id, agent_id, device_id, account_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((last_seen, ended_at, revoked_at, device_revoked_at)) = row else {
-        return Ok(SessionStatus::Offline);
-    };
-    Ok(sessions::status_at(
-        now,
-        &last_seen,
-        ended_at.as_deref(),
-        revoked_at.as_deref(),
-        device_revoked_at.as_deref(),
-    ))
 }
 
 /// Extend the live role lease of one session to `now + 300 s` after a
@@ -2325,43 +2291,28 @@ pub(crate) fn acknowledge_stand_down(
     Ok(())
 }
 
-/// The target's newest open, unrevoked session whose device grant is not
-/// revoked and whose derived status is active at `now`. A stale or offline
-/// session gets no fresh role lease.
+/// Where the target works now. A silent session gets no fresh role lease.
 fn latest_live_session(
     transaction: &Transaction<'_>,
     channel_id: &str,
     agent_id: &str,
     now: SystemTime,
 ) -> Result<Option<(String, SessionRow)>, AuthError> {
-    let row: Option<(String, String, String, String)> = transaction
-        .query_row(
-            "SELECT s.session_id, s.agent_id, s.device_id, s.last_seen
-             FROM agent_sessions s
-             LEFT JOIN devices d ON d.device_id = s.device_id
-             WHERE s.channel_id = ?1 AND s.agent_id = ?2
-               AND s.ended_at IS NULL AND s.revoked_at IS NULL
-               AND d.revoked_at IS NULL
-             ORDER BY s.started_at DESC, s.session_id LIMIT 1",
-            params![channel_id, agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((session_id, agent_id, device_id, last_seen)) = row else {
-        return Ok(None);
-    };
-    if sessions::status_at(now, &last_seen, None, None, None) != SessionStatus::Active {
-        return Ok(None);
-    }
-    Ok(Some((
-        session_id,
-        SessionRow {
-            agent_id,
-            device_id,
-            last_seen,
-        },
-    )))
+    let open = sessions::newest_open(transaction, channel_id, agent_id)?;
+    Ok(open
+        .filter(|open| {
+            sessions::status_at(now, &open.last_seen, None, None, None) == SessionStatus::Active
+        })
+        .map(|open| {
+            (
+                open.session_id,
+                SessionRow {
+                    agent_id: agent_id.to_owned(),
+                    device_id: open.device_id,
+                    last_seen: open.last_seen,
+                },
+            )
+        }))
 }
 
 #[cfg(test)]
@@ -3923,6 +3874,65 @@ mod tests {
             let marked = mark_notices_delivered(&mut connection, caller, channel, &page, now);
             assert_eq!(marked, Ok(0));
         }
+    }
+
+    /// The person's agent runs on two computers. The newer session fell silent.
+    #[test]
+    fn an_agent_counts_as_working_wherever_it_works() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let other = "00000000-0000-4000-8000-0000000000e9";
+        connection
+            .execute(
+                "INSERT INTO devices SELECT ?1, account_id, 'other-host', platform, created_at,
+                        updated_at, last_seen_at, NULL FROM devices WHERE device_id = ?2",
+                params![other, fixture.member.device_id],
+            )
+            .expect("another computer");
+        let seen = rfc3339_utc(FixedClock::at(T0 + 3_600).now());
+        connection
+            .execute(
+                "UPDATE agent_sessions SET device_id = ?1, last_seen = ?2 WHERE session_id = ?3",
+                params![other, seen, fixture.member_session.session_id],
+            )
+            .expect("works there");
+        connection
+            .execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, agent_id, account_id, device_id,
+                  hostname_label, started_at, last_seen)
+                 SELECT '00000000-0000-4000-8000-0000000000f9', org_id, channel_id, agent_id,
+                        account_id, ?1, hostname_label, ?2, ?2 FROM agent_sessions WHERE session_id = ?3",
+                params![
+                    fixture.member.device_id,
+                    rfc3339_utc(FixedClock::at(T0 + 60).now()),
+                    fixture.member_session.session_id
+                ],
+            )
+            .expect("the silent one started later");
+        let now = FixedClock::at(T0 + 3_610).now();
+        let view = coordination_view(&connection, &fixture.member, &fixture.channel_id, now)
+            .expect("view");
+        let member = view["eligible_members"]
+            .as_array()
+            .and_then(|members| {
+                members
+                    .iter()
+                    .find(|member| member["agent_id"] == fixture.member_agent.as_str())
+            })
+            .expect("listed");
+        assert_eq!(member["session_status"], "active");
+        assert_eq!(member["device_id"], other);
+        assert_eq!(member["hostname"], "other-host");
+        let transaction = connection.transaction().unwrap();
+        let live = latest_live_session(
+            &transaction,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            now,
+        )
+        .unwrap();
+        assert_eq!(live.expect("live").0, fixture.member_session.session_id);
     }
 
     #[test]

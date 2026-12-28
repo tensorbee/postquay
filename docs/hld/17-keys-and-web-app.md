@@ -39,7 +39,7 @@ The link's page shows the install command as well. It is one command to paste on
 | A browser, by password or passkey | A cookie that may change things | 7 days |
 | A browser, by `postquay web` | A cookie that may only look | 12 hours |
 
-- A computer keeps the rotating credential instead of a fixed key, because a copied one is noticed: using an old copy revokes the computer.
+- A computer keeps the rotating credential instead of a fixed key, because a copied one is noticed: using an old copy revokes the computer. The one exception is a renewal whose answer was lost. For an hour the old credential works again, as long as nobody has used the new one.
 - `POST /v1/auth/exchange` takes an invite code or a script key and returns the same short-lived tokens as before. Permission checks after that point did not change.
 - A script key belongs to a device record. Revoking it ends its tokens and live connections, and its tokens never outlive it.
 - The server stores only SHA-256 hashes of codes, keys, tokens and cookies, and Argon2id hashes of passwords.
@@ -95,7 +95,7 @@ The approval covers exactly the action shown: another action, another person or 
 - A new link cancels the older unused one for the same person and purpose.
 - A `postquay web` session cannot approve, change or add anything. Otherwise a stolen credential could give itself that power.
 - A passkey or password belongs to one person in one organisation. Another organisation's administrator cannot add, replace or use it.
-- Removing a passkey signs out every browser it opened. Adding one needs a sign-in, or the password again, in the last 10 minutes. The last way to sign in cannot be removed.
+- Removing a passkey signs out every browser it opened. Adding one needs a sign-in, or the password again, in the last 10 minutes. So does making a link for a computer or a person, or a script key, because a browser that somebody left open must not hand out a lasting way in. The last way to sign in cannot be removed.
 - An administrator cannot make a key, or a join link once the person has joined, for somebody else. They can reset how someone signs in, but the person notices: the old password and passkeys stop working, their browsers are signed out and it is in their activity. Someone who never set up signing in gets a link from the server operator.
 - A script key cannot open the web app. Signing a computer out also closes the browser that `postquay web` opened from it.
 - Every change from a browser needs a matching `Origin`, a CSRF token and a strict same-site cookie.

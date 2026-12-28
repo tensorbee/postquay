@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Copy } from '@/components/copy'
 import { Page, Row, Rows, Section } from '@/components/layout'
+import { useRecentSignIn } from '@/components/recent-sign-in'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/confirm'
 import { Dialog } from '@/components/ui/dialog'
@@ -33,6 +34,7 @@ export function Computers({ me }: { me: Me }) {
   const computers = useData<{ computers: Computer[] }>('/computers')
   const [link, setLink] = useState<string>()
   const [leaving, setLeaving] = useState<Computer>()
+  const { recently, question } = useRecentSignIn(me)
   const { busy, error, late, run, clear } = useAction()
   return (
     <Page
@@ -43,7 +45,8 @@ export function Computers({ me }: { me: Me }) {
             disabled={busy}
             onClick={() =>
               void run(async () => {
-                setLink((await api<{ link: string }>('POST', '/computers')).link)
+                const made = await recently(() => api<{ link: string }>('POST', '/computers'))
+                setLink(made.link)
               })
             }
           >
@@ -52,6 +55,7 @@ export function Computers({ me }: { me: Me }) {
         ) : null
       }
     >
+      {question}
       <Problem>{late ?? (leaving ? undefined : (error ?? computers.error))}</Problem>
       {computers.data ? (
         <Rows>
@@ -170,6 +174,7 @@ function Keys({ me }: { me: Me }) {
   const [label, setLabel] = useState('')
   const [account, setAccount] = useState(me.account_id)
   const [days, setDays] = useState('90')
+  const { recently, question } = useRecentSignIn(me)
   const { busy, error, late, run, clear } = useAction()
   // A key acts as its owner, so nobody makes one for another person here.
   const workloads =
@@ -279,11 +284,13 @@ function Keys({ me }: { me: Me }) {
             onSubmit={(event) => {
               event.preventDefault()
               void run(async () => {
-                const key = await api<Key>('POST', '/keys', {
-                  account_id: account,
-                  label,
-                  days: Number(days),
-                })
+                const key = await recently(() =>
+                  api<Key>('POST', '/keys', {
+                    account_id: account,
+                    label,
+                    days: Number(days),
+                  }),
+                )
                 // Its only showing, also when the dialog was closed meanwhile.
                 setMade(key)
                 setEnding(undefined)
@@ -331,6 +338,7 @@ function Keys({ me }: { me: Me }) {
           </form>
         )}
       </Dialog>
+      {question}
     </Section>
   )
 }

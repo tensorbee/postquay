@@ -608,8 +608,8 @@ pub struct RemoteChannelSummary {
     pub visible_from_seq: i64,
     /// The profile already has a local row for this remote channel.
     pub known: bool,
-    /// The profile's own membership, when the channel is not known locally.
-    pub agent: Option<(String, String)>,
+    /// The person's own agents, when the channel is not known locally.
+    pub agents: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1060,9 @@ impl WorkerJob {
 }
 
 /// One worker per signed-in profile. The registry lives on the service thread.
+/// A profile, and whether its secret could be read.
+pub type StoredSecret = (String, Result<(), CredentialError>);
+
 pub struct WorkerRegistry {
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
@@ -1090,6 +1093,31 @@ impl WorkerRegistry {
             files,
             workers: HashMap::new(),
         }
+    }
+
+    /// Read the secrets of these profiles, given with their credential
+    /// references, and tell only which could be read. A credential store may
+    /// wait for a person, so this has its own thread.
+    pub fn read_secrets(
+        &self,
+        wanted: Vec<(String, String)>,
+    ) -> Option<Receiver<Vec<StoredSecret>>> {
+        let (sender, receiver) = mpsc::channel();
+        let store = Arc::clone(&self.store);
+        thread::Builder::new()
+            .name("credential-store".into())
+            .spawn(move || {
+                let found = wanted
+                    .into_iter()
+                    .map(|(profile_id, reference)| {
+                        let state = store.load(&reference).map(|_| ());
+                        (profile_id, state)
+                    })
+                    .collect();
+                let _ = sender.send(found);
+            })
+            .ok()?;
+        Some(receiver)
     }
 
     /// Start the profile's worker if it is not running. `initial_token` is the
@@ -3182,17 +3210,21 @@ fn reconcile(
         let remote_channel_id = body_string(channel, "channel_id")?;
         let name = body_string(channel, "name")?;
         let known = known_remote_ids.contains(&remote_channel_id);
-        let agent = if known {
-            None
+        let agents = if known {
+            Vec::new()
         } else {
-            remote_agent(
+            let found = remote_agents(
                 cache,
                 identity,
                 store,
                 remote,
                 &remote_channel_id,
                 identity.account_id.as_deref(),
-            )?
+            )?;
+            // Stored without its agent it could not be used. The next list
+            // finds it again.
+            let Some(found) = found else { continue };
+            found
         };
         summaries.push(RemoteChannelSummary {
             remote_channel_id,
@@ -3200,7 +3232,7 @@ fn reconcile(
             generation: body_i64(channel, "generation").unwrap_or(1),
             visible_from_seq: body_i64(channel, "visible_from_seq").unwrap_or(1),
             known,
-            agent,
+            agents,
         });
     }
     Ok(ReconcileOutcome {
@@ -3560,20 +3592,20 @@ fn fetch_receipt(
     }
 }
 
-/// Find this profile's agent in a remote channel roster. The account ID comes
-/// from the verified profile row; caller-supplied identity is never used. A
-/// transport or server error just means no membership could be attributed; an
-/// authentication failure is propagated so only this profile pauses.
-fn remote_agent(
+/// Find this person's agents in a remote channel roster. The account ID comes
+/// from the verified profile row; caller-supplied identity is never used.
+/// `None` means that the roster could not be read; an authentication failure is
+/// propagated so only this profile pauses.
+fn remote_agents(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     remote: &dyn RemoteApi,
     channel_id: &str,
     account_id: Option<&str>,
-) -> Result<Option<(String, String)>, WorkerFailure> {
+) -> Result<Option<Vec<(String, String)>>, WorkerFailure> {
     let Some(account_id) = account_id else {
-        return Ok(None);
+        return Ok(Some(Vec::new()));
     };
     let response = match call_with_token(cache, identity, store, remote, |token| {
         remote.channel_roster(&identity.origin, token, channel_id)
@@ -3595,14 +3627,19 @@ fn remote_agent(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut own = Vec::new();
     for agent in agents {
-        if agent.get("account_id").and_then(Value::as_str) == Some(account_id) {
-            let agent_id = body_string(&agent, "agent_id")?;
-            let name = body_string(&agent, "name")?;
-            return Ok(Some((agent_id, name)));
+        let active = agent["state"]
+            .as_str()
+            .is_none_or(|state| state == "active");
+        if active && agent.get("account_id").and_then(Value::as_str) == Some(account_id) {
+            own.push((
+                body_string(&agent, "agent_id")?,
+                body_string(&agent, "name")?,
+            ));
         }
     }
-    Ok(None)
+    Ok(Some(own))
 }
 
 /// Ensure a cached, open server agent session for one remote channel and agent.
@@ -6369,6 +6406,7 @@ mod tests {
         fetch: Option<fn() -> Result<HttpResponse, ClientError>>,
         refresh: Option<fn() -> Result<HttpResponse, ClientError>>,
         session: Option<fn(usize) -> HttpResponse>,
+        roster: Option<fn() -> Result<HttpResponse, ClientError>>,
     }
 
     fn unavailable() -> Result<HttpResponse, ClientError> {
@@ -6481,10 +6519,17 @@ mod tests {
             panic!("unused")
         }
         fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
-            panic!("unused")
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({"channels": [
+                    {"channel_id": "channel-one", "name": "pilot", "generation": 1,
+                     "visible_from_seq": 1},
+                ]}),
+            })
         }
         fn channel_roster(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
-            panic!("unused")
+            self.roster.expect("unexpected roster")()
         }
         fn join_preview(
             &self,
@@ -6827,6 +6872,42 @@ mod tests {
         assert_eq!(remote.sessions.load(Ordering::SeqCst), 2);
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    /// Stored without its agent a channel could not be used, and nothing would
+    /// look again.
+    #[test]
+    fn a_channel_is_found_later_when_its_roster_cannot_be_read() {
+        let find = |roster: fn() -> Result<HttpResponse, ClientError>| {
+            let remote = ScriptedRemote {
+                roster: Some(roster),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, _) = cached_state();
+            let store = crate::client::credential::MemoryStore::new();
+            reconcile(&mut cache, &identity(), &store, &remote, true, &[], &[])
+                .expect("the list was read")
+                .channels
+        };
+        assert!(find(unavailable).is_empty());
+        assert!(find(lookup_server_error).is_empty());
+        let found = find(|| {
+            Ok(HttpResponse {
+                retry_after: None,
+                status: 200,
+                body: serde_json::json!({"agents": [
+                    {"agent_id": "a1", "name": "old", "account_id": "account", "state": "retired"},
+                    {"agent_id": "a2", "name": "infra", "account_id": "account", "state": "active"},
+                    {"agent_id": "a3", "name": "web", "account_id": "account", "state": "active"},
+                    {"agent_id": "a4", "name": "ops", "account_id": "other", "state": "active"},
+                ]}),
+            })
+        });
+        let own = [("a2", "infra"), ("a3", "web")];
+        assert_eq!(
+            found[0].agents,
+            own.map(|(id, name)| (id.to_owned(), name.to_owned()))
+        );
     }
 
     #[test]

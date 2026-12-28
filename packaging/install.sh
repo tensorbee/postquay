@@ -1039,6 +1039,11 @@ fallback_uninstall() {
   if [ -d "$INSTALL_ROOT/releases" ]; then
     for dir in "$INSTALL_ROOT"/releases/*; do
       [ -d "$dir" ] || continue
+      [ -L "$dir" ] && continue
+      # An update that failed leaves a program that the record does not know.
+      if [ "$(ls -A "$dir")" = "$PROGRAM" ] && [ ! -L "$dir/$PROGRAM" ]; then
+        rm -f "${dir:?}/${PROGRAM:?}"
+      fi
       rmdir "$dir" 2>/dev/null || true
     done
     rmdir "$INSTALL_ROOT/releases" 2>/dev/null || true

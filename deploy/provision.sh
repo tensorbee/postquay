@@ -191,7 +191,17 @@ printf '%s\n' "$caddy_content" >"$tmp_caddy"
 
 # Validate both rendered files before replacing anything. `caddy validate` is
 # static and does not obtain a certificate.
-caddy validate --config "$tmp_caddy" --adapter caddyfile
+# It opens the access log, so it runs as the account that writes it later. As
+# root it would leave a log that Caddy itself cannot open.
+if id -u caddy >/dev/null 2>&1; then
+	chmod 0644 "$tmp_caddy"
+	if [ -f /var/log/caddy/postquay-access.log ]; then
+		chown caddy:caddy /var/log/caddy/postquay-access.log
+	fi
+	runuser -u caddy -- env HOME=/var/lib/caddy caddy validate --config "$tmp_caddy" --adapter caddyfile
+else
+	caddy validate --config "$tmp_caddy" --adapter caddyfile
+fi
 
 # The diagnostic is strictly read-only: no bind, no lock, no migration. Run it
 # as the service user so the data-directory permissions are checked as they

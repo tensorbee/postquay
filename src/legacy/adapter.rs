@@ -1180,14 +1180,34 @@ fn publish_one(adapter: &Adapter, job: &PublishJob) -> Result<(), PublishFailure
     match writer::publish_directory(&temp, &target) {
         Ok(()) => Ok(()),
         Err(writer::PublishFailure::Collision) => {
+            // The service may have ended after the folder was published and
+            // before that was written down.
+            let own = same_manifest(&temp, &target);
             let _ = fs::remove_dir_all(&temp);
-            Err(PublishFailure::Collision)
+            if own {
+                Ok(())
+            } else {
+                Err(PublishFailure::Collision)
+            }
         }
         Err(writer::PublishFailure::Io) => {
             let _ = fs::remove_dir_all(&temp);
             Err(PublishFailure::Transient("io_error"))
         }
     }
+}
+
+/// Whether both folders hold the same message. The manifest has the checksum of
+/// every file.
+fn same_manifest(built: &Path, found: &Path) -> bool {
+    let read = |folder: &Path| {
+        let path = folder.join("manifest.json");
+        if share::is_reparse(folder) || share::is_reparse(&path) {
+            return None;
+        }
+        share::read_regular(&path, MAX_MANIFEST_BYTES).ok()
+    };
+    read(built).is_some_and(|manifest| read(found) == Some(manifest))
 }
 
 fn build_publication(

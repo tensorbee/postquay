@@ -20,7 +20,8 @@ use crate::server::error::AuthError;
 use crate::server::events::{self, append_in_transaction, rfc3339_utc};
 use crate::server::is_uuid;
 use crate::server::membership::{
-    ChannelState, append_error, require_active_member, require_channel_admin, resolve_channel_any,
+    ChannelState, append_error, require_active_member, require_channel_admin, require_human_member,
+    resolve_channel_any,
 };
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -431,6 +432,7 @@ pub fn preview(
         return Err(AuthError::LifecycleConflict { phase: phase.phase });
     }
     if input.action == LifecycleAction::Purge {
+        require_human_member(&transaction, context)?;
         if settings.legal_hold {
             return Err(AuthError::PurgeBlocked {
                 reason: "legal_hold",

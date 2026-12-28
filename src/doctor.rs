@@ -369,13 +369,17 @@ pub fn run(options: &Options) -> Result<Report, DoctorError> {
 }
 
 /// Whether the service ever ran here. An update leaves its own notes in this
-/// folder, also on a computer where nobody started the service yet.
+/// folder, and `service stop`, `pause` and `resume` leave what was asked for,
+/// also on a computer where nobody started the service yet.
 fn holds_state(path: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(path) else {
         return path.is_dir();
     };
     let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
-    names != ["updates"]
+    names.is_empty()
+        || names
+            .iter()
+            .any(|name| name != "updates" && name != "service.lock" && name != "lifecycle.json")
 }
 
 fn journal_error_class(error: &journal::JournalError) -> &'static str {

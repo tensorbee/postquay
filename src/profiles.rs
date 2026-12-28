@@ -300,6 +300,8 @@ pub fn connection_label(status: &str) -> &'static str {
 #[derive(Default)]
 pub struct ProfileRuntime {
     entries: HashMap<String, RuntimeProfile>,
+    /// A command needed the secret of a locked profile.
+    look_for_open_store: std::cell::Cell<bool>,
 }
 
 impl ProfileRuntime {
@@ -356,6 +358,8 @@ impl ProfileRuntime {
             let last_error = last_error.map(str::to_owned);
             if observed == LOCKED || observed == REAUTH_REQUIRED {
                 pause_profile_channels(connection, &row.profile_id, observed, now)?;
+            } else {
+                reopen_profile_channels(connection, &row.profile_id, now)?;
             }
             runtime.entries.insert(
                 row.profile_id.clone(),
@@ -376,6 +380,15 @@ impl ProfileRuntime {
             );
         }
         Ok(runtime)
+    }
+
+    /// Somebody may have opened the credential store, so do not wait to ask it.
+    pub fn look_for_open_store(&self) {
+        self.look_for_open_store.set(true);
+    }
+
+    pub fn take_look_for_open_store(&self) -> bool {
+        self.look_for_open_store.take()
     }
 
     /// Iterate over the signed-in profiles restored at service start. Used to
@@ -454,6 +467,29 @@ pub fn resume_profile_channels(
                AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
                                           'detached', 'provisioning')",
             params![now, profile_id],
+        )
+        .map_err(ProfileError::from)?;
+    Ok(())
+}
+
+/// The same where only the credential store was closed. A channel that rested
+/// for another reason is not touched.
+pub fn reopen_profile_channels(
+    connection: &Connection,
+    profile_id: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    connection
+        .execute(
+            "UPDATE channels
+             SET observed_state = desired_state, last_error = NULL, updated_at = ?1
+             WHERE profile_id = ?2 AND observed_state IN (?3, ?4)",
+            params![
+                crate::server::events::rfc3339_utc(now),
+                profile_id,
+                LOCKED,
+                REAUTH_REQUIRED
+            ],
         )
         .map_err(ProfileError::from)?;
     Ok(())
@@ -702,6 +738,23 @@ mod tests {
             upsert_signed_in(journal.connection_mut(), &profile("engineering")).expect("insert");
         let store = MemoryStore::new();
         store.lock();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, generation, name, desired_state, observed_state,
+                  policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000c1', 1, 'pilot', 'running',
+                         'running', 0, ?1, 'r1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![row.profile_id],
+            )
+            .expect("channel");
+        let channel = |journal: &crate::journal::Journal| -> String {
+            journal
+                .connection()
+                .query_row("SELECT observed_state FROM channels", [], |row| row.get(0))
+                .expect("channel state")
+        };
         let runtime = ProfileRuntime::restore(
             journal.connection_mut(),
             &store,
@@ -710,6 +763,7 @@ mod tests {
         .expect("restore");
         let entry = runtime.by_id(&row.profile_id).expect("profile");
         assert_eq!(entry.status, LOCKED);
+        assert_eq!(channel(&journal), LOCKED);
         let locked = find_by_name(journal.connection(), "engineering")
             .unwrap()
             .unwrap();
@@ -734,6 +788,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reauth.observed_state, REAUTH_REQUIRED);
+
+        // With the secret back, the channels go on too.
+        let reference = row.credential_ref.as_deref().expect("reference");
+        store.store(reference, "pqr_SYNTHETIC").expect("secret");
+        journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET observed_state = 'locked', last_error = NULL",
+                [],
+            )
+            .expect("locked before the restart");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3_200);
+        let runtime = ProfileRuntime::restore(journal.connection_mut(), &store, now);
+        let runtime = runtime.expect("restore");
+        assert_eq!(runtime.by_id(&row.profile_id).unwrap().status, OFFLINE);
+        assert_eq!(channel(&journal), "running");
         assert_eq!(reauth.last_error.as_deref(), Some("credential_not_found"));
         assert_eq!(row.profile_id, reauth.profile_id);
     }

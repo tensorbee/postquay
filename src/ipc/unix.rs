@@ -71,6 +71,22 @@ fn read_message(
 }
 
 impl Connection {
+    /// Whether the system says that this process, or a program that it started,
+    /// is on the other side.
+    pub fn is_from_a_descendant(&self) -> bool {
+        let own = std::process::id() as i32;
+        let mut process = peer_process(&self.stream);
+        // A chain of parents is short. The limit is for one that changes meanwhile.
+        for _ in 0..256 {
+            match process {
+                Some(id) if id == own => return true,
+                Some(id) if id > 1 => process = parent_of(id),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Keep something for as long as this connection is open.
     pub fn keep(&mut self, value: Box<dyn Send>) {
         self.kept = Some(value);
@@ -182,6 +198,11 @@ impl Listener {
         })
     }
 
+    /// Where it listens, to remove it from another thread.
+    pub fn endpoint(&self) -> PathBuf {
+        self.endpoint.clone()
+    }
+
     pub fn close(self) {
         let _ = remove_endpoint(&self.endpoint);
         if let Some(dir) = self.fallback_dir {
@@ -205,8 +226,11 @@ pub fn bind(state: &Path) -> Result<Listener> {
 }
 
 pub fn connect(state: &Path) -> Result<Connection> {
-    let (endpoint, _) = endpoint_path(state, false)?;
-    let stream = match UnixStream::connect(&endpoint) {
+    connect_to(&endpoint_path(state, false)?.0)
+}
+
+fn connect_to(endpoint: &Path) -> Result<Connection> {
+    let stream = match UnixStream::connect(endpoint) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -225,6 +249,56 @@ pub fn connect(state: &Path) -> Result<Connection> {
         accepted: false,
         kept: None,
     })
+}
+
+/// The socket of one running `postquay run` or `session launch`, beside the one
+/// of the service.
+fn run_path(state: &Path, process: u32) -> Result<PathBuf> {
+    let (service, _) = endpoint_path(state, false)?;
+    Ok(service.with_file_name(format!("r{process}")))
+}
+
+/// Listen for the commands of the program that this process is about to start.
+pub fn bind_run(state: &Path) -> Result<Listener> {
+    let owner = state_owner(state)?;
+    let endpoint = run_path(state, std::process::id())?;
+    if let Some(dir) = endpoint.parent() {
+        remove_ended_runs(dir);
+    }
+    remove_endpoint(&endpoint)?;
+    let listener = StdListener::bind(&endpoint)?;
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
+    Ok(Listener {
+        listener,
+        endpoint,
+        fallback_dir: None,
+        owner,
+    })
+}
+
+/// A launcher that was killed leaves its socket behind.
+fn remove_ended_runs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let process = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('r'))
+            .and_then(|number| number.parse::<i32>().ok())
+            .filter(|process| *process > 0);
+        // SAFETY: signal 0 only asks whether the process exists.
+        if process.is_some_and(|process| unsafe { libc::kill(process, 0) } != 0)
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = remove_endpoint(&entry.path());
+        }
+    }
+}
+
+pub fn connect_run(state: &Path, process: u32) -> Result<Connection> {
+    connect_to(&run_path(state, process)?)
 }
 
 pub fn ensure_state_dir(path: &Path, create: bool) -> Result<Option<PathBuf>> {
@@ -457,6 +531,76 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(credentials.uid)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_process(stream: &UnixStream) -> Option<i32> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the pointers and the length describe `credentials`.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut _ as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    (result == 0).then_some(credentials.pid)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_process(stream: &UnixStream) -> Option<i32> {
+    let mut process: libc::pid_t = 0;
+    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the pointers and the length describe `process`.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            &mut process as *mut _ as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    (result == 0).then_some(process)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn peer_process(_stream: &UnixStream) -> Option<i32> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parent_of(process: i32) -> Option<i32> {
+    let stat = std::fs::read(format!("/proc/{process}/stat")).ok()?;
+    // The name comes in brackets and may hold any character, brackets too.
+    let after = stat.iter().rposition(|byte| *byte == b')')? + 1;
+    let text = std::str::from_utf8(&stat[after..]).ok()?;
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(process: i32) -> Option<i32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the pointer and the size describe `info`.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            process,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    (read == size).then_some(info.pbi_ppid as i32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn parent_of(_process: i32) -> Option<i32> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut uid: libc::uid_t = 0;
@@ -494,6 +638,21 @@ mod tests {
         assert!(!server.is_gone(), "it waits for the answer");
         drop(client);
         assert!(server.is_gone());
+    }
+
+    #[test]
+    fn the_parents_of_a_process_lead_to_the_one_that_started_it() {
+        let own = std::process::id() as i32;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("child");
+        let parent = parent_of(child.id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(parent, Some(own));
+        let (one, _other) = UnixStream::pair().expect("pair");
+        assert_eq!(peer_process(&one), Some(own));
     }
 
     #[test]

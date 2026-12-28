@@ -83,7 +83,8 @@ mod unix;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use unix::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, acquire_lock, bind, bind_run, connect, connect_run, ensure_state_dir,
+    refuse_reparse,
 };
 
 #[cfg(windows)]

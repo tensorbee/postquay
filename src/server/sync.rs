@@ -64,6 +64,36 @@ pub struct SnapshotPage {
     pub has_more: bool,
     /// The channel's published retention revision (F-044).
     pub retention_revision: i64,
+    /// The caller's agents here as ID, name and first event they may read. A
+    /// rebuilding device skips the events that would tell it.
+    pub own_agents: Vec<(String, String, i64)>,
+}
+
+/// The agents of one account that work in a channel.
+fn own_agents(
+    connection: &Connection,
+    channel_id: &str,
+    account_id: &str,
+) -> Result<Vec<(String, String, i64)>, AuthError> {
+    connection
+        .prepare(
+            "SELECT a.agent_id, n.name, m.visible_from_seq
+             FROM channel_memberships m
+             JOIN channel_agents a ON a.channel_id = m.channel_id AND a.agent_id = m.agent_id
+             JOIN channel_agent_names n
+                 ON n.channel_id = a.channel_id AND n.agent_id = a.agent_id
+             WHERE m.channel_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
+               AND a.state = 'active' AND n.retired_at IS NULL
+             ORDER BY n.name",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, account_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect()
+        })
+        .map_err(|_| AuthError::Internal)
 }
 
 /// The published retention revision, or 0 when the channel predates schema 013
@@ -534,6 +564,7 @@ pub fn snapshot_page(
         next_after_seq,
         has_more,
         retention_revision,
+        own_agents: own_agents(&transaction, channel_id, &context.account_id)?,
     };
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(page)
@@ -741,6 +772,23 @@ mod tests {
             page.next_after_seq,
             page.events.last().map(|event| event.seq).unwrap_or(first)
         );
+    }
+
+    #[test]
+    fn a_snapshot_names_the_agents_of_the_caller() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let own = |connection: &Connection| {
+            snapshot_page(connection, &context, &channel_id, None, 0, None, 1)
+                .unwrap()
+                .own_agents
+        };
+        let found = own(&connection);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0.as_str(), found[0].2), (agent_id.as_str(), 1));
+        let others = own_agents(&connection, &channel_id, "somebody else").unwrap();
+        assert!(others.is_empty());
     }
 
     #[test]

@@ -359,9 +359,85 @@ impl From<io::Error> for HandleError {
     }
 }
 
+/// The process that started this session, for programs that close what they
+/// inherited. It names a place to ask and is no secret.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const LAUNCHER: &str = "POSTQUAY_SESSION_PID";
+
+/// The session that this process runs in, if there is one.
+pub struct Inherited {
+    /// Missing when a session is open, but not for this process.
+    pub capability: Option<String>,
+}
+
+/// Look for the session of an operator-approved launch: on the inherited
+/// descriptor, or else at the launcher. Node.js and other programs hand only
+/// their standard streams to what they start.
+pub fn inherited() -> Option<&'static Inherited> {
+    static FOUND: std::sync::OnceLock<Option<Inherited>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| match read_handle() {
+            Some(capability) => Some(Inherited {
+                capability: Some(capability),
+            }),
+            None => ask_launcher(),
+        })
+        .as_ref()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_launcher() -> Option<Inherited> {
+    let process = std::env::var(LAUNCHER).ok()?.parse().ok()?;
+    let state = crate::service::state_dir().ok()?;
+    // Without an answer at this place the session is over.
+    let mut connection = crate::ipc::connect_run(&state, process).ok()?;
+    let answer = connection.recv(128).unwrap_or_default();
+    let capability = std::str::from_utf8(&answer)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix(HANDLE_PREFIX))
+        .filter(|capability| valid_capability(capability))
+        .map(str::to_owned);
+    Some(Inherited { capability })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ask_launcher() -> Option<Inherited> {
+    None
+}
+
+/// Tell the session to the commands of the launched program, and to nobody
+/// else: the system says which process asks and who started it. Returns the
+/// place to remove afterwards. Without it the descriptor still works.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answer_commands(capability: &str) -> Option<std::path::PathBuf> {
+    let state = crate::service::state_dir().ok()?;
+    let mut listener = crate::ipc::bind_run(&state).ok()?;
+    let endpoint = listener.endpoint();
+    let answer = format!("{HANDLE_PREFIX}{capability}\n");
+    let served = std::thread::Builder::new()
+        .name("session".into())
+        .spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok(mut connection) if connection.is_from_a_descendant() => {
+                        let _ = connection.send(answer.as_bytes());
+                    }
+                    Ok(_)
+                    | Err(crate::ipc::Error::Disconnected | crate::ipc::Error::PeerRejected) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+    if served.is_err() {
+        let _ = std::fs::remove_file(&endpoint);
+        return None;
+    }
+    Some(endpoint)
+}
+
 /// Read the capability inherited from an operator-approved launch.
 #[cfg(target_os = "linux")]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     let expected = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     let seals = unsafe { libc::fcntl(HANDLE_FD, libc::F_GET_SEALS) };
     if seals < 0 || seals & expected != expected {
@@ -391,7 +467,7 @@ pub fn read_handle() -> Option<String> {
 /// and a regular file, pipe, socket or writable descriptor is never treated as
 /// a handle.
 #[cfg(target_os = "macos")]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     read_handle_at(HANDLE_FD)
 }
 
@@ -446,7 +522,7 @@ fn read_handle_at(fd: i32) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn read_handle() -> Option<String> {
+fn read_handle() -> Option<String> {
     None
 }
 
@@ -482,7 +558,10 @@ pub fn spawn(
     let raw = handle.as_raw_fd();
 
     let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(root);
+    command
+        .args(args)
+        .current_dir(root)
+        .env(LAUNCHER, std::process::id().to_string());
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -618,7 +697,10 @@ pub fn spawn(
     let raw = handle.as_raw_fd();
 
     let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(root);
+    command
+        .args(args)
+        .current_dir(root)
+        .env(LAUNCHER, std::process::id().to_string());
     unsafe {
         command.pre_exec(move || {
             if raw == HANDLE_FD {
@@ -710,12 +792,25 @@ pub fn run_to_end(
 ) -> Result<io::Result<std::process::ExitStatus>, HandleError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signals::prepare();
-    let mut child = spawn(program, args, capability, root)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let place = answer_commands(capability);
+    let child = spawn(program, args, capability, root);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child = child.inspect_err(|_| {
+        if let Some(place) = &place {
+            let _ = std::fs::remove_file(place);
+        }
+    });
+    let mut child = child?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signals::watch(child.id() as i32);
     let status = child.wait();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     signals::watch(0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(place) = place {
+        let _ = std::fs::remove_file(place);
+    }
     Ok(status)
 }
 

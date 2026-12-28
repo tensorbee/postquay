@@ -461,7 +461,7 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
     );
     assert!(
         tui.wait_text(
-            "G edits the local or server standing policy",
+            "S or L chooses the server or this computer · G edits its policy",
             Duration::from_secs(30)
         ),
         "the policy hint was not rendered: {:?}",
@@ -485,7 +485,10 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
         tui.text()
     );
     let screen = tui.text();
-    assert!(screen.contains("Scope (local/server)"), "{screen}");
+    assert!(
+        screen.contains("Scope (S or L chooses it before G)"),
+        "{screen}"
+    );
     assert!(screen.contains("Enabled (yes/no)"), "{screen}");
     assert!(screen.contains("Interval (daily/weekly/off)"), "{screen}");
     assert!(screen.contains("Policy phrase (server)"), "{screen}");

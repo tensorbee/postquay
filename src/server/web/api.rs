@@ -802,11 +802,13 @@ async fn link_reply(
 async fn add_person(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     body: Option<Json<NewPerson>>,
 ) -> Reply {
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     let returning = people::Returning::parse(body.returning.as_deref())?;
     link_reply(&state, move |connection, now| {
+        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
             require_admin(transaction, &context)?;
             let account_id = people::add_person(
@@ -853,6 +855,7 @@ struct LinkPurpose {
 async fn person_link(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     Path(account_id): Path<String>,
     body: Option<Json<LinkPurpose>>,
 ) -> Reply {
@@ -860,6 +863,7 @@ async fn person_link(
         .filter(|purpose| *purpose != InvitePurpose::Computer)
         .ok_or(AuthError::InvalidPayload)?;
     link_reply(&state, move |connection, now| {
+        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
             require_admin(transaction, &context)?;
             let org_id = &context.org.org_id;
@@ -922,8 +926,10 @@ async fn list_computers(
 async fn add_computer(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
 ) -> Reply {
     link_reply(&state, move |connection, now| {
+        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
             people::create_invite(
                 transaction,
@@ -1015,12 +1021,14 @@ struct NewKey {
 async fn add_key(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     body: Option<Json<NewKey>>,
 ) -> Reply {
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     Ok(write(
         &state,
         move |connection, now| {
+            sessions::require_recent(&session, now)?;
             in_transaction(connection, |transaction| {
                 require_admin(transaction, &context)?;
                 if body.account_id != context.account_id

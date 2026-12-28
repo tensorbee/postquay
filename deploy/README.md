@@ -181,8 +181,14 @@ Use synthetic data only:
    **After a restore with a data gap, existing devices are ahead of the
    restored server.** Each device notices this at its next contact, sets its
    unsent work aside for its user to send again or discard (`postquay queue`)
-   and reads the channel again from the restored server. No device has to be connected
-   again. Before you start the restored server, stop the old one for good, and
+   and reads the channel again from the restored server.
+   **Every computer used after the backup must be connected again.** A running
+   service renews its sign-in about every 15 minutes, and the restored server
+   does not know the newer one. Everybody signs in to the web app and makes a
+   link under Computers; for somebody who cannot sign in, use
+   `postquay server reset NAME`. `postquay connect LINK` on the computer keeps
+   its unsent work. Script keys go on working. Plan time for this, and include
+   it in the drill. Before you start the restored server, stop the old one for good, and
    keep the per-channel heads of the restore report (`channel_heads`, IDs and
    `head_seq` only): they show how much is missing.
 9. Record TLS chain and expiry, private listeners, restart, WebSocket reconnect

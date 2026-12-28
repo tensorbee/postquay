@@ -214,6 +214,47 @@ const PRINT_HANDLE: &str = "cat <&3";
 #[cfg(target_os = "macos")]
 const PRINT_HANDLE: &str = "python3 -c 'import mmap; print(mmap.mmap(3, 4096, mmap.MAP_SHARED, mmap.PROT_READ)[:].split(bytes([10]))[0].decode())'";
 
+/// Node.js and Python hand only the standard streams to what they start.
+#[test]
+fn a_session_reaches_commands_of_programs_that_close_the_handle() {
+    let home = home();
+    let _service = start(&home);
+    wait_ready(&home);
+    let root = workspace(&home);
+    let binding = prepare(&home, "cleanroom", "infra", &root);
+    let postquay = env!("CARGO_BIN_EXE_postquay");
+    let launch = |script: &str| {
+        let script = script.replace("PQ", postquay);
+        let arguments = ["session", "launch", "--binding", &binding, "--"];
+        let mut arguments = arguments.to_vec();
+        arguments.extend(["/bin/sh", "-c", &script]);
+        let output = run(&home, &arguments);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let own = launch("exec 3>&-; sh -c '\"PQ\" agent context --json; :'");
+    assert!(own.contains("\"agent\":\"infra\""), "{own}");
+    let operator = launch("exec 3>&-; \"PQ\" channel list");
+    assert!(operator.contains("operator_forbidden"), "{operator}");
+    let without = launch("exec 3>&-; unset POSTQUAY_SESSION_PID; \"PQ\" agent context --json");
+    assert!(without.contains("session_required"), "{without}");
+
+    // The number is no secret. It opens nothing to a program from elsewhere.
+    let session = SessionHandle::launch(&home, &binding, 60);
+    let launcher = session.child.id().to_string();
+    let stranger = |arguments: &[&str]| {
+        let mut stranger = command(&home, arguments);
+        let output = stranger.env("POSTQUAY_SESSION_PID", &launcher).output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    let refused = stranger(&["agent", "context", "--json"]);
+    assert!(refused.contains("session_required"), "{refused}");
+    session.finish();
+    // The session is over, and so is what it forbade.
+    let listed = stranger(&["channel", "list", "--all"]);
+    assert!(listed.contains("cleanroom"), "{listed}");
+    assert!(!home.join(format!("r{launcher}")).exists());
+}
+
 struct SessionHandle {
     child: Child,
     capability: String,

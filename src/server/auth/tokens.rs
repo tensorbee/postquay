@@ -6,8 +6,9 @@
 //! Every operation below is one `BEGIN IMMEDIATE` transaction. Replay refusal
 //! and credential issue share the exchange transaction; refresh rotation is one
 //! transaction; reuse detection revokes the device's credentials before it
-//! returns. A lost refresh response is not retryable: retrying the consumed
-//! secret is treated as reuse.
+//! returns. The answer to a refresh can be lost, so for an hour the consumed
+//! secret works again while nobody has used what the answer carried. After that,
+//! or once somebody has, it is treated as reuse.
 
 use crate::server::context::{AuthContext, OrgContext, OrgKind, OrgRole};
 use crate::server::error::AuthError;

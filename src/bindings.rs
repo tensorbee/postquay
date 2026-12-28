@@ -1371,8 +1371,8 @@ fn free_the_name(
     Ok(())
 }
 
-/// The archived remote channel that has this name here, if there is one.
-pub fn archived_remote_channel(
+/// The remote channel that has this name here and does not run, if there is one.
+pub fn resting_remote_channel(
     connection: &Connection,
     profile_id: &str,
     name: &str,
@@ -1381,7 +1381,7 @@ pub fn archived_remote_channel(
         .query_row(
             "SELECT channel_id FROM channels
              WHERE profile_id = ?1 AND name = ?2 AND remote_channel_id IS NOT NULL
-               AND observed_state = 'archived'",
+               AND (desired_state <> 'running' OR observed_state = 'archived')",
             params![profile_id, name],
             |row| row.get(0),
         )
@@ -1604,13 +1604,16 @@ pub fn channel_by_remote(
         .map_err(|_| journal_error())
 }
 
-/// The remote channel IDs already recorded for one profile. Reconciliation
-/// passes them to the worker so only new memberships are adopted.
+/// The remote channels of one profile that are recorded here with an agent of
+/// this person. Reconciliation reads the roster of all others.
 pub fn remote_ids(connection: &Connection, profile_id: &str) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
             "SELECT remote_channel_id FROM channels
              WHERE profile_id = ?1 AND remote_channel_id IS NOT NULL
+               AND EXISTS(SELECT 1 FROM memberships m
+                          WHERE m.channel_id = channels.channel_id
+                            AND m.origin = 'remote_self')
              ORDER BY remote_channel_id",
         )
         .map_err(|_| journal_error())?;
@@ -1634,7 +1637,7 @@ pub fn adopt_remote_channel(
     name: &str,
     generation: i64,
     visible_from_seq: i64,
-    agent: Option<(&str, &str)>,
+    agents: &[(String, String)],
 ) -> Result<String, ErrorBody> {
     // A remote channel name is a valid short name on the server; never let it
     // match a local purged-channel tombstone name.
@@ -1643,7 +1646,7 @@ pub fn adopt_remote_channel(
     }
     // A known channel with no new agent needs no write; reconciliation calls
     // this for every listed channel.
-    if agent.is_none()
+    if agents.is_empty()
         && let Some(channel_id) = channel_by_remote(connection, profile_id, remote_channel_id)?
     {
         return Ok(channel_id);
@@ -1685,7 +1688,7 @@ pub fn adopt_remote_channel(
             channel_id
         }
     };
-    if let Some((agent_id, agent_name)) = agent {
+    for (agent_id, agent_name) in agents {
         transaction
             .execute(
                 "INSERT INTO agents (agent_id, display_name, created_at)
@@ -1699,7 +1702,9 @@ pub fn adopt_remote_channel(
                 "INSERT INTO memberships
                  (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
                  VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4, 'remote_self')
-                 ON CONFLICT(channel_id, agent_id) DO NOTHING",
+                 ON CONFLICT(channel_id, agent_id) DO UPDATE
+                 SET origin = 'remote_self', visible_from_seq = excluded.visible_from_seq
+                 WHERE origin = 'remote_peer'",
                 params![&channel_id, agent_id, agent_name, visible_from_seq],
             )
             .map_err(|_| journal_error())?;
@@ -2096,7 +2101,10 @@ mod tests {
             "remote",
             1,
             1,
-            Some(("00000000-0000-4000-8000-0000000000a2", "infra")),
+            &[(
+                "00000000-0000-4000-8000-0000000000a2".to_string(),
+                "infra".to_string(),
+            )],
         )
         .unwrap()
     }
@@ -2121,6 +2129,35 @@ mod tests {
         peer.to_owned()
     }
 
+    /// Earlier versions stored such a channel when its roster could not be read,
+    /// and took the person's own agent for somebody else's.
+    #[test]
+    fn a_channel_without_an_own_agent_is_asked_about_and_repaired() {
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no profile is needed");
+        let mut adopt = |agents: &[(String, String)]| {
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, agents).expect("adopted")
+        };
+        let channel_id = adopt(&[]);
+        let peer = insert_peer(journal.connection(), &channel_id);
+        assert!(remote_ids(journal.connection(), "p1").unwrap().is_empty());
+        let own = [(peer.clone(), "builder".to_owned())];
+        adopt_remote_channel(journal.connection_mut(), "p1", "r1", "pilot", 1, 4, &own).unwrap();
+        assert_eq!(remote_ids(journal.connection(), "p1").unwrap(), ["r1"]);
+        let (origin, visible): (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT origin, visible_from_seq FROM memberships WHERE agent_id = ?1",
+                [&peer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((origin.as_str(), visible), ("remote_self", 4));
+    }
+
     /// The server gave the name of a deleted channel to a new one while this
     /// computer had the old one stopped and heard nothing of it.
     #[test]
@@ -2131,7 +2168,7 @@ mod tests {
             .execute_batch("PRAGMA foreign_keys = OFF;")
             .expect("no profile is needed");
         let mut adopt = |remote: &str| {
-            adopt_remote_channel(connection, "p1", remote, "pilot", 1, 1, None).expect("adopted")
+            adopt_remote_channel(connection, "p1", remote, "pilot", 1, 1, &[]).expect("adopted")
         };
         let old = adopt("r1");
         let new = adopt("r2");

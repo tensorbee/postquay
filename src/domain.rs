@@ -1372,6 +1372,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "not_coordinator" => 5,
         "stale_generation"
         | "operation_conflict"
+        | "send_held"
         | "upload_offset_mismatch"
         | "server_regression" => 6,
         "claim_held"
@@ -1586,6 +1587,7 @@ mod tests {
             ErrorBody::new("operation_conflict", false, "").exit_code(),
             6
         );
+        assert_eq!(ErrorBody::new("send_held", false, "").exit_code(), 6);
         assert_eq!(
             ErrorBody::uncertain_outcome().exit_code(),
             7,

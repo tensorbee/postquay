@@ -756,39 +756,17 @@ fn require_can_answer<'a>(
     Ok(())
 }
 
-type SessionAvailabilityRow = (String, Option<String>, Option<String>, Option<String>);
-
 fn has_open_session(
     transaction: &Transaction<'_>,
     channel_id: &str,
     agent_id: &str,
     now: SystemTime,
 ) -> Result<bool, AuthError> {
-    let row: Option<SessionAvailabilityRow> = transaction
-        .query_row(
-            "SELECT s.last_seen, s.ended_at, s.revoked_at, d.revoked_at
-             FROM agent_sessions s
-             LEFT JOIN devices d ON d.device_id = s.device_id
-             WHERE s.channel_id = ?1 AND s.agent_id = ?2
-             ORDER BY s.started_at DESC, s.session_id LIMIT 1",
-            params![channel_id, agent_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(|_| AuthError::Internal)?;
-    let Some((last_seen, ended_at, revoked_at, device_revoked_at)) = row else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        sessions::status_at(
-            now,
-            &last_seen,
-            ended_at.as_deref(),
-            revoked_at.as_deref(),
-            device_revoked_at.as_deref(),
-        ),
-        sessions::SessionStatus::Active
-    ))
+    let open = sessions::newest_open(transaction, channel_id, agent_id)?;
+    Ok(open.is_some_and(|open| {
+        sessions::status_at(now, &open.last_seen, None, None, None)
+            == sessions::SessionStatus::Active
+    }))
 }
 
 fn is_committed_status(

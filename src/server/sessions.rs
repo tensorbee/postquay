@@ -819,6 +819,43 @@ pub fn status_at(
     )
 }
 
+/// Where an agent works now.
+pub struct OpenSession {
+    pub session_id: String,
+    pub device_id: String,
+    pub last_seen: String,
+}
+
+/// The open session of an agent that was heard from last, on whichever of the
+/// person's computers. An agent has one for each computer, and the one that
+/// started last may have fallen silent.
+pub fn newest_open(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Option<OpenSession>, AuthError> {
+    connection
+        .query_row(
+            "SELECT s.session_id, s.device_id, s.last_seen
+             FROM agent_sessions s
+             JOIN channel_agents a ON a.agent_id = s.agent_id AND a.account_id = s.account_id
+             JOIN devices d ON d.device_id = s.device_id
+             WHERE s.channel_id = ?1 AND s.agent_id = ?2
+               AND s.ended_at IS NULL AND s.revoked_at IS NULL AND d.revoked_at IS NULL
+             ORDER BY s.last_seen DESC, s.session_id LIMIT 1",
+            params![channel_id, agent_id],
+            |row| {
+                Ok(OpenSession {
+                    session_id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    last_seen: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)
+}
+
 pub fn current_agent_name(
     connection: &Connection,
     channel_id: &str,
