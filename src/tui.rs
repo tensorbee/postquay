@@ -1080,6 +1080,8 @@ impl CoordinationView {
 /// One expiring transfer preview, parsed for the confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewView {
+    /// Who leaves, in the preview of a departure.
+    pub agent_id: Option<String>,
     pub preview_id: String,
     pub action: String,
     pub expires_at: String,
@@ -1142,6 +1144,10 @@ impl PreviewView {
             .unwrap_or_default();
         let coordinator = value.get("coordinator").filter(|value| !value.is_null());
         Some(Self {
+            agent_id: value
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             preview_id,
             action: sanitize(
                 value
@@ -3744,6 +3750,12 @@ impl LiveState {
                 OperatorAction::Join { .. } => {
                     self.hidden_channels.remove(&channel_id);
                 }
+                // Another agent of this person may still be there.
+                OperatorAction::Leave { .. }
+                    if outcome
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["still_member"] == true) => {}
                 OperatorAction::Leave { .. } | OperatorAction::Detach { .. } => {
                     gone = Some(channel_id);
                 }
@@ -5051,6 +5063,22 @@ impl LiveState {
             .get(self.selection)
             .filter(|member| !coord.is_self(&member.agent_id))
             .map(|member| member.agent_id.clone())
+    }
+
+    /// The name of an agent of the shown channel, or its ID.
+    pub fn agent_label(&self, agent_id: &str) -> String {
+        self.coord
+            .as_ref()
+            .and_then(|coord| {
+                coord
+                    .eligible
+                    .iter()
+                    .find(|member| member.agent_id == agent_id)
+            })
+            .map_or_else(
+                || sanitize(agent_id, 40),
+                |member| format!("@{}", member.agent_name),
+            )
     }
 
     pub fn transfer_targets(&self) -> Vec<EligibleView> {
@@ -6679,10 +6707,10 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             profile,
         } => service::bind(path, channel, agent, profile.as_deref()),
         OperatorAction::StartChannel { name, profile } => {
-            service::channel_start(name, profile.as_deref())
+            service::channel_start(name, profile.as_deref(), false)
         }
         OperatorAction::StopChannel { name, profile } => {
-            service::channel_stop(name, profile.as_deref())
+            service::channel_stop(name, profile.as_deref(), false)
         }
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
@@ -8772,6 +8800,7 @@ mod tests {
         state.coord = CoordinationView::from_value(&coordination_value());
         state.departure_target = Some(("c1".into(), "remote".into(), "ops".into()));
         state.departure = Some(PreviewView {
+            agent_id: Some("a1".into()),
             preview_id: String::new(),
             action: "leave".into(),
             expires_at: String::new(),
@@ -8787,7 +8816,8 @@ mod tests {
         });
         state.open_leave_confirm(None);
         let screen = text(&render(&state, 80, 24, true));
-        for part in ["# remote", "ops", "nobody", "4 of 5 items"] {
+        assert!(screen.contains("Leaves"), "{screen}");
+        for part in ["# remote", "ops", "nobody", "4 of 5 items", "a1"] {
             assert!(screen.contains(part), "{part}: {screen}");
         }
     }
@@ -9107,6 +9137,29 @@ mod tests {
                 assert!(profile.is_none());
             }
             other => panic!("the form must submit: {other:?} {:?}", state.coord_form),
+        }
+    }
+
+    #[test]
+    fn a_channel_with_another_own_agent_stays_after_one_left() {
+        for member in [true, false] {
+            let mut state = LiveState::default();
+            state.apply(snapshot(vec![remote_channel(false)]));
+            let leave = OperatorAction::Leave {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                preview_id: "p1".into(),
+                proposal_id: None,
+            };
+            let left = ActionOutcome {
+                ok: true,
+                message: "Left.".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(serde_json::json!({"still_member": member})),
+            };
+            state.apply_action(&leave, left);
+            assert_eq!(state.hidden_channels.is_empty(), member);
         }
     }
 

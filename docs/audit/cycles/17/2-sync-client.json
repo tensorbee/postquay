@@ -1,0 +1,313 @@
+{
+ "summary": "Three findings: one P2, one P3, one P4. A message with files is still lost instead of held when the server has closed its session; a refusal about one removed conversation holds the other waiting messages of the channel; polling ignores a longer Retry-After. The other earlier fixes I verified are present. All findings come from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "SC17-001",
+   "title": "A session the server closed makes a message with files fail and deletes its text and files",
+   "category": "messaging integrity",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/workers.rs reserve_upload (uses ensure_session only); src/service.rs PendingUpload::handle_failure and fail (5076-5170, 5364-5400); src/server/uploads.rs reserve (228-243) and require_session_agent (437-476)",
+   "evidence": "The server's upload reservation looks up an open session first and answers session_closed when it has ended; only after that does it check channel_not_open and stale_generation. Archiving a channel ends every session of it in the same transaction (src/server/lifecycle.rs, UPDATE agent_sessions SET ended_at); handing over or removing an agent does so too. On the client, ensure_session returns a cached session unasked while it is younger than SESSION_RENEW_AFTER (20 s). publish_message, reconcile_publish and queue_pass call renew_session once after session_closed; reserve_upload does not. In handle_failure session_closed is not in held_reason and not passing, so it reaches the arm `Remote(code) => self.fail(...)`: messages::mark_state sets 'failed' and payload = NULL, and the spool copies and upload progress are released.",
+   "reproduction": "1. Send a message with several files to a remote channel, so that several reservations follow each other. 2. While a file uploads, an owner archives the channel. 3. The next reservation is sent within 20 s of the last session renewal and before this computer has read the archive event (the hint is on its way, or the hint connection is down and the channel is polled every 30 s or more). 4. The server answers 409 session_closed. 5. The outbox row becomes failed with session_closed, its payload is cleared and the private copies of the files are deleted. The same message without files is held as stale_generation. Traced in the code, not run.",
+   "root_cause": "The rule 'a closed session says nothing about the message: open a new one, once' was added to the three publish paths, not to the reservation, and the server reports the closed session before the reason for it.",
+   "impact": "A message that was accepted into the queue loses its text and the snapshot of its files instead of being held for a decision. The sender sees 'session_closed', which does not name the cause. The window is narrow, and the original files in the working folder are not touched. This leaves SC2-001 ('the same rules as for a message without files') and SYNC-004 incomplete.",
+   "recommendation": "In reserve_upload, after Remote(\"session_closed\"), call renew_session with the refused session and repeat the reservation once, as publish_message does. Opening the session then gives channel_not_open or not_found, which handle_failure holds. As a second line, treat a remaining session_closed in handle_failure as passing rather than final.",
+   "tradeoffs": "One more request in a rare case. Reservation is idempotent by operation and manifest index, so repeating it is safe.",
+   "verification": "A worker test whose first reservation is refused with session_closed: with a new session it must succeed; with a session refused by channel_not_open the result must be channel_not_open. An upload test must show the draft held with its payload, spool files and archived state. The existing a_refused_upload_keeps_the_files_for_the_sender_to_decide covers only not_found, thread_retired and account_disabled."
+  },
+  {
+   "id": "SC17-002",
+   "title": "One reply to a removed conversation holds every other waiting message of the channel for good",
+   "category": "functional correctness",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/workers.rs Blocked::refuse (4725-4755), Blocked::reason and queue_pass; src/service.rs queue_resubmit_command (13496)",
+   "evidence": "held_reason returns (\"thread_retired\", false). Blocked::refuse treats every reason that is neither wide nor membership_revoked as a bar for the whole channel: `self.channels.insert(channel_id, reason)`. queue_pass then answers each later consented row of that channel with Held{reason: thread_retired} without asking the server, and apply_queue_outcomes moves it to held_drafts. The server gives thread_retired for one parent message only (src/server/messages.rs 396-410). queue_resubmit_command refuses every held draft with this reason, so it can only be discarded.",
+   "reproduction": "1. In one remote channel two messages wait in the queue: first a reply to an old conversation, then a new topic. 2. The removal feed was applied (retirement_applied is set), and then an administrator's trim removes the old conversation before the queue pass publishes the reply. That can happen between the feed and the pass, or, while the hint connection is down, for as long as the channel is only polled. 3. The reply is refused with thread_retired. 4. The new topic is held as thread_retired too, although its conversation was never removed. 5. `postquay queue resubmit` refuses it with thread_retired. Traced in the code, not run.",
+   "root_cause": "A refusal about one conversation is recorded like one about the channel. The feed path (hold_retired_in_transaction) does check each message on its own.",
+   "impact": "Unrelated messages are not sent, carry a false reason, and cannot be sent again; the person has to write them anew. The feed normally applies first, so the window is small.",
+   "recommendation": "In Blocked::refuse, hold only the refused row for thread_retired and record no bar for the channel.",
+   "tradeoffs": "Each further reply to the same removed conversation costs one more request.",
+   "verification": "A queue_pass test with two rows of one channel, the first refused with thread_retired: the second must still be published. a_refused_agent_does_not_bar_another_one can get the case too: after thread_retired, reason() must be None."
+  },
+  {
+   "id": "SC17-003",
+   "title": "The polling fallback asks again before the time the server gave in Retry-After",
+   "category": "reliability",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/service.rs poll_sync (20070-20125) and submit_sync; apply_events_page (19747) and apply_snapshot_page (19885)",
+   "evidence": "Both page handlers store Retry-After (up to one hour) with schedule_retry and say that it is honoured 'instead of the baseline interval'. Only follow_up_sync asks retry_ready. poll_sync checks poll_ready alone, and submit_sync checks no retry time.",
+   "reproduction": "With the hint connection down, a server or a proxy in front of it answers a catch-up request with 503 and Retry-After: 600. An active channel is asked again after about 30 s, an idle one after about 120 s. A hint does the same while the connection is up. Traced in the code, not run.",
+   "root_cause": "The retry time was wired into the follow-up path only.",
+   "impact": "Every client goes on asking an overloaded server that named a longer pause. docs/system.md says to honour Retry-After. The polling interval still limits the rate, so the load stays modest.",
+   "recommendation": "In poll_sync, skip a channel while retry_ready is false, or move its next poll to the later of the two times.",
+   "tradeoffs": "An ordinary backoff also uses retry_at (300 s for a channel that is refused again and again), so that channel would no longer be polled in between. A separate field for the server's own time avoids that.",
+   "verification": "A test with a disconnected stream and a refused page with retry_after 600: poll_sync must submit nothing once the baseline interval has passed."
+  }
+ ],
+ "strengths": [
+  "Only the service thread writes the journal, and each worker answer is checked against the state at that time (epoch, sign-in number, removal revision).",
+  "An unclear send stays uncertain until its receipt settles it; it is never sent under a new identity.",
+  "A queue is replayed only after the removal checks of its channel, and a failed check never counts as done.",
+  "Everything that can refuse a download comes before the row says hydrating."
+ ],
+ "coverage": [
+  {
+   "module": "SC16-001",
+   "depth": "full",
+   "note": "StreamAuth carries the sign-in number; drain_worker_events ignores an older one. The test covers old and current numbers and would fail without the guard."
+  },
+  {
+   "module": "ARCH16-001",
+   "depth": "full",
+   "note": "MAX_PROFILE_UPLOADS = 4 is applied in resume_uploads and add_upload. Both named tests assert the limits and can fail."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "The earlier holder gives the name up (free_agent_name). The test checks both names."
+  },
+  {
+   "module": "LC14-02",
+   "depth": "partial",
+   "note": "may_wait and deliver_staged are present. A repetition with files has no test, as findings.md says."
+  },
+  {
+   "module": "ARCH12-001",
+   "depth": "full",
+   "note": "follow_up_sync schedules a retry when it cannot submit; the test asserts it."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "full",
+   "note": "Held for the codes in held_reason. Incomplete for session_closed: SC17-001."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "full",
+   "note": "queue_pass renews the session once. The reservation of files does not: SC17-001."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "full",
+   "note": "The bar for membership_revoked is per agent. The remaining bar per channel is too wide for thread_retired: SC17-002."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "full",
+   "note": "Download renewal, resume and error handling are present."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "full",
+   "note": "The receipt is asked again after a refused second post."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "full",
+   "note": "Downloads, uploads and histories have their own threads."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "full",
+   "note": "Progress is matched by the local ID."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "full",
+   "note": "settle_hydration ends each download; start_hydration refuses before the row says hydrating."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "full",
+   "note": "read_thread stops at 40 s or 32 MiB with an error, never with part of a thread."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "full",
+   "note": "while_current guards the credential store."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "full",
+   "note": "One lock covers starting and renewing a session."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "full",
+   "note": "A failed fetch is asked again with a growing delay."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "full",
+   "note": "A regression clears the removal progress and asks from the start."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "full",
+   "note": "The cursor within the feed ends with the pass."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "A pass starts rows for 10 s; unanswered rows go last."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "full",
+   "note": "follow_owners is present."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "full",
+   "note": "Overdue jobs are answered."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "full",
+   "note": "Own agents that join or leave elsewhere are followed."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "full",
+   "note": "follow_rename is present."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "full",
+   "note": "first_visible is used by plan, repair, cache clearing and regression; the test covers the last three."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "partial",
+   "note": "The roster is limited to 50 and enforce_wire_budget shortens lists in stages. I read the code, not the tests."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "full",
+   "note": "A pass stops when the server cannot be reached."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "is_overdue is present."
+  },
+  {
+   "module": "ARCH11-001",
+   "depth": "full",
+   "note": "OncePerSecond is present."
+  },
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "resume_profile_channels excludes the listed states."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "An upload stops when the sign-in is lost and starts again after the next."
+  },
+  {
+   "module": "LC15-01",
+   "depth": "not_read",
+   "note": "Belongs to the local core or shared folders. Not verified in this pass."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "not_read",
+   "note": "Belongs to the local core or shared folders. Not verified in this pass."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "not_read",
+   "note": "Belongs to the local core or shared folders. Not verified in this pass."
+  },
+  {
+   "module": "ARCH13-001",
+   "depth": "not_read",
+   "note": "Belongs to the local core or shared folders. Not verified in this pass."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "full",
+   "note": "All production code; selected tests."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "All production code; selected tests."
+  },
+  {
+   "module": "src/client/ws.rs, mod.rs, credential.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Request, response and transfer code read; some similar wrappers not."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Production code from line 200; the first 200 lines not."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start, daemon loop, shutdown, uploads, downloads, worker answers (most arms), background jobs, sync, queue and retirement passes. Not read: most command handlers and local-only code."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Queue, hold and state functions that the area uses."
+  },
+  {
+   "module": "src/server/",
+   "depth": "partial",
+   "note": "Only the answers this client depends on: uploads, messages, sessions, archive."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported checkout with sed and grep; traced each finding from the server's answer to the journal change.",
+  "Read some of the tests named for recent fixes, without running them.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "No build, tests, network, git or docker, as the brief requires. The test results in evidence.md were not reproduced.",
+  "The timing windows of SC17-001 and SC17-002 were derived from the code, not observed.",
+  "baseline.md, coverage.md and changes.diff were not read."
+ ],
+ "release_blockers": []
+}

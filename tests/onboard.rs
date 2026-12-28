@@ -511,6 +511,9 @@ fn a_person_who_left_a_channel_can_join_it_again() {
         .to_owned();
     let leave = ["channel", "account-leave", "--profile", &profile];
     text(&maya.run(&[&leave[..], &["--channel", "checkout", "--yes"]].concat()));
+    let left = text(&maya.run(&["here", "--yes"]));
+    assert!(left.contains("no longer in that channel"), "{left}");
+    assert!(left.contains("postquay here --channel checkout"), "{left}");
 
     // The name of the agent that left stays taken, so this is another agent.
     let ready = text(&maya.run(&set_up));

@@ -351,7 +351,7 @@ fn start_clears_manual_stop_and_preserves_pause_and_stopped_channels() {
             .success()
     );
     assert!(
-        run(&base, &["channel", "stop", "cleanroom"])
+        run(&base, &["channel", "stop", "cleanroom", "--local"])
             .status
             .success()
     );

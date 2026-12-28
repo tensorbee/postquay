@@ -549,6 +549,8 @@ struct FolderBinding {
     profile: Option<String>,
     /// Somebody stopped the channel, so nothing arrives.
     stopped: bool,
+    /// The person left the channel or was removed from it.
+    left: bool,
     /// This folder or the nearest parent that is set up.
     folder: PathBuf,
 }
@@ -568,6 +570,7 @@ fn read_binding(found: &Value) -> Option<FolderBinding> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         stopped: text(binding, "desired") == "stopped",
+        left: binding["left"] == true,
         folder: PathBuf::from(text(binding, "folder")),
     })
 }
@@ -661,7 +664,26 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         read_binding(&data(Ok(found))?).filter(|binding| binding.folder == folder)
     };
     let mut profile = None;
-    if let Some(binding) = current.as_ref().filter(|_| !changes) {
+    let left = current.as_ref().filter(|binding| !changes && binding.left);
+    if let Some(binding) = left {
+        println!(
+            "This folder belongs to agent {} in channel {}, but you are no longer in that channel, so nothing arrives.",
+            binding.agent, binding.channel
+        );
+        if !(interactive && ask_yes("Join it again?")) {
+            let server = binding
+                .profile
+                .as_ref()
+                .map(|name| format!(" --profile {name}"))
+                .unwrap_or_default();
+            println!(
+                "To join it again: postquay here --channel {}{server}",
+                binding.channel
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        profile = choose_profile(binding.profile.clone())?;
+    } else if let Some(binding) = current.as_ref().filter(|_| !changes) {
         println!(
             "This folder is already set up: agent {} in channel {}.",
             binding.agent, binding.channel
@@ -686,7 +708,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
                 {
                     let server = own
                         .map(|name| format!(" --profile {name}"))
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| " --local".to_owned());
                     println!(
                         "That channel is stopped, so nothing arrives. Start it with: postquay channel start {}{server}",
                         binding.channel

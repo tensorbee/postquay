@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{LazyLock, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const WAIT: Duration = Duration::from_secs(15);
@@ -74,14 +75,14 @@ pub struct TestServer {
     /// The single readiness line printed before serving (F-042 reports
     /// `deletions_applied` and `deletions_unverified`).
     pub readiness: Value,
-    stderr: Option<ChildStderr>,
+    stderr: Option<JoinHandle<String>>,
 }
 
 impl TestServer {
     pub fn start(config: &Path, directory: tempfile::TempDir) -> Self {
-        let (child, address, readiness) = spawn_server(config);
+        let (mut child, address, readiness) = spawn_server(config);
         Self {
-            stderr: None,
+            stderr: read_log(&mut child),
             child,
             address,
             directory: Some(directory),
@@ -115,11 +116,7 @@ impl TestServer {
         let stderr = self
             .stderr
             .take()
-            .map(|mut pipe| {
-                let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
-                text
-            })
+            .map(|log| log.join().unwrap_or_default())
             .unwrap_or_default();
         (status, stderr)
     }
@@ -152,7 +149,7 @@ impl TestServer {
         self.child = child;
         self.address = address;
         self.readiness = readiness;
-        self.stderr = self.child.stderr.take();
+        self.stderr = read_log(&mut self.child);
         wait_until_ready(address);
         self
     }
@@ -367,6 +364,17 @@ pub fn wait_until_ready(address: SocketAddr) {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Read the log all the time. A server that cannot write its log stops
+/// answering, which a pipe that nobody reads does to it after 64 KB.
+fn read_log(child: &mut Child) -> Option<JoinHandle<String>> {
+    let mut pipe = child.stderr.take()?;
+    Some(std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = pipe.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    }))
 }
 
 pub fn agent() -> ureq::Agent {

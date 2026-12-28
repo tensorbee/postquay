@@ -439,6 +439,8 @@ pub enum WorkerEvent {
     },
     Stream {
         profile_id: String,
+        /// Which sign-in it is about, as in `StreamAuth`.
+        sign_in: u64,
         state: StreamState,
         backoff_ms: u64,
     },
@@ -1276,10 +1278,6 @@ impl WorkerRegistry {
             .is_ok()
     }
 
-    /// Stop one profile's worker. The current network call, if any, finishes
-    /// before the thread exits; the caller never blocks on it. Afterwards the
-    /// old threads leave the stored secret alone, so stop the worker before
-    /// storing or deleting one.
     /// Whether the profile has signed in again since that sign-in.
     pub fn has_newer(&self, profile_id: &str, sign_in: u64) -> bool {
         self.workers
@@ -1287,6 +1285,10 @@ impl WorkerRegistry {
             .is_some_and(|worker| worker.sign_in.number > sign_in)
     }
 
+    /// Stop one profile's worker. The current network call, if any, finishes
+    /// before the thread exits; the caller never blocks on it. Afterwards the
+    /// old threads leave the stored secret alone, so stop the worker before
+    /// storing or deleting one.
     pub fn stop(&mut self, profile_id: &str) {
         self.workers.remove(profile_id);
     }
@@ -1462,6 +1464,7 @@ fn run_worker(
                             backoff.reconnect_now(now);
                             let _ = events.send(WorkerEvent::Stream {
                                 profile_id: identity.profile_id.clone(),
+                                sign_in: cache.shared.number,
                                 state: StreamState::Reconnecting,
                                 backoff_ms: 0,
                             });
@@ -1469,7 +1472,8 @@ fn run_worker(
                         ws::StreamFailure::Transport => {
                             note_stream_retry(
                                 &events,
-                                &identity.profile_id,
+                                &identity,
+                                &cache,
                                 &mut backoff,
                                 now,
                                 error.retry_after,
@@ -1480,7 +1484,7 @@ fn run_worker(
                 }
                 PollOutcome::Panicked => {
                     drop_stream(&mut stream);
-                    note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+                    note_stream_retry(&events, &identity, &cache, &mut backoff, now, None);
                     break;
                 }
             }
@@ -1501,7 +1505,7 @@ fn run_worker(
         }
         if lost {
             drop_stream(&mut stream);
-            note_stream_retry(&events, &identity.profile_id, &mut backoff, now, None);
+            note_stream_retry(&events, &identity, &cache, &mut backoff, now, None);
         } else if stream.is_some() {
             backoff.note_healthy(now);
         }
@@ -1556,6 +1560,7 @@ fn try_open_stream(
             backoff.connected(now);
             let _ = events.send(WorkerEvent::Stream {
                 profile_id: identity.profile_id.clone(),
+                sign_in: cache.shared.number,
                 state: StreamState::Connected,
                 backoff_ms: 0,
             });
@@ -1573,24 +1578,19 @@ fn try_open_stream(
                 backoff.reconnect_now(now);
                 let _ = events.send(WorkerEvent::Stream {
                     profile_id: identity.profile_id.clone(),
+                    sign_in: cache.shared.number,
                     state: StreamState::Reconnecting,
                     backoff_ms: 0,
                 });
                 StreamOpen::Retry
             }
             ws::StreamFailure::Transport => {
-                note_stream_retry(
-                    events,
-                    &identity.profile_id,
-                    backoff,
-                    now,
-                    error.retry_after,
-                );
+                note_stream_retry(events, identity, cache, backoff, now, error.retry_after);
                 StreamOpen::Retry
             }
         },
         None => {
-            note_stream_retry(events, &identity.profile_id, backoff, now, None);
+            note_stream_retry(events, identity, cache, backoff, now, None);
             StreamOpen::Retry
         }
     }
@@ -1610,6 +1610,7 @@ fn note_stream_auth(
     // The socket is down; the polling fallback and the profile pause follow.
     let _ = events.send(WorkerEvent::Stream {
         profile_id: identity.profile_id.clone(),
+        sign_in: cache.shared.number,
         state: StreamState::Polling,
         backoff_ms: 0,
     });
@@ -1617,14 +1618,16 @@ fn note_stream_auth(
 
 fn note_stream_retry(
     events: &Sender<WorkerEvent>,
-    profile_id: &str,
+    identity: &WorkerIdentity,
+    cache: &TokenCache,
     backoff: &mut ws::StreamBackoff,
     now: Instant,
     retry_after: Option<u64>,
 ) {
     let delay = reconnect_delay(backoff, now, retry_after);
     let _ = events.send(WorkerEvent::Stream {
-        profile_id: profile_id.to_owned(),
+        profile_id: identity.profile_id.clone(),
+        sign_in: cache.shared.number,
         state: StreamState::Reconnecting,
         backoff_ms: delay.as_millis() as u64,
     });
@@ -4110,7 +4113,7 @@ fn reserve_upload(
     let session_id = ensure_session(
         cache, sessions, identity, store, remote, channel_id, agent_id,
     )?;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "operation_id": operation_id,
         "message_id": message_id,
         "generation": generation,
@@ -4120,9 +4123,26 @@ fn reserve_upload(
         "size_bytes": size_bytes,
         "sha256": sha256,
     });
-    let response = call_with_token(cache, identity, store, remote, |token| {
+    let mut response = call_with_token(cache, identity, store, remote, |token| {
         remote.reserve_upload(&identity.origin, token, channel_id, &body)
     })?;
+    // As for a message without files: a new session, or why there is none.
+    if matches!(remote_failure(&response), WorkerFailure::Remote(code) if code == "session_closed")
+    {
+        body["session_id"] = Value::String(renew_session(
+            cache,
+            sessions,
+            identity,
+            store,
+            remote,
+            channel_id,
+            agent_id,
+            &session_id,
+        )?);
+        response = call_with_token(cache, identity, store, remote, |token| {
+            remote.reserve_upload(&identity.origin, token, channel_id, &body)
+        })?;
+    }
     match response.status {
         200 | 201 => {
             let upload_id = body_string(&response.body, "upload_id")?;
@@ -4740,7 +4760,8 @@ impl Blocked {
         } else if reason == "membership_revoked" {
             self.agents
                 .insert((channel_id.clone(), agent_id.to_owned()), reason);
-        } else {
+        } else if reason != "thread_retired" {
+            // Another conversation of the channel is not affected by that one.
             self.channels.insert(channel_id.clone(), reason);
             if archived {
                 self.archived.insert(channel_id.clone());
@@ -6552,6 +6573,7 @@ mod tests {
         refresh: Option<fn() -> Result<HttpResponse, ClientError>>,
         session: Option<fn(usize) -> HttpResponse>,
         roster: Option<fn() -> Result<HttpResponse, ClientError>>,
+        reserve: Option<fn(&Value) -> HttpResponse>,
     }
 
     fn unavailable() -> Result<HttpResponse, ClientError> {
@@ -6707,6 +6729,15 @@ mod tests {
                 Some(callback) => callback(call),
                 None => panic!("unexpected publish"),
             }
+        }
+        fn reserve_upload(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            body: &Value,
+        ) -> Result<HttpResponse, ClientError> {
+            Ok(self.reserve.expect("unexpected reservation")(body))
         }
         fn end_session(&self, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
             self.ends.fetch_add(1, Ordering::SeqCst);
@@ -7017,6 +7048,51 @@ mod tests {
         assert_eq!(remote.sessions.load(Ordering::SeqCst), 2);
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    /// An archive ends every session. A new one is what tells the reason.
+    #[test]
+    fn a_file_is_reserved_again_with_a_new_session() {
+        let reserve = |session: fn(usize) -> HttpResponse| {
+            let remote = ScriptedRemote {
+                session: Some(session),
+                reserve: Some(|body| {
+                    if body["session_id"] == two_sessions(0).body["session_id"] {
+                        return refused_response(409, "session_closed");
+                    }
+                    HttpResponse {
+                        retry_after: None,
+                        status: 201,
+                        body: serde_json::json!({"upload_id": "upload", "offset": 0}),
+                    }
+                }),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let store = crate::client::credential::MemoryStore::new();
+            reserve_upload(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                "channel",
+                "agent",
+                "operation",
+                "message",
+                1,
+                1,
+                "a.txt",
+                1,
+                &"a".repeat(64),
+            )
+        };
+        assert_eq!(reserve(two_sessions), Ok(("upload".into(), 0, None)));
+        let archived = reserve(|call| match call {
+            0 => two_sessions(0),
+            _ => refused_response(409, "channel_not_open"),
+        });
+        assert!(archived_refusal(&archived.unwrap_err()));
     }
 
     /// Stored without its agent a channel could not be used, and nothing would
@@ -8004,6 +8080,7 @@ mod tests {
             blocked.refuse("operation".into(), "channel".into(), agent, &failure);
             ["one", "two"].map(|agent| blocked.reason("channel", agent))
         };
+        assert_eq!(refuse("one", "thread_retired"), [None, None]);
         let gone = Some(("membership_revoked", false));
         assert_eq!(refuse("one", "not_found"), [gone, None]);
         let archived = Some(("stale_generation", true));

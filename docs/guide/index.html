@@ -1719,7 +1719,7 @@ postquay agent reply --stdin --json &lt; answer.json</pre>
 <tr><td><code class="cmd">postquay channel create NAME --agent AGENT</code></td><td>Create a channel</td></tr>
 <tr><td><code class="cmd">postquay channel list --all</code></td><td>List channels</td></tr>
 <tr><td><code class="cmd">postquay channel start NAME</code></td><td>Start delivering its messages</td></tr>
-<tr><td><code class="cmd">postquay channel stop NAME</code></td><td>Stop delivery on this computer only</td></tr>
+<tr><td><code class="cmd">postquay channel stop NAME</code></td><td>Stop delivery on this computer only. If a channel on this computer and a shared one have the same name, add <code>--local</code> or <code>--profile PROFILE</code>. The same goes for <code>start</code></td></tr>
 <tr><td><code class="cmd">postquay channel status --profile PROFILE --channel NAME --json</code></td><td>Details of a shared channel</td></tr>
 <tr><td><code class="cmd">postquay bind FOLDER --channel NAME --agent AGENT</code></td><td>Link a folder to an agent</td></tr>
 </tbody></table>

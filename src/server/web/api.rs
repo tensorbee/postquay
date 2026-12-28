@@ -487,13 +487,26 @@ async fn check_password(
     saved: Vec<Saved>,
     password: Zeroizing<String>,
 ) -> Result<Vec<Saved>, AuthError> {
-    let blocked = || state.limiter().is_blocked(&guard.source);
+    // Counted before the slow work, so a sender that hangs up is counted too.
+    let counted = std::sync::atomic::AtomicBool::new(false);
+    let blocked = || {
+        let blocked = state.limiter().is_blocked(&guard.source);
+        if !blocked {
+            state.limiter().failed(guard.source);
+            counted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        blocked
+    };
     let checked = state
         .passwords()
         .check(typed, saved, password, state.clock().now(), blocked)
         .await;
-    if let Err(error) = &checked {
-        guard.note(state, error);
+    let guessed = matches!(
+        checked,
+        Err(AuthError::WrongPassword | AuthError::TooManyAttempts)
+    );
+    if !guessed && counted.into_inner() {
+        state.limiter().refund(&guard.source);
     }
     checked
 }

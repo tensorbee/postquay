@@ -21,7 +21,7 @@ const MESSAGES: Record<string, string> = {
     'Several people with that name were removed. Whoever runs the server can bring one back with postquay server invite.',
   last_admin: 'There must be at least one administrator.',
   passkey_required: 'Sign in again to do this.',
-  wrong_password: 'That name or password is not right.',
+  wrong_password: 'That name or password is not right. After several wrong tries, wait 15 minutes.',
   weak_password:
     'Choose a password of at least 12 characters that is not your name or a common one.',
   too_many_attempts: 'Too many wrong tries. Wait 15 minutes, then try again.',

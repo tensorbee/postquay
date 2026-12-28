@@ -1307,6 +1307,8 @@ fn a_restart_resumes_deleting_without_a_second_tombstone() {
     std::fs::write(&file, b"synthetic").expect("file");
     wait_for_phase(&server, &token, &job_id, |body| {
         body["checkpoint"]["table"].as_str() == Some("files")
+            && body["checkpoint"]["waiting_on"].as_str() == Some("backup")
+            && body["checkpoint"]["held_backups"].as_i64() == Some(1)
     });
     std::thread::sleep(std::time::Duration::from_millis(700));
     assert!(file.exists(), "a backup is running");

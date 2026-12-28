@@ -1074,6 +1074,15 @@ pub fn apply_retirements(
     let mut result = RetirementResult::default();
     let mut cache_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for record in &feed.records {
+        // The names of the files are part of the content.
+        transaction
+            .execute(
+                "UPDATE outbox SET staged_files = '[]'
+                 WHERE channel_id = ?1 AND message_id = ?2
+                   AND state IN ('accepted', 'failed')",
+                params![channel_id, record.message_id],
+            )
+            .map_err(|_| journal_error())?;
         // A message this device never cached has no row: nothing to clear.
         let present: bool = transaction
             .query_row(
@@ -5387,8 +5396,33 @@ mod tests {
     fn apply_retirements_clears_content_holds_replies_and_keeps_events() {
         let mut journal = Journal::open_in_memory().unwrap();
         let (channel_id, message_id, cache_path, operation_id) = retirement_fixture(&mut journal);
+        let sent = Uuid::new_v4().to_string();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 SELECT channel_id, sender_agent_id, ?1, message_id, 1, 'digest',
+                        '[{\"name\":\"synthetic.pdf\"}]', 'accepted', created_at, created_at
+                 FROM messages",
+                [&sent],
+            )
+            .unwrap();
         let feed = retirement_feed(&channel_id, &message_id, 5, 5, false);
         let result = apply_retirements(journal.connection_mut(), &channel_id, &feed).unwrap();
+        let connection = journal.connection();
+        let names: String = connection
+            .query_row(
+                "SELECT staged_files FROM outbox WHERE operation_id = ?1",
+                [&sent],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(names, "[]");
+        connection
+            .execute("DELETE FROM outbox WHERE operation_id = ?1", [&sent])
+            .unwrap();
         assert_eq!(result.messages, 1);
         assert_eq!(result.attachments, 1);
         assert_eq!(result.held, 1);

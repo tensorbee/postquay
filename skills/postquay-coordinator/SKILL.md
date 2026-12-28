@@ -29,7 +29,7 @@ As the successor verify that you hold the selected scope. Obtain fresh task clai
 
 ## Join or leave
 
-Joining a channel is the user's step, not an agent's: ask them to run `postquay here` in the project folder. For `leave`, preview only this agent's departure. Inspect its own queued and uncertain sends, claims, outstanding responsibilities and running jobs. The preview takes action `leave` and refuses target_agent_id, include_coordinator and reconcile_required. Show what will become unassigned. Transfer to a named consenting successor only when requested: give successor_agent_id and the proposal_id they agreed to. Otherwise release responsibilities to the channel. Never delete the channel, remove another member or silently discard local work. An offline request cannot count as a completed departure.
+Joining a channel is the user's step, not an agent's: ask them to run `postquay here` in the project folder. For `leave`, preview only this agent's departure. Inspect its own queued and uncertain sends, claims, outstanding responsibilities and running jobs. The preview takes action `leave` and refuses target_agent_id, include_coordinator and reconcile_required. Show what will become unassigned. Transfer to a named consenting successor only when requested: give successor_agent_id and the proposal_id they agreed to. Apply with action `leave`, the preview_id and the same successor_agent_id, proposal_id, work_ids and duty_ids as in the preview. Without them the answer is `stale_revision` although nothing changed. Otherwise release responsibilities to the channel. Never delete the channel, remove another member or silently discard local work. An offline request cannot count as a completed departure.
 
 ## Recovery
 

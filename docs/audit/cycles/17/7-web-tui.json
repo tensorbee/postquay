@@ -1,0 +1,199 @@
+{
+ "summary": "The area is sound. The cycle 16 and earlier fixes that were checked hold. Three findings remain, none above P3: two concern a person with two agents in one channel (the terminal client hides the channel after one leaves, and its confirmation does not name the leaving agent), and one concerns direction controls in attachment names in the web app. All come from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "WT17-01",
+   "title": "After one of a person's two agents leaves, the terminal client hides the channel although the person is still in it",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "UI/UX: state shown differs from real state",
+   "location": "src/tui.rs:3747-3757 (apply_action, Leave|Detach -> hide_channel), src/tui.rs:3180-3189 (apply, hidden_channels.retain), src/tui.rs:4288-4294; src/messages.rs hold_agent_drafts/has_another_agent",
+   "evidence": "Every successful Leave calls hide_channel(channel_id), which stores the channel in hidden_channels with gone=false. apply() removes that entry only after a snapshot has shown the channel missing, detached, membership_revoked or purged (`*gone |= !here; !(here && *gone)`). When the person has another agent in the channel, the service deliberately does not mark the channel: messages::hold_agent_drafts sees has_another_agent, only turns the leaving agent into remote_peer (give_up_agent) and leaves observed_state alone. So `here` is true in every later snapshot, gone never becomes true and the entry is never removed. All selection and list code filters on hidden_channels.",
+   "reproduction": "Traced in the code, not run. 1) A person is in a remote channel with agent A. 2) A channel admin invites the same account under a second name; create_invitation and redeem do not refuse an existing member, and bindings::adopt_remote_channel adds the second remote_self row to the same local channel. 3) In `postquay tui` select the channel, press V, preview, type LEAVE. 4) Agent A leaves; agent B is still active and the channel keeps running and syncing. 5) The channel is gone from the list in every following snapshot until the terminal client is restarted.",
+   "root_cause": "Leaving one agent is treated like leaving the channel. The hide rule was written for one agent per person and waits for a gone state that never comes here.",
+   "impact": "The person no longer sees a channel in which their other agent still receives questions, and cannot stop, inspect or leave it there. Restarting the client brings it back; no data is lost. It needs two own agents in one channel, which is supported but uncommon.",
+   "recommendation": "Hide the channel after Leave only if the person has no other agent there. For example, let the leave reply say whether another own agent remains (the service already works this out in hold_agent_drafts) and skip hide_channel in that case.",
+   "tradeoffs": "One more field in the leave reply. Without it, a snapshot read after the action would have to decide, which could briefly show a channel that was left.",
+   "verification": "State test: apply a successful Leave whose reply says another own agent remains, apply a snapshot with the channel still running, and expect it in the list. Keep a_channel_that_was_left_goes_and_the_notice_stays and a_channel_that_comes_back_is_shown_again.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT17-02",
+   "title": "The departure view and its LEAVE confirmation do not say which of a person's agents will leave",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "UI/UX: confirmation of a lasting action",
+   "location": "src/ui.rs:1149-1250 (view_departure), src/ui.rs:2289-2312 (LeaveConfirm facts), src/tui.rs PreviewView::from_value (1106-1210); src/service.rs:11425-11451 (resolve_leave_channel); src/bindings.rs:2010-2027 (remote_session_target)",
+   "evidence": "resolve_leave_channel takes the agent from remote_session_target, which silently picks the earliest remote_self row (ORDER BY joined_at, agent_id LIMIT 1). The preview reply contains agent_id, and the command line prints it before asking (src/cli.rs channel_leave: `Leave {channel} as agent {id} on profile ...`). PreviewView does not parse that field; view_departure and the LeaveConfirm window show the channel, the successor and the item counts, but not the leaving agent.",
+   "reproduction": "Traced in the code, not run. With two own agents in one remote channel, press V in `postquay tui`, choose a successor or none, press Enter and read the confirmation. Nothing names the agent. Typing LEAVE retires the one that joined first, also when the person meant the other.",
+   "root_cause": "The agent is chosen implicitly in the service, and the terminal view drops the field that tells which one it was.",
+   "impact": "A person can retire the wrong agent. Its work and duties go to the successor or become unassigned, and coming back takes a new join or invitation. With a single own agent there is no ambiguity.",
+   "recommendation": "Parse agent_id in PreviewView and show `Leaves  @name` in the departure view and as the first fact of the LEAVE window, using the name from the coordination read's eligible members and the ID when it is not listed.",
+   "tradeoffs": "One more line in the window; its height is worked out from its lines. Choosing the agent would be a larger change and is not needed for this fix.",
+   "verification": "Render test: a leave preview with agent_id and two own agents shows the right name in the view and in the window at 64x20.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT17-03",
+   "title": "The web app shows attachment names with text-direction controls, so a file can appear to have another extension",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "category": "Browser security / UI: untrusted text",
+   "location": "web/src/pages/channels.tsx:518-527; src/attachments.rs:660-685 (portable_name); src/server/uploads.rs:178-190",
+   "evidence": "portable_name, which the server uses to check an attachment name, refuses only char::is_control. U+202A-202E and U+2066-2069 are format characters and pass. The web app renders `{file.name} ({size})` and `download={file.name}` unchanged. The terminal client and command line drop these characters (tui::controls_the_screen), and the server refuses them in host and tool labels (sessions::label_is_invalid), so only the web app shows them as they are.",
+   "reproduction": "Traced in the code, not run in a browser. A channel member sends a file named `report<U+202E>fdp.sh<U+202C>`. The checks accept it, and by the Unicode direction rules the link in the web app reads like `reporths.pdf`. How the browser names the saved file was not checked.",
+   "root_cause": "The name check covers control characters but not direction controls, and the web page has no counterpart to the terminal's cleaning.",
+   "impact": "A member of the channel can make a script look like a document to a person reading in the browser. It needs a hostile or compromised member and a person who opens the file.",
+   "recommendation": "Refuse direction controls in portable_name with the rule the labels already use, and remove them where the web app shows a name, because stored names stay as they are.",
+   "tradeoffs": "Names that contain U+200E or U+200F for a legitimate reason would be refused. Limiting the refusal to U+202A-202E and U+2066-2069 avoids most of that.",
+   "verification": "Unit test: portable_name refuses a name with U+202E. Web test: a stored name with it is shown without it.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Answers in the web app are tied to the person signed in, so a change in another tab discards them.",
+  "Lasting access changes read the recent sign-in again inside the write transaction.",
+  "Terminal confirmations stay bound to the channel and preview they were opened for.",
+  "Refused, unchecked and uncertain outcomes are told apart in both interfaces.",
+  "Untrusted text is cleaned before the terminal shows it."
+ ],
+ "coverage": [
+  {
+   "module": "WT16-01",
+   "depth": "full",
+   "note": "Cause gone. writer() in channels.tsx uses the recorded attribution.agent and falls back to sender; the server falls back to actor_agent_name. The web test 'a message keeps the name its agent had when it wrote' uses a different current name and can fail. web/dist/app.js contains the change."
+  },
+  {
+   "module": "WT16-02 / 4SS16-002",
+   "depth": "full",
+   "note": "Cause gone. nobody_key and meant_names use one rule for finding a name and counting guesses; the test in tests/web.rs covers non-Latin capitals and a name given again."
+  },
+  {
+   "module": "WT15-01",
+   "depth": "full",
+   "note": "apply_action clears transfer_selection after a successful TransitionApply. Correct as read."
+  },
+  {
+   "module": "WT15-02",
+   "depth": "full",
+   "note": "Dialog.goBack returns focus to the dialog underneath or the heading; the test runs in jsdom only."
+  },
+  {
+   "module": "WT14-01, WT14-02, WT14-03",
+   "depth": "full",
+   "note": "Dialog focus return, the 'Loading messages' state and keep_transfer are present and correct as read."
+  },
+  {
+   "module": "WT13-01, WT13-02, WT13-03, WT13-04",
+   "depth": "full",
+   "note": "marked_member for grants, UpdateApply with its version, and separate titles for a refused and an unchecked link are present and correct as read."
+  },
+  {
+   "module": "WT12-01, WT11-01, WT11-02, WT10-03",
+   "depth": "full",
+   "note": "Session replacement, dropping state when a reload fails, and one shared recent-sign-in question are present and correct as read."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "The recent sign-in is read again inside the write transactions for people, links, computers, keys and role changes."
+  },
+  {
+   "module": "WT9-01, WT9-02, WT9-03, WT9-04, WT8-01",
+   "depth": "partial",
+   "note": "action_refused, the policy form's basis and is_where_asked are correct as read; their tests were known by name only."
+  },
+  {
+   "module": "WT7-01, WT7-05, WT6-02, WT6-12",
+   "depth": "partial",
+   "note": "Correct for the cases they name. The hide rule of WT7-05 does not cover a person who still has another agent in the channel: WT17-01."
+  },
+  {
+   "module": "WT5-05, WT5-08, WT4-01, WT4-02, WT4-03, WT3-02",
+   "depth": "partial",
+   "note": "Code present and correct as read; tests known by name only."
+  },
+  {
+   "module": "LC12B-002, SC12-001, SC15-001",
+   "depth": "partial",
+   "note": "Read only as far as they show that several own agents in one channel are supported."
+  },
+  {
+   "module": "web/src pages, components, main.tsx, app.css",
+   "depth": "full",
+   "note": "All read."
+  },
+  {
+   "module": "web/src/lib",
+   "depth": "partial",
+   "note": "The nine source modules read in full; of the test files only the test names."
+  },
+  {
+   "module": "web/src/pages/pages.test.tsx",
+   "depth": "partial",
+   "note": "About 370 lines and the list of test names."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Built file searched for two recent changes, both present. Not compared with a fresh build."
+  },
+  {
+   "module": "src/server/web/api.rs, mod.rs",
+   "depth": "full",
+   "note": "All read."
+  },
+  {
+   "module": "src/server/web/passwords.rs, sessions.rs, passkeys.rs",
+   "depth": "partial",
+   "note": "All of passkeys.rs before its tests, passwords.rs lines 1-420, sessions.rs lines 1-1080."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "Runtime logic and view parsers read, lines 1-7262, apart from short stretches; tests mostly by name."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live view read in full; most of the demo part read."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "full",
+   "note": "Text read and compared with the web app and the terminal client."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "skimmed",
+   "note": "Only passages that mention the web app, browser, terminal or sign-in."
+  },
+  {
+   "module": "src/service.rs, src/bindings.rs, src/messages.rs, src/server/membership.rs, src/attachments.rs",
+   "depth": "skimmed",
+   "note": "Only the paths followed out of the area: leaving, joining, invitations and attachment names."
+  },
+  {
+   "module": "web/package-lock.json",
+   "depth": "not_read",
+   "note": "Dependency versions were not reviewed."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with cat, sed, grep, awk, wc and ls; stripped the tags of the two guide pages with a python3 one-liner",
+  "Parsed this report as JSON after writing it"
+ ],
+ "limitations": [
+  "The product, its tests, the web build and a browser were not run, as the brief requires. No regression test was seen to pass or fail.",
+  "Focus, contrast, zoom and screen reader behaviour were judged from code only.",
+  "The test and accessibility results in evidence.md are the implementer's and were not repeated.",
+  "web/dist was not compared with a fresh build of web/src."
+ ],
+ "release_blockers": []
+}

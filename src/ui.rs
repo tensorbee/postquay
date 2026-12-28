@@ -1160,6 +1160,12 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             )
             .fg(TEXT),
         ]));
+        if let Some(agent_id) = &preview.agent_id {
+            lines.push(Line::from(vec![
+                "Leaves  ".fg(MUTED),
+                state.agent_label(agent_id).fg(TEXT),
+            ]));
+        }
         lines.push(Line::from(vec![
             "Responsibilities  ".fg(MUTED),
             format!("{} items", preview.item_count).fg(TEXT),
@@ -2288,6 +2294,9 @@ fn draw_coord_form(
         }
         crate::tui::CoordFormKind::LeaveConfirm { .. } => {
             if let Some(preview) = &state.departure {
+                if let Some(agent_id) = &preview.agent_id {
+                    lines.push(form_fact("Leaves", state.agent_label(agent_id)));
+                }
                 let targets = state.transfer_targets();
                 let successor = preview.successor_agent_id.as_ref().map(|id| {
                     targets

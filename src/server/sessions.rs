@@ -112,7 +112,7 @@ pub fn validate_operation_id(operation_id: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn is_bidi_control(character: char) -> bool {
+pub fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
         '\u{200e}'

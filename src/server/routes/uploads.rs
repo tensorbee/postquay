@@ -638,6 +638,11 @@ pub async fn download_attachment(
 /// `Content-Disposition` for one attachment. Characters with a meaning in the
 /// header are replaced; other alphabets go in the encoded form.
 fn disposition(name: &str) -> header::HeaderValue {
+    // Characters that change the direction of text can hide the real ending.
+    let name: String = name
+        .chars()
+        .filter(|character| !crate::server::sessions::is_bidi_control(*character))
+        .collect();
     let plain: String = name
         .chars()
         .map(|character| match character {
@@ -1100,5 +1105,7 @@ mod tests {
             value("x\"; é\r\n"),
             "attachment; filename=\"x_; ___\"; filename*=UTF-8''x%22%3B%20%C3%A9%0D%0A"
         );
+        let hidden = "report\u{202e}fdp.sh\u{202c}";
+        assert_eq!(value(hidden), "attachment; filename=\"reportfdp.sh\"");
     }
 }

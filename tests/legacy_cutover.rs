@@ -1170,6 +1170,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
         refused["error"]["details"]["reason"].as_str(),
         Some("peer_writer_active")
     );
+    assert!(refused.to_string().contains("delete INFRA/.lock"));
     assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
     fs::remove_file(&peer_lock).expect("remove peer lock");
 
@@ -1361,9 +1362,9 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     });
     let (peer_stopped, code) = run_json(&peer, &["channel", "stop", "peer"]);
     assert_eq!(code, Some(0), "{peer_stopped}");
-    // The old poller releases its advisory lock on stop; the operator confirms
-    // the pause by the absence of the peer lock file before activating.
-    let _ = fs::remove_file(share.join("INFRA").join(".lock"));
+    // The file stays when its program stops. The operator deletes it after
+    // making sure of that.
+    fs::remove_file(share.join("INFRA").join(".lock")).expect("left behind");
 
     // A peer delta lands while our adapter is running: live ingest.
     write_peer_message(
@@ -1413,8 +1414,24 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     assert_eq!(parity["data"]["share"]["matched"].as_i64(), Some(5));
     assert_eq!(parity["data"]["share"]["unmatched"].as_i64(), Some(0));
     assert_eq!(parity["data"]["import"]["messages"].as_i64(), Some(5));
+    assert_eq!(parity["data"]["import"]["trimmed"].as_i64(), Some(0));
     let parity_text = serde_json::to_string(&parity).expect("json");
     assert!(!parity_text.contains(BODY_MARKER), "{parity_text}");
+
+    // What was published from here and trimmed since is still the same message.
+    let trimmed = journal(&node.home)
+        .execute(
+            "UPDATE messages SET subject = '', body = '', manifest_digest = NULL,
+                    evicted_at = '2026-01-03T00:00:00Z', eviction_reason = 'local_trim'
+             WHERE channel_id = ?1 AND message_id = ?2",
+            rusqlite::params![channel, PUBLISHED_LOCAL],
+        )
+        .expect("trim");
+    assert_eq!(trimmed, 1);
+    let (parity, code) = cutover(&node, "parity", "runbook");
+    assert_eq!(code, Some(0), "{parity}");
+    assert_eq!(parity["data"]["equal"].as_bool(), Some(true), "{parity}");
+    assert_eq!(parity["data"]["import"]["trimmed"].as_i64(), Some(1));
 
     let (active, code) = cutover(&node, "activate", "runbook");
     assert_eq!(code, Some(0), "{active}");

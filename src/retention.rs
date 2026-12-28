@@ -1138,7 +1138,11 @@ pub fn local_policy_set(
             |row| row.get(0),
         )
         .ok();
-    connection
+    // The change and its record are stored together or not at all.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "INSERT INTO retention_policies
              (channel_id, enabled, older_than_seconds, interval_seconds,
@@ -1176,7 +1180,7 @@ pub fn local_policy_set(
         "policy_enable"
     };
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         action,
         &serde_json::json!({
@@ -1189,6 +1193,7 @@ pub fn local_policy_set(
         }),
         &now_text,
     )?;
+    transaction.commit().map_err(|_| journal_error())?;
     local_policy_status(connection, channel_id, now)
 }
 
@@ -1370,7 +1375,11 @@ pub fn local_policy_record_run(
     if report_json.len() > 8192 {
         return Err(journal_error());
     }
-    connection
+    // The change and its record are stored together or not at all.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE retention_policies
              SET last_run_at = ?2, next_due_at = ?3, last_trim_id = ?4,
@@ -1388,7 +1397,7 @@ pub fn local_policy_record_run(
         )
         .map_err(|_| journal_error())?;
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         "policy_run",
         &serde_json::json!({
@@ -1400,7 +1409,7 @@ pub fn local_policy_record_run(
         }),
         now_text,
     )?;
-    Ok(())
+    transaction.commit().map_err(|_| journal_error())
 }
 
 /// Pause one local policy visibly. It never resumes without an operator change.
@@ -1415,7 +1424,11 @@ pub fn local_policy_pause(
     if report_json.len() > 8192 {
         return Err(journal_error());
     }
-    connection
+    // The change and its record are stored together or not at all.
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    transaction
         .execute(
             "UPDATE retention_policies
              SET last_outcome = 'paused', pause_reason = ?2,
@@ -1425,13 +1438,13 @@ pub fn local_policy_pause(
         )
         .map_err(|_| journal_error())?;
     local_policy_audit(
-        connection,
+        &transaction,
         channel_id,
         "policy_pause",
         &serde_json::json!({"reason": reason}),
         now_text,
     )?;
-    Ok(())
+    transaction.commit().map_err(|_| journal_error())
 }
 
 /// Record a trim's honest state. `completed`, `failed` and `cancelled` also set
@@ -1643,6 +1656,18 @@ fn trim_thread(
             }
         }
     }
+    // The names of the files are part of the content.
+    transaction
+        .execute(
+            "UPDATE outbox SET staged_files = '[]'
+             WHERE channel_id = ?1 AND state IN ('accepted', 'failed')
+               AND staged_files <> '[]' AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| journal_error())?;
     transaction
         .execute(
             "DELETE FROM message_attachments
@@ -2232,6 +2257,42 @@ mod tests {
         assert_eq!(enabled, 0);
     }
 
+    /// What cannot be recorded is not changed.
+    #[test]
+    fn a_policy_change_and_its_record_go_together() {
+        let (journal, channel_id, _) = remote_journal();
+        let connection = journal.connection();
+        let now = SystemTime::now();
+        let set = |enabled| {
+            local_policy_set(
+                connection,
+                &channel_id,
+                enabled,
+                86_400,
+                3_600,
+                100,
+                536_870_912,
+                now,
+            )
+        };
+        let enabled = || {
+            local_policy_status(connection, &channel_id, now).expect("status")["enabled"] == true
+        };
+        connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER refused BEFORE INSERT ON main.retention_policy_audit
+                 BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+            .expect("trigger");
+        assert!(set(true).is_err());
+        assert!(!enabled());
+        connection
+            .execute_batch("DROP TRIGGER refused")
+            .expect("room");
+        set(true).expect("enabled");
+        assert!(enabled());
+    }
+
     #[test]
     fn the_local_adapter_reads_a_migrated_journal() {
         // The local adapter queries the client journal schema. A blank journal
@@ -2510,6 +2571,18 @@ mod tests {
                 threads[1]
             ))
             .expect("trigger");
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 SELECT channel_id, sender_agent_id, message_id, message_id, 1, 'digest',
+                        '[{\"name\":\"synthetic.pdf\"}]', 'accepted', created_at, created_at
+                 FROM messages",
+                [],
+            )
+            .expect("receipts");
         let mut trim =
             || apply_local_rows(journal.connection_mut(), &channel_id, &threads, false).unwrap();
         let rows = trim();
@@ -2519,6 +2592,15 @@ mod tests {
         assert_eq!(rows.bytes, 100);
         let rows = trim();
         assert_eq!((rows.threads, rows.cache_files.len()), (0, 0));
+        let named: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE staged_files <> '[]'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("names");
+        assert_eq!(named, 2, "only the trimmed one lost the names of its files");
     }
 
     /// Attaching an old share does not copy what was already here to it.

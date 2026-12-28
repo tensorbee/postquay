@@ -331,7 +331,8 @@ the adapter.
 5. `legacy cutover activate`. It re-scans the share and refuses
    `share_changed` if the peer wrote after parity (run `import-delta` and
    `parity` again) or `peer_writer_active` while the peer role's `.lock`
-   exists. If parity reports unresolved replies, review them and pass
+   exists. That file stays behind when the other program stops, also when it is
+   Postquay. Make sure that the program is stopped, then delete the file. If parity reports unresolved replies, review them and pass
    `--accept-unresolved COUNT` with the exact count to record them in
    `legacy_quarantine`; then `channel start` as a plain local channel.
 6. Exchange a new test question, attachment, answer and resolution. Keep the

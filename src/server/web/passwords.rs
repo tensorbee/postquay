@@ -75,7 +75,7 @@ pub struct Gate {
     people: Limiter<String>,
     /// Names nobody has. Apart from the people, so that inventing many of them
     /// never makes the gate forget the guesses at a real one.
-    nobody: Limiter<String>,
+    names: Limiter<String>,
 }
 
 impl Default for Gate {
@@ -83,7 +83,7 @@ impl Default for Gate {
         Self {
             permits: Arc::new(Semaphore::new(AT_ONCE)),
             people: Limiter::new(PERSON_WINDOW),
-            nobody: Limiter::new(PERSON_WINDOW),
+            names: Limiter::new(PERSON_WINDOW),
         }
     }
 }
@@ -186,9 +186,10 @@ impl Gate {
             .map_err(|_| AuthError::Internal)
     }
 
-    /// The saved entries this password opens. `typed` names the person when no
-    /// entry does. `blocked` is asked again after waiting for a turn, so many
-    /// guesses sent at once cannot all pass the limit together.
+    /// The saved entries this password opens. `typed` is the name somebody
+    /// signs in with, empty for a person who is signed in already. `blocked` is
+    /// asked after waiting for a turn, so many guesses sent at once cannot all
+    /// pass the limit together.
     pub async fn check(
         &self,
         typed: &str,
@@ -205,38 +206,30 @@ impl Gate {
         // passwords does not help to guess another. An entry with too many
         // wrong guesses is left out, and does not keep the others from working.
         let mut paused = false;
-        let mut open = |person: &String| {
-            let blocked = self.people.is_blocked(person);
+        let mut saved = saved;
+        saved.retain(|entry| {
+            let blocked = self
+                .people
+                .is_blocked(&key(&entry.org_id, &entry.account_id));
             paused |= blocked;
             !blocked
-        };
-        let mut saved = saved;
-        let people: Vec<String> = if saved.is_empty() {
-            let mut nobody = vec![nobody_key(typed)];
-            nobody.retain(|name| {
-                let blocked = self.nobody.is_blocked(name);
-                paused |= blocked;
-                !blocked
-            });
-            nobody
-        } else {
-            saved.retain(|entry| open(&key(&entry.org_id, &entry.account_id)));
-            saved
-                .iter()
-                .map(|entry| key(&entry.org_id, &entry.account_id))
-                .collect()
-        };
-        if people.is_empty() {
-            return Err(AuthError::TooManyAttempts);
-        }
+        });
+        let people: Vec<String> = saved
+            .iter()
+            .map(|entry| key(&entry.org_id, &entry.account_id))
+            .collect();
         // Counted first: a client that hangs up cannot take its guess back.
-        let counted = if saved.is_empty() {
-            &self.nobody
-        } else {
-            &self.people
-        };
         for person in &people {
-            counted.failed(person.clone());
+            self.people.failed(person.clone());
+        }
+        // Which of the two refusals is given depends on the typed name alone.
+        // Anything that depended on the people would tell which of them exist.
+        let name = (!typed.is_empty()).then(|| name_key(typed));
+        let too_many = name
+            .as_ref()
+            .map_or(paused, |name| self.names.is_blocked(name));
+        if let Some(name) = &name {
+            self.names.failed(name.clone());
         }
         let found: Vec<Saved> = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -254,7 +247,7 @@ impl Gate {
         .await
         .map_err(|_| AuthError::Internal)?;
         if found.is_empty() {
-            return Err(if paused {
+            return Err(if too_many {
                 AuthError::TooManyAttempts
             } else {
                 AuthError::WrongPassword
@@ -262,6 +255,13 @@ impl Gate {
         }
         for entry in &found {
             self.forget(&entry.org_id, &entry.account_id);
+        }
+        if let Some(name) = &name {
+            if paused {
+                self.names.refund(name);
+            } else {
+                self.names.forget(name);
+            }
         }
         // Somebody who signs in often to one organisation repeats one password,
         // which tells them nothing new about the others. That is certain only
@@ -276,10 +276,9 @@ impl Gate {
     }
 }
 
-/// What the guesses at a name that nobody has are counted under. Spellings that
-/// would mean the same person if there were one are counted together, or the
-/// limit would tell which names exist.
-fn nobody_key(typed: &str) -> String {
+/// What the guesses at a typed name are counted under, whether or not somebody
+/// has it.
+fn name_key(typed: &str) -> String {
     let typed: String = typed.trim().chars().take(64).collect();
     // A name without ASCII letters or digits has no short form.
     if typed
@@ -316,9 +315,9 @@ pub fn find(
 }
 
 /// The display names that `typed` means, as a JSON list. The rule is the one that
-/// counts the guesses at names nobody has.
+/// counts the guesses at a name.
 fn meant_names(connection: &Connection, typed: &str) -> rusqlite::Result<String> {
-    let wanted = nobody_key(typed);
+    let wanted = name_key(typed);
     let mut names: Vec<String> = connection
         .prepare(
             "SELECT DISTINCT a.username FROM passwords p
@@ -327,7 +326,7 @@ fn meant_names(connection: &Connection, typed: &str) -> rusqlite::Result<String>
         )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    names.retain(|name| nobody_key(name) == wanted);
+    names.retain(|name| name_key(name) == wanted);
     Ok(serde_json::json!(names).to_string())
 }
 
@@ -505,8 +504,8 @@ mod tests {
                 || false,
             );
             assert_eq!(known.await.unwrap().len(), 1);
-            let next = gate.check("Sam", both, typed("wrong"), at(0), || false);
-            assert_eq!(next.await.err(), Some(AuthError::TooManyAttempts));
+            let next = gate.check("Sam", both, typed("correct horse battery"), at(0), || false);
+            assert!(next.await.is_err(), "that one is closed");
             // The owner of the known password is not held up.
             let own = gate.check(
                 "",
@@ -533,6 +532,25 @@ mod tests {
         assert_eq!(attempt().await.err(), Some(AuthError::TooManyAttempts));
         let refused = gate.check("sam", Vec::new(), typed("anything"), at(0), || true);
         assert_eq!(refused.await.err(), Some(AuthError::TooManyAttempts));
+    }
+
+    /// Whatever names are tried, the answers do not depend on who exists.
+    #[tokio::test]
+    async fn the_answers_never_tell_whether_a_name_exists() {
+        let dots = format!("{}sam", ".".repeat(64));
+        for other in ["sam-2", dots.as_str(), "Sam", "sam"] {
+            let mut answers = Vec::new();
+            for entries in [Vec::new(), vec![saved("correct horse battery")]] {
+                let gate = Gate::default();
+                let mut given = Vec::new();
+                for name in ["Sam"; 10].into_iter().chain([other, other]) {
+                    let guess = gate.check(name, entries.clone(), typed("wrong"), at(0), || false);
+                    given.push(guess.await.err());
+                }
+                answers.push(given);
+            }
+            assert_eq!(answers[0], answers[1], "{other}");
+        }
     }
 
     /// Signing in to one organisation all day must not block the other.
@@ -575,10 +593,10 @@ mod tests {
     #[test]
     fn every_spelling_of_an_unknown_name_is_counted_together() {
         for typed in ["Sam Lee", " sam-lee ", "SAM_LEE", "sam.lee."] {
-            assert_eq!(nobody_key(typed), "name:sam-lee", "{typed}");
+            assert_eq!(name_key(typed), "name:sam-lee", "{typed}");
         }
-        assert_eq!(nobody_key("ЖЕНЯ"), nobody_key("женя"));
-        assert_ne!(nobody_key("Женя"), nobody_key("Саша"));
+        assert_eq!(name_key("ЖЕНЯ"), name_key("женя"));
+        assert_ne!(name_key("Женя"), name_key("Саша"));
     }
 
     /// The slow work cannot be stopped, so a client that hangs up must not free
@@ -627,8 +645,8 @@ mod tests {
         assert_eq!(guess.await.err(), Some(AuthError::WrongPassword));
         let name = "name:nobody".to_owned();
         for _ in 0..9 {
-            gate.nobody.failed(name.clone());
+            gate.names.failed(name.clone());
         }
-        assert!(gate.nobody.is_blocked(&name) && !gate.people.is_blocked(&name));
+        assert!(gate.names.is_blocked(&name) && !gate.people.is_blocked(&name));
     }
 }

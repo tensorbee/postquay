@@ -877,7 +877,7 @@ impl ErrorBody {
         Self::new(
             "ambiguous_channel",
             false,
-            "The channel name exists under more than one profile. Pass --profile.",
+            "More than one channel has this name. Pass --profile NAME. For the one that is only on this computer, channel start and channel stop take --local.",
         )
     }
 

@@ -16,6 +16,9 @@
 -- A message can be left out of a rollback export because of the name of one of
 -- its files. `legacy_quarantine` is made again to accept that reason.
 --
+-- The names and checksums of sent files stayed on the send after its message was
+-- trimmed, and after it failed. They go like the rest of the content.
+--
 -- A failed migration leaves schema 19 intact.
 
 CREATE INDEX events_by_message
@@ -87,3 +90,12 @@ INSERT INTO legacy_quarantine_new
 DROP TABLE legacy_quarantine;
 
 ALTER TABLE legacy_quarantine_new RENAME TO legacy_quarantine;
+
+UPDATE outbox SET staged_files = '[]'
+WHERE staged_files <> '[]'
+  AND (state = 'failed'
+       OR (state = 'accepted' AND EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.channel_id = outbox.channel_id
+                 AND m.message_id = outbox.message_id
+                 AND m.evicted_at IS NOT NULL)));

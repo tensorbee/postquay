@@ -24,7 +24,7 @@ import {
   threadsWithoutStart,
   type Thread,
 } from '@/lib/threads'
-import { ago, clock, cn, fileSize } from '@/lib/utils'
+import { ago, clock, cn, fileName, fileSize } from '@/lib/utils'
 
 const WINDOW = 200
 /** Conversations whose beginning is fetched at the same time. */
@@ -518,11 +518,11 @@ function Conversation({
             {message.attachments.map((file) => (
               <a
                 key={file.file_id}
-                download={file.name}
+                download={fileName(file.name)}
                 href={`/web/api/channels/${channelId}/messages/${message.message_id}/attachments/${file.file_id}`}
                 className="justify-self-start font-semibold break-all underline"
               >
-                {file.name} ({fileSize(file.size_bytes)})
+                {fileName(file.name)} ({fileSize(file.size_bytes)})
               </a>
             ))}
           </li>

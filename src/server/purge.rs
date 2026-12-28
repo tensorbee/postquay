@@ -237,7 +237,8 @@ fn update_job(
         }
         // Drain observations are only meaningful while draining; the held
         // backup evidence is kept for the final report fallback.
-        if phase != "draining" {
+        // The same goes for a deletion that waits for a backup.
+        if phase != "draining" && !fields.contains_key("waiting_on") {
             object.remove("waiting_on");
             object.remove("open_streams");
         }
@@ -1502,7 +1503,8 @@ pub fn drain_clear(
     Ok(())
 }
 
-/// Record what the drain is waiting on so job status reports it honestly.
+/// Record what the drain, or the deletion of the files, is waiting on, so job
+/// status reports it honestly.
 pub fn drain_wait(
     connection: &mut Connection,
     job_id: &str,
@@ -1517,20 +1519,21 @@ pub fn drain_wait(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_job(&transaction, job_id)?;
-    if job.phase == "draining" {
-        update_job(
-            &transaction,
-            job_id,
-            "draining",
-            &json!({
-                "phase": "draining",
-                "waiting_on": waiting_on,
-                "held_backups": held_backups,
-                "held_backup_latest": held_backup_latest,
-                "open_streams": open_streams,
-            }),
-            &now_text,
-        )?;
+    let update = json!({
+        "phase": job.phase,
+        "waiting_on": waiting_on,
+        "held_backups": held_backups,
+        "held_backup_latest": held_backup_latest,
+        "open_streams": open_streams,
+    });
+    let known = checkpoint(&job.checkpoint_json);
+    let news = update.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|(key, value)| known.get(key) != Some(value))
+    });
+    if news && matches!(job.phase.as_str(), "draining" | "deleting") {
+        update_job(&transaction, job_id, &job.phase, &update, &now_text)?;
     }
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(())
@@ -2611,11 +2614,21 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 // still names these files.
                 let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
                 let directory = data_dir.to_path_buf();
-                let (held_backups, _) =
+                let (held_backups, latest) =
                     tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
                         .await
                         .unwrap_or((0, None));
                 if held_backups > 0 {
+                    if let Ok(receiver) = writer.try_purge_drain_wait(
+                        job_id.to_owned(),
+                        "backup".to_owned(),
+                        held_backups,
+                        latest,
+                        0,
+                    ) && !matches!(receiver.await, Ok(Ok(())))
+                    {
+                        return;
+                    }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }

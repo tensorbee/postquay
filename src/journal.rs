@@ -1937,13 +1937,51 @@ mod tests {
                                          created_at, payload)
                      VALUES ('c', 7, '11111111-1111-4111-8111-111111111111',
                              'message_published', 1, '2026-01-01T00:00:00Z',
-                             '{\"message_id\":\"22222222-2222-4222-8222-222222222222\"}');",
+                             '{\"message_id\":\"22222222-2222-4222-8222-222222222222\"}');
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           kind, created_at, evicted_at)
+                     VALUES ('gone', '55555555-5555-4555-8555-555555555555',
+                             '55555555-5555-4555-8555-555555555555', 'a', 'status', 'now', 'now');",
                 )
                 .unwrap();
+            for (channel, message, state) in [
+                ("c", "22222222-2222-4222-8222-222222222222", "accepted"),
+                ("c", "33333333-3333-4333-8333-333333333333", "queued"),
+                ("c", "44444444-4444-4444-8444-444444444444", "failed"),
+                ("gone", "55555555-5555-4555-8555-555555555555", "accepted"),
+            ] {
+                connection
+                    .execute(
+                        "INSERT INTO outbox
+                         (channel_id, sender_agent_id, operation_id, message_id, generation,
+                          digest, staged_files, state, created_at, updated_at)
+                         VALUES (?1, 'a', ?2, ?2, 1, 'd', '[1]', ?3, 'now', 'now')",
+                        rusqlite::params![channel, message, state],
+                    )
+                    .unwrap();
+            }
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), 20);
         let connection = journal.connection();
+        let named: String = connection
+            .query_row(
+                "SELECT group_concat(state) FROM
+                 (SELECT state FROM outbox WHERE staged_files <> '[]' ORDER BY state)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            named, "accepted,queued",
+            "the names of trimmed files are gone"
+        );
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM outbox;
+                 DELETE FROM messages WHERE channel_id = 'gone';",
+            )
+            .unwrap();
         let place = || -> Option<i64> {
             let sql = "SELECT event_sequence FROM messages";
             connection.query_row(sql, [], |row| row.get(0)).unwrap()

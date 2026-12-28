@@ -2437,6 +2437,16 @@ fn put_previous_back(
     Ok(true)
 }
 
+/// The newest journal that the release before `version` can read. An earlier
+/// attempt may have got as far as recording `version` as the current one.
+fn readable_before(state: &UpdateState, version: &str) -> i64 {
+    if state.current_version == version {
+        state.previous_schema_max
+    } else {
+        state.current_schema_max
+    }
+}
+
 fn still_running(version: &str) -> ErrorBody {
     ErrorBody::new(
         "service_still_running",
@@ -2492,14 +2502,8 @@ fn finish_replacement(
         } else {
             Ok(None)
         };
-        let went_back = put_previous_back(
-            root,
-            state_dir,
-            state.current_schema_max,
-            pending,
-            stopped,
-            resumed,
-        )?;
+        let readable = readable_before(state, &manifest.version);
+        let went_back = put_previous_back(root, state_dir, readable, pending, stopped, resumed)?;
         let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         let mut failed = error.clone();
         if went_back {
@@ -4418,6 +4422,13 @@ mod tests {
             .expect("as before");
         assert!(back(&mut pending, true));
         assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn an_update_that_was_almost_recorded_knows_what_the_old_release_reads() {
+        let state = synthetic_state();
+        assert_eq!(readable_before(&state, "5"), 21);
+        assert_eq!(readable_before(&state, "4"), 20, "recorded already");
     }
 
     fn synthetic_state() -> UpdateState {

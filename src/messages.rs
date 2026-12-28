@@ -1126,6 +1126,7 @@ pub fn mark_state(
             "UPDATE outbox
              SET state = ?4, result = ?5,
                  payload = CASE WHEN ?4 = 'failed' THEN NULL ELSE payload END,
+                 staged_files = CASE WHEN ?4 = 'failed' THEN '[]' ELSE staged_files END,
                  uncertain_since = CASE WHEN ?4 = 'uncertain'
                      THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      ELSE NULL END,
@@ -1136,6 +1137,37 @@ pub fn mark_state(
         )
         .map_err(|_| journal_error())?;
     Ok(())
+}
+
+/// Record that the server refused a send. One in doubt stays so: an earlier
+/// attempt may have arrived, and only its receipt tells.
+pub fn mark_refused(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    operation_id: &str,
+    code: &str,
+) -> Result<(), ErrorBody> {
+    let in_doubt: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state = 'uncertain')",
+            params![channel_id, agent_id, operation_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if in_doubt {
+        return Ok(());
+    }
+    mark_state(
+        connection,
+        channel_id,
+        agent_id,
+        operation_id,
+        "failed",
+        Some(code),
+    )
 }
 
 /// Record that a send got no answer in time, unless it was settled meanwhile.
@@ -1620,7 +1652,7 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
         .execute(
             "UPDATE outbox
              SET state = 'failed', result = 'queue_expired', uncertain_since = NULL,
-                 payload = NULL,
+                 payload = NULL, staged_files = '[]',
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE state = 'queued'
                AND expires_at IS NOT NULL
@@ -1772,7 +1804,7 @@ pub fn hold_draft(
     Ok(())
 }
 
-fn has_another_agent(
+pub fn has_another_agent(
     connection: &Connection,
     channel_id: &str,
     agent_id: &str,
@@ -6082,6 +6114,30 @@ mod tests {
             Some("uncertain_outcome"),
         )
         .unwrap();
+
+        // A refusal of a later attempt does not say what became of the first.
+        for (id, code) in [
+            (&uncertain_id, "uncertain_outcome"),
+            (&failed_id, "refused"),
+        ] {
+            mark_refused(
+                journal.connection(),
+                &context.channel_id,
+                &context.agent_id,
+                id,
+                "refused",
+            )
+            .unwrap();
+            let result: String = journal
+                .connection()
+                .query_row(
+                    "SELECT result FROM outbox WHERE operation_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(result, code);
+        }
 
         fn stored_payload(journal: &crate::journal::Journal, id: &str) -> Option<String> {
             journal

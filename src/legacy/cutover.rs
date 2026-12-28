@@ -696,7 +696,12 @@ pub fn peer_lock_present(share_root: &Path, role: &str) -> bool {
 /// `import-delta` and `parity` again.
 pub fn activation_check(row: &CutoverRow, scan: &ShareScan) -> Result<(), ErrorBody> {
     if peer_lock_present(&row.share_root, &row.role) {
-        return Err(ErrorBody::legacy_conflict("peer_writer_active"));
+        let mut error = ErrorBody::legacy_conflict("peer_writer_active");
+        let lock = format!("{}/{}", peer_role(&row.role), writer::LOCK_FILE);
+        error.description = format!(
+            "The other side may still write to the share: {lock} exists. That file stays behind when its program stops. Once you have made sure that the other program is stopped, delete {lock} and run this again."
+        );
+        return Err(error);
     }
     let report = parse_report(row.parity_report_json.as_deref());
     // A re-run parity that failed while the state stayed `parity_ok` must also
@@ -904,6 +909,8 @@ struct JournalMessage {
     manifest_digest: Option<String>,
     sender_agent_id: String,
     recipient_agent_id: Option<String>,
+    /// Its text and files were trimmed here.
+    trimmed: bool,
 }
 
 /// One message the journal can prove is present in the legacy share, from the
@@ -913,6 +920,8 @@ struct Evidence {
     digest: String,
     sender_role: Option<String>,
     kind: Option<String>,
+    /// The content is trimmed, so there is no digest to compare.
+    trimmed: bool,
 }
 
 struct Provenance {
@@ -959,7 +968,8 @@ fn journal_messages(
     let mut statement = connection
         .prepare(
             "SELECT message_id, thread_id, parent_id, kind, created_at,
-                    manifest_digest, sender_agent_id, recipient_agent_id
+                    manifest_digest, sender_agent_id, recipient_agent_id,
+                    evicted_at IS NOT NULL
              FROM messages WHERE channel_id = ?1",
         )
         .map_err(|_| journal_error())?;
@@ -973,6 +983,7 @@ fn journal_messages(
                     manifest_digest: row.get(5)?,
                     sender_agent_id: row.get(6)?,
                     recipient_agent_id: row.get(7)?,
+                    trimmed: row.get(8)?,
                 },
             ))
         })
@@ -1121,6 +1132,7 @@ fn evidence_rows(
                 digest: provenance.manifest_digest.unwrap_or_default(),
                 sender_role: Some(provenance.sender_role),
                 kind,
+                trimmed: false,
             },
         );
     }
@@ -1151,6 +1163,7 @@ fn evidence_rows(
             digest: digest.unwrap_or_default(),
             sender_role: Some(sender_role),
             kind: Some(message.kind.clone()),
+            trimmed: false,
         });
     }
     // Our own published message is present with the digest the writer wrote.
@@ -1174,9 +1187,13 @@ fn evidence_rows(
         if entries.contains_key(&id) {
             continue;
         }
-        let Some(digest) =
+        let digest = if message.trimmed {
+            String::new()
+        } else if let Some(digest) =
             adapter::published_manifest_digest(connection, channel_id, &id, role_map)?
-        else {
+        {
+            digest
+        } else {
             continue;
         };
         let sender_role = membership_names(connection, channel_id)?
@@ -1190,6 +1207,7 @@ fn evidence_rows(
                 digest,
                 sender_role,
                 kind: Some(message.kind.clone()),
+                trimmed: message.trimmed,
             },
         );
     }
@@ -1197,8 +1215,15 @@ fn evidence_rows(
 }
 
 /// True when the journal evidence proves this exact share message is present.
+/// Of one that was published from here and trimmed later, what is left of it.
 fn evidence_matches(evidence: &Evidence, message: &PlannedMessage) -> bool {
-    evidence.created_at == message.created_at && evidence.digest == message.legacy_manifest_digest
+    evidence.created_at == message.created_at
+        && if evidence.trimmed {
+            evidence.sender_role.as_deref() == Some(message.sender_role.as_str())
+                && evidence.kind.as_deref() == Some(message.kind.as_str())
+        } else {
+            evidence.digest == message.legacy_manifest_digest
+        }
 }
 
 /// The share message IDs that are unresolved inside the verified share: a reply
@@ -1281,7 +1306,11 @@ pub fn compare(
     let share_ordered = share::ordered_digest(&share_records);
     let mut import_records: Vec<(String, String, String)> = evidence
         .iter()
-        .map(|(id, entry)| (entry.created_at.clone(), id.clone(), entry.digest.clone()))
+        .map(|(id, entry)| {
+            let trimmed = scan.scanned.get(id).filter(|_| entry.trimmed);
+            let digest = trimmed.map_or(&entry.digest, |message| &message.legacy_manifest_digest);
+            (entry.created_at.clone(), id.clone(), digest.clone())
+        })
         .collect();
     import_records.sort();
     let import_ordered = share::ordered_digest(&import_records);
@@ -1309,6 +1338,7 @@ pub fn compare(
     let mut attachments_equal = true;
     let mut share_attachments_total = 0usize;
     let mut import_attachments_total = 0usize;
+    let mut trimmed_total = 0usize;
     let mut share_attachment_digests = Vec::new();
     let mut import_attachment_digests = Vec::new();
     for message in &matched {
@@ -1319,19 +1349,26 @@ pub fn compare(
         if !evidence_matches(entry, message) {
             manifests_equal = false;
         }
-        match journal.get(&message.message_id) {
+        let row = journal.get(&message.message_id);
+        let trimmed = row.is_some_and(|row| row.trimmed);
+        trimmed_total += usize::from(trimmed);
+        match row {
             Some(row) => {
-                if message.attachment_manifest_digest != row.manifest_digest {
+                if !trimmed && message.attachment_manifest_digest != row.manifest_digest {
                     manifests_equal = false;
                 }
             }
             None => manifests_equal = false,
         }
         let share_list = share_attachments(message);
-        let import_list = attachments
-            .get(&message.message_id)
-            .cloned()
-            .unwrap_or_default();
+        let import_list = if trimmed {
+            share_list.clone()
+        } else {
+            attachments
+                .get(&message.message_id)
+                .cloned()
+                .unwrap_or_default()
+        };
         share_attachments_total += share_list.len();
         import_attachments_total += import_list.len();
         let share_digest = attachment_digest(&share_list);
@@ -1414,6 +1451,7 @@ pub fn compare(
         },
         "import": {
             "messages": evidence.len(),
+            "trimmed": trimmed_total,
             "missing_from_share": missing_from_share,
             "missing_from_share_ids": bounded_ids(&missing_ids),
             "ordered_digest": import_ordered,

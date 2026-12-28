@@ -29,7 +29,7 @@ Create and record a fresh operation UUID before each distinct submission. Use st
 
 - `postquay agent send --stdin --json` takes operation_id, to, kind (question or status), subject, body, requires_response, attachments (approved relative paths) and allow_queue (default false).
 - `postquay agent reply --stdin --json` takes operation_id, parent_id, lease_id, fencing, kind (ack, answer, clarification or status), body, requires_response and attachments. Use the exact message being answered. `lease_id` and `fencing` are both or neither.
-- `postquay agent resolve --stdin --json` takes operation_id, parent_id and evidence.
+- `postquay agent resolve --stdin --json` takes operation_id, parent_id, an optional body with a note, and optional evidence: a list of `{message_id, file_id}` that names attachments of this thread.
 
 Exclude credentials, private URLs, unrelated files and sensitive records. Check recipient and channel audience before sending. If interrupted or uncertain, query `postquay agent receipt OPERATION_ID --json`. Reuse the same ID and identical payload for a permitted retry. A receipt with `state` `held` or `quarantined`, or the error `send_held`, means that the message was not sent and a person has to decide: report the operation ID and the reason, and do not send it again under a new ID. Never repeat a potentially completed external action blindly.
 

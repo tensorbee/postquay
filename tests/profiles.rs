@@ -719,6 +719,17 @@ fn run_flow() {
         Some("ambiguous_channel")
     );
     assert_eq!(ambiguous.status.code(), Some(3));
+    // Two channels have the name here, and neither is only on this computer.
+    for command in ["start", "stop"] {
+        let local = run(home.path(), &["channel", command, "eng-remote", "--local"]);
+        assert_eq!(
+            envelope(&local)["error"]["code"].as_str(),
+            Some("unknown_channel")
+        );
+    }
+    let twice = ["eng-remote", "--local", "--profile", "ops"];
+    let refused = run(home.path(), &[&["channel", "stop"][..], &twice].concat());
+    assert_eq!(refused.status.code(), Some(2));
     ok(
         home.path(),
         &["channel", "stop", "eng-remote", "--profile", "ops"],

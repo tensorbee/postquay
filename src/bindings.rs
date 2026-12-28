@@ -1093,7 +1093,9 @@ impl Context {
 pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT b.binding_id, c.name, m.display_name, p.name, c.desired_state
+            "SELECT b.binding_id, c.name, m.display_name, p.name, c.desired_state,
+                    c.observed_state = 'membership_revoked'
+                        OR COALESCE(c.last_error, '') = 'membership_revoked'
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
@@ -1114,6 +1116,7 @@ pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Val
                     "agent": row.get::<_, String>(2)?,
                     "profile": row.get::<_, Option<String>>(3)?,
                     "desired": row.get::<_, String>(4)?,
+                    "left": row.get::<_, bool>(5)?,
                     "folder": folder,
                 }))
             })

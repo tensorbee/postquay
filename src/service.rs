@@ -456,7 +456,7 @@ fn run_daemon(
         &profiles,
         &mut workers,
         &mut sync_runtime,
-        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        Room::left(&pending),
     ) {
         pending.push(PendingRemote {
             deferred,
@@ -470,7 +470,7 @@ fn run_daemon(
         &profiles,
         &mut workers,
         &mut sync_runtime,
-        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        Room::left(&pending),
     ) {
         pending.push(PendingRemote {
             deferred,
@@ -484,7 +484,7 @@ fn run_daemon(
         &profiles,
         &mut workers,
         &mut sync_runtime,
-        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        Room::left(&pending),
     ) {
         pending.push(PendingRemote {
             deferred,
@@ -500,7 +500,7 @@ fn run_daemon(
         &profiles,
         &mut workers,
         &mut sync_runtime,
-        MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+        Room::left(&pending),
     ) {
         pending.push(PendingRemote {
             deferred,
@@ -569,6 +569,58 @@ fn run_daemon(
 /// connections and worker replies a single local user can pin at once.
 const MAX_PENDING_REMOTE: usize = 64;
 
+/// How many of them the service may use for its own work, such as catching up.
+/// The others are kept for commands.
+const MAX_BACKGROUND_REMOTE: usize = 48;
+/// How many of those one profile may use. A server that does not answer must
+/// leave places for the others.
+const MAX_PROFILE_BACKGROUND: usize = 16;
+
+/// The places left for work of the service itself.
+struct Room {
+    free: usize,
+    taken: HashMap<String, usize>,
+}
+
+impl Room {
+    fn left(pending: &[PendingRemote]) -> Self {
+        let mut room = Self {
+            free: MAX_BACKGROUND_REMOTE,
+            taken: HashMap::new(),
+        };
+        // A command whose caller was told that it is late is not such work.
+        for entry in pending
+            .iter()
+            .filter(|entry| entry.connection.is_none() && !entry.waited_longer)
+        {
+            for reply in &entry.deferred.replies {
+                room.take(&reply.profile_id);
+            }
+        }
+        room.free = room
+            .free
+            .min(MAX_PENDING_REMOTE.saturating_sub(pending.len()));
+        room
+    }
+
+    fn is_full(&self) -> bool {
+        self.free == 0
+    }
+
+    fn has(&self, profile_id: &str) -> bool {
+        !self.is_full()
+            && self
+                .taken
+                .get(profile_id)
+                .is_none_or(|taken| *taken < MAX_PROFILE_BACKGROUND)
+    }
+
+    fn take(&mut self, profile_id: &str) {
+        self.free = self.free.saturating_sub(1);
+        *self.taken.entry(profile_id.to_owned()).or_default() += 1;
+    }
+}
+
 /// How long a result that still matters locally is awaited after the caller
 /// has been told that it is late.
 const LATE_RESULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -630,6 +682,7 @@ fn daemon_loop(
     legacy: &crate::legacy::LegacyRuntime,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
+    let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
     let mut last_wake_check = Instant::now();
@@ -948,7 +1001,7 @@ fn daemon_loop(
             profiles,
             workers,
             sync_runtime,
-            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            Room::left(pending),
         ) {
             pending.push(PendingRemote {
                 deferred,
@@ -965,7 +1018,7 @@ fn daemon_loop(
             profiles,
             workers,
             sync_runtime,
-            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            Room::left(pending),
         ) {
             pending.push(PendingRemote {
                 deferred,
@@ -982,7 +1035,7 @@ fn daemon_loop(
             profiles,
             workers,
             sync_runtime,
-            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            Room::left(pending),
         ) {
             pending.push(PendingRemote {
                 deferred,
@@ -999,7 +1052,7 @@ fn daemon_loop(
             profiles,
             workers,
             sync_runtime,
-            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            Room::left(pending),
         ) {
             pending.push(PendingRemote {
                 deferred,
@@ -1011,16 +1064,22 @@ fn daemon_loop(
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
             last_heartbeat = Instant::now();
-            for deferred in background_heartbeats(journal, profiles, workers, pending) {
-                if pending.len() < MAX_PENDING_REMOTE {
-                    pending.push(PendingRemote {
-                        deferred,
-                        connection: None,
-                        deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-                        waited_longer: false,
-                    });
+            for target in bindings::running_remote_targets(journal.connection()).unwrap_or_default()
+            {
+                if !heartbeats_due.contains(&target) {
+                    heartbeats_due.push(target);
                 }
             }
+        }
+        for deferred in
+            background_heartbeats(journal, profiles, workers, pending, &mut heartbeats_due)
+        {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                waited_longer: false,
+            });
         }
 
         // A local retention policy runs at start and hourly (F-048). The
@@ -1049,7 +1108,7 @@ fn daemon_loop(
             profiles,
             workers,
             sync_runtime,
-            MAX_PENDING_REMOTE.saturating_sub(pending.len()),
+            Room::left(pending),
         ) {
             pending.push(PendingRemote {
                 deferred,
@@ -1337,6 +1396,7 @@ fn give_up(journal: &Journal, sync_runtime: &mut SyncRuntime, deferred: &Deferre
         DeferredKind::Tombstone { channel_id, .. } => {
             // Inconclusive; keep it due.
             sync_runtime.finish_purge_probe(channel_id);
+            sync_runtime.schedule_purge_retry(channel_id, std::time::Duration::from_secs(30));
             sync_runtime.purge_due.insert(channel_id.clone());
         }
         DeferredKind::Retirements { channel_id, .. } => {
@@ -2308,20 +2368,30 @@ pub fn profile_list(all: bool) -> Result<Value, ServiceError> {
     request_with("profile_list", json!({"all": all}), false)
 }
 
-pub fn channel_start(name: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+pub fn channel_start(
+    name: &str,
+    profile: Option<&str>,
+    local: bool,
+) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     fields.insert("channel".into(), json!(name));
     if let Some(profile) = profile {
         fields.insert("profile".into(), json!(profile));
     }
+    if local {
+        fields.insert("local".into(), json!(true));
+    }
     request_with("channel_start", Value::Object(fields), false)
 }
 
-pub fn channel_stop(name: &str, profile: Option<&str>) -> Result<Value, ServiceError> {
+pub fn channel_stop(name: &str, profile: Option<&str>, local: bool) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
     fields.insert("channel".into(), json!(name));
     if let Some(profile) = profile {
         fields.insert("profile".into(), json!(profile));
+    }
+    if local {
+        fields.insert("local".into(), json!(true));
     }
     request_with("channel_stop", Value::Object(fields), false)
 }
@@ -5141,6 +5211,10 @@ impl PendingUpload {
             failure if crate::workers::is_passing(&failure) => {
                 self.resume_after_break(journal, files, spool_dir)
             }
+            // The next attempt opens a new session, or learns why it cannot.
+            WorkerFailure::Remote(code) if code == "session_closed" => {
+                self.resume_after_break(journal, files, spool_dir)
+            }
             WorkerFailure::Uncertain => {
                 // The publish may have committed; the receipt reconciliation
                 // settles it and keeps the spool copy (S5-R4).
@@ -7926,12 +8000,16 @@ fn dispatch_async(
             let result = (|| {
                 reject_fields(
                     value,
-                    &["version", "request_id", "command", "channel", "profile"],
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "channel",
+                        "profile",
+                        "local",
+                    ],
                 )?;
-                let channel = field(value, "channel")?;
-                let profile = optional_text(value, "profile", 32)?;
-                let resolved =
-                    bindings::resolve_channel(journal.connection(), channel, profile.as_deref())?;
+                let resolved = named_channel(value, journal.connection())?;
                 // F-054: a stop stops the adapter and releases the role lock.
                 // Pending publications stay `pending`; the next start retries.
                 if let Some(att) =
@@ -7948,12 +8026,7 @@ fn dispatch_async(
                         rusqlite::params![resolved.channel_id],
                     );
                 }
-                bindings::set_channel_state(
-                    journal.connection(),
-                    channel,
-                    profile.as_deref(),
-                    "stopped",
-                )
+                bindings::set_resolved_state(journal.connection(), resolved, "stopped")
             })();
             match result {
                 Ok(data) => {
@@ -8612,6 +8685,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
+                                    sync_runtime.being_sent.contains(&staged.operation_id),
                                 ));
                             }
                             Err(error) => {
@@ -8730,6 +8804,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
+                                    sync_runtime.being_sent.contains(&staged.operation_id),
                                 ));
                             }
                             Err(error) => {
@@ -8855,6 +8930,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
+                                    sync_runtime.being_sent.contains(&staged.operation_id),
                                 ));
                             }
                             Err(error) => {
@@ -16461,25 +16537,23 @@ fn resolve_deferred(
                         return failure(request_id, barrier_body(reason));
                     }
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
-                    let _ = messages::mark_state(
+                    let _ = messages::mark_refused(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
-                        "failed",
-                        Some(body.code),
+                        body.code,
                     );
                     failure(request_id, body)
                 }
                 WorkerOutcome::Failed(worker_failure) => {
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
-                    let _ = messages::mark_state(
+                    let _ = messages::mark_refused(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
-                        "failed",
-                        Some(body.code),
+                        body.code,
                     );
                     failure(request_id, body)
                 }
@@ -17926,8 +18000,18 @@ fn resolve_deferred(
                         }
                         match snapshot::leave_local(journal.connection(), &channel_id) {
                             Ok(local) => {
+                                // Another agent of this person may still be there.
+                                let member = messages::has_another_agent(
+                                    journal.connection(),
+                                    &channel_id,
+                                    &agent_id,
+                                );
                                 if let Some(object) = body.as_object_mut() {
                                     object.insert("local".into(), local);
+                                    object.insert(
+                                        "still_member".into(),
+                                        json!(member.unwrap_or(false)),
+                                    );
                                 }
                             }
                             Err(error) => return failure(request_id, error),
@@ -18841,9 +18925,12 @@ fn deliver_staged(
     grant: &session::Grant,
     staged: &messages::RemoteMessage,
     sendable: bool,
+    is_being_sent: bool,
 ) -> DispatchResult {
     let state = messages::outbox_state(journal.connection(), context, &staged.operation_id);
     let submitted = match state.as_ref().map(Option::as_deref) {
+        // A second attempt could fail and hide that the first one arrived.
+        Ok(Some("queued")) if is_being_sent => Err(being_sent()),
         Ok(Some("queued")) if sendable => submit_publish(
             journal,
             profiles,
@@ -19343,12 +19430,26 @@ fn background_heartbeats(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     pending: &[PendingRemote],
+    due: &mut Vec<(String, String, String)>,
 ) -> Vec<DeferredRemote> {
-    let Ok(targets) = bindings::running_remote_targets(journal.connection()) else {
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let Ok(running) = bindings::running_remote_targets(journal.connection()) else {
         return Vec::new();
     };
+    let mut room = Room::left(pending);
     let mut jobs = Vec::new();
-    for (profile_id, remote_channel_id, agent_id) in targets {
+    for target in std::mem::take(due) {
+        // It may have been stopped while it waited for a place.
+        if !running.contains(&target) {
+            continue;
+        }
+        if !room.has(&target.0) {
+            due.push(target);
+            continue;
+        }
+        let (profile_id, remote_channel_id, agent_id) = target;
         // While a server hangs, more of them would only wait behind each other.
         let unanswered = pending.iter().any(|entry| {
             matches!(&entry.deferred.kind, DeferredKind::Session { agent_id: Some(waiting) }
@@ -19383,6 +19484,7 @@ fn background_heartbeats(
         ) else {
             continue;
         };
+        room.take(&profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::Session {
@@ -19976,12 +20078,18 @@ fn drain_worker_events(
                     .collect();
                 sync_runtime.note_ready(&profile_id, &channels);
             }
+            // These were on their way when the person signed in again.
+            WorkerEvent::Stream {
+                profile_id,
+                sign_in,
+                ..
+            } if workers.has_newer(&profile_id, sign_in) => {}
             WorkerEvent::Stream {
                 profile_id,
                 state,
                 backoff_ms,
+                ..
             } => sync_runtime.note_stream(&profile_id, state.as_str(), backoff_ms),
-            // It was on its way when the person signed in again.
             WorkerEvent::StreamAuth {
                 profile_id,
                 sign_in,
@@ -20073,16 +20181,16 @@ fn poll_sync(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 || targets.is_empty() {
+    if room.is_full() || targets.is_empty() {
         return Vec::new();
     }
     let now = Instant::now();
     let start = sync_runtime.rotation % targets.len();
     let mut jobs = Vec::new();
     for offset in 0..targets.len() {
-        if jobs.len() >= limit.min(MAX_FETCHES_PER_TICK) {
+        if room.is_full() || jobs.len() >= MAX_FETCHES_PER_TICK {
             break;
         }
         let target = &targets[(start + offset) % targets.len()];
@@ -20093,7 +20201,11 @@ fn poll_sync(
             // a fallback, not a second schedule.
             continue;
         }
-        if !sync_runtime.poll_ready(&target.channel_id, now) {
+        // The server may have said when to ask again.
+        if !sync_runtime.poll_ready(&target.channel_id, now)
+            || !sync_runtime.retry_ready(&target.channel_id)
+            || !room.has(&target.profile_id)
+        {
             continue;
         }
         let jitter = rand::random::<f64>();
@@ -20111,6 +20223,7 @@ fn poll_sync(
             // The fetch plans from the cursor; the hint only made it due.
             sync_runtime.take_hint(&target.channel_id);
             sync_runtime.take_ready(&target.channel_id);
+            room.take(&target.profile_id);
             jobs.push(deferred);
         }
     }
@@ -20187,9 +20300,9 @@ fn background_sync(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
+    if room.is_full() {
         return Vec::new();
     }
     let Ok(targets) = sync::running_targets(journal.connection()) else {
@@ -20201,11 +20314,15 @@ fn background_sync(
     let start = sync_runtime.rotation % targets.len();
     let mut jobs = Vec::new();
     for offset in 0..targets.len() {
-        if jobs.len() >= limit {
+        if room.is_full() {
             break;
         }
         let target = &targets[(start + offset) % targets.len()];
+        if !room.has(&target.profile_id) {
+            continue;
+        }
         if let Some(deferred) = submit_sync(journal, profiles, workers, sync_runtime, target) {
+            room.take(&target.profile_id);
             jobs.push(deferred);
         }
     }
@@ -20221,15 +20338,15 @@ fn follow_up_sync(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
+    if room.is_full() {
         return Vec::new();
     }
     let channels = sync_runtime.more.iter().cloned().collect::<Vec<_>>();
     let mut jobs = Vec::new();
     for channel_id in channels {
-        if jobs.len() >= limit {
+        if room.is_full() {
             break;
         }
         if sync_runtime.is_inflight(&channel_id) {
@@ -20240,11 +20357,17 @@ fn follow_up_sync(
             // capped backoff instead of spinning.
             continue;
         }
+        let target = sync::target(journal.connection(), &channel_id);
+        if let Ok(Some(target)) = &target
+            && !room.has(&target.profile_id)
+        {
+            continue;
+        }
         if !sync_runtime.take_more(&channel_id) {
             continue;
         }
         sync_runtime.clear_retry(&channel_id);
-        let target = match sync::target(journal.connection(), &channel_id) {
+        let target = match target {
             Ok(Some(target)) => target,
             Ok(None) => continue,
             Err(_) => {
@@ -20253,7 +20376,10 @@ fn follow_up_sync(
             }
         };
         match submit_sync(journal, profiles, workers, sync_runtime, &target) {
-            Some(deferred) => jobs.push(deferred),
+            Some(deferred) => {
+                room.take(&target.profile_id);
+                jobs.push(deferred);
+            }
             // Without a sign-in, the next one fetches every channel.
             None => sync_runtime.retry_fetch(&channel_id),
         }
@@ -20411,15 +20537,15 @@ fn background_purge_checks(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
+    if room.is_full() {
         return Vec::new();
     }
     let due: Vec<String> = sync_runtime.purge_due.iter().cloned().collect();
     let mut jobs = Vec::new();
     for channel_id in due {
-        if jobs.len() >= limit {
+        if room.is_full() {
             break;
         }
         // A probe is single-flight per channel but never shares the catch-up
@@ -20440,6 +20566,9 @@ fn background_purge_checks(
                 continue;
             }
         };
+        if !room.has(&target.profile_id) {
+            continue;
+        }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
             continue;
         };
@@ -20467,6 +20596,7 @@ fn background_purge_checks(
         };
         sync_runtime.take_purge_due(&channel_id);
         sync_runtime.begin_purge_probe(&channel_id);
+        room.take(&target.profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::Tombstone {
@@ -20491,15 +20621,15 @@ fn background_retirement_checks(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
+    if room.is_full() {
         return Vec::new();
     }
     let due: Vec<String> = sync_runtime.retirement_due.iter().cloned().collect();
     let mut jobs = Vec::new();
     for channel_id in due {
-        if jobs.len() >= limit {
+        if room.is_full() {
             break;
         }
         if sync_runtime.retirement_inflight(&channel_id)
@@ -20525,6 +20655,9 @@ fn background_retirement_checks(
                 continue;
             }
         };
+        if !room.has(&target.profile_id) {
+            continue;
+        }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
             continue;
         };
@@ -20569,6 +20702,7 @@ fn background_retirement_checks(
         };
         sync_runtime.take_retirement_due(&channel_id);
         sync_runtime.begin_retirement_fetch(&channel_id);
+        room.take(&target.profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::Retirements {
@@ -20598,9 +20732,9 @@ fn background_queue_reconcile(
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
-    limit: usize,
+    mut room: Room,
 ) -> Vec<DeferredRemote> {
-    if limit == 0 {
+    if room.is_full() {
         return Vec::new();
     }
     let ready: Vec<String> = sync_runtime
@@ -20632,8 +20766,11 @@ fn background_queue_reconcile(
     let due: Vec<String> = sync_runtime.reconcile_due.iter().cloned().collect();
     let mut jobs = Vec::new();
     for profile_id in due {
-        if jobs.len() >= limit {
+        if room.is_full() {
             break;
+        }
+        if !room.has(&profile_id) {
+            continue;
         }
         sync_runtime.reconcile_due.remove(&profile_id);
         let row = match profiles::find_by_id(journal.connection(), &profile_id) {
@@ -20717,6 +20854,7 @@ fn background_queue_reconcile(
             sync_runtime.reconcile_soon(&profile_id);
             continue;
         };
+        room.take(&profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::QueueReconcile {
@@ -22730,13 +22868,19 @@ mod tests {
         );
         let profiles = ProfileRuntime::empty();
         let mut pass = |sync_runtime: &mut SyncRuntime| -> Vec<String> {
-            background_queue_reconcile(&mut journal, &profiles, &mut workers, sync_runtime, 8)
-                .into_iter()
-                .flat_map(|job| match job.kind {
-                    DeferredKind::QueueReconcile { operation_ids, .. } => operation_ids,
-                    _ => Vec::new(),
-                })
-                .collect()
+            background_queue_reconcile(
+                &mut journal,
+                &profiles,
+                &mut workers,
+                sync_runtime,
+                Room::left(&[]),
+            )
+            .into_iter()
+            .flat_map(|job| match job.kind {
+                DeferredKind::QueueReconcile { operation_ids, .. } => operation_ids,
+                _ => Vec::new(),
+            })
+            .collect()
         };
         assert_eq!(pass(&mut sync_runtime), vec![early]);
         assert!(pass(&mut sync_runtime).is_empty(), "nothing new is ready");
@@ -22749,6 +22893,190 @@ mod tests {
         assert!(pass(&mut sync_runtime).contains(&late));
         assert!(pass(&mut sync_runtime).is_empty(), "it is sent once");
         workers.stop_all();
+    }
+
+    fn waiting(profile_id: &str, count: usize) -> Vec<PendingRemote> {
+        (0..count)
+            .map(|_| PendingRemote {
+                deferred: DeferredRemote {
+                    request_id: domain::request_id(),
+                    kind: DeferredKind::ReconcileBackground,
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.to_owned(),
+                        receiver: mpsc::channel().1,
+                        report: None,
+                    }],
+                },
+                connection: None,
+                deadline: Instant::now(),
+                waited_longer: false,
+            })
+            .collect()
+    }
+
+    /// A server that does not answer keeps its jobs until their time is up.
+    #[test]
+    fn one_profile_leaves_places_for_the_others_and_for_commands() {
+        let mut pending = waiting("silent", MAX_PROFILE_BACKGROUND);
+        let room = Room::left(&pending);
+        assert!(!room.has("silent"));
+        assert!(room.has("works"));
+        pending.extend(waiting("second", MAX_PROFILE_BACKGROUND));
+        pending.extend(waiting("third", MAX_PROFILE_BACKGROUND));
+        assert!(Room::left(&pending).is_full());
+        assert!(pending.len() < MAX_PENDING_REMOTE, "commands still go");
+    }
+
+    #[test]
+    fn a_full_profile_keeps_its_catch_up_and_its_heartbeats_for_later() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let targets = sync::running_targets(harness.journal.connection()).expect("targets");
+        let profile_id = targets[0].profile_id.clone();
+        let full = waiting(&profile_id, MAX_PROFILE_BACKGROUND);
+        let mut due = bindings::running_remote_targets(harness.journal.connection()).unwrap();
+        assert_eq!(due.len(), 1);
+        harness.sync_runtime.more.insert(channel_id.clone());
+        let mut run = |pending: &[PendingRemote]| {
+            let journal = &harness.journal;
+            let profiles = &harness.runtime;
+            let beats =
+                background_heartbeats(journal, profiles, &mut harness.workers, pending, &mut due);
+            let pages = follow_up_sync(
+                journal,
+                profiles,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                Room::left(pending),
+            );
+            (beats.len(), pages.len())
+        };
+        assert_eq!(run(&full), (0, 0));
+        assert_eq!(run(&[]), (1, 1), "nothing was forgotten");
+        harness.workers.stop_all();
+    }
+
+    #[test]
+    fn a_probe_without_an_answer_is_not_repeated_at_once() {
+        let mut harness = Harness::new();
+        let (journal, _, channel_id, _) = queue_environment();
+        harness.journal = journal;
+        let mut job = waiting("silent", 1).remove(0).deferred;
+        job.kind = DeferredKind::Tombstone {
+            channel_id: channel_id.clone(),
+            device_id: "device".into(),
+        };
+        give_up(&harness.journal, &mut harness.sync_runtime, &job);
+        assert!(harness.sync_runtime.purge_due.contains(&channel_id));
+        assert!(!harness.sync_runtime.purge_retry_ready(&channel_id));
+    }
+
+    #[test]
+    fn polling_waits_as_long_as_the_server_asked() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let targets = sync::running_targets(harness.journal.connection()).expect("targets");
+        for (delay, jobs) in [(600, 0), (0, 1)] {
+            harness
+                .sync_runtime
+                .schedule_retry(&channel_id, Duration::from_secs(delay));
+            let found = poll_sync(
+                &harness.journal,
+                &targets,
+                &harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                Room::left(&[]),
+            );
+            assert_eq!(found.len(), jobs, "{delay}");
+        }
+        harness.workers.stop_all();
+    }
+
+    /// The agent that joined first is the one that leaves.
+    #[test]
+    fn a_leave_tells_whether_another_own_agent_stays() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for stays in [false, true] {
+            let mut harness = Harness::new();
+            harness.remote_capability(workspace.path());
+            let (channel_id, agent_id) = harness.remote_agent();
+            let targets = sync::running_targets(harness.journal.connection()).expect("targets");
+            let profile_id = targets[0].profile_id.clone();
+            if stays {
+                let second = Uuid::new_v4().to_string();
+                let connection = harness.journal.connection();
+                connection
+                    .execute(
+                        "INSERT INTO agents (agent_id, display_name, created_at)
+                         VALUES (?1, 'second', '2099-01-01T00:00:00Z')",
+                        [&second],
+                    )
+                    .expect("agent");
+                connection
+                    .execute(
+                        "INSERT INTO memberships
+                         (channel_id, agent_id, display_name, joined_at, origin)
+                         VALUES (?1, ?2, 'second', '2099-01-01T00:00:00Z', 'remote_self')",
+                        rusqlite::params![&channel_id, &second],
+                    )
+                    .expect("second agent");
+            }
+            let left = harness.finish(
+                DeferredKind::TransitionApply {
+                    profile: "engineering".into(),
+                    profile_id: profile_id.clone(),
+                    channel_id,
+                    channel: "remote".into(),
+                    agent_id,
+                    action: "leave".into(),
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::TransitionApplied(json!({})),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            let data = left.data.expect("left");
+            assert_eq!(data["still_member"], stays, "{data}");
+        }
+    }
+
+    /// The second attempt could fail and hide that the first one arrived.
+    #[test]
+    fn a_send_is_not_repeated_while_it_is_on_its_way() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let operation_id = Uuid::new_v4().to_string();
+        harness.send(&capability, &operation_id, &[]);
+        let changed = harness
+            .journal
+            .connection()
+            .execute("UPDATE outbox SET state = 'queued'", [])
+            .expect("queued");
+        assert_eq!(changed, 1);
+        // The first attempt found no sign-in in this store. That is not the point.
+        harness.runtime = ProfileRuntime::default();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE profiles SET observed_state = 'offline', last_error = NULL",
+                [],
+            )
+            .expect("signed in");
+        harness.sync_runtime.being_sent.insert(operation_id.clone());
+        let again = harness.send(&capability, &operation_id, &[]);
+        assert_eq!(again.error.expect("refused").code, "being_sent");
+        harness.workers.stop_all();
     }
 
     #[test]
@@ -23241,8 +23569,13 @@ mod tests {
             events,
         );
 
-        let mut jobs =
-            background_queue_reconcile(&mut journal, &profiles, &mut workers, &mut sync_runtime, 8);
+        let mut jobs = background_queue_reconcile(
+            &mut journal,
+            &profiles,
+            &mut workers,
+            &mut sync_runtime,
+            Room::left(&[]),
+        );
         assert_eq!(jobs.len(), 1, "the non-consented row still reconciles");
         for mut job in jobs.drain(..) {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -23445,8 +23778,13 @@ mod tests {
             test_files(),
             events,
         );
-        let mut jobs =
-            background_queue_reconcile(&mut journal, &profiles, &mut workers, &mut sync_runtime, 8);
+        let mut jobs = background_queue_reconcile(
+            &mut journal,
+            &profiles,
+            &mut workers,
+            &mut sync_runtime,
+            Room::left(&[]),
+        );
         assert_eq!(jobs.len(), 1);
         for mut job in jobs.drain(..) {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -25842,16 +26180,16 @@ mod tests {
         let workers = &mut harness.workers;
         let profiles = ProfileRuntime::default();
         runtime.require_purge_check(&channel_id);
-        background_purge_checks(journal, &profiles, workers, runtime, 8);
+        background_purge_checks(journal, &profiles, workers, runtime, Room::left(&[]));
         assert!(!runtime.purge_checked(&channel_id));
         assert!(!runtime.purge_retry_ready(&channel_id), "in a while");
         runtime.mark_purge_checked(&channel_id);
         runtime.require_retirement_check(&channel_id);
-        background_retirement_checks(journal, &profiles, workers, runtime, 8);
+        background_retirement_checks(journal, &profiles, workers, runtime, Room::left(&[]));
         assert!(!runtime.retirement_applied(&channel_id));
         assert!(!runtime.retirement_retry_ready(&channel_id));
         runtime.more.insert(channel_id.clone());
-        follow_up_sync(journal, &profiles, workers, runtime, 8);
+        follow_up_sync(journal, &profiles, workers, runtime, Room::left(&[]));
         assert!(!runtime.retry_ready(&channel_id), "asked again later");
         rename(&harness, "unreadable", "channels");
     }
@@ -25945,7 +26283,7 @@ mod tests {
                 &ProfileRuntime::default(),
                 &mut harness.workers,
                 runtime,
-                8,
+                Room::left(&[]),
             );
             assert!(jobs.is_empty(), "{table}");
             assert!(runtime.reconcile_later.contains_key(&profile_id), "{table}");
@@ -31744,6 +32082,16 @@ mod tests {
         ] {
             assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
             let (sender, receiver) = mpsc::channel();
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "connected", 0);
+            let event = WorkerEvent::Stream {
+                profile_id: profile_id.clone(),
+                sign_in,
+                state: crate::client::ws::StreamState::Polling,
+                backoff_ms: 0,
+            };
+            sender.send(event).expect("event");
             let event = WorkerEvent::StreamAuth {
                 profile_id: profile_id.clone(),
                 sign_in,
@@ -31766,6 +32114,8 @@ mod tests {
             assert_eq!(observed, expected, "{error}");
             let runs = harness.workers.is_running(&profile_id);
             assert_eq!(runs, sign_in == 0, "{error}");
+            let connected = harness.sync_runtime.stream_connected(&profile_id);
+            assert_eq!(connected, sign_in == 0, "{error}");
         }
     }
 

@@ -134,10 +134,12 @@ enum ChannelCommand {
     Start {
         name: String,
         profile: Option<String>,
+        local: bool,
     },
     Stop {
         name: String,
         profile: Option<String>,
+        local: bool,
     },
 }
 
@@ -1796,18 +1798,32 @@ fn route_channel(args: &[String]) -> Route {
             }
             _ => Route::Failure(ErrorBody::unsupported()),
         },
-        "start" | "stop" => match parse_command_args(&args[1..], &["profile"], &["json"]) {
-            Ok((positionals, mut values, _)) if positionals.len() == 1 => {
-                let name = positionals[0].clone();
-                let profile = values.remove("profile");
-                if command == "start" {
-                    Route::Channel(ChannelCommand::Start { name, profile })
-                } else {
-                    Route::Channel(ChannelCommand::Stop { name, profile })
+        "start" | "stop" => {
+            match parse_command_args(&args[1..], &["profile"], &["json", "local"]) {
+                Ok((positionals, mut values, switches))
+                    if positionals.len() == 1
+                        && !(switches.contains("local") && values.contains_key("profile")) =>
+                {
+                    let name = positionals[0].clone();
+                    let profile = values.remove("profile");
+                    let local = switches.contains("local");
+                    if command == "start" {
+                        Route::Channel(ChannelCommand::Start {
+                            name,
+                            profile,
+                            local,
+                        })
+                    } else {
+                        Route::Channel(ChannelCommand::Stop {
+                            name,
+                            profile,
+                            local,
+                        })
+                    }
                 }
+                _ => Route::Failure(ErrorBody::unsupported()),
             }
-            _ => Route::Failure(ErrorBody::unsupported()),
-        },
+        }
         _ => Route::Failure(ErrorBody::unsupported()),
     }
 }
@@ -4088,12 +4104,16 @@ fn channel_command(command: ChannelCommand) -> ExitCode {
             service_result(service::channel_status(&profile, &channel))
         }
         ChannelCommand::ListAll => service_result(service::channel_list()),
-        ChannelCommand::Start { name, profile } => {
-            service_result(service::channel_start(&name, profile.as_deref()))
-        }
-        ChannelCommand::Stop { name, profile } => {
-            service_result(service::channel_stop(&name, profile.as_deref()))
-        }
+        ChannelCommand::Start {
+            name,
+            profile,
+            local,
+        } => service_result(service::channel_start(&name, profile.as_deref(), local)),
+        ChannelCommand::Stop {
+            name,
+            profile,
+            local,
+        } => service_result(service::channel_stop(&name, profile.as_deref(), local)),
     }
 }
 
@@ -6130,9 +6150,9 @@ All commands:
                                 watermarks, parity report, quarantine counts and
                                 export directory.
   postquay channel list --all   List local and remote channels by profile.
-  postquay channel start NAME [--profile NAME]
+  postquay channel start NAME [--profile NAME | --local]
                                 Mark a channel running.
-  postquay channel stop NAME [--profile NAME]
+  postquay channel stop NAME [--profile NAME | --local]
                                 Mark a channel stopped.
   postquay bind PATH --channel NAME --agent AGENT [--profile NAME]
                                 Bind a workspace root to a channel and agent.

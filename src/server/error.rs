@@ -457,7 +457,9 @@ impl AuthError {
             Self::SignInRequired => "Sign in to continue.",
             Self::PasskeyRejected => "The passkey could not be verified. Try again.",
             Self::PasskeyRequired => "Sign in again to do this.",
-            Self::WrongPassword => "The name or password is not right.",
+            Self::WrongPassword => {
+                "The name or password is not right. After several wrong ones, wait 15 minutes."
+            }
             Self::WeakPassword => {
                 "Use at least 12 characters, and not your name or a common password."
             }

@@ -35,6 +35,11 @@ export function clock(value: string): string {
   })
 }
 
+/** Characters that change the direction of text can hide the real ending of a file name. */
+export function fileName(name: string): string {
+  return name.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+}
+
 export function fileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
