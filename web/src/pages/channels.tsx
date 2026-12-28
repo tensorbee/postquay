@@ -39,6 +39,7 @@ function useMessages(channel: ChannelDetail | undefined) {
   const [range, setRange] = useState({ from: 0, floor: 1 })
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const [ready, setReady] = useState(false)
   // Where the next reading starts, and the oldest place already shown.
   const next = useRef(0)
   const from = useRef(0)
@@ -73,13 +74,7 @@ function useMessages(channel: ChannelDetail | undefined) {
   // All pages must be from before a deletion or all from after it. A mixture
   // would keep the deleted text and look up to date.
   const readPages = useCallback(
-    async (
-      channelId: string,
-      after: number,
-      until = Infinity,
-      thread = '',
-      revision?: number,
-    ) => {
+    async (channelId: string, after: number, until = Infinity, thread = '', revision?: number) => {
       const found: Message[] = []
       for (;;) {
         if (left.current) throw new Error('This channel is no longer shown.')
@@ -134,6 +129,7 @@ function useMessages(channel: ChannelDetail | undefined) {
       const reading = await read(channelId, start)
       if (!wanted()) return
       loaded.current = true
+      setReady(true)
       revision.current = reading.revision
       next.current = reading.after
       setMessages(mergeMessages([], reading.found))
@@ -148,6 +144,7 @@ function useMessages(channel: ChannelDetail | undefined) {
     loaded.current = false
     from.current = Math.max(0, channel.head_seq - WINDOW)
     setMessages([])
+    setReady(false)
     void inTurn(() => load(channel.channel_id, () => current))
     return () => {
       current = false
@@ -193,6 +190,7 @@ function useMessages(channel: ChannelDetail | undefined) {
   return {
     messages,
     error,
+    ready,
     follow,
     earlier,
     busy,
@@ -278,7 +276,7 @@ function ChannelView({
   onListChanged: () => void
 }) {
   const detail = useData<ChannelDetail>(`/channels/${channelId}`)
-  const { messages, error, follow, earlier, busy, hasEarlier } = useMessages(detail.data)
+  const { messages, error, ready, follow, earlier, busy, hasEarlier } = useMessages(detail.data)
   const threads = useMemo(() => groupThreads(messages), [messages])
   const [chosen, setChosen] = useState<string>()
   const [reading, setReading] = useState(false)
@@ -382,8 +380,10 @@ function ChannelView({
         )}
       >
         <Problem>{error ?? detail.error}</Problem>
-        {threads.length === 0 && detail.data ? (
-          <p className="p-5 text-quiet">No messages yet. They appear here as agents write.</p>
+        {threads.length === 0 && detail.data && !error && !detail.error ? (
+          <p className="p-5 text-quiet">
+            {ready ? 'No messages yet. They appear here as agents write.' : 'Loading messages…'}
+          </p>
         ) : null}
         <ul>
           {threads.map((entry) => (

@@ -2807,7 +2807,7 @@ pub fn sanitize(text: &str, limit: usize) -> String {
 
 /// The same for a text of several lines, such as code. Also tells whether
 /// something was left out at the end.
-fn sanitize_lines(text: &str, limit: usize) -> (String, bool) {
+pub fn sanitize_lines(text: &str, limit: usize) -> (String, bool) {
     let cut = text.chars().nth(limit).is_some();
     let kept: String = text.chars().take(limit).collect();
     let lines: Vec<String> = kept
@@ -3778,11 +3778,11 @@ impl LiveState {
                                 self.departure = None;
                             }
                             let marked = self.marked_id();
+                            let target = self.transfer_target_id();
                             self.coord = Some(coord);
                             self.coord_error = None;
                             self.selection = self.position_of(marked.as_deref());
-                            self.transfer_selection.clear();
-                            self.transfer_target = 0;
+                            self.keep_transfer(target);
                             if self.view == LiveView::Handover {
                                 self.schedule_receipt_read();
                             }
@@ -4986,6 +4986,7 @@ impl LiveState {
                 .map(|proposal| proposal.proposal_id.clone()),
             LiveView::Departure => self.selected_successor(),
             LiveView::Coordinator => self.marked_member(),
+            LiveView::Transfer => self.transfer_items().get(self.selection).cloned(),
             _ => None,
         }
     }
@@ -5010,6 +5011,11 @@ impl LiveState {
                 .iter()
                 .flat_map(|coord| &coord.eligible)
                 .position(|member| member.agent_id == id)
+                .unwrap_or(0),
+            LiveView::Transfer => self
+                .transfer_items()
+                .iter()
+                .position(|item| item == id)
                 .unwrap_or(0),
             _ => 0,
         }
@@ -5049,24 +5055,48 @@ impl LiveState {
             .collect()
     }
 
-    fn toggle_transfer_item(&mut self) {
+    /// The lines of the transfer view: work, duties and the role itself.
+    fn transfer_items(&self) -> Vec<String> {
         let Some(coord) = self.coord.as_ref() else {
-            return;
+            return Vec::new();
         };
-        let index = self.selection;
-        let key = if index < coord.assignments.len() {
-            Some(coord.assignments[index].work_id.clone())
-        } else if index < coord.assignments.len() + coord.duties.len() {
-            Some(
-                coord.duties[index - coord.assignments.len()]
-                    .duty_id
-                    .clone(),
-            )
-        } else if index == coord.assignments.len() + coord.duties.len() {
-            Some("coordinator".to_owned())
-        } else {
-            None
-        };
+        let work = coord.assignments.iter().map(|work| work.work_id.clone());
+        let duties = coord.duties.iter().map(|duty| duty.duty_id.clone());
+        work.chain(duties)
+            .chain(["coordinator".to_owned()])
+            .collect()
+    }
+
+    fn transfer_target_id(&self) -> Option<String> {
+        let target = self
+            .transfer_targets()
+            .into_iter()
+            .nth(self.transfer_target);
+        target.map(|member| member.agent_id)
+    }
+
+    /// Reading again keeps what was chosen, except what is no longer there.
+    fn keep_transfer(&mut self, target: Option<String>) {
+        let items = self.transfer_items();
+        let chosen = self.transfer_selection.len();
+        self.transfer_selection.retain(|item| items.contains(item));
+        let mut gone = chosen > self.transfer_selection.len();
+        let place = target.map(|target| {
+            let targets = self.transfer_targets();
+            targets.iter().position(|member| member.agent_id == target)
+        });
+        self.transfer_target = place.flatten().unwrap_or(0);
+        gone |= place == Some(None) && !self.transfer_selection.is_empty();
+        // After a transfer that is what was asked for, and its answer stays.
+        if gone && self.view == LiveView::Transfer && !self.change_told {
+            self.action_notice = Some(
+                "Something you chose is no longer there. Check the list and the target.".into(),
+            );
+        }
+    }
+
+    fn toggle_transfer_item(&mut self) {
+        let key = self.transfer_items().get(self.selection).cloned();
         if let Some(key) = key
             && !self.transfer_selection.remove(&key)
         {
@@ -9139,6 +9169,78 @@ mod tests {
             state.handle_key(KeyCode::Char(' '));
             state.handle_key(KeyCode::Down);
         }
+    }
+
+    #[test]
+    fn reading_again_keeps_what_was_chosen_for_a_transfer() {
+        let id = |group: char, index: usize| format!("00000000-0000-4000-8000-{group}{index:011}");
+        let read = |work: &[usize], members: &[&str]| {
+            let mut value = coordination_value();
+            value["duties"] = serde_json::json!([]);
+            value["assignments"] = work
+                .iter()
+                .map(|index| serde_json::json!({"work_id": id('a', *index), "revision": 1}))
+                .collect();
+            let member = value["eligible_members"][0].clone();
+            value["eligible_members"] = members
+                .iter()
+                .map(|name| {
+                    let mut member = member.clone();
+                    member["agent_id"] = serde_json::json!(name);
+                    member
+                })
+                .collect();
+            value
+        };
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Transfer;
+        let answer = |state: &mut LiveState, value: serde_json::Value| {
+            state.coord_loading = true;
+            state.apply_action(
+                &OperatorAction::CoordinationRead {
+                    channel: "remote".into(),
+                    profile: "ops".into(),
+                },
+                ActionOutcome {
+                    ok: true,
+                    message: String::new(),
+                    channel_id: None,
+                    uncertain: false,
+                    data: Some(value),
+                },
+            );
+        };
+        answer(&mut state, read(&[1, 2, 3], &["one", "two", "three"]));
+        for key in [KeyCode::Down, KeyCode::Char(' '), KeyCode::Char('t')] {
+            state.handle_key(key);
+        }
+        let targets = state.transfer_targets();
+        let target = targets[state.transfer_target].agent_id.clone();
+        // A new line comes before the marked one, and the members change places.
+        answer(&mut state, read(&[0, 1, 2, 3], &["three", "two", "one"]));
+        assert_eq!(state.transfer_items()[state.selection], id('a', 2));
+        assert!(state.transfer_selection.contains(&id('a', 2)));
+        assert_eq!(state.transfer_target_id(), Some(target.clone()));
+        assert_eq!(state.action_notice.as_deref(), Some(""));
+        let left: Vec<&str> = ["one", "two", "three"]
+            .into_iter()
+            .filter(|name| *name != target)
+            .collect();
+        answer(&mut state, read(&[1, 2, 3], &left));
+        let told = |state: &LiveState| state.action_notice.clone().unwrap_or_default();
+        assert!(told(&state).contains("no longer there"), "another target");
+        answer(&mut state, read(&[1, 3], &left));
+        assert!(state.transfer_selection.is_empty());
+        assert!(told(&state).contains("no longer there"));
+        // What was given away is gone because of that.
+        state.handle_key(KeyCode::Char(' '));
+        assert_eq!(state.transfer_selection.len(), 1);
+        state.change_told = true;
+        state.action_notice = Some("Transfer committed".into());
+        answer(&mut state, read(&[], &left));
+        assert!(state.transfer_selection.is_empty());
+        assert_eq!(told(&state), "Transfer committed");
     }
 
     #[test]

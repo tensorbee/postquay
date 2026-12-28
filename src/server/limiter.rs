@@ -116,7 +116,9 @@ pub fn source(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
 fn address(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
     let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| info.0.ip());
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| {
+            info.0.ip().to_canonical()
+        });
     if !peer.is_loopback() {
         return peer;
     }
@@ -187,6 +189,13 @@ mod tests {
         assert_eq!(from("2001:db8:1:2::1"), from("2001:db8:1:2:ffff::9"));
         assert_ne!(from("2001:db8:1:2::1"), from("2001:db8:1:3::1"));
         assert_eq!(from("::ffff:192.0.2.1"), ONE);
+        // A proxy on this machine, as a socket for both kinds of address sees it.
+        let mut extensions = Extensions::new();
+        let proxy: IpAddr = "::ffff:127.0.0.1".parse().expect("address");
+        extensions.insert(ConnectInfo(SocketAddr::from((proxy, 9))));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "192.0.2.1".parse().expect("header"));
+        assert_eq!(source(&extensions, &headers), ONE);
     }
 
     #[test]

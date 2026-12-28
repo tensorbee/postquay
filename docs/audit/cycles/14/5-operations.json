@@ -1,0 +1,296 @@
+{
+ "summary": "The update, rollback, backup, restore and deployment code was read again. The earlier fixes checked in it hold, with one exception: the new procedure for replacing the signing key (C13-OPS-002) leaves every computer installed or reinstalled afterwards unable to run `self update`. Two small faults in the same procedure are reported too. Large parts of src/legacy were not read in this pass.",
+ "findings": [
+  {
+   "id": "C14-OPS-001",
+   "title": "After the signing key is replaced, computers installed or reinstalled with the new installer can no longer run `self update` (C13-OPS-002 incomplete)",
+   "category": "update path / release trust",
+   "location": "src/release.rs:409 apply_pending_rotation and :366-395 apply_rotation; src/self_update.rs:1722 fetch_rotation, called at :1746 and :1811; packaging/install.sh write_trust_store; .github/workflows/release.yml:177-179; docs/publishing.md:43-67",
+   "evidence": "A rotation is skipped only when its number is not above the store's rotation_seq (release.rs:414). install.sh writes a new trust store with rotation_seq 0 and only the key embedded in it (`rotation_seq=0`, then the embedded_allowed lines). release.py render_installer embeds the new key and no rotation number. publish keeps rotation.json in <target>/stable for good (release.yml:179), and update_check and update always fetch it from there. So apply_rotation runs on a store that holds the new key but not the old one. The file is signed by the old key, so signed_by_trusted_key stays false and the result is release_unverified (release.rs:385-387), before the manifest signature is looked at, although the manifest is signed by a key the store trusts. If the new installer is run over an old install that never updated, the store has old and new key and rotation_seq 0. Then the signature is accepted, but add_keys names a key_id that is already there and lines 391-394 return release_unverified. The recovery that docs/publishing.md:67 advises (`--trust-key FILE --replace-trust`) also ends with rotation_seq 0 (tests/installer.rs asserts it) and meets the same refusal at the next update.",
+   "reproduction": "Traced in code, not run. 1. Follow 'Replace the signing key': release.py rotate --rotation-seq 1 with the old key, push, change the secret, publish a release. 2. On a clean computer run the published install.sh. trust/keys.json holds only the new key and rotation_seq 0. 3. Run `postquay self update --check` or `postquay self update`: rotation.json is fetched and refused, exit 8 release_unverified. It stays so for every later release. Variant: run the new install.sh over an install that has only the old key, then `self update`: refused because the key ID is already in the store.",
+   "root_cause": "The rotation file is treated as a step every store with a lower number must apply. A store created by the installer after the rotation already has the result of it, but nothing records the number.",
+   "impact": "Every new user after a key replacement, and everybody who installs again, loses `self update` and the update check, also for security fixes, with a message that suggests a forged release. `self update --version V` (that folder has no rotation file) and running the installer again still work, but nothing tells people so. It fails closed; no unsigned code is accepted. No key has been replaced and nothing is published yet, so nobody is affected today.",
+   "recommendation": "Skip a rotation the store does not need: when the store already trusts the manifest's key (present with the same public key, not revoked), a rotation that cannot be verified or that adds a key already present with the same public key should not stop the update. Alternatively let release.py embed the current rotation number (and revoked IDs) in install.sh, and have write_trust_store record it on a new store, on --replace-trust and on a merge that adds the embedded key. Accept an identical key in add_keys in either case, and still refuse the same ID with another public key.",
+   "tradeoffs": "Skipping a rotation that does not verify could hide a revocation, but a mirror can already do that by leaving the file out (404 is None). Embedding the number keeps the check strict but adds a value the operator must keep right, and does not cover --trust-key.",
+   "verification": "Extend a_signed_rotation_is_persisted_and_used_for_the_next_release: after the rotation, install into a fresh home with the new public key, publish one more release and require `self update --check` and `self update` to succeed. Do the same after installing over an old install and after --trust-key --replace-trust. Keep the tests for a rotation signed by an unknown key and a manifest signed by a revoked key.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C14-OPS-002",
+   "title": "`release.py rotate` fails with a relative --out folder, and leaves an unsigned rotation file there",
+   "category": "release tooling",
+   "location": "scripts/release.py:433-438 rotate, :185-201 _sign; docs/publishing.md:53-58",
+   "evidence": "rotate builds path from pathlib.Path(out) without resolving it and calls _sign(signing_key, path). _sign runs ssh-keygen with cwd=manifest_path.parent and the argument str(manifest_path). For a relative path the argument is looked up below that folder a second time. build_release avoids this with out.expanduser().resolve() (line 297). The content is written before the signature (line 437). The only tests, test_a_rotation_is_signed_for_every_target and the one in tests/self_update.rs, pass absolute folders.",
+   "reproduction": "Traced in code, not run. The guide says to work 'in a checkout of the gh-pages branch', so the natural call from there is `python3 ../postquay/scripts/release.py rotate ... --out .`. ssh-keygen is started in aarch64-apple-darwin/stable and asked to sign aarch64-apple-darwin/stable/rotation.json, which does not exist there: 'ssh-keygen sign failed'. rotation.json is left without its signature. If that is committed, clients of that target get a missing signature file and refuse to update.",
+   "root_cause": "A missing resolve() in the command added for C13-OPS-002.",
+   "impact": "The operator meets an unclear error in a rare and delicate procedure. The absolute path shown in the guide works.",
+   "recommendation": "Resolve out in rotate as build_release does, or resolve manifest_path in _sign.",
+   "tradeoffs": "None.",
+   "verification": "Run the existing rotation test once with a relative folder from a temporary working directory.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C14-OPS-003",
+   "title": "The publishing guide says older versions stay available through --version, which ends when the signing key is replaced",
+   "category": "operator documentation",
+   "location": "docs/publishing.md:39 and :43-67; packaging/install.sh verify_release",
+   "evidence": "Releases under <target>/releases/V keep the signature and key_id of the key that signed them. After a replacement the published install.sh embeds only the new key (render_installer replaces the key block with one line), and verify_release checks the manifest against that block alone, not against the pinned store. The section on replacing the key does not mention it.",
+   "reproduction": "Traced in code, not run. Replace the key as described, publish, then run the new install.sh with `--version` of a release from before: exit 8 release_unverified. With --revoke, `self update --version OLD --allow-downgrade` is refused too.",
+   "root_cause": "The new section was added without revisiting the statement about older versions.",
+   "impact": "Somebody who has to go back to an older version during an incident finds that the documented way is refused. `self rollback` is not affected.",
+   "recommendation": "Say in 'Replace the signing key' that versions signed by the old key can then be installed only with `--trust-key` and the old public key, and only while that key is still trusted.",
+   "tradeoffs": "None; embedding old keys in the installer would weaken a replacement made because a key leaked.",
+   "verification": "Read the corrected section against install.sh verify_release and validate_trust.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The updater changes programs and the journal only while it holds the lock of the service, and verifies signature, size and digest again from disk before it extracts anything.",
+  "A resumed update or a rollback refuses to put an old journal over messages it cannot account for.",
+  "Restore verifies every digest and the database before it renames the tree into place, and ends sessions, invitations, tickets and unfinished trims.",
+  "Actions, build images, the Rust version and downloaded tools in the workflows are pinned by commit, digest or checksum, and a release waits for all checks."
+ ],
+ "coverage": [
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "All product code read (lines 1-3997). Test module: names of regression tests only."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "full",
+   "note": "All product code read; tests not read."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "All product code read (lines 1-2622); its tests were not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "All product code read; tests not read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "Read with its tests."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read."
+  },
+  {
+   "module": "src/legacy/protocol.rs, share.rs, writer.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Command loop, start and attach, scan and publish loop read. Verification of messages, publish_one and the journal side not read."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Part of the export plan, export writer, verification and install read. State machine, activation and rollback not read."
+  },
+  {
+   "module": "src/legacy/import.rs, inventory.rs",
+   "depth": "not_read",
+   "note": "Not reached."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All scripts, templates and runbooks read."
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py and their tests",
+   "depth": "not_read",
+   "note": "Not reached."
+  },
+  {
+   "module": ".github/workflows/, build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Only sources checked: every sourced Cargo package comes from crates.io, every resolved npm address is the npm registry."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/RELEASE_DECISION.md",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "docs/release/RELEASE_CANDIDATE.md",
+   "depth": "not_read",
+   "note": "Not reached."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "C13-OPS-001",
+   "depth": "partial",
+   "note": "cutover.rs leaves out a message with a protocol file name; is_protocol_file ignores case. The test covers the reason."
+  },
+  {
+   "module": "C13-OPS-002",
+   "depth": "full",
+   "note": "Incomplete: see C14-OPS-001 and C14-OPS-002. The test covers only a computer that had the old key and applied the rotation."
+  },
+  {
+   "module": "C13-OPS-003",
+   "depth": "not_read",
+   "note": "The corrected deployment page was not read."
+  },
+  {
+   "module": "C13-OPS-004",
+   "depth": "full",
+   "note": "Caddyfile.template uses ?Cache-Control. Not run."
+  },
+  {
+   "module": "C13-OPS-005",
+   "depth": "full",
+   "note": "write_bundle takes the current folder for a bare name."
+  },
+  {
+   "module": "C13-OPS-006",
+   "depth": "full",
+   "note": "npm audit --omit=dev runs in the web job of preview.yml, which the release also waits for."
+  },
+  {
+   "module": "C12-OPS-001",
+   "depth": "full",
+   "note": "has_newer_writes counts an unknown fingerprint as newer when the old journal has to come back; finish_replacement records an empty one for a resumed update without a known journal. Test named in findings exists."
+  },
+  {
+   "module": "C12-OPS-002",
+   "depth": "partial",
+   "note": "The product loops stop when the event line is closed, and the named test exists. The shutdown side was not read."
+  },
+  {
+   "module": "C12-OPS-003",
+   "depth": "full",
+   "note": "remove_old_releases keeps the current and previous release and writes the record first."
+  },
+  {
+   "module": "C11-OPS-001",
+   "depth": "full",
+   "note": "put_previous_back leaves the new release when the journal changed or is not known."
+  },
+  {
+   "module": "C11-OPS-002",
+   "depth": "not_read",
+   "note": "Not verified in this pass."
+  },
+  {
+   "module": "C11-OPS-003",
+   "depth": "full",
+   "note": "remove_old_copies removes only copies marked for_update, except the one a rollback needs."
+  },
+  {
+   "module": "C11-OPS-004",
+   "depth": "full",
+   "note": "keep_previous in provision.sh compares before it copies."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "full",
+   "note": "put_previous_back touches nothing unless the service lock was obtained."
+  },
+  {
+   "module": "C10-OPS-002",
+   "depth": "full",
+   "note": "Both runbooks say that removed access comes back."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "sync_dir takes '.' for an empty parent."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "full",
+   "note": "Both uninstall paths remove a program the record does not name, only if the folder holds nothing else."
+  },
+  {
+   "module": "C9-OPS-003",
+   "depth": "full",
+   "note": "provision.sh validates as the caddy user."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "full",
+   "note": "holds_state in doctor.rs ignores the lock and lifecycle files."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "full",
+   "note": "install_root_for_exe follows the links one at a time."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "full",
+   "note": "is_unfinished and the mark in extract_and_install."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set before git log. Only a run on GitHub can prove it."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "partial",
+   "note": "cannot_resume compares the release in use. The missing lock in the shell installer is accepted as reasoned."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "Correct for a store that applied the rotation. A store made by the installer after it is not covered: C14-OPS-001."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with shell commands (cat, sed, grep, ls, wc).",
+  "Counted package sources in Cargo.lock and web/package-lock.json with grep.",
+  "Parsed this report as JSON after writing it."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, installer, updater, release script, ssh-keygen, Caddy, systemd or workflow. All findings come from tracing the code.",
+  "No vulnerability database was consulted; this is no statement that the dependencies are free of known faults.",
+  "legacy/import.rs, legacy/inventory.rs, most of legacy/cutover.rs and part of legacy/adapter.rs were not read, nor were scripts/host_pilot.py, the sprint scripts and RELEASE_CANDIDATE.md. Most test bodies were not read.",
+  "Whether each regression test can fail was judged from its name and, for the key rotation, its text; no fix was taken out to try it."
+ ],
+ "release_blockers": [
+  "None for a first release. C14-OPS-001 must be fixed before a signing key is replaced; clients shipped earlier keep the fault, so it is best fixed before the first public release."
+ ]
+}

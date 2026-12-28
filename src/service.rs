@@ -8524,10 +8524,7 @@ fn dispatch_async(
                     // Attaching files is consent for the transfer to run past the
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
-                    let allow_queue = fields
-                        .get("allow_queue")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let allow_queue = may_wait(journal, &context, &fields);
                     if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
                     {
                         return Err(ErrorBody::remote_unavailable());
@@ -8578,10 +8575,7 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id), _, _)) => {
-                    let allow_queue = fields
-                        .get("allow_queue")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let allow_queue = may_wait(journal, &context, &fields);
                     let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
                     if !allow_queue && !sendable {
                         pending_result = Some(DispatchResult::Reply(
@@ -8648,10 +8642,7 @@ fn dispatch_async(
                     // Attaching files is consent for the transfer to run past the
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
-                    let allow_queue = fields
-                        .get("allow_queue")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let allow_queue = may_wait(journal, &context, &fields);
                     if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
                     {
                         return Err(ErrorBody::remote_unavailable());
@@ -8702,10 +8693,7 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id), _, _)) => {
-                    let allow_queue = fields
-                        .get("allow_queue")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let allow_queue = may_wait(journal, &context, &fields);
                     let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
                     if !allow_queue && !sendable {
                         pending_result = Some(DispatchResult::Reply(
@@ -8825,10 +8813,7 @@ fn dispatch_async(
                             return DispatchResult::Reply(failure(request_id, error), false);
                         }
                     };
-                    let allow_queue = fields
-                        .get("allow_queue")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let allow_queue = may_wait(journal, &context, &fields);
                     let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
                     if !allow_queue && !sendable {
                         pending_result = Some(DispatchResult::Reply(
@@ -13661,7 +13646,7 @@ fn claim_command(
                 "generation",
             ],
         )?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         let message_id = field(value, "message_id")?;
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(message_id).is_err() {
             return Err(invalid_request());
@@ -13747,7 +13732,7 @@ fn renew_lease_command(
                 "lease_id",
             ],
         )?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         let lease_id = field(value, "lease_id")?;
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
             return Err(invalid_request());
@@ -13821,7 +13806,7 @@ fn release_lease_command(
                 "lease_id",
             ],
         )?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         let lease_id = field(value, "lease_id")?;
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
             return Err(invalid_request());
@@ -13898,7 +13883,7 @@ fn effect_record_command(
                 "phase",
             ],
         )?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         let lease_id = field(value, "lease_id")?;
         let effect_id = field(value, "effect_id")?;
         let effect_ref = field(value, "effect_ref")?;
@@ -14029,7 +14014,7 @@ fn effect_resolve_command(
                 "resolution",
             ],
         )?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         let effect_id = field(value, "effect_id")?;
         let resolution = field(value, "resolution")?;
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(effect_id).is_err() {
@@ -14497,7 +14482,7 @@ fn receipt_operator_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(operation_id).is_err() {
             return Err(invalid_request());
         }
@@ -15244,7 +15229,7 @@ fn coordination_duty_create_command(
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
         let name = field(value, "name")?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(operation_id).is_err() {
             return Err(invalid_request());
         }
@@ -15327,7 +15312,7 @@ fn coordination_override_command(
         let reason = field(value, "reason")?;
         let confirm = field(value, "confirm")?;
         let reconcile_required = optional_flag(value, "reconcile_required")?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(preview_id).is_err() || Uuid::parse_str(operation_id).is_err() {
             return Err(invalid_request());
         }
@@ -15407,7 +15392,7 @@ fn agent_rename_command(
         let channel = field(value, "channel")?;
         let agent_id = field(value, "agent_id")?;
         let name = field(value, "name")?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(agent_id).is_err() || Uuid::parse_str(operation_id).is_err() {
             return Err(invalid_request());
         }
@@ -15471,7 +15456,7 @@ fn agent_assign_command(
         let channel = field(value, "channel")?;
         let agent_id = field(value, "agent_id")?;
         let account_id = field(value, "account_id")?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(agent_id).is_err()
             || Uuid::parse_str(account_id).is_err()
             || Uuid::parse_str(operation_id).is_err()
@@ -18838,6 +18823,24 @@ fn channel_running(connection: &rusqlite::Connection, channel_id: &str) -> bool 
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(false)
+}
+
+/// Whether a message may be left for later when the server cannot be reached:
+/// the sender agreed to that, or it is stored already and only its receipt is
+/// asked for again.
+fn may_wait(
+    journal: &Journal,
+    context: &bindings::Context,
+    fields: &serde_json::Map<String, Value>,
+) -> bool {
+    if fields.get("allow_queue").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let operation_id = fields.get("operation_id").and_then(Value::as_str);
+    operation_id.is_some_and(|id| {
+        let state = messages::outbox_state(journal.connection(), context, &standard_id(id));
+        matches!(state, Ok(Some(_)))
+    })
 }
 
 /// The retryable refusal for a send without consent while the profile is not
@@ -22863,6 +22866,15 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(stored, (state.to_owned(), result.map(str::to_owned), seq));
+            // What became of it is known here, whether the server answers or not.
+            let connection = harness.journal.connection();
+            let offline = "UPDATE profiles SET observed_state = 'offline', \
+                           last_error = 'unavailable'";
+            connection.execute(offline, []).unwrap();
+            let again = harness.send(&capability, &operation_id, &[]);
+            assert_eq!(again.data, Some(answer), "{:?}", again.error);
+            let new = harness.send(&capability, &Uuid::new_v4().to_string(), &[]);
+            assert_eq!(new.error.expect("no consent").code, "remote_unavailable");
         }
         // When the outcome is unknown, only the receipt is asked for. That
         // fails here as well, and leaves the message as it was.

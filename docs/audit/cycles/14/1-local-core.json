@@ -1,0 +1,91 @@
+{
+"summary": "src/messages.rs and src/service.rs (non-test code) were read in full and the earlier findings that concern them were traced. The local message transaction, the outbox states, the queue pass, upload and download settling, the purge and retirement gates and the shutdown path are sound as read. Two small defects remain, both P4: the fix of LC13-03 made `receipt` standardise the ID while claim, renew and release still send it as typed, so the receipt of a claim made with a capital ID is no longer found; and a repeated remote send is refused while the profile is known offline, although its receipt is stored here and the document promises it. Nothing was built or run.",
+"findings": [
+{
+"id": "LC14-01",
+"title": "The receipt of a claim, renewal or release made with a capital operation ID is not found (incomplete fix of LC13-03)",
+"category": "functional correctness",
+"location": "src/service.rs:9011 (receipt) against src/service.rs:13664 (claim_command), renew_lease_command, 13824 (release_lease_command), 13901 (effect_record_command) and 14032 (effect_resolve_command)",
+"evidence": "`receipt` now does `standard_id(field(value, \"operation_id\")?)`, which lowercases the ID, and passes the result to submit_mutation_receipt when no outbox row exists. claim_command and its siblings only check `Uuid::parse_str(operation_id).is_err()` and send `operation_id.to_owned()` unchanged. The server keeps what it gets: is_uuid (src/server/mod.rs:95) accepts capitals, write_receipt (src/server/claims.rs) inserts the text as it came, the column in schema/008_claims.sql has no NOCASE collation, and mutation_receipt compares `r.operation_id = ?1`. The CLI passes an ID from the stdin body unchanged (src/cli.rs:5111, agent_lease_fields). docs/agents.md lines 112 and 113 document that the body may set `operation_id`.",
+"reproduction": "By reading, not run. On a remote channel: (1) `agent claim MESSAGE_ID --stdin` with {\"operation_id\": \"<capital UUID, as uuidgen prints it on a Mac>\"}; the server stores the capital form. (2) The answer is lost. (3) `agent receipt <the same capital UUID>`: no outbox row, so the server is asked for the lowercase form and answers 404, which is reported as not found. Typing the ID exactly as it was sent does not help, because it is always lowercased.",
+"root_cause": "The ID is standardised where it is read back, but not at every place where it is first used.",
+"impact": "The recovery path that exists for a lost answer says that the operation is unknown although it took effect. Before the fix of LC13-03 the same capital ID was found. Repeating the claim with the same ID still works, and minted IDs are lowercase, so few users meet it.",
+"recommendation": "Apply standard_id to operation_id in claim_command, renew_lease_command, release_lease_command, effect_record_command and effect_resolve_command, as messages.rs does for sends.",
+"tradeoffs": "A claim sent with a capital ID by the old version and repeated after the update would count as a new operation; the server then still answers for the same holder or lease.",
+"verification": "Add a test that dispatches claim with a capital operation ID and checks that the worker request carries the lowercase form; and one that `receipt` asks for that same form.",
+"severity": "P4",
+"confidence": "high",
+"status": "confirmed",
+"effort": "small",
+"regression_risk": "low"
+},
+{
+"id": "LC14-02",
+"title": "Repeating a remote send while the profile is offline is refused instead of answered with its stored receipt",
+"category": "messaging integrity",
+"location": "src/service.rs:8586 (send), 8710 (reply), 8833 (resolve); with files 8531 and 8655",
+"evidence": "For a remote channel the command computes `sendable = profile_sendable(..)` and, when `!allow_queue && !sendable`, answers send_unavailable_without_consent() before messages::send_remote looks for an existing row. deliver_staged, which returns the stored receipt of an accepted or failed row without any network call, is never reached. docs/agents.md line 180 says: \"The same operation ID sent again returns its stored receipt with \\\"replayed\\\": true and never sends a second message\". The consent stored with the first send is not looked at either. The test a_repeated_send_never_goes_out_again_once_it_is_settled sets the profile to `connected` before each repeat, so this case is not covered.",
+"reproduction": "By reading, not run. (1) Send without allow_queue while connected; the server accepts and the outbox row becomes `accepted`. (2) The agent loses the answer, for example because its process ended. (3) The connection fails, so the profile is `offline` with a last error. (4) The agent repeats the identical send: it gets retryable `remote_unavailable`, whose text says to retry or to queue explicitly, although this computer knows that the message was accepted.",
+"root_cause": "The check whether a new send may go out runs before the check whether this is a new send at all.",
+"impact": "An agent that follows the documented retry rule believes that its message has not been sent. Nothing is sent twice as long as it keeps the operation ID. `agent receipt` gives the right answer, and so does the repeat with allow_queue or once the profile is connected.",
+"recommendation": "Before refusing, look up the operation with messages::outbox_state. When a row exists, go on to send_remote and deliver_staged, which already treat a profile that is not sendable correctly. Otherwise say in docs/agents.md that a repeat while offline is refused and that `receipt` is the way to ask.",
+"tradeoffs": "One more indexed read, only on the path that is refused today. Line 182 of docs/agents.md describes the refusal for a send in general, so correcting the document alone is defensible.",
+"verification": "Extend a_repeated_send_never_goes_out_again_once_it_is_settled with observed_state 'offline' and a last_error, and expect the stored receipt for `accepted` and `failed`.",
+"severity": "P4",
+"confidence": "high",
+"status": "confirmed",
+"effort": "small",
+"regression_risk": "low"
+}
+],
+"strengths": [
+"A local send commits its message, event, inbox and outbox rows in one transaction, and a repeat is recognised inside it.",
+"mark_state never changes an accepted row, and mark_accepted wins over every earlier guess, so late answers can only correct a state.",
+"A publish counts as refused only with a definitive server answer; an unreadable 2xx or a proxy error leads to `uncertain` and a receipt lookup.",
+"Queued work is replayed only after the purge probe and the retirement feed were applied, and a failed read does not count as a passed check.",
+"Resubmit asks for the receipt first, reads the barriers again afterwards, and refuses when the message is on its way.",
+"Pages are discarded when a repair, a detach or a newer removal overtook them, and the channel is freed before anything can fail.",
+"Network, file copies, checksums and client connections are kept away from the one thread that owns the journal, each with a limit."
+],
+"coverage": [
+{"module": "src/messages.rs", "depth": "full", "note": "Non-test code, lines 1 to 4087."},
+{"module": "src/service.rs", "depth": "full", "note": "Non-test code, lines 1 to 21369, except a test-only dispatch helper near 11030. Of the tests only the ones named here."},
+{"module": "src/workers.rs", "depth": "partial", "note": "Publish, receipt and failure classification, to follow calls."},
+{"module": "src/bindings.rs", "depth": "partial", "note": "Session validation and pending channel removal, to follow calls."},
+{"module": "src/sync.rs", "depth": "partial", "note": "The retry and retirement scheduling of SyncRuntime."},
+{"module": "src/legacy/cutover.rs, src/legacy/import.rs", "depth": "partial", "note": "State changes and the guard in commit_chunk. A cutover step can end the in-memory import mark early, but the guard inside the transaction and the state checks prevent harm, so it is not reported."},
+{"module": "src/server/claims.rs, src/server/messages.rs, src/server/routes/messages.rs", "depth": "partial", "note": "Only how receipts are stored and found."},
+{"module": "LC-003", "depth": "full", "note": "Fixed. An upload notes the lost sign-in and waits instead of trying on. Test an_upload_waits_for_a_new_sign_in_instead_of_trying_on is present."},
+{"module": "LC-004", "depth": "full", "note": "Fixed. Checksums run in the file pool; the command resumes with the results. Test files_are_checked_away_from_the_thread_that_answers is present."},
+{"module": "LC-005", "depth": "full", "note": "Fixed. An unanswered publish becomes uncertain, its late result is kept, and a pass is due. Test a_send_whose_answer_never_came_is_uncertain_and_checked_again is present."},
+{"module": "LC-006", "depth": "full", "note": "Fixed by reading: limits are checked before the row is marked. No test of its own, as recorded."},
+{"module": "LC-008", "depth": "full", "note": "Fixed by reading: the roster counts bindings with local_channel_id. No test of its own, as recorded."},
+{"module": "LC-010", "depth": "full", "note": "Fixed by reading: only running uploads are in the list that is counted."},
+{"module": "LC-012", "depth": "full", "note": "Fixed. The end of the loop records unanswered sends and answers those who wait."},
+{"module": "LC12-01", "depth": "full", "note": "Fixed. Doubtful rows become uncertain at expiry, are asked about without a replay, and then end as queue_expired. The test covers these steps and would fail without them."},
+{"module": "LC12-02", "depth": "full", "note": "Fixed. Read errors in the purge, retirement and follow-up code schedule a retry. The test makes the table unreadable and would fail with the old code."},
+{"module": "LC13-01", "depth": "full", "note": "Fixed. A repeat says replayed and wake_after_delivery returns on it, for sends with and without files."},
+{"module": "LC13-02", "depth": "full", "note": "Fixed. A stored resolution skips the evidence check, a new one does not. The test covers both."},
+{"module": "LC13-03", "depth": "full", "note": "Fixed for discard, resubmit and the receipt of a message. For claims it made the receipt worse: see LC14-01."},
+{"module": "LC13B-01", "depth": "partial", "note": "Fixed as seen in service.rs: both callers remove the files and record the counts of a trim that stopped. retention.rs belongs to the other reviewer."},
+{"module": "ARCH13-002", "depth": "full", "note": "Fixed by reading: calls that had not begun are answered at the stop. No test of its own, as recorded."},
+{"module": "ARCH13-003", "depth": "full", "note": "Fixed. An unreadable 2xx is uncertain, and a pass that broke off marks its operations. Test a_pass_that_broke_off_may_have_sent_its_messages is present."},
+{"module": "SC13-001", "depth": "partial", "note": "The service side was read: the command goes to the server again and its answer is adopted; a refusal cannot delete the existing channel."},
+{"module": "SYNC-004", "depth": "partial", "note": "The renewal of a closed session was seen in the publish path. The queue pass itself was not read. Test a_waiting_message_outlives_a_session_the_server_closed is present."},
+{"module": "CONC-01", "depth": "full", "note": "Replaced by ARCH2-001: requests are read and answers written on separate, limited threads. Test a_slow_client_keeps_nobody_else_waiting is present."},
+{"module": "CLI13-002", "depth": "not_read", "note": "Only the presence of the test a_relative_share_is_refused in src/legacy/adapter.rs was checked."},
+{"module": "CLI-006", "depth": "not_read", "note": "Only the presence of its test in src/cli.rs was checked."}
+],
+"checks_run": [
+"Read-only inspection with sed, grep and the file reader. No build, test, program, network or git command was run.",
+"The regression tests named in coverage were located by name; those of LC12-01, LC12-02, LC13-02 and LC13-03 were read.",
+"The report file was parsed as JSON and compared with the required and allowed fields of the schema."
+],
+"limitations": [
+"No finding was reproduced by running the program; both rest on tracing the code.",
+"That a test fails without its fix was judged by reading, never by putting the fault back.",
+"The smaller local-core files belong to the other reviewer and were opened only to follow a call.",
+"Timing, load and behaviour at a real crash could not be observed."
+],
+"release_blockers": []
+}

@@ -939,6 +939,9 @@ fn a_secret_that_is_over_never_reaches_the_writer() {
     let key = json!({"key": made["key"]});
     assert_eq!(exchange(key.clone()).0, 200, "{made}");
     let busy = rusqlite::Connection::open(server.database()).expect("database");
+    // Their name is not allowed to turn the operator's terminal around.
+    let named = operator(server.address, &["invite", "Rob\u{202e}in"]);
+    assert_eq!(named["name"], "Rob\u{202e}in");
     let withdrawn = invite(server.address, "robin", None);
     busy.execute_batch(
         "UPDATE script_keys SET revoked_at = expires_at;

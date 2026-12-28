@@ -360,12 +360,10 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
     let json = options.json;
     let print = |human: String, data: Value| {
         if json {
-            println!(
-                "{}",
-                Envelope::success(domain::request_id(), json!({"service": "server"}), data)
-            );
+            let service = json!({"service": "server"});
+            super::print_json(&Envelope::success(domain::request_id(), service, data));
         } else {
-            println!("{human}");
+            println!("{}", crate::tui::sanitize_lines(&human, usize::MAX).0);
         }
         Ok(ExitCode::SUCCESS)
     };

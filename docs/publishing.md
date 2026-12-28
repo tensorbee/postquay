@@ -62,6 +62,8 @@ Existing installs trust only the key they were installed with. They learn about 
 3. Commit and push that branch.
 4. Replace the secret `POSTQUAY_RELEASE_KEY` with the contents of the new key file, and publish the next version.
 
-`postquay self update` then takes the new key and the new version in one step. Later releases leave the file in place for computers that have not updated yet.
+`postquay self update` then takes the new key and the new version in one step. Later releases leave the file in place for computers that have not updated yet. A computer that was set up with the new key passes it over.
+
+The new `install.sh` knows only the new key. To install a version that the old key signed, add `--trust-key` with the old public key. `self update --version` takes such a version only while the computer still trusts the old key.
 
 There is one such file, and a second replacement overwrites the first. A computer that never updated in between does not know the key that signed it, and refuses the update with `release_unverified`. The same happens to every computer if the old key is lost. Give those people the new public key in a way they trust, and let them install again with `--trust-key FILE --replace-trust`.

@@ -640,9 +640,9 @@ A review of `e3a00be` in all eight areas by Claude subagents. The reports are in
 | LC11-01 | P4 | A failed read right after a stored send could delete the files of that send | local core | independently verified | `an_error_after_the_send_leaves_its_files_alone` |
 | LC11-02 | P4 | A queue pass that failed on this computer was not made again | local core | independently verified | `a_queue_that_could_not_be_read_is_looked_at_again` |
 | LC11-03 | P4 | The folders made for an export were not flushed | local core | independently verified | they are. No test: it shows only in a power cut |
-| LC11B-01 | P3 | A relative export folder was looked for in the folder of the service | local core | fixed pending review | the command makes it absolute and the service refuses a relative one, also for the export to the old program; `tests/detach.rs` |
+| LC11B-01 | P3 | A relative export folder was looked for in the folder of the service | local core | independently verified | the command makes it absolute and the service refuses a relative one, also for the export to the old program; `tests/detach.rs` |
 | LC11B-02 | P4 | Copies of an unfinished send could stay on disk after a crash | local core | independently verified | at the start nothing owns them, so all are removed; the sweep tests in `src/spool.rs` |
-| SC11-001 | P2 | Joining a channel again did not lift what leaving had left behind | sync client | fixed pending review | `joining_again_lifts_what_leaving_left_behind` |
+| SC11-001 | P2 | Joining a channel again did not lift what leaving had left behind | sync client | independently verified | `joining_again_lifts_what_leaving_left_behind` |
 | SC11-002 | P3 | One agent that left barred the other agents of the same person | sync client | independently verified | `a_refused_agent_does_not_bar_another_one`, `a_channel_departure_holds_queued_rows_and_keeps_held_progress` |
 | 3SM11-01 | P2 | A download whose reader stood still never ended and held up purges | server messaging | independently verified | it ends after two minutes, or when access is lost; `a_reader_that_stands_still_does_not_keep_its_download` |
 | 4SS11-001 | P4 | Expired secrets of script keys were kept for ever | server security | independently verified | `a_script_leaves_no_expired_secrets_and_a_dead_key_is_shown_as_ended` |
@@ -654,7 +654,7 @@ A review of `e3a00be` in all eight areas by Claude subagents. The reports are in
 | C11-OPS-002 | P3 | A channel moved over from the old program still refused other agents | operations | independently verified | `a_retired_attachment_takes_any_agent_and_queues_nothing`, which also tests the way back |
 | C11-OPS-003 | P3 | Each update left a copy of all messages behind | operations | independently verified | only the one a rollback may need stays; `copies_made_for_updates_do_not_pile_up`. Documented |
 | C11-OPS-004 | P4 | Running the setup script twice lost the version before | operations | independently verified | `a_repeated_setup_keeps_the_version_before` |
-| CLI11-001 | P2 | A second coding tool could start beside the first in one folder | CLI and agents | fixed pending review | `a_launch_waits_for_the_one_before_it`, `an_agent_at_work_is_neither_doubled_nor_forgotten` |
+| CLI11-001 | P2 | A second coding tool could start beside the first in one folder | CLI and agents | independently verified | `a_launch_waits_for_the_one_before_it`, `an_agent_at_work_is_neither_doubled_nor_forgotten` |
 | CLI11-002 | P3 | Stopping a channel did not stop a woken tool that had begun its work | CLI and agents | independently verified | the second of these tests |
 | CLI11-003 | P4 | A woken tool was killed without a chance to end its session | CLI and agents | independently verified | `a_launcher_is_asked_to_end_before_it_is_killed` |
 | CLI11-004 | P4 | The help said that turning a server policy off needs an approval, which it does not | CLI and agents | independently verified | corrected |
@@ -671,21 +671,21 @@ A review of `7ccaf8b` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC12-01 | P3 | A message that may have arrived was given up after a day without asking the server | local core | fixed pending review | it is asked first and never sent late; `an_expired_message_that_may_have_arrived_is_asked_about`. That the start of the service marks them is not tested |
-| LC12-02 | P4 | A failed read counted as a passed check for deleted channels and messages | local core | fixed pending review | `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` |
+| LC12-01 | P3 | A message that may have arrived was given up after a day without asking the server | local core | independently verified | it is asked first and never sent late; `an_expired_message_that_may_have_arrived_is_asked_about`. That the start of the service marks them is not tested |
+| LC12-02 | P4 | A failed read counted as a passed check for deleted channels and messages | local core | independently verified | `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` |
 | LC12B-001 | P3 | A busy server and several plain refusals were shown as an unexpected error | local core | independently verified | one table names them all; `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` |
 | LC12B-002 | P3 | Attaching a joined channel again without naming the agent was refused | local core | fixed pending review | the only own agent is used, and with several the error lists them; `tests/detach.rs` |
 | SC12-001 | P3 | An own agent that joined or left on another computer was not followed here | sync client | independently verified | `an_own_agent_that_joins_or_leaves_elsewhere_is_followed`, `a_channel_departure_holds_queued_rows_and_keeps_held_progress` |
 | 3SM12-01 | P3 | Removing a file or claim in a trim still read all uploads or actions | server messaging | independently verified | two indexes; `a_batch_of_a_trim_reads_only_its_own_threads` now removes files that exist |
 | 3SM12-02 | P4 | One action ID could stand for a second action, which was then not recorded | server messaging | independently verified | refused on the server and here; `effects_move_forward_only_and_hold_the_work_until_resolved`, `a_signed_out_profile_takes_no_remote_work` |
-| 4SS12-001 | P3 | Files of deleted messages stayed when the channel was archived soon after | server security | fixed pending review | `an_archive_loses_only_the_files_of_deleted_messages` |
+| 4SS12-001 | P3 | Files of deleted messages stayed when the channel was archived soon after | server security | independently verified | `an_archive_loses_only_the_files_of_deleted_messages` |
 | 4SS12-002 | P4 | The server document still named routes that do not exist | server security | independently verified | corrected; `the_documents_name_only_routes_that_exist` checks every one |
-| C12-OPS-001 | P2 | Going back after a resumed update could put the old journal over newer messages | operations | fixed pending review | what is not known counts as newer; `going_back_over_an_unknown_journal_is_refused` |
-| C12-OPS-002 | P3 | The service did not stop while many messages waited for the shared folder of the old program | operations | fixed pending review | `the_thread_ends_although_nobody_reads_its_events` |
+| C12-OPS-001 | P2 | Going back after a resumed update could put the old journal over newer messages | operations | independently verified | what is not known counts as newer; `going_back_over_an_unknown_journal_is_refused` |
+| C12-OPS-002 | P3 | The service did not stop while many messages waited for the shared folder of the old program | operations | independently verified | `the_thread_ends_although_nobody_reads_its_events` |
 | C12-OPS-003 | P4 | Programs of old releases were never removed | operations | independently verified | `programs_that_no_rollback_needs_are_removed`; the call after an update is not tested. Documented |
 | CLI12-001 | P3 | Archiving or freezing a channel left its woken tool running | CLI and agents | independently verified | `a_channel_that_ended_in_any_way_stops_its_programs` |
-| CLI12-002 | P4 | Stopping the service killed a woken tool at once | CLI and agents | fixed pending review | it is asked to end first; `a_launcher_is_asked_to_end_before_it_is_killed` |
-| WT12-01 | P3 | Proving who you are broke off a download of the same browser | web and TUI | fixed pending review | `a_download_outlives_a_new_proof_but_not_the_end_of_the_session` |
+| CLI12-002 | P4 | Stopping the service killed a woken tool at once | CLI and agents | independently verified | it is asked to end first; `a_launcher_is_asked_to_end_before_it_is_killed` |
+| WT12-01 | P3 | Proving who you are broke off a download of the same browser | web and TUI | independently verified | `a_download_outlives_a_new_proof_but_not_the_end_of_the_session` |
 | ARCH12-001 | P4 | A catch-up that could not be submitted was forgotten | architecture | fixed pending review | `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` |
 
 ## Cycle 13
@@ -694,28 +694,47 @@ A review of `5d7768e` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC13-01 | P3 | Repeating a stored local send started the recipient's agent again | local core | fixed pending review | a repetition says `replayed` and wakes nobody; `a_repeated_send_is_no_new_delivery`, `one_message_starts_an_agent_once` |
+| LC13-01 | P3 | Repeating a stored local send started the recipient's agent again | local core | independently verified | a repetition says `replayed` and wakes nobody; `a_repeated_send_is_no_new_delivery`, `one_message_starts_an_agent_once` |
 | LC13-02 | P4 | Repeating a finished resolution was refused when its evidence was gone | local core | fixed pending review | `a_repeated_resolution_is_answered_without_its_evidence` |
 | LC13-03 | P4 | An operation ID in capital letters was not found by three commands | local core | fixed pending review | `a_message_on_its_way_cannot_be_discarded` covers discard and resubmit; the receipt command has no test of its own |
-| LC13B-01 | P3 | A trim that stopped part of the way left files that nothing names, and wrong counts | local core | fixed pending review | `a_trim_that_stops_tells_what_it_removed`; the two callers have no test of their own |
-| LC13B-02 | P4 | Attaching a channel again failed after its agent was renamed | local core | fixed pending review | `tests/detach.rs` |
+| LC13B-01 | P3 | A trim that stopped part of the way left files that nothing names, and wrong counts | local core | independently verified | `a_trim_that_stops_tells_what_it_removed`; the two callers have no test of their own |
+| LC13B-02 | P4 | Attaching a channel again failed after its agent was renamed | local core | independently verified | `tests/detach.rs` |
 | SC13-001 | P2 | A person who had left a channel could not join it again from this computer, and was told that all is ready | sync client | fixed pending review | the join is sent to the server; `a_person_who_left_a_channel_can_join_it_again` |
-| SC13-002 | P3 | An agent renamed elsewhere kept its old name here | sync client | fixed pending review | `a_renamed_agent_is_known_by_its_new_name` |
-| 3SM13-01 | P4 | The coordinator page was read in several steps and could mix two states | server messaging | fixed pending review | one read transaction; no test, because the moment between the reads cannot be hit on purpose |
-| 4SS13-001 | P3 | A used invite or a revoked key asked again and again held up the writes of others | server security | fixed pending review | a reader answers first; `a_secret_that_is_over_never_reaches_the_writer`. The limit on starting a passkey from a link has no test |
-| C13-OPS-001 | P3 | A file called `manifest.json` broke the export for the older client | operations | fixed pending review | such a message is left out with a reason; `a_reply_leaves_after_its_parent_or_not_at_all` |
+| SC13-002 | P3 | An agent renamed elsewhere kept its old name here | sync client | independently verified | `a_renamed_agent_is_known_by_its_new_name` |
+| 3SM13-01 | P4 | The coordinator page was read in several steps and could mix two states | server messaging | independently verified | one read transaction; no test, because the moment between the reads cannot be hit on purpose |
+| 4SS13-001 | P3 | A used invite or a revoked key asked again and again held up the writes of others | server security | independently verified | a reader answers first; `a_secret_that_is_over_never_reaches_the_writer`. The limit on starting a passkey from a link has no test |
+| C13-OPS-001 | P3 | A file called `manifest.json` broke the export for the older client | operations | independently verified | such a message is left out with a reason; `a_reply_leaves_after_its_parent_or_not_at_all` |
 | C13-OPS-002 | P3 | There was no way to replace the signing key | operations | fixed pending review | `scripts/release.py rotate` and a section in `docs/publishing.md`; `a_signed_rotation_is_persisted_and_used_for_the_next_release` uses it |
-| C13-OPS-003 | P3 | The deployment page showed an old proxy file and options that are gone | operations | fixed pending review | removed, with links to the real ones |
+| C13-OPS-003 | P3 | The deployment page showed an old proxy file and options that are gone | operations | independently verified | removed, with links to the real ones |
 | C13-OPS-004 | P4 | The proxy overwrote how long a browser may keep the app | operations | fixed pending review | only added where the server says nothing; run with Caddy 2.6.2 |
-| C13-OPS-005 | P4 | `doctor --bundle NAME` was refused without a folder | operations | fixed pending review | `bundle_refuses_an_existing_file_and_symlink` |
-| C13-OPS-006 | P4 | Nothing looked for known holes in the web packages | operations | fixed pending review | `npm audit` for what reaches a browser runs in CI |
-| CLI13-001 | P3 | The document promised that a wake notices a tool started by hand, and two channels could wake two agents in one folder | CLI and agents | fixed pending review | the document says what happens; `two_bindings_of_one_folder_take_turns` |
-| CLI13-002 | P3 | `legacy attach` and `legacy import` looked for a relative folder in the wrong place | CLI and agents | fixed pending review | made absolute, and a relative one is refused by the service; `a_relative_share_is_refused` |
-| CLI13-003 | P4 | `channel reattach` without a folder was always refused | CLI and agents | fixed pending review | it takes the current folder and says so; `tests/detach.rs` |
-| WT13-01 | P3 | The terminal could offer the role to another agent than the marked one | web and TUI | fixed pending review | `the_role_is_offered_to_the_marked_agent_and_no_other` |
+| C13-OPS-005 | P4 | `doctor --bundle NAME` was refused without a folder | operations | independently verified | `bundle_refuses_an_existing_file_and_symlink` |
+| C13-OPS-006 | P4 | Nothing looked for known holes in the web packages | operations | independently verified | `npm audit` for what reaches a browser runs in CI |
+| CLI13-001 | P3 | The document promised that a wake notices a tool started by hand, and two channels could wake two agents in one folder | CLI and agents | independently verified | the document says what happens; `two_bindings_of_one_folder_take_turns` |
+| CLI13-002 | P3 | `legacy attach` and `legacy import` looked for a relative folder in the wrong place | CLI and agents | independently verified | made absolute, and a relative one is refused by the service; `a_relative_share_is_refused` |
+| CLI13-003 | P4 | `channel reattach` without a folder was always refused | CLI and agents | independently verified | it takes the current folder and says so; `tests/detach.rs` |
+| WT13-01 | P3 | The terminal could offer the role to another agent than the marked one | web and TUI | independently verified | `the_role_is_offered_to_the_marked_agent_and_no_other` |
 | WT13-02 | P3 | The keyboard lost its place when some dialogs closed | web and TUI | fixed pending review | a web test |
-| WT13-03 | P3 | An update could install another version than the one that was confirmed | web and TUI | fixed pending review | `an_update_takes_only_the_version_that_was_named` and a terminal test; that `self update` passes on the version it asked about has no test |
-| WT13-04 | P4 | A server that did not answer was shown as a refused request or link | web and TUI | fixed pending review | a web test |
+| WT13-03 | P3 | An update could install another version than the one that was confirmed | web and TUI | independently verified | `an_update_takes_only_the_version_that_was_named` and a terminal test; that `self update` passes on the version it asked about has no test |
+| WT13-04 | P4 | A server that did not answer was shown as a refused request or link | web and TUI | independently verified | a web test |
 | ARCH13-001 | P3 | A command for a shared folder could wait for a thread that waited for the service | architecture | fixed pending review | `a_command_is_answered_although_the_event_line_is_full`, `a_stop_that_was_given_up_stops_nothing_later`, `long_work_makes_room_for_a_command` |
 | ARCH13-002 | P4 | Calls that came while the service stopped got no answer | architecture | fixed pending review | no test of its own |
-| ARCH13-003 | P4 | A queued message that was taken, with an unreadable answer or a crash, counted as not sent | architecture | fixed pending review | `a_send_that_was_taken_is_not_failed_for_an_unreadable_answer`, `a_pass_that_broke_off_may_have_sent_its_messages` |
+| ARCH13-003 | P4 | A queued message that was taken, with an unreadable answer or a crash, counted as not sent | architecture | independently verified | `a_send_that_was_taken_is_not_failed_for_an_unreadable_answer`, `a_pass_that_broke_off_may_have_sent_its_messages` |
+
+## Cycle 14
+
+A review of `63aa924` in all eight areas by Claude subagents. The reports are in [cycles/14](cycles/14).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC14-01 | P4 | The receipt of a claim made with an operation ID in capital letters was not found | local core | fixed pending review | all commands use the usual form of the ID; no test of their own |
+| LC14-02 | P4 | Repeating a stored send while offline was refused | local core | fixed pending review | `a_repeated_send_never_goes_out_again_once_it_is_settled`; a repetition with files has no test |
+| LC14B-01 | P4 | An export made an existing folder private without saying so | local core | fixed pending review | only a new folder is made private; `a_quarantined_send_is_exported_and_discarded_with_the_channel` |
+| 4SS14-001 | P4 | A proxy on the same machine was not recognised by a server that listens on `[::]` | server security | fixed pending review | `one_ipv6_network_counts_as_one_source` |
+| C14-OPS-001 | P2 | After the signing key was replaced, computers set up with the new installer could not run `self update` | operations | fixed pending review | a replacement file whose key the computer already trusts is passed over; `a_computer_that_knows_the_new_key_updates_past_its_rotation` |
+| C14-OPS-002 | P4 | `release.py rotate` failed in a relative folder and left an unsigned file there | operations | fixed pending review | signed before anything is written; `test_a_rotation_is_signed_for_every_target` |
+| C14-OPS-003 | P4 | The guide promised older versions that the new installer refuses after a replacement | operations | fixed pending review | the guide says how to install them |
+| CLI14-001 | P4 | Some printed JSON could still control the terminal | CLI and agents | fixed pending review | one function prints all of it; `tests/skills.rs`, `tests/web.rs`. The text form of `postquay server` has no test |
+| CLI14-002 | P4 | A refused wake host was told to use `all`, and two lines of `docs/agents.md` were wrong | CLI and agents | fixed pending review | `configure_validates_host_launcher_and_bounds`; the lines are corrected |
+| WT14-01 | P3 | The keyboard lost its place when the button that opened a dialog was switched off meanwhile | web and TUI | fixed pending review | a web test |
+| WT14-02 | P3 | A channel was called empty while its messages were loading or could not be loaded | web and TUI | fixed pending review | a web test |
+| WT14-03 | P3 | Reading again in the terminal dropped everything chosen for a transfer | web and TUI | fixed pending review | `reading_again_keeps_what_was_chosen_for_a_transfer` |

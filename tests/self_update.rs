@@ -714,6 +714,56 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
     );
 }
 
+/// The file that replaced the key stays on the mirror. It must not stop those
+/// who were set up afterwards, or whose installer brought the new key.
+#[test]
+fn a_computer_that_knows_the_new_key_updates_past_its_rotation() {
+    let directory = temp_home();
+    let (old_key, old_public) = keypair(&directory);
+    let (new_key, new_public) = keypair(&directory);
+    let binary = release_binary(&directory);
+    let mirror = directory.join("mirror");
+    let release = |version, seq| {
+        let expires = "2099-01-01T00:00:00Z";
+        build_release_with_key_id(&mirror, version, seq, &binary, &new_key, "new-key", expires);
+    };
+    release("0.1.0", 1);
+    let public = |path: &Path| fs::read_to_string(path).expect("key").trim().to_owned();
+    let rotation = json!({
+        "format_version": 1,
+        "rotation_seq": 1,
+        "add_keys": [{"key_id": "new-key", "algorithm": "ssh-ed25519",
+                      "public_key": public(&new_public)}],
+        "revoke_keys": ["test-key"]
+    });
+    sign_rotation(&mirror, &rotation, &old_key);
+    let output = install(&directory, &mirror, &new_public);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    ensure_journal(&directory);
+    let trust_path = install_root(&directory).join("trust/keys.json");
+
+    release("0.1.1", 2);
+    let update = ["self", "update", "--yes", "--json"];
+    let updated = run_installed(&directory, &update);
+    assert_eq!(updated.status.code(), Some(0), "{updated:?}");
+    let mut trust = read_json(&trust_path);
+    assert_eq!(trust["rotation_seq"], 0, "nobody vouched for it: {trust}");
+    assert_eq!(trust["revoked"], json!([]));
+
+    // The new installer ran over an installation that knew the old key.
+    let old = json!({"key_id": "test-key", "algorithm": "ssh-ed25519",
+                     "public_key": public(&old_public), "not_before": null, "not_after": null});
+    trust["keys"].as_array_mut().expect("keys").push(old);
+    fs::write(&trust_path, trust.to_string()).expect("trust store");
+    release("0.1.2", 3);
+    let updated = run_installed(&directory, &update);
+    assert_eq!(updated.status.code(), Some(0), "{updated:?}");
+    let trust = read_json(&trust_path);
+    assert_eq!(trust["rotation_seq"], 1, "{trust}");
+    assert_eq!(trust["revoked"], json!(["test-key"]));
+    assert_eq!(trust["keys"].as_array().expect("keys").len(), 2, "{trust}");
+}
+
 /// The mirror holds a signed release under the number of another one.
 #[test]
 fn an_update_takes_only_the_version_that_was_named() {

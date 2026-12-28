@@ -136,6 +136,10 @@ test('the keyboard returns to where it was when a dialog closes', async () => {
   button.focus()
   await openAndClose()
   await waitFor(() => expect(document.activeElement).toBe(button))
+  // A browser takes the keyboard from a button that is switched off while it works.
+  button.blur()
+  await openAndClose()
+  await waitFor(() => expect(document.activeElement).toBe(button))
   // Whatever opened it may be gone by then.
   button.blur()
   const gone = document.body.appendChild(document.createElement('button'))
@@ -257,6 +261,31 @@ test('a deletion between two pages leaves nothing of the first one', async () =>
   fireEvent.click(screen.getByRole('button', { name: /Synthetic 1/ }))
   expect(screen.queryByText(/deleted words/)).toBeNull()
   expect(reads).toBe(4)
+})
+
+test('a channel is called empty only when its messages were read', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 0, agents: [] })
+  const page = {
+    messages: [],
+    next_after_seq: 0,
+    visible_from_seq: 1,
+    head_seq: 0,
+    retention_revision: 0,
+    has_more: false,
+  }
+  let answer: (value: unknown) => void = () => {}
+  answers['GET /channels/c1/messages'] = () => new Promise((done) => (answer = done))
+  render(<Channels />)
+  await screen.findByText('Loading messages…')
+  await waitFor(() => expect(asked.some((path) => path.includes('/messages'))).toBe(true))
+  expect(screen.queryByText(/No messages yet/)).toBeNull()
+  answer(new Refusal(500, 'internal_error'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText(/No messages yet|Loading/)).toBeNull()
+  answers['GET /channels/c1/messages'] = () => page
+  act(() => hint())
+  await screen.findByText(/No messages yet/)
 })
 
 test('a page catches up when it connects, and once for a burst of hints', async () => {

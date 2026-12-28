@@ -3059,7 +3059,7 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
                         json!({"service": "operator"}),
                         data,
                     );
-                    println!("{envelope}");
+                    print_json(&envelope);
                     ExitCode::SUCCESS
                 }
                 Err(error) => failure(error),
@@ -3142,7 +3142,7 @@ fn skills_command(command: SkillsCommand) -> ExitCode {
         Ok(data) => {
             let envelope =
                 Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
-            println!("{envelope}");
+            print_json(&envelope);
             ExitCode::SUCCESS
         }
         Err(error) => failure(error),
@@ -3926,7 +3926,7 @@ fn print_failure(envelope: &serde_json::Value) {
     if for_a_person() {
         eprintln!("{}", explain(envelope));
     } else {
-        println!("{}", printable(&envelope.to_string()));
+        print_json(envelope);
     }
 }
 
@@ -3945,12 +3945,16 @@ fn printable(json: &str) -> String {
     out
 }
 
-/// One refusal in plain words, with its code for looking it up.
+fn print_json(value: &impl std::fmt::Display) {
+    println!("{}", printable(&value.to_string()));
+}
+
 /// Text from somewhere else, for a terminal: without what would control it.
 fn shown(text: &str) -> String {
     crate::tui::sanitize(text, 2_000)
 }
 
+/// One refusal in plain words, with its code for looking it up.
 fn explain(envelope: &serde_json::Value) -> String {
     let error = &envelope["error"];
     let text = |name: &str| error[name].as_str().unwrap_or_default();
@@ -4153,7 +4157,7 @@ fn doctor_command(options: DoctorOptions) -> ExitCode {
                 return doctor_failure(&error);
             }
             if options.json {
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 report.print_human();
             }
@@ -4178,7 +4182,7 @@ fn version_command(json: bool) -> ExitCode {
     }
     match self_update::version_json() {
         Ok(value) => {
-            println!("{value}");
+            print_json(&value);
             ExitCode::SUCCESS
         }
         Err(error) => failure(error),
@@ -4194,7 +4198,7 @@ fn self_verify(options: release::VerifyOptions, json: bool) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "verified postquay {} for {} (release_seq {}{})",
@@ -4220,7 +4224,7 @@ fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "snapshot {} schema {} {} bytes sha256 {}",
@@ -4243,14 +4247,11 @@ fn self_update_command(
         return match self_update::update_check(&options) {
             Ok(report) => {
                 if json {
-                    println!(
-                        "{}",
-                        Envelope::success(
-                            domain::request_id(),
-                            json!({"service": "operator"}),
-                            report.to_json()
-                        )
-                    );
+                    print_json(&Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        report.to_json(),
+                    ));
                 } else {
                     println!(
                         "current postquay {} (release_seq {}) · available {} for {} · {} · expires {}",
@@ -4284,21 +4285,18 @@ fn self_update_command(
         match self_update::update_check(&options) {
             Ok(report) if report.current => {
                 if json {
-                    println!(
-                        "{}",
-                        Envelope::success(
-                            domain::request_id(),
-                            json!({"service": "operator"}),
-                            json!({
-                                "command": "update",
-                                "outcome": "current",
-                                "current_version": report.current_version,
-                                "current_release": report.current_release,
-                                "release_seq": report.current_seq,
-                                "installed": false,
-                            })
-                        )
-                    );
+                    print_json(&Envelope::success(
+                        domain::request_id(),
+                        json!({"service": "operator"}),
+                        json!({
+                            "command": "update",
+                            "outcome": "current",
+                            "current_version": report.current_version,
+                            "current_release": report.current_release,
+                            "release_seq": report.current_seq,
+                            "installed": false,
+                        }),
+                    ));
                 } else {
                     println!(
                         "postquay {} is current; no changes.",
@@ -4331,14 +4329,11 @@ fn self_update_command(
     match self_update::update(&options) {
         Ok(report) => {
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else if report.outcome == "current" {
                 println!("postquay {} is current; no changes.", report.to_version);
             } else {
@@ -4369,22 +4364,19 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
     if preview.finished {
         // It was cut off before. Going on would bring the newer release back.
         if json {
-            println!(
-                "{}",
-                Envelope::success(
-                    domain::request_id(),
-                    json!({"service": "operator"}),
-                    json!({
-                        "command": "rollback",
-                        "outcome": "rolled_back",
-                        "from_version": preview.previous_version,
-                        "to_version": preview.current_version,
-                        "schema_version": preview.schema_version,
-                        "queued": preview.queued,
-                        "held": preview.held,
-                    })
-                )
-            );
+            print_json(&Envelope::success(
+                domain::request_id(),
+                json!({"service": "operator"}),
+                json!({
+                    "command": "rollback",
+                    "outcome": "rolled_back",
+                    "from_version": preview.previous_version,
+                    "to_version": preview.current_version,
+                    "schema_version": preview.schema_version,
+                    "queued": preview.queued,
+                    "held": preview.held,
+                }),
+            ));
         } else {
             println!(
                 "finished the rollback that was cut off: postquay {} -> {}",
@@ -4422,14 +4414,11 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
     match self_update::rollback() {
         Ok(report) => {
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else {
                 println!(
                     "rolled back postquay {} -> {} (release_seq {}); schema {}; queued {}; held {}; snapshot restored {}",
@@ -4452,14 +4441,11 @@ fn self_update_status_command(json: bool) -> ExitCode {
     match self_update::update_status() {
         Ok(report) => {
             if json {
-                println!(
-                    "{}",
-                    Envelope::success(
-                        domain::request_id(),
-                        json!({"service": "operator"}),
-                        report.to_json()
-                    )
-                );
+                print_json(&Envelope::success(
+                    domain::request_id(),
+                    json!({"service": "operator"}),
+                    report.to_json(),
+                ));
             } else if !report.managed {
                 println!("not a managed install; no update state is available.");
             } else {
@@ -4490,7 +4476,7 @@ fn uninstall_command(options: UninstallOptions) -> ExitCode {
                     json!({"service": "operator"}),
                     report.to_json(),
                 );
-                println!("{envelope}");
+                print_json(&envelope);
             } else {
                 println!(
                     "removed {} owned files; bin link {}; PATH block {}; data purged {}; service stopped {}; login unit removed {}",
@@ -4513,7 +4499,7 @@ fn uninstall_command(options: UninstallOptions) -> ExitCode {
 /// lease paths or key material).
 fn backup_success(data: Value) -> ExitCode {
     let envelope = Envelope::success(domain::request_id(), json!({"service": "operator"}), data);
-    println!("{envelope}");
+    print_json(&envelope);
     ExitCode::SUCCESS
 }
 
@@ -5379,7 +5365,7 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
         if for_a_person() {
             println!("{}", printable(&format!("{value:#}")));
         } else {
-            println!("{}", printable(&value.to_string()));
+            print_json(value);
         }
         return ExitCode::SUCCESS;
     }

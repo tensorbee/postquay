@@ -341,7 +341,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
         }
     };
     if options.json {
-        println!("{}", super::printable(&value.to_string()));
+        super::print_json(&value);
         return Ok(ExitCode::SUCCESS);
     }
     // The local service picks another name when this link was for someone else.

@@ -354,7 +354,7 @@ pub fn parse_rotation(bytes: &[u8]) -> Result<Rotation, ErrorBody> {
 /// Apply a signed rotation to a pinned store. The rotation must be signed by a
 /// currently trusted, unexpired, unrevoked key and carry a strictly newer
 /// `rotation_seq`.
-pub fn apply_rotation(
+fn apply_rotation(
     store: &mut TrustStore,
     rotation_bytes: &[u8],
     signature_bytes: &[u8],
@@ -389,10 +389,12 @@ pub fn apply_rotation(
         return Err(ErrorBody::release_replay());
     }
     for new_key in rotation.add_keys {
-        if store.keys.iter().any(|key| key.key_id == new_key.key_id) {
-            return Err(ErrorBody::release_unverified());
+        match store.keys.iter().find(|key| key.key_id == new_key.key_id) {
+            // An installer of a later release brought it.
+            Some(known) if same_key(known, &new_key) => {}
+            Some(_) => return Err(ErrorBody::release_unverified()),
+            None => store.keys.push(new_key),
         }
-        store.keys.push(new_key);
     }
     for revoked in rotation.revoke_keys {
         if !store.revoked.contains(&revoked) {
@@ -403,18 +405,42 @@ pub fn apply_rotation(
     Ok(())
 }
 
+fn same_key(one: &TrustKey, other: &TrustKey) -> bool {
+    let data = |key: &TrustKey| {
+        let key = PublicKey::from_openssh(&key.public_key).ok()?;
+        Some(key.key_data().clone())
+    };
+    data(one).is_some_and(|key| data(other) == Some(key))
+}
+
 /// Apply a rotation that the store does not have yet. The file stays on the
 /// mirror for computers that still need it, so one that was applied before is
 /// passed over: the store already says what it says.
-fn apply_pending_rotation(
+///
+/// A computer that was set up after the replacement knows only the new key and
+/// cannot check who signed the file. It is passed over there too, as if the
+/// mirror did not have it, when the store trusts every key that it would add.
+pub fn apply_pending_rotation(
     store: &mut TrustStore,
     rotation_bytes: &[u8],
     signature_bytes: &[u8],
 ) -> Result<(), ErrorBody> {
-    if parse_rotation(rotation_bytes)?.rotation_seq <= store.rotation_seq {
+    let rotation = parse_rotation(rotation_bytes)?;
+    if rotation.rotation_seq <= store.rotation_seq {
         return Ok(());
     }
-    apply_rotation(store, rotation_bytes, signature_bytes)
+    let needless = !rotation.add_keys.is_empty()
+        && rotation.add_keys.iter().all(|new_key| {
+            !store.revoked.contains(&new_key.key_id)
+                && store
+                    .keys
+                    .iter()
+                    .any(|key| key.key_id == new_key.key_id && same_key(key, new_key))
+        });
+    match apply_rotation(store, rotation_bytes, signature_bytes) {
+        Err(error) if needless && error.code == "release_unverified" => Ok(()),
+        applied => applied,
+    }
 }
 
 /// Read and verify one release. Missing input files are `not_found` (3); a bad

@@ -386,6 +386,16 @@ fn an_edited_file_blocks_update_and_is_preserved_on_uninstall() {
     assert!(diff.contains("-user edit"));
     assert!(diff.len() <= 16 * 1024);
 
+    // A project from somebody else cannot steer the terminal through it.
+    let steering = "\u{9b}2J\u{202e}reversed\u{7f}\n";
+    let before = fs::read(&edited).expect("skill");
+    fs::write(&edited, [steering.as_bytes(), &before].concat()).expect("edit");
+    let output = run(project.path(), &["plan", "--host", "codex", "--json"]);
+    let printed = String::from_utf8(output.stdout.clone()).expect("text");
+    assert!(!printed.contains(['\u{9b}', '\u{202e}', '\u{7f}']));
+    assert!(success(&output).to_string().contains(steering.trim_end()));
+    fs::write(&edited, before).expect("as before");
+
     // `--force` overwrites the edit and adopts the bundled bytes.
     let data = success(&run(
         project.path(),

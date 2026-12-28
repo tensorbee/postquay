@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAMESPACE = "postquay-release"
@@ -395,7 +396,7 @@ def rotate(
     `signing_key` is a key that existing installs already trust. The new public
     key gets the same key ID that `build` gives to releases signed with it.
     """
-    signing_key = pathlib.Path(signing_key)
+    signing_key = pathlib.Path(signing_key).expanduser().resolve()
     if rotation_seq < 1:
         raise SystemExit("the rotation number starts at 1")
     revoke = list(revoke or [])
@@ -429,13 +430,18 @@ def rotate(
             "revoke_keys": revoke,
         }
     )
+    # Signed first: a file without its signature would stop every update.
+    with tempfile.TemporaryDirectory() as temp:
+        signed = pathlib.Path(temp) / "rotation.json"
+        signed.write_bytes(content)
+        signature = _sign(signing_key, signed)
     files = []
     for target in sorted(SUPPORTED_TARGETS):
-        folder = pathlib.Path(out) / target / DEFAULT_CHANNEL
+        folder = pathlib.Path(out).expanduser() / target / DEFAULT_CHANNEL
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "rotation.json"
         path.write_bytes(content)
-        _sign(signing_key, path)
+        path.with_name(path.name + ".sig").write_bytes(signature)
         files.append(str(path))
     return {"rotation": files, "added": add_keys, "revoked": revoke}
 

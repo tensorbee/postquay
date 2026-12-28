@@ -3874,13 +3874,12 @@ fn apply_rotation(
     let trust_path = root.join("trust/keys.json");
     let bytes = fs::read(&trust_path).map_err(|_| invalid_record())?;
     let mut store = release::parse_trust_store(&bytes)?;
-    let parsed = release::parse_rotation(rotation_bytes)?;
-    if parsed.rotation_seq <= store.rotation_seq {
-        // The rotation was already applied by an earlier attempt; it is not a
-        // replay to be refused during recovery.
-        return Ok(store.rotation_seq);
+    let before = store.rotation_seq;
+    release::apply_pending_rotation(&mut store, rotation_bytes, signature_bytes)?;
+    if store.rotation_seq == before {
+        // An earlier attempt applied it, or this computer does not need it.
+        return Ok(before);
     }
-    release::apply_rotation(&mut store, rotation_bytes, signature_bytes)?;
     let value = json!({
         "format_version": release::TRUST_FORMAT_VERSION,
         "rotation_seq": store.rotation_seq,

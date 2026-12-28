@@ -1,0 +1,77 @@
+{
+ "summary": "The storage and transport files of the local service are sound. All earlier fixes in these files that were checked are present and address their cause. One small defect remains: exporting pending work changes the permissions of a folder that already existed.",
+ "findings": [
+  {
+   "id": "LC14B-01",
+   "title": "Exporting pending work sets an existing folder of the user to mode 0700 without saying so",
+   "category": "reliability: filesystem side effects",
+   "location": "src/bindings.rs:552 export_pending (called from detach); help text in src/cli.rs, 'channel detach'",
+   "evidence": "export_pending calls create_dir_all(directory) and then, on Unix, always set_permissions(directory, 0o700), whether or not it created the folder. Neither the CLI (channel_detach makes the path absolute and prints what is exported) nor the service (checks only is_absolute) refuses or mentions a folder that is already there. The help and the printed text do not say that permissions change. The comparable export to the old program (src/legacy/cutover.rs prepare_target) sets 0700 only on a folder it has just created. The new permissions also stay when the detach is then refused: with --export alone and pending work, the export runs before the pending_work refusal.",
+   "reproduction": "By reading, not run. 1. Have a remote channel with one queued send. 2. mkdir -m 0775 shared, a folder that a group uses. 3. postquay channel detach --profile P --channel C --export shared --yes. 4. The command answers pending_work, the JSON file is written, and 'shared' is now 0700, so the group has lost access. Separately, a writable folder that belongs to somebody else, such as /tmp (root, 1777), fails with export_failed because the chmod is not permitted.",
+   "root_cause": "The step that makes a new export folder private is applied to folders the program did not create.",
+   "impact": "User: other accounts, groups or services lose access to a folder such as a project or a shared directory, and nothing explains why. Technical: export to a writable folder of another owner is refused. Security: no exposure; the change is towards stricter permissions, and new export files are created 0600.",
+   "recommendation": "Set 0700 only on folders that this call created. For a folder that exists, either leave its mode alone and rely on 0600 files opened with create_new, or refuse with an error that names the reason when it is open to others. The second keeps the documented 'owner-only directory' rule without a silent change.",
+   "tradeoffs": "Leaving the mode alone lets others see file names (operation IDs) but not content. Refusing asks the person to choose or create another folder. If files are opened with create_new, a repeated export into the same folder needs a defined result, because tests/detach.rs exports twice into one folder.",
+   "verification": "Extend tests/detach.rs: export into an existing 0755 folder and assert that its mode is unchanged (or that the request is refused with the mode unchanged), that the file is 0600, and that a folder created by the export is 0700.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Rows are committed before files are removed, and start-up sweeps remove what a crash leaves in the spool and the cache.",
+  "Each journal migration and its version number commit in one transaction; newer, unversioned and incomplete journals are refused before any change.",
+  "A local trim protects threads with queued, uncertain or held replies, claims, unsettled effects and only copies, and it recomputes the preview before it deletes.",
+  "A download that ends after a detach, trim or deletion is not recorded as verified, and its file is removed.",
+  "The Unix transport checks the peer's user on both sides, limits the time and size of a request, and keeps its sockets in owner-only folders."
+ ],
+ "coverage": [
+  {"module": "src/bindings.rs", "depth": "full", "note": "Production code and tests read."},
+  {"module": "src/retention.rs", "depth": "partial", "note": "All production code read. Tests read except the last three, of which only the assertions were seen."},
+  {"module": "src/journal.rs", "depth": "partial", "note": "All production code read. Of the tests, the 19-to-20 upgrade was read in part and the others only as names and some assertions."},
+  {"module": "src/spool.rs", "depth": "partial", "note": "All production code read. The reservation and sweep tests were read; the others were only outlined."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "All production code read; tests only by name."},
+  {"module": "src/domain.rs", "depth": "partial", "note": "All production code read. The test of server refusals was read; the others only by name."},
+  {"module": "src/contract.rs", "depth": "partial", "note": "All production code read; tests only by name."},
+  {"module": "src/ipc/mod.rs", "depth": "full", "note": "Read with its tests."},
+  {"module": "src/ipc/unix.rs", "depth": "full", "note": "Read with its tests."},
+  {"module": "src/ipc/windows.rs", "depth": "full", "note": "Read with its tests. Windows is not supported in this release."},
+  {"module": "src/schema*.sql", "depth": "partial", "note": "Read 1, 3, 6 to 15 and 20. Not read: 2, 4, 5 and 16 to 19."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Only the callers of this area: detach, reattach, bind, roster result, adoption of remote channels, manual and scheduled trims, start-up sweeps and the end of a download."},
+  {"module": "src/attachments.rs, src/sync.rs, src/messages.rs, src/legacy/adapter.rs, src/legacy/cutover.rs, src/server/agents.rs, src/server/account_leave.rs", "depth": "partial", "note": "Only the functions reached from this area."},
+  {"module": "tests/detach.rs", "depth": "partial", "note": "The export, cache removal, reattach and revoked membership tests were read."},
+  {"module": "LC-002", "depth": "full", "note": "Fixed. The walk over the channel's cache folder runs only when the cache was cleared. As recorded, it has no test of its own."},
+  {"module": "LC-007", "depth": "full", "note": "Fixed. Columns and tuple agree in roster; the named test checks origin and binding_count."},
+  {"module": "LC-008", "depth": "full", "note": "Fixed. The remote roster counts bindings by the local channel ID. No test of its own, as recorded."},
+  {"module": "LC-009", "depth": "full", "note": "Fixed. Quarantined sends are counted, exported and discarded; the named test covers this."},
+  {"module": "LC-011", "depth": "full", "note": "Fixed. Service and client try the same two folders in the same order; the test takes the first name and compares both sides."},
+  {"module": "PQ-014", "depth": "full", "note": "Fixed. Only messages known to be on the share count as held elsewhere; the test covers a pending and a published message."},
+  {"module": "PQ-016", "depth": "full", "note": "Fixed. Reads wait in slices of 100 ms; the test gives up waiting before each part."},
+  {"module": "PQ-066", "depth": "full", "note": "Fixed. The parent is read from reply_to, and the test uses that name."},
+  {"module": "LC2-07", "depth": "full", "note": "Fixed. The state update keeps archived and provisioning; the table test covers stop and start."},
+  {"module": "LC3-05", "depth": "full", "note": "Fixed. The answer comes from RETURNING."},
+  {"module": "LC7-03", "depth": "full", "note": "Fixed. The older channel gives up its name in the same transaction."},
+  {"module": "LC10-04", "depth": "full", "note": "Fixed. Each exported file is flushed before the originals can be deleted."},
+  {"module": "LC11-03", "depth": "full", "note": "Fixed. The export folder and the parents of new folders are flushed."},
+  {"module": "LC11B-01", "depth": "full", "note": "Fixed for the detach export: the command makes the path absolute, the service refuses a relative one, and the test sends one. The export to the old program was seen only in its target check, which also requires an absolute path."},
+  {"module": "LC11B-02", "depth": "full", "note": "Fixed. The start-up sweep removes every pending row with its files; the sweep test covers this."},
+  {"module": "SC11-001", "depth": "full", "note": "Fixed in adoption: the mark is lifted only when an own agent is named; the test covers four starting states."},
+  {"module": "LC12B-001", "depth": "full", "note": "Fixed. The test reads the server's list of codes and compares retryable with the exit code."},
+  {"module": "LC12B-002", "depth": "full", "note": "Fixed. The only own agent is used; several give an error that lists them. In tests/detach.rs the row set to 'no agent on record' is overwritten before the command runs, but the renamed case takes the same fallback, so losing it would fail the test."},
+  {"module": "LC13B-01", "depth": "full", "note": "Fixed. A stopped trim returns what it removed, and both callers go through finish_local_trim, which removes the files before it reports a failed record. The test covers a stop at the second of three threads and a file shared with an unreached one."},
+  {"module": "LC13B-02", "depth": "full", "note": "Fixed. A recorded name that is no longer an own agent is ignored; tests/detach.rs covers it."}
+ ],
+ "checks_run": [
+  "Read and searched the exported source with shell commands. No build, test or program was run, as the brief requires.",
+  "Checked that this report parses as JSON and has the keys and enum values of the schema."
+ ],
+ "limitations": [
+  "All conclusions come from reading. Whether a regression test fails without its fix was judged from its code.",
+  "Large parts of the test modules of journal.rs, file_io.rs, domain.rs and contract.rs were only outlined.",
+  "Earlier findings that lie mainly in service.rs or messages.rs were left to the other pass.",
+  "Behaviour on a full disk, in a power cut and on Windows could not be tried."
+ ],
+ "release_blockers": []
+}

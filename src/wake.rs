@@ -430,7 +430,11 @@ pub fn configure(
 
     let host = request.host.ok_or_else(ErrorBody::invalid_request)?;
     if !HOSTS.contains(&host) {
-        return Err(ErrorBody::unsupported_host());
+        return Err(ErrorBody::new(
+            "unsupported_host",
+            false,
+            format!("Unknown host. Use one of these: {}.", HOSTS.join(", ")),
+        ));
     }
     let launcher = request.launcher.ok_or_else(ErrorBody::invalid_request)?;
     let path = Path::new(launcher);
@@ -1813,9 +1817,11 @@ mod tests {
             host: Some("vim"),
             ..base.clone()
         };
-        assert_eq!(
-            configure(connection, &unknown_host).unwrap_err().code,
-            "unsupported_host"
+        let refused = configure(connection, &unknown_host).unwrap_err();
+        assert_eq!(refused.code, "unsupported_host");
+        assert!(
+            refused.description.ends_with("opencode, omp."),
+            "no `all` here"
         );
         let relative = ConfigureRequest {
             launcher: Some("script.sh"),

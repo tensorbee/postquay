@@ -262,6 +262,20 @@ class ReleaseScriptTests(unittest.TestCase):
                 release.rotate(old, temp / "site", 1)
             with self.assertRaises(SystemExit):
                 release.rotate(old, temp / "site", 0, add_key=new)
+            with self.assertRaises(SystemExit):
+                release.rotate(temp / "missing", temp / "site", 1, add_key=new)
+            self.assertFalse((temp / "site").exists())
+            # The operator works in the folder that is published.
+            before = os.getcwd()
+            os.chdir(temp)
+            try:
+                release.rotate("old", "here", 1, add_key="new.pub")
+            finally:
+                os.chdir(before)
+            self.assertEqual(
+                len(list((temp / "here").rglob("rotation.json.sig"))),
+                len(release.SUPPORTED_TARGETS),
+            )
             result = release.rotate(old, temp / "site", 1, add_key=new)
             self.assertEqual(len(result["rotation"]), len(release.SUPPORTED_TARGETS))
             for path in map(pathlib.Path, result["rotation"]):

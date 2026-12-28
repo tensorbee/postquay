@@ -1,0 +1,197 @@
+{
+ "summary": "The web app, its server routes and the terminal interface are in good shape. Four of the five fixes pending review in this area hold in the code; the focus fix WT13-02 is incomplete for buttons that are disabled while they work. A fresh reading found two more P3 defects: a false empty state on the channel page, and a transfer selection that is lost on every re-read in the terminal. No security defect was found in the browser session code. Everything here comes from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "WT14-01",
+   "title": "The focus fix of WT13-02 does nothing when the button that opened the dialog was switched off while it worked",
+   "category": "accessibility",
+   "location": "web/src/components/ui/dialog.tsx:22-37 (placeNow use, goBack); triggered from web/src/pages/computers.tsx:44-55 and web/src/pages/settings.tsx:78-87",
+   "evidence": "Follow-up of WT13-02. `before.current = placeNow()` is read when the dialog opens. 'Connect a computer' has `disabled={busy}`, and its dialog (the link, or 'Confirm it is you') opens only after a request has answered, while or after the button was disabled. By the HTML focus rules a disabled button is no longer focusable and document.activeElement becomes <body>. goBack then calls body.focus(), which does nothing, and compares document.activeElement with before.current: both are <body>, so the fallback to the page heading is skipped. event.preventDefault() has also switched off Radix's own handling. The regression test ('the keyboard returns to where it was when a dialog closes') opens the password dialog, whose button is never disabled, and jsdom does not apply this focus rule, so the case is not covered.",
+   "reproduction": "In Chrome open Computers, Tab to 'Connect a computer', press Enter, wait for the link dialog, press Escape or Done. document.activeElement is <body>; the next Tab starts at the top of the page. The same happens with 'Add passkey' in Settings when the server first asks for a recent sign-in. Derived from the code and the HTML focus rules; no browser was run in this review.",
+   "root_cause": "<body> is recorded as the place to return to, and the check for 'focus could not be restored' treats body as restored.",
+   "impact": "Keyboard and screen reader users lose their place after a main task (WCAG 2.4.3). No data or security impact.",
+   "recommendation": "Treat body (or null) as no place: go to the heading when before.current is null, is document.body, or did not take the focus. Better, remember the pressed button before it is disabled, for example with aria-disabled while busy instead of disabled, so focus returns to the button itself.",
+   "tradeoffs": "The heading fallback is one condition. Returning to the button needs a small change to Button or useAction, and aria-disabled needs its own click guard.",
+   "verification": "A test that opens a dialog with activeElement at body and expects the H1 (or button) after Escape, and a check of the Connect flow in real Chrome by keyboard.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT14-02",
+   "title": "The channel page says 'No messages yet' while messages are still loading and when loading failed",
+   "category": "ui-state",
+   "location": "web/src/pages/channels.tsx:384-387 (ChannelView), useMessages in the same file",
+   "evidence": "The empty text is shown when `threads.length === 0 && detail.data`. detail.data arrives first, and only then does useMessages start its first read; `messages` is [] until every page and the starts of older conversations were read. useMessages keeps `loaded` in a ref and does not return it, so the page cannot tell 'empty' from 'not read yet'. After a failed first read `error` is set and messages stay [], so the problem box and 'No messages yet. They appear here as agents write.' are shown together.",
+   "reproduction": "Open a channel with messages on a slow connection: between the answer of GET /channels/{id} and the last answer of GET /channels/{id}/messages the list says there are none. Or let the messages request fail (server error or the 30 second read limit): the error and the claim that there are no messages stand side by side.",
+   "root_cause": "Empty, loading and failed are one state in the view.",
+   "impact": "A person is told that a channel has no messages when it has. Short on a fast network, up to the 30 second limit for each read on a bad one, and lasting after a failure until the next reading succeeds.",
+   "recommendation": "Return whether the first reading finished from useMessages as state, and show the empty text only then and without an error; show 'Loading messages' before that.",
+   "tradeoffs": "One more state value, reset when the channel changes.",
+   "verification": "A web test that holds back the messages answer and expects no empty text, one that refuses it and expects only the error, and one with an empty answer that expects the text.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT14-03",
+   "title": "In the terminal a transfer must be chosen, previewed and confirmed within 30 seconds, and reading again drops the whole selection",
+   "category": "usability",
+   "location": "src/tui.rs:3770-3799 (CoordinationRead result), 5493-5497 (transfer_preview), 5945-5956 (TransferConfirm), 4381-4390 (coord_mutation_block)",
+   "evidence": "transfer_preview and the TRANSFER confirmation both require a coordination read younger than COORDINATION_STALE_AFTER (30 s, src/snapshot.rs:31). fetched_at is set only by the coordination read; choosing items or a successful preview does not renew it. When it is too old the person is told to press R. The successful read then runs transfer_selection.clear(), sets transfer_target to 0 and, because marked_id() has no Transfer case, moves the mark to the first line. Handover, Departure and Coordinator keep their mark across the same read. The server's own checks do not need this: the preview is bound to revisions and the server refuses a superseded one. The policy form had the same problem and was fixed as WT9-04.",
+   "reproduction": "Press T on a remote channel with several work items, choose items with Space and a target with T, taking more than 30 seconds. Enter is refused with 'Coordination is stale'. Press R: every [x] and the target are gone. Choosing again takes as long as before. The same happens if the time runs out in the TRANSFER window: Esc, R, and everything has to be chosen again.",
+   "root_cause": "The read replaces the list and resets the person's choice instead of carrying over what still exists by ID.",
+   "impact": "A transfer of many items can be impossible to finish for a slow reader or a screen reader user, and the target silently falls back to the first member. The CLI remains as a way round. Nothing is transferred by mistake, because the confirmation names the target.",
+   "recommendation": "After a read keep the selected work and duty IDs that are still in the list, the coordinator choice, the target by agent ID and the marked line by ID. Drop only what is gone and say so. The documented 30 second rule can stay.",
+   "tradeoffs": "A kept selection may cover an item whose revision changed; the new preview shows and pins the new revision, so consent is still given to the current state.",
+   "verification": "A tui test: select two items and the second target, apply a new CoordinationRead result with the rows reordered and one item gone, and expect the remaining item, the target and the mark to be kept.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The browser session is well separated: strict cookies, an Origin check, a token bound to the session, view-only sessions from the command line, and a recent proof for anything that gives a lasting way in.",
+  "Message text is rendered as plain text under a policy without inline or outside scripts.",
+  "Pages hold on to the identity they were loaded with and do not act for whoever signed in from another tab.",
+  "Late results in the terminal are matched to the view, channel and preview they belong to, and confirmations name what they change.",
+  "Uncertain outcomes block the next change until a newer snapshot."
+ ],
+ "coverage": [
+  {
+   "module": "WT13-01",
+   "depth": "full",
+   "note": "open_grant_form uses marked_member, which includes the own agent, and the form names the agent. The test compares the form's value with the marked own agent and would fail with the earlier filter."
+  },
+  {
+   "module": "WT13-02",
+   "depth": "full",
+   "note": "Fixed for buttons that stay enabled, for menu entries and for a removed opener. Incomplete for buttons disabled while they work: WT14-01."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "full",
+   "note": "UpdateApply carries the confirmed version, update() passes it to fetch_metadata, and is_asked_for refuses a manifest with another version. The refusal test checks code and the installed link."
+  },
+  {
+   "module": "WT13-04",
+   "depth": "full",
+   "note": "Join and Approve separate a refusal from no answer and offer Try again. The test covers both directions."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "full",
+   "note": "replace() links sessions of the same person and organisation only, goes_on() follows the line to the newest and uploads.rs uses it. Sign-out ends the line. The test covers proof, sign-out and another person."
+  },
+  {
+   "module": "WT9-04",
+   "depth": "full",
+   "note": "The policy form reads again and keeps what was typed. The transfer view has the same problem: WT14-03."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "A failed identity refresh clears the state; test present."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "One shared question, closed only by its own answer; two tests present."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "partial",
+   "note": "readPages refuses a mixture of retention revisions and reads again; read in code and its test name, not mutated."
+  },
+  {
+   "module": "WT5-04",
+   "depth": "partial",
+   "note": "onopen triggers a catch-up and bursts are coalesced; read in code."
+  },
+  {
+   "module": "WT7-01",
+   "depth": "full",
+   "note": "awaits() compares the preview body with the pending transfer."
+  },
+  {
+   "module": "WT8-01",
+   "depth": "full",
+   "note": "is_where_asked() keeps a late result from moving another screen."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "All product source files read except the logo. pages.test.tsx read in part; session, threads, approvals and clipboard tests not read."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Only searched for one text; not rebuilt or compared."
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "full",
+   "note": "Routes, policy header, cookies, origin and token checks read."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "full",
+   "note": "Handlers and live feed read."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "Product code read; tests read only for WT12-01."
+  },
+  {
+   "module": "src/server/web/passwords.rs",
+   "depth": "partial",
+   "note": "Product code read; tests in part."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, results, workers and main loop read. Most view parsers (lines 700-2220 and 2465-2650) and most tests not read."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live drawing read (lines 195-2890); the offline demo drawing was not."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Text read and compared with the web app and terminal keys; pictures not checked."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "not_read",
+   "note": "Not reached."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell tools only",
+  "Extracted the text of docs/guide/index.html in memory and compared it with the code",
+  "Compared the audit actions allowed by schema 017 with the sentences in settings.tsx: all are covered",
+  "Compared stateOf in threads.ts with derive_for in src/threads.rs",
+  "Checked that this report parses as JSON and has the required keys"
+ ],
+ "limitations": [
+  "The brief forbids building or running, so no browser, terminal, axe or test run was made. The results in evidence.md are the implementer's.",
+  "WT14-01 rests on the HTML focus rules and was not seen in a real browser.",
+  "Colour contrast, zoom, screen reader output and terminal rendering were not observed.",
+  "See coverage for files read only in part and for the operator reference, which was not read."
+ ],
+ "release_blockers": []
+}

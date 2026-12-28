@@ -1,9 +1,15 @@
 import { Dialog as Radix } from 'radix-ui'
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 
+/** The last place of the keyboard. A button that is switched off while it works loses it. */
+let last: Element | null = null
+document.addEventListener('focusin', (event) => {
+  if (event.target instanceof Element) last = event.target
+})
+
 /** Where the keyboard was. An entry of a menu goes away with it, its button stays. */
 function placeNow(): Element | null {
-  const place = document.activeElement
+  const place = document.activeElement === document.body ? last : document.activeElement
   const menu = place?.closest('[role=menu]')
   return menu ? document.getElementById(menu.getAttribute('aria-labelledby') ?? '') : place
 }

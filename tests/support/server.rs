@@ -251,6 +251,10 @@ pub fn operator(address: SocketAddr, args: &[&str]) -> Value {
         .output()
         .expect("run the server command");
     let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !text.contains('\u{202e}'),
+        "it would turn a terminal around"
+    );
     let value: Value = serde_json::from_str(text.trim())
         .unwrap_or_else(|error| panic!("invalid envelope {text:?}: {error}"));
     assert!(output.status.success(), "server {args:?} failed: {value}");

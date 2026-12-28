@@ -545,20 +545,17 @@ fn export_pending(
         .take_while(|folder| !folder.exists())
         .filter_map(Path::parent)
         .collect();
-    std::fs::create_dir_all(directory).map_err(|_| ErrorBody::export_failed())?;
+    // Others may use a folder that is there already. The files are private anyway.
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| ErrorBody::export_failed())?;
-        let mode = std::fs::metadata(directory)
-            .map_err(|_| ErrorBody::export_failed())?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(ErrorBody::export_failed());
-        }
+        use std::os::unix::fs::DirBuilderExt;
+        folder.mode(0o700);
     }
+    folder
+        .create(directory)
+        .map_err(|_| ErrorBody::export_failed())?;
     let mut rows: Vec<(String, String, Option<String>, String)> = Vec::new();
     {
         let mut statement = connection
@@ -2524,10 +2521,31 @@ mod tests {
         let channel_id = remote_channel(&mut journal);
         quarantined_send(journal.connection(), &channel_id);
         let folder = tempfile::tempdir().unwrap();
-        assert_eq!(
-            export_pending(journal.connection(), &channel_id, folder.path()).unwrap(),
-            1
-        );
+        // One folder that others use too, and one that is made for this.
+        #[cfg(unix)]
+        let mode = |path: &Path, set: Option<u32>| {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(mode) = set {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        #[cfg(unix)]
+        mode(folder.path(), Some(0o755));
+        for place in [folder.path().to_owned(), folder.path().join("new/one")] {
+            let exported = export_pending(journal.connection(), &channel_id, &place);
+            assert_eq!(exported.unwrap(), 1);
+            #[cfg(unix)]
+            for entry in std::fs::read_dir(&place).unwrap() {
+                let path = entry.unwrap().path();
+                assert!(path.is_dir() || mode(&path, None) == 0o600);
+            }
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(folder.path(), None), 0o755);
+            assert_eq!(mode(&folder.path().join("new/one"), None), 0o700);
+        }
         let transaction = journal.connection_mut().transaction().unwrap();
         discard_pending_rows(&transaction, &channel_id).unwrap();
         transaction.commit().unwrap();
