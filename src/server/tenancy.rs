@@ -267,13 +267,22 @@ pub fn add_member(
                 "member_add",
                 &now_text,
             )?;
+            // Somebody who comes back keeps their kind and first date.
+            let (kind, created_at): (String, String) = transaction
+                .query_row(
+                    "SELECT kind, created_at FROM org_memberships
+                     WHERE org_id = ?1 AND account_id = ?2",
+                    params![context.org.org_id, account_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| AuthError::Internal)?;
             transaction.commit().map_err(|_| AuthError::Internal)?;
             return Ok(MemberRecord {
                 account_id,
                 role: input.role,
-                kind: input.kind,
+                kind: OrgKind::parse(&kind).ok_or(AuthError::Internal)?,
                 state: MembershipState::Active,
-                created_at: now_text,
+                created_at,
             });
         }
     };

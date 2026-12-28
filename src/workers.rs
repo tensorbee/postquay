@@ -3533,10 +3533,13 @@ fn transition_preview(
     agent_id: &str,
     mut body: Value,
 ) -> Result<Value, WorkerFailure> {
-    let session_id = ensure_session(
-        cache, sessions, identity, store, remote, channel_id, agent_id,
-    )?;
-    body["session_id"] = serde_json::json!(session_id);
+    // An override is the act of an administrator, not of an agent.
+    if body["action"] != "override" {
+        let session_id = ensure_session(
+            cache, sessions, identity, store, remote, channel_id, agent_id,
+        )?;
+        body["session_id"] = serde_json::json!(session_id);
+    }
     remote_body(cache, identity, store, remote, |token| {
         remote.transition_preview(&identity.origin, token, channel_id, &body)
     })

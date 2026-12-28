@@ -535,7 +535,8 @@ pub fn reply_remote_with_attachments(
         return Err(wrong_field("requires_response", "is only for a question"));
     }
     let allow_queue = optional_bool(fields, "allow_queue")?.unwrap_or(false);
-    let lease_id = optional_string(fields, "lease_id")?;
+    let lease_id = optional_string(fields, "lease_id")?
+        .map(|id| Uuid::parse_str(id).map_or_else(|_| id.to_owned(), |id| id.to_string()));
     let fencing = optional_i64(fields, "fencing")?;
     match (&lease_id, fencing) {
         (None, None) => {}
@@ -557,7 +558,7 @@ pub fn reply_remote_with_attachments(
         subject.to_owned(),
         body.to_owned(),
         allow_queue,
-        lease_id.map(str::to_owned),
+        lease_id,
         fencing,
         staged,
         &[],
@@ -1198,6 +1199,8 @@ pub struct WaitingUpload {
     pub allow_queue: bool,
     /// It was sent once without an answer, so only its receipt may settle it.
     pub uncertain: bool,
+    /// An earlier run of the service may have sent it.
+    pub may_have_arrived: bool,
 }
 
 /// `None` means the send was discarded, held or settled.
@@ -1209,7 +1212,14 @@ pub fn waiting_upload(
 ) -> Result<Option<WaitingUpload>, ErrorBody> {
     connection
         .query_row(
-            "SELECT allow_queue, state = 'uncertain' FROM outbox
+            "SELECT allow_queue, state = 'uncertain',
+                    may_have_arrived = 1 AND NOT EXISTS(
+                        SELECT 1 FROM upload_progress up
+                        WHERE up.channel_id = outbox.channel_id
+                          AND up.sender_agent_id = outbox.sender_agent_id
+                          AND up.operation_id = outbox.operation_id
+                          AND (up.state <> 'complete' OR up.upload_id IS NULL))
+             FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
                AND state IN ('queued', 'uncertain')",
             params![channel_id, agent_id, operation_id],
@@ -1217,6 +1227,7 @@ pub fn waiting_upload(
                 Ok(WaitingUpload {
                     allow_queue: row.get(0)?,
                     uncertain: row.get(1)?,
+                    may_have_arrived: row.get(2)?,
                 })
             },
         )
@@ -3089,7 +3100,9 @@ pub fn inbox(
             "SELECT m.event_sequence, m.message_id, m.thread_id, m.parent_id,
                     s.display_name, m.kind, m.subject, m.requires_response, m.created_at,
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id,
+                    CASE WHEN m.evicted_at IS NOT NULL
+                         THEN COALESCE(m.eviction_reason, 'local_trim') END
              FROM messages m
              CROSS JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
@@ -3126,6 +3139,7 @@ pub fn inbox(
                         "hostname": row.get::<_, String>(13)?,
                         "session_id": row.get::<_, String>(14)?,
                     },
+                    "removed": row.get::<_, Option<String>>(15)?,
                 }))
             },
         )
@@ -3152,7 +3166,11 @@ pub fn inbox(
             summaries.insert(thread_id.clone(), summary);
         }
         let summary = summaries.get(&thread_id).expect("summary cached above");
-        if open && summary.state == Some(threads::ThreadState::Resolved) {
+        // Nobody can answer what is not there any more.
+        if open
+            && (summary.state == Some(threads::ThreadState::Resolved)
+                || !value["removed"].is_null())
+        {
             continue;
         }
         if messages.len() >= limit {
@@ -3245,7 +3263,9 @@ pub fn thread(
                     s.display_name, r.display_name, m.kind, m.subject, m.body,
                     m.requires_response, m.created_at,
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id,
+                    CASE WHEN m.evicted_at IS NOT NULL
+                         THEN COALESCE(m.eviction_reason, 'local_trim') END
              FROM messages m
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
@@ -3277,6 +3297,7 @@ pub fn thread(
                     "hostname": row.get::<_, String>(14)?,
                     "session_id": row.get::<_, String>(15)?,
                 },
+                "removed": row.get::<_, Option<String>>(16)?,
             }))
         })
         .map_err(|_| journal_error())?;
@@ -4555,7 +4576,24 @@ mod tests {
         );
         for message in open["messages"].as_array().expect("messages") {
             assert_ne!(message["thread_state"].as_str(), Some("resolved"));
+            assert!(message["removed"].is_null());
         }
+
+        // Nobody can answer a message that is gone, and it does not look empty.
+        journal
+            .connection()
+            .execute(
+                "UPDATE messages SET body = '', evicted_at = '2026-02-01T00:00:00Z',
+                     eviction_reason = 'server_retirement' WHERE message_id = ?1",
+                [&roots[0]],
+            )
+            .unwrap();
+        let read = |open| inbox(journal.connection(), &owner, open, MAX_INBOX, None).unwrap();
+        assert_eq!(read(true)["count"].as_u64(), Some(1));
+        let all = read(false);
+        assert_eq!(all["messages"][0]["removed"], "server_retirement");
+        let thread = thread(journal.connection(), &owner, &roots[0]).unwrap();
+        assert_eq!(thread["messages"][0]["removed"], "server_retirement");
     }
 
     fn local_context(channel_id: &str, agent_id: &str, agent: &str) -> Context {

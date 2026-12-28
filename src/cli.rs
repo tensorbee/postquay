@@ -352,6 +352,16 @@ enum Route {
         name: String,
         holder: Option<String>,
     },
+    CoordinationOverridePreview {
+        profile: String,
+        channel: String,
+        target: String,
+        work: Vec<String>,
+        duties: Vec<String>,
+        include_coordinator: bool,
+        handover_ref: Option<String>,
+        reconcile_required: bool,
+    },
     CoordinationOverride {
         profile: String,
         channel: String,
@@ -534,6 +544,25 @@ pub fn run(args: Vec<String>) -> ExitCode {
             &channel,
             &name,
             holder.as_deref(),
+        )),
+        Route::CoordinationOverridePreview {
+            profile,
+            channel,
+            target,
+            work,
+            duties,
+            include_coordinator,
+            handover_ref,
+            reconcile_required,
+        } => service_result(service::coordination_override_preview(
+            &profile,
+            &channel,
+            &target,
+            &work,
+            &duties,
+            include_coordinator,
+            handover_ref.as_deref(),
+            reconcile_required,
         )),
         Route::CoordinationOverride {
             profile,
@@ -1259,8 +1288,66 @@ fn route_uninstall(args: &[String]) -> Route {
     Route::Uninstall(options)
 }
 
+/// `coordination override-preview`: `--work` and `--duty` may be repeated.
+fn route_override_preview(args: &[String]) -> Route {
+    let mut lists: [Vec<String>; 2] = Default::default();
+    let mut others = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let list = match arg.as_str() {
+            "--work" => 0,
+            "--duty" => 1,
+            _ => {
+                others.push(arg.clone());
+                continue;
+            }
+        };
+        match args.next() {
+            Some(id) if Uuid::parse_str(id).is_ok() => lists[list].push(id.clone()),
+            _ => return Route::Failure(ErrorBody::invalid_payload()),
+        }
+    }
+    let [work, duties] = lists;
+    let flags = ["profile", "channel", "target", "handover-ref"];
+    let switches = ["include-coordinator", "reconcile-required", "json"];
+    let (positionals, mut values, switches) = match parse_command_args(&others, &flags, &switches) {
+        Ok(parsed) => parsed,
+        Err(error) => return Route::Failure(error),
+    };
+    let (Some(profile), Some(channel), Some(target), true, true) = (
+        values.remove("profile"),
+        values.remove("channel"),
+        values.remove("target"),
+        positionals.is_empty(),
+        switches.contains("json"),
+    ) else {
+        return Route::Failure(ErrorBody::unsupported());
+    };
+    let handover_ref = values.remove("handover-ref");
+    let include_coordinator = switches.contains("include-coordinator");
+    let nothing = work.is_empty() && duties.is_empty() && !include_coordinator;
+    if nothing
+        || std::iter::once(&target)
+            .chain(&handover_ref)
+            .any(|id| Uuid::parse_str(id).is_err())
+    {
+        return Route::Failure(ErrorBody::invalid_payload());
+    }
+    Route::CoordinationOverridePreview {
+        profile,
+        channel,
+        target,
+        work,
+        duties,
+        include_coordinator,
+        handover_ref,
+        reconcile_required: switches.contains("reconcile-required"),
+    }
+}
+
 fn route_coordination(args: &[String]) -> Route {
     match args {
+        [command, rest @ ..] if command == "override-preview" => route_override_preview(rest),
         [
             duty,
             create,
@@ -4951,7 +5038,13 @@ fn channel_lifecycle_action(
 
 fn bind_command(path: String, channel: String, agent: String, profile: Option<String>) -> ExitCode {
     match absolute_path(&path) {
-        Ok(path) => service_result(service::bind(&path, &channel, &agent, profile.as_deref())),
+        Ok(path) => service_result(service::bind(
+            &path,
+            &channel,
+            &agent,
+            profile.as_deref(),
+            false,
+        )),
         Err(error) => failure(error),
     }
 }
@@ -6267,6 +6360,12 @@ All commands:
   postquay coordination duty create --profile NAME --channel NAME --name NAME [--holder AGENT_ID] --json
                                 Create one named duty as a channel or
                                 organisation admin.
+  postquay coordination override-preview --profile NAME --channel NAME --target AGENT_ID [--work ID]... [--duty ID]... [--include-coordinator] [--handover-ref MESSAGE_ID] [--reconcile-required] --json
+                                Show what an operator override would give to an
+                                agent. The answer holds the preview_id and the
+                                phrase to confirm. Work and duties need the ID
+                                of a committed status message with the handover,
+                                or --reconcile-required when there is none.
   postquay coordination override --profile NAME --channel NAME --preview PREVIEW_ID --reason REASON --confirm PHRASE [--reconcile-required] --json
                                 Apply an audited operator override. The phrase
                                 is OVERRIDE followed by the first 8 characters
@@ -6275,7 +6374,8 @@ All commands:
   postquay agent inbox [--open] [--limit N] [--cursor C] --json
                                 List messages addressed to this agent in
                                 committed order, one page at a time. `--open`
-                                excludes only resolved threads. `--limit` is
+                                excludes resolved threads and messages that are
+                                gone (`removed` says why). `--limit` is
                                 1..=100; without it the first page carries up
                                 to 100 items, the pre-F-049 bound. The opaque
                                 `next_cursor` continues after the last returned
@@ -6829,6 +6929,35 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_override_preview_names_what_it_moves() {
+        let id = "00000000-0000-4000-8000-0000000000e1";
+        let start = ["coordination", "override-preview", "--profile", "ops"];
+        let command =
+            |more: &[&str]| args(&[&start[..], &["--channel", "c", "--json"], more].concat());
+        let full = command(&["--target", id, "--work", id, "--duty", id, "--work", id]);
+        match route(&full, false) {
+            Route::CoordinationOverridePreview { work, duties, .. } => {
+                assert_eq!((work.len(), duties.len()), (2, 1));
+            }
+            _ => panic!("the command is known"),
+        }
+        for (wrong, code) in [
+            (command(&["--target", id]), "invalid_payload"),
+            (command(&["--target", id, "--work"]), "invalid_payload"),
+            (command(&["--include-coordinator"]), "unsupported_command"),
+        ] {
+            match route(&wrong, false) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{wrong:?}"),
+                _ => panic!("{wrong:?}"),
+            }
+        }
+        match route(&full, true) {
+            Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
+            _ => panic!("an agent may not"),
+        }
     }
 
     #[test]

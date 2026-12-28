@@ -811,6 +811,25 @@ fn remove_expired(
     Ok(())
 }
 
+/// A computer connects again. Whoever still has an old credential of it is not
+/// that computer. The old ones are removed, because a revoked one that is shown
+/// again would end the new sign-in as well.
+pub(crate) fn forget_device_credentials(
+    transaction: &rusqlite::Transaction<'_>,
+    device_id: &str,
+    org_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    revoke_device_credentials(transaction, device_id, org_id, now_text)?;
+    transaction
+        .execute(
+            "DELETE FROM refresh_credentials WHERE device_id = ?1 AND org_id = ?2",
+            params![device_id, org_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
 fn revoke_device_credentials(
     transaction: &rusqlite::Transaction<'_>,
     device_id: &str,

@@ -2508,8 +2508,12 @@ pub fn bind(
     channel: &str,
     agent: &str,
     profile: Option<&str>,
+    local: bool,
 ) -> Result<Value, ServiceError> {
     let mut fields = Map::new();
+    if local {
+        fields.insert("local".into(), json!(true));
+    }
     fields.insert("path".into(), json!(path));
     fields.insert("channel".into(), json!(channel));
     fields.insert("agent".into(), json!(agent));
@@ -2840,6 +2844,36 @@ pub fn coordination_override(
     )
 }
 
+/// What an override would move. The answer holds the ID and the phrase that
+/// [`coordination_override`] needs.
+#[allow(clippy::too_many_arguments)]
+pub fn coordination_override_preview(
+    profile: &str,
+    channel: &str,
+    target_agent_id: &str,
+    work_ids: &[String],
+    duty_ids: &[String],
+    include_coordinator: bool,
+    handover_ref: Option<&str>,
+    reconcile_required: bool,
+) -> Result<Value, ServiceError> {
+    request_with(
+        "coordination_override_preview",
+        json!({
+            "profile": profile,
+            "channel": channel,
+            "action": "override",
+            "target_agent_id": target_agent_id,
+            "work_ids": work_ids,
+            "duty_ids": duty_ids,
+            "include_coordinator": include_coordinator,
+            "handover_ref": handover_ref,
+            "reconcile_required": reconcile_required,
+        }),
+        false,
+    )
+}
+
 /// Explicit hydration of one remote attachment (F-030). A verified row answers
 /// without a network call; a remote or corrupt row starts a download.
 pub fn attachment(session: &str, message_id: &str, file_id: i64) -> Result<Value, ServiceError> {
@@ -3112,6 +3146,7 @@ fn client_read_timeout(command: &str) -> Duration {
         | "agent_transition_apply"
         | "coordination_duty_create"
         | "coordination_override"
+        | "coordination_override_preview"
         | "queue_resubmit"
         | "legacy_import"
         | "legacy_cutover_plan"
@@ -5280,8 +5315,13 @@ impl PendingUpload {
                 &self.agent_id,
                 &self.operation_id,
             );
-            if waiting.is_ok_and(|waiting| waiting.is_some_and(|waiting| waiting.allow_queue)) {
+            let waiting = waiting.ok().flatten();
+            if waiting.is_some_and(|waiting| waiting.allow_queue) {
                 self.end = UploadEnd::Waiting;
+            } else if waiting.is_some_and(|waiting| waiting.may_have_arrived) {
+                // The last run may have sent it. Only its receipt tells.
+                self.phase = UploadPhase::Publish;
+                self.stop_unanswered(journal);
             } else {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
             }
@@ -5737,7 +5777,7 @@ fn evidence_to_check(
 ) -> Vec<PathBuf> {
     let Some(evidence) = fields
         .get("evidence")
-        .and_then(|value| attachments::parse_evidence(value).ok())
+        .and_then(|value| given_evidence(value).ok())
     else {
         return Vec::new();
     };
@@ -5769,6 +5809,17 @@ fn standard_id(typed: &str) -> String {
     Uuid::parse_str(typed).map_or_else(|_| typed.to_owned(), |id| id.to_string())
 }
 
+/// The evidence of a new message, with its message IDs as they are stored.
+fn given_evidence(value: &Value) -> Result<Vec<attachments::EvidenceRef>, ErrorBody> {
+    let mut value = value.clone();
+    for item in value.as_array_mut().into_iter().flatten() {
+        if let Some(Value::String(id)) = item.get_mut("message_id") {
+            *id = standard_id(id);
+        }
+    }
+    attachments::parse_evidence(&value)
+}
+
 /// Check the explicit evidence list of a resolution against this client's own
 /// journal (S5-R5). Every reference must be a committed attachment of a message
 /// in the same channel and thread; a remote attachment must already be
@@ -5784,7 +5835,7 @@ fn check_resolution_evidence(
 ) -> Result<(Vec<attachments::EvidenceRef>, Option<String>), ErrorBody> {
     let evidence = match fields.get("evidence") {
         None | Some(Value::Null) => Vec::new(),
-        Some(value) => attachments::parse_evidence(value)?,
+        Some(value) => given_evidence(value)?,
     };
     if evidence.is_empty() {
         return Ok((Vec::new(), None));
@@ -6751,7 +6802,7 @@ fn dispatch_async(
                         "confirmed",
                     ],
                 )?;
-                let binding_id = field(value, "binding")?;
+                let binding_id = &*standard_id(field(value, "binding")?);
                 if Uuid::parse_str(binding_id).is_err() {
                     return Err(invalid_request());
                 }
@@ -8966,6 +9017,7 @@ fn dispatch_async(
                     .get("message_id")
                     .and_then(Value::as_str)
                     .ok_or_else(invalid_payload)?;
+                let message_id = &*standard_id(message_id);
                 if Uuid::parse_str(message_id).is_err() {
                     return Err(invalid_payload());
                 }
@@ -9282,9 +9334,10 @@ fn legacy_operator_refusal(
         | "channel_account_leave"
         | "agent_rename"
         | "agent_assign" => "leave",
-        "coordination_grant" | "coordination_duty_create" | "coordination_override" => {
-            "coordination"
-        }
+        "coordination_grant"
+        | "coordination_duty_create"
+        | "coordination_override"
+        | "coordination_override_preview" => "coordination",
         "channel_lifecycle_preview" => "preview",
         "channel_archive" => "archive",
         "channel_restore" => "restore",
@@ -10963,6 +11016,9 @@ fn remote_command(
         "coordination_duty_create" => Some(coordination_duty_create_command(
             value, request_id, journal, profiles, workers,
         )),
+        "coordination_override_preview" => Some(transition_preview_operator_command(
+            value, request_id, journal, profiles, workers,
+        )),
         "coordination_override" => Some(coordination_override_command(
             value, request_id, journal, profiles, workers,
         )),
@@ -11685,7 +11741,7 @@ fn channel_leave_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let preview_id = field(value, "preview_id")?;
+        let preview_id = &*standard_id(field(value, "preview_id")?);
         if Uuid::parse_str(preview_id).is_err() {
             return Err(invalid_request());
         }
@@ -12062,7 +12118,7 @@ fn history_apply_command(
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "preview_id"])?;
-        let preview_id = field(value, "preview_id")?;
+        let preview_id = &*standard_id(field(value, "preview_id")?);
         if Uuid::parse_str(preview_id).is_err() {
             return Err(invalid_request());
         }
@@ -12786,7 +12842,7 @@ fn history_retrieve_command(
             ],
         )?;
         let channel = field(value, "channel")?;
-        let thread_id = field(value, "thread")?;
+        let thread_id = &*standard_id(field(value, "thread")?);
         if Uuid::parse_str(thread_id).is_err() {
             return Err(invalid_request());
         }
@@ -12930,7 +12986,7 @@ fn resolve_history_channel(
                  FROM channels c
                  LEFT JOIN profiles p ON p.profile_id = c.profile_id
                  WHERE c.channel_id = ?1 AND (?2 IS NULL OR p.name = ?2)",
-                rusqlite::params![channel, profile],
+                rusqlite::params![standard_id(channel), profile],
                 |row| {
                     Ok(bindings::ChannelRef {
                         channel_id: row.get(0)?,
@@ -13253,7 +13309,7 @@ fn history_trim_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let preview_id = field(value, "preview_id")?;
+        let preview_id = &*standard_id(field(value, "preview_id")?);
         let confirm = field(value, "confirm")?;
         if Uuid::parse_str(preview_id).is_err() {
             return Err(invalid_request());
@@ -13331,7 +13387,7 @@ fn history_cancel_command(
                 first.name
             }
         };
-        let job_id = field(value, "job_id")?;
+        let job_id = &*standard_id(field(value, "job_id")?);
         if Uuid::parse_str(job_id).is_err() {
             return Err(ErrorBody::invalid_payload());
         }
@@ -13396,7 +13452,7 @@ fn job_status_command(
                 first.name
             }
         };
-        let job_id = field(value, "job_id")?;
+        let job_id = &*standard_id(field(value, "job_id")?);
         if Uuid::parse_str(job_id).is_err() {
             return Err(ErrorBody::invalid_payload());
         }
@@ -13740,7 +13796,7 @@ fn claim_command(
             ],
         )?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
-        let message_id = field(value, "message_id")?;
+        let message_id = &*standard_id(field(value, "message_id")?);
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(message_id).is_err() {
             return Err(invalid_request());
         }
@@ -13826,7 +13882,7 @@ fn renew_lease_command(
             ],
         )?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
-        let lease_id = field(value, "lease_id")?;
+        let lease_id = &*standard_id(field(value, "lease_id")?);
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
             return Err(invalid_request());
         }
@@ -13900,7 +13956,7 @@ fn release_lease_command(
             ],
         )?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
-        let lease_id = field(value, "lease_id")?;
+        let lease_id = &*standard_id(field(value, "lease_id")?);
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(lease_id).is_err() {
             return Err(invalid_request());
         }
@@ -13977,8 +14033,8 @@ fn effect_record_command(
             ],
         )?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
-        let lease_id = field(value, "lease_id")?;
-        let effect_id = field(value, "effect_id")?;
+        let lease_id = &*standard_id(field(value, "lease_id")?);
+        let effect_id = &*standard_id(field(value, "effect_id")?);
         let effect_ref = field(value, "effect_ref")?;
         let phase = field(value, "phase")?;
         if Uuid::parse_str(operation_id).is_err()
@@ -14108,7 +14164,7 @@ fn effect_resolve_command(
             ],
         )?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
-        let effect_id = field(value, "effect_id")?;
+        let effect_id = &*standard_id(field(value, "effect_id")?);
         let resolution = field(value, "resolution")?;
         if Uuid::parse_str(operation_id).is_err() || Uuid::parse_str(effect_id).is_err() {
             return Err(invalid_request());
@@ -14268,12 +14324,19 @@ fn transition_preview_operator_command(
                 "include_coordinator",
                 "handover_ref",
                 "proposal_id",
+                "reconcile_required",
             ],
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
         let action = field(value, "action")?;
-        operator_transition_action(action)?;
+        // It is asked for by its own command, which no other screen or agent uses.
+        let is_override =
+            value.get("command").and_then(Value::as_str) == Some("coordination_override_preview");
+        if is_override != (action == "override") {
+            operator_transition_action(action)?;
+            return Err(invalid_request());
+        }
         let target = optional_uuid(value, "target_agent_id")?;
         let successor = optional_uuid(value, "successor_agent_id")?;
         let work_ids = uuid_array(value, "work_ids")?;
@@ -14287,8 +14350,12 @@ fn transition_preview_operator_command(
         if successor.is_some() {
             return Err(invalid_request());
         }
+        let reconcile_required = optional_flag(value, "reconcile_required")?;
+        if reconcile_required && !is_override {
+            return Err(invalid_request());
+        }
         match action {
-            "offer" | "request" => {
+            "offer" | "request" | "override" => {
                 if target.is_none()
                     || proposal_id.is_some()
                     || (work_ids.is_empty() && duty_ids.is_empty() && !include_coordinator)
@@ -14308,12 +14375,18 @@ fn transition_preview_operator_command(
                 }
             }
         }
-        let (resolved, agent_id) = resolve_operator_channel(
-            journal.connection(),
-            channel,
-            profile,
-            ErrorBody::unsupported_transitions,
-        )?;
+        // An administrator needs no agent of their own to override.
+        let (resolved, agent_id) = if is_override {
+            let resolved = bindings::resolve_channel(journal.connection(), channel, Some(profile))?;
+            (resolved, String::new())
+        } else {
+            resolve_operator_channel(
+                journal.connection(),
+                channel,
+                profile,
+                ErrorBody::unsupported_transitions,
+            )?
+        };
         let row = profile_access(journal, profiles, workers, profile)?;
         let remote_channel_id = resolved
             .remote_channel_id
@@ -14337,6 +14410,9 @@ fn transition_preview_operator_command(
         }
         if let Some(proposal_id) = proposal_id {
             body["proposal_id"] = json!(proposal_id);
+        }
+        if reconcile_required {
+            body["reconcile_required"] = json!(true);
         }
         let receiver = workers
             .submit(
@@ -14667,7 +14743,11 @@ fn transition_command(
         if !matches!(action, "request" | "release" | "acknowledge") {
             return Err(invalid_request());
         }
-        let event_id = value.get("event_id").and_then(Value::as_str);
+        let event_id = value
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(standard_id);
+        let event_id = event_id.as_deref();
         if action == "acknowledge" {
             let event_id = event_id.ok_or_else(invalid_request)?;
             if Uuid::parse_str(event_id).is_err() {
@@ -14753,7 +14833,7 @@ fn coordination_grant_command(
                 "target_agent_id",
             ],
         )?;
-        let target_agent_id = field(value, "target_agent_id")?;
+        let target_agent_id = &*standard_id(field(value, "target_agent_id")?);
         if Uuid::parse_str(target_agent_id).is_err() {
             return Err(invalid_request());
         }
@@ -14827,7 +14907,7 @@ fn coordination_grant_operator_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let target_agent_id = field(value, "target_agent_id")?;
+        let target_agent_id = &*standard_id(field(value, "target_agent_id")?);
         if Uuid::parse_str(target_agent_id).is_err() {
             return Err(invalid_request());
         }
@@ -14957,10 +15037,8 @@ fn uuid_array(value: &Value, name: &str) -> Result<Vec<String>, ErrorBody> {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
                 let text = item.as_str().ok_or_else(invalid_request)?;
-                if Uuid::parse_str(text).is_err() {
-                    return Err(invalid_request());
-                }
-                values.push(text.to_owned());
+                let id = Uuid::parse_str(text).map_err(|_| invalid_request())?;
+                values.push(id.to_string());
             }
             Ok(values)
         }
@@ -15159,7 +15237,7 @@ fn transition_apply_command(
                 "duty_ids",
             ],
         )?;
-        let preview_id = field(value, "preview_id")?;
+        let preview_id = &*standard_id(field(value, "preview_id")?);
         if Uuid::parse_str(preview_id).is_err() {
             return Err(invalid_request());
         }
@@ -15331,6 +15409,14 @@ fn coordination_duty_create_command(
     }
 }
 
+fn override_phrase(connection: &rusqlite::Connection, channel_id: &str) -> Option<String> {
+    let sql = "SELECT substr(remote_channel_id, 1, 8) FROM channels WHERE channel_id = ?1";
+    let start: Option<String> = connection
+        .query_row(sql, [channel_id], |row| row.get(0))
+        .ok()?;
+    start.map(|start| format!("OVERRIDE {start}"))
+}
+
 fn coordination_override_command(
     value: &Value,
     request_id: &str,
@@ -15356,7 +15442,7 @@ fn coordination_override_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let preview_id = field(value, "preview_id")?;
+        let preview_id = &*standard_id(field(value, "preview_id")?);
         let reason = field(value, "reason")?;
         let confirm = field(value, "confirm")?;
         let reconcile_required = optional_flag(value, "reconcile_required")?;
@@ -15438,7 +15524,7 @@ fn agent_rename_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let agent_id = field(value, "agent_id")?;
+        let agent_id = &*standard_id(field(value, "agent_id")?);
         let name = field(value, "name")?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(agent_id).is_err() || Uuid::parse_str(operation_id).is_err() {
@@ -15502,8 +15588,8 @@ fn agent_assign_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let agent_id = field(value, "agent_id")?;
-        let account_id = field(value, "account_id")?;
+        let agent_id = &*standard_id(field(value, "agent_id")?);
+        let account_id = &*standard_id(field(value, "account_id")?);
         let operation_id = &*standard_id(field(value, "operation_id")?);
         if Uuid::parse_str(agent_id).is_err()
             || Uuid::parse_str(account_id).is_err()
@@ -16009,8 +16095,22 @@ fn resolve_deferred(
                         Err(error) => failure(request_id, error),
                     }
                 }
+                // The first attempt arrived, and asked for something else. What it
+                // made is this person's, and the kept row brings it here.
                 WorkerOutcome::Failed(WorkerFailure::Remote(code))
-                    if matches!(code.as_str(), "channel_exists" | "operation_conflict") =>
+                    if code == "operation_conflict" =>
+                {
+                    failure(
+                        request_id,
+                        ErrorBody::new(
+                            "channel_create_conflict",
+                            true,
+                            "You asked for this channel before, with another agent name or visibility, and the server made it then. `postquay channel list --all` brings it here.",
+                        ),
+                    )
+                }
+                WorkerOutcome::Failed(WorkerFailure::Remote(code))
+                    if matches!(code.as_str(), "channel_exists") =>
                 {
                     // The server refused without a matching membership; roll
                     // the pending local row back.
@@ -17326,6 +17426,11 @@ fn resolve_deferred(
                         object.insert("profile".into(), json!(profile));
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
+                        if action == "override"
+                            && let Some(phrase) = override_phrase(journal.connection(), &channel_id)
+                        {
+                            object.insert("confirm".into(), json!(phrase));
+                        }
                     }
                     if is_leave {
                         match snapshot::leave_local(journal.connection(), &channel_id) {
@@ -21042,7 +21147,7 @@ fn optional_uuid(value: &Value, name: &str) -> Result<Option<String>, ErrorBody>
     match value.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Uuid::parse_str(text)
-            .map(|_| Some(text.clone()))
+            .map(|id| Some(id.to_string()))
             .map_err(|_| invalid_request()),
         Some(_) => Err(invalid_request()),
     }
@@ -25627,6 +25732,118 @@ mod tests {
     }
 
     #[test]
+    fn a_send_that_gives_up_says_when_an_earlier_run_may_have_sent_it() {
+        for (doubt, complete, state) in [
+            (true, true, "uncertain"),
+            (true, false, "failed"),
+            (false, true, "failed"),
+        ] {
+            let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+            let connection = fixture.journal.connection();
+            let mut change = "UPDATE outbox SET allow_queue = 0;".to_owned();
+            if complete {
+                change += "UPDATE upload_progress SET state = 'complete',
+                     upload_id = '00000000-0000-4000-8000-0000000000f1';";
+            }
+            connection.execute_batch(&change).unwrap();
+            if doubt {
+                messages::doubt_queued(connection).unwrap();
+            }
+            fixture.upload.attempts = MAX_UPLOAD_ATTEMPTS;
+            assert!(fixture.upload.resume_after_break(
+                &mut fixture.journal,
+                &fixture.files,
+                &fixture.spool_dir,
+            ));
+            assert_eq!(fixture.outbox_state().0, state, "{doubt} {complete}");
+        }
+    }
+
+    /// The first answer was lost, and the second request asks for something else.
+    #[test]
+    fn a_channel_that_was_made_before_is_not_called_somebody_elses() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let row = profiles::find_by_name(harness.journal.connection(), "engineering")
+            .expect("read")
+            .expect("profile");
+        let profile_id = row.profile_id.clone();
+        for (code, kept) in [("operation_conflict", 1), ("channel_exists", 0)] {
+            let pending = bindings::pending_remote_channel(
+                harness.journal.connection_mut(),
+                "pending",
+                &profile_id,
+                "infra",
+                "private",
+                &Uuid::new_v4().to_string(),
+            )
+            .expect("pending");
+            let kind = DeferredKind::Create {
+                row: row.clone(),
+                channel_id: pending["channel_id"].as_str().expect("id").to_owned(),
+                channel: "pending".to_owned(),
+                again: false,
+            };
+            let report = WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.to_owned())),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            };
+            let answer = harness.finish(kind, &profile_id, report, None);
+            let error = answer.error.expect("refused");
+            assert_eq!(error.code, "channel_create_conflict");
+            assert_eq!(
+                error.description.contains("asked for this channel before"),
+                kept == 1
+            );
+            let sql = "SELECT COUNT(*) FROM channels WHERE name = 'pending'";
+            let count: i64 = harness
+                .journal
+                .connection()
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(count, kept, "{code}");
+            // The next list sends the first request again, as it was.
+            let again = replay_requests(&harness.journal, &profile_id).expect("rows");
+            assert_eq!(again.len(), kept as usize);
+            assert!(again.iter().all(|request| request.body["agent"] == "infra"));
+        }
+    }
+
+    #[test]
+    fn a_folder_knows_that_its_channel_was_archived() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let connection = harness.journal.connection();
+        let root = workspace.path().canonicalize().expect("path");
+        let archived = || {
+            let found = bindings::for_folder(connection, &root).expect("read");
+            found["binding"]["archived"].clone()
+        };
+        assert_eq!(archived(), false);
+        connection
+            .execute("UPDATE channels SET observed_state = 'archived'", [])
+            .expect("archive");
+        assert_eq!(archived(), true);
+    }
+
+    #[test]
+    fn typed_ids_are_used_as_they_are_stored() {
+        let id = "ABCDEF00-0000-4000-8000-0000000000E1";
+        let stored = id.to_lowercase();
+        let value = json!({"one": id, "many": [id]});
+        assert_eq!(optional_uuid(&value, "one").unwrap(), Some(stored.clone()));
+        assert_eq!(
+            uuid_array(&value, "many").unwrap(),
+            std::slice::from_ref(&stored)
+        );
+        let evidence = given_evidence(&json!([{"message_id": id, "file_id": 1}])).unwrap();
+        assert_eq!(evidence[0].message_id, stored);
+    }
+
+    #[test]
     fn a_resubmitted_upload_keeps_its_files() {
         let mut fixture = UploadFixture::new(b"evidence", 0, 0);
         let operation_id = fixture.operation_id.clone();
@@ -28857,6 +29074,7 @@ mod tests {
                 "agent_transition",
                 "coordination_duty_create",
                 "coordination_override",
+                "coordination_override_preview",
                 "legacy_import",
                 "legacy_cutover_plan",
                 "legacy_cutover_freeze",

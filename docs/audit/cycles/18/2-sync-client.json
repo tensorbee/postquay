@@ -1,0 +1,103 @@
+{
+ "summary": "Second specialist pass over the client side of remote messaging, by static reading. The earlier fixes in this area that were pending review are in place, their causes are gone from the paths I traced, and the regression tests I read would fail without them. The fresh pass found three smaller defects: removed or trimmed messages are shown to agents and in the operator snapshot as ordinary empty messages; a message that the server had already removed can still start an agent; and a message with files that may have arrived before a crash can be recorded as failed without asking for its receipt. Nothing found blocks a release.",
+ "findings": [
+  {
+   "id": "SC18-001",
+   "title": "Trimmed and server-removed messages are shown as ordinary empty messages, with nothing that says the text was removed",
+   "category": "functional correctness",
+   "location": "src/messages.rs `inbox` (3071) and `thread` (3209); src/snapshot.rs `threads` (836)",
+   "evidence": "A local trim (src/retention.rs, about 1685), the retirement feed (`apply_retirements`) and `insert_retired_placeholder` (src/sync.rs 2374) empty `subject` and `body` and set `evicted_at` and `eviction_reason`. The queries in `inbox`, `thread` and the snapshot's `threads` neither filter on `evicted_at` nor select it, and `thread_fields` adds only the thread state and requester. The service handlers for `inbox` and `thread` (src/service.rs, about 9025-9072) return that data unchanged. Outside tests, `evicted_at` is read only by trim, import, cutover, retrieve and cache code. docs/retention.md (F-046 paragraph) says the placeholder exists 'so the inbox never shows a blank live message'. `threads::derive_state` returns Open for a thread that does not start with a question, so these rows also stay in `inbox --open`.",
+   "reproduction": "1. A colleague sends a status message to an agent in a remote channel. 2. It is older than the cutoff and is trimmed, either on this computer with `history apply` or a local policy, or on the server. 3. The agent runs `agent inbox --open` or `agent thread THREAD_ID`. The message is listed with subject \"\" and, in the thread, body \"\", with no field that says it was trimmed or removed. I traced this in code and did not run it.",
+   "root_cause": "The eviction marker was added to the journal, but the three readers that show messages were not changed to report it.",
+   "impact": "An agent or person cannot tell a removed message from one that was sent empty. An agent may ask the sender about it or act on a thread whose content is missing, and is not told that `history retrieve` can bring back a locally trimmed thread. After a trim this applies to every trimmed thread. No data is lost.",
+   "recommendation": "Select `evicted_at` and `eviction_reason` in the three queries and add a field such as `removed: \"local_trim\" | \"server_retirement\"` to the message. Show it in the terminal view. Consider leaving out of `inbox --open` a thread that has only removed messages.",
+   "tradeoffs": "One more optional field in the JSON output. Filtering the rows out instead would hide that a message existed and would affect cursors.",
+   "verification": "Trim a thread in a test and assert that inbox, thread and snapshot name the reason for each of its messages. Do the same for a retired marker that arrives by an events page.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "SC18-002",
+   "title": "A message that the server has already removed still starts the recipient's agent",
+   "category": "functional correctness",
+   "location": "src/sync.rs `ingest_events` (call at 1807), `record_arrival` (2086), `insert_retired_placeholder` (2374); src/service.rs `apply_events_page` (about 19783)",
+   "evidence": "For a `retired: true` record without a parent, `insert_message` returns the result of `insert_retired_placeholder`, which is true for a message not stored before. `ingest_events` then calls `record_arrival` without looking at `message.retired`. That writes a `wake_records` row and adds the message to `addressed`, and `apply_events_page` calls `wake::request_wake` for each addressed item. `request_wake` and `request_one` check the channel, profile, binding, coalescing and hourly limit, but never `evicted_at`. The server fills the recipient of the marker from the event payload (`retired_message` in src/server/sync.rs), so the marker is addressed. The server's trim may take an unread single status message, because `standalone_informational` in src/retention.rs makes it eligible once it is older than the cutoff.",
+   "reproduction": "1. Computer B has `wake configure --enable` for its agent and is off. 2. Someone sends that agent a status message. 3. A server trim with a cutoff after that message removes it. 4. B comes back. The retirement feed is applied first, then the events page brings the marker, which is stored as a new placeholder, and B starts the configured launcher. The agent finds an empty message. I traced this in code and did not run it.",
+   "root_cause": "`insert_message` reports 'a row was inserted' for a content-free marker, and its caller takes that for a new delivery.",
+   "impact": "A coding agent is started, possibly at a cost, for a message that no longer exists, and that start counts towards the hourly limit. The wake counters report a delivery. Coalescing and the hourly limit bound the number of starts.",
+   "recommendation": "Skip `record_arrival` when `message.retired` is true. The placeholder and the cursor stay as they are.",
+   "tradeoffs": "The wake counters no longer include messages removed before they arrived, which is accurate.",
+   "verification": "Extend `a_retired_marker_without_a_local_copy_becomes_a_placeholder` with a recipient that is an agent of this computer, and assert that `addressed` is empty and no `wake_records` row exists. It should fail before the change.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "SC18-003",
+   "title": "After a crash, a message with files that may have arrived can be recorded as failed without asking for its receipt",
+   "category": "messaging integrity",
+   "location": "src/service.rs `PendingUpload::resume_after_break` (about 5265) and `fail`; src/messages.rs `waiting_upload` (1204)",
+   "evidence": "At start `doubt_queued` sets `may_have_arrived = 1` on every queued row, because the last publish may have reached the server. Only `expire_queued` reads that column, and only for rows with an expiry, so not for a send without `--allow-queue`. `prepare_queue_entries` leaves a queued row with upload progress to the upload state machine. That goes straight to the publish phase when every file is complete. `publish_message` first calls `ensure_session`; without a cached session an unreachable server gives `Unavailable`, which `is_passing` accepts, so `handle_failure` calls `resume_after_break`. After MAX_UPLOAD_ATTEMPTS (12) and without consent to queue, that calls `fail(.., \"remote_unavailable\")`: the row becomes `failed`, and the spool copies and progress are deleted. `waiting_upload` reports only `state = 'uncertain'` and not the doubt, so nothing on this path sees that the message may have arrived. `fetch_operation` is reached only through `reconcile_publish`, after a POST was attempted.",
+   "reproduction": "1. Send a message with a file and without `--allow-queue`. 2. The server commits the publish, and the client service is killed before it records the answer; the row is still `queued`. 3. Start the service. The tombstone and retirement checks succeed, so `may_replay` is true and `resume_uploads` takes the row. 4. The connection is lost before this worker has opened a session for that agent, and stays away for the attempts (about three and a half minutes by the backoff). 5. The send is recorded as `failed` / `remote_unavailable` although the message is on the server. I traced this in code and did not run it. It needs a crash in a short window followed by an outage.",
+   "root_cause": "The fix for LC12-01 made expiry respect `may_have_arrived`, but the give-up path of uploads was not changed with it.",
+   "impact": "The sender is told that a delivered message failed. A failed row is final, so its receipt is not asked for again, and an agent that sends the message again under a new operation ID creates a duplicate. The local copy of the files is also deleted.",
+   "recommendation": "When `resume_after_break` gives up, and `may_have_arrived` is set and every file is complete, call `mark_unanswered` and end as `UploadEnd::Uncertain`, as `stop_unanswered` does. The queue pass then settles it by its receipt and keeps the files until then.",
+   "tradeoffs": "Such a send stays uncertain until the server can be reached, instead of failing after a few minutes. That is already the rule for messages without files.",
+   "verification": "With `UploadFixture`: mark all entries complete, call `doubt_queued`, make the session call unavailable, and run past MAX_UPLOAD_ATTEMPTS. Assert that the row is `uncertain` and the spool file is kept. The same fixture without the doubt must still end as failed.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A publish without a definite answer is checked by its receipt, and repeated only with the same operation and message IDs.",
+  "Replay and ingest wait for the tombstone probe and the retirement feed, and an inconclusive answer to either never counts as 'nothing was removed'.",
+  "Failed fetches, probes and queue passes each have a bounded backoff and a next attempt, and background work is limited per profile and in all.",
+  "Events from a worker name their sign-in, so late reports cannot end a newer one.",
+  "Downloads are settled in one transaction with the detached and removed checks, and rows left behind by a journal error are reset later."
+ ],
+ "coverage": [
+  {"module": "SC16-001", "depth": "full", "note": "Stream events carry the sign-in and `drain_worker_events` ignores one from an older sign-in. The named test covers the old and the current sign-in and would fail without the check."},
+  {"module": "SC17-001", "depth": "full", "note": "`reserve_upload` renews the session once and passes on the reason when that fails. The named test covers success and an archived channel, and would fail without the renewal."},
+  {"module": "SC17-002", "depth": "full", "note": "`Blocked::refuse` no longer bars the channel for `thread_retired`. The named test checks the same agent and another one."},
+  {"module": "SC17-003", "depth": "full", "note": "`poll_sync` checks `retry_ready`, and both page handlers schedule the server's Retry-After. The named test checks a waiting and a due channel."},
+  {"module": "ARCH16-001", "depth": "partial", "note": "`has_upload_place` limits uploads per profile in both `resume_uploads` and `add_upload`. I read the code, not the named tests."},
+  {"module": "ARCH17-001", "depth": "full", "note": "`Room` limits background work per profile and in all, and due heartbeats and pages are kept. I read the three named tests; they exercise the limits."},
+  {"module": "ARCH17-002", "depth": "full", "note": "Covered by the same sign-in check and the same test as SC16-001; the test also asserts the stream state."},
+  {"module": "LC-005", "depth": "partial", "note": "An unanswered publish is marked uncertain and reconciled (`record_unanswered`, `settle_unanswered`). I did not read the named test."},
+  {"module": "LC17-01", "depth": "full", "note": "A repeated send is refused as `being_sent`, and `mark_refused` leaves an uncertain row alone. I read the first named test in full."},
+  {"module": "LC17B-01", "depth": "partial", "note": "`apply_retirements` clears `staged_files`, and `mark_state` clears it for failed rows. I did not trace the local trim or the upgrade, or read the named tests in full."},
+  {"module": "LC12-01", "depth": "full", "note": "Correct for expired rows with consent. The upload give-up path does not follow the same rule, see SC18-003."},
+  {"module": "SYNC-013 and SC8-004", "depth": "partial", "note": "`rehydrate_thread` keeps a message that the server removed as a placeholder. How such a row is shown is SC18-001."},
+  {"module": "Earlier SC2 to SC15 findings", "depth": "partial", "note": "Already marked as independently verified. I saw many of the fixes in place while reading (for example SC3-006, SC5-001, SC6-002, SC7-001, SC9-001, SC10-001, SC13-002, SC15-001), but did not verify each finding or its test again."},
+  {"module": "ARCH-01 and PQ-079", "depth": "skimmed", "note": "I read only the reasons for deferring them and have no objection from this area."},
+  {"module": "src/sync.rs", "depth": "full", "note": "All code before the tests, and a few tests."},
+  {"module": "src/workers.rs", "depth": "full", "note": "All code before the tests, and the tests named above."},
+  {"module": "src/client/", "depth": "full", "note": "http.rs, ws.rs, credential.rs and mod.rs, without their tests."},
+  {"module": "src/profiles.rs", "depth": "full", "note": "Non-test code read."},
+  {"module": "src/attachments.rs", "depth": "full", "note": "Non-test code read."},
+  {"module": "src/wake.rs", "depth": "partial", "note": "The supervisor, launching, reports, delivery and claim records and limits read; the cancel functions and part of the settings only skimmed. Tests not read."},
+  {"module": "src/snapshot.rs", "depth": "partial", "note": "Coordination cache, the main snapshot query and the message list read; the shrinking of large answers, the queue summary and the leave summary not read."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Read the main loop, uploads, downloads, late results, most deferred results, sync, retirement, purge and queue handling. Most command parsing and local-only features were not read."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Outbox, held drafts, uploads, resubmit, inbox and thread functions read; the local send and reply rules not."},
+  {"module": "src/server/", "depth": "partial", "note": "Only the parts this area depends on: event and message JSON, retired markers, the first part of publish, the session check for uploads, and trim eligibility."}
+ ],
+ "checks_run": [
+  "Read and searched files in the review checkout only.",
+  "Compared the earlier findings in review-context/findings.md with the current code.",
+  "Checked that this report parses as JSON."
+ ],
+ "limitations": [
+  "The brief forbids building or running, so no test, build or program was run. All three findings were traced in code and not reproduced.",
+  "Whether a regression test can fail was judged by reading it, not by removing the fix.",
+  "Real behaviour of the network, key stores and operating systems was not observed. Windows is out of scope for this release."
+ ],
+ "release_blockers": []
+}

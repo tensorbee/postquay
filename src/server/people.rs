@@ -619,6 +619,7 @@ pub fn redeem_invite(
         device.platform.as_deref(),
         &now_text,
     )?;
+    tokens::forget_device_credentials(&transaction, &device_id, &invite.org_id, &now_text)?;
     let org = org_context(&transaction, &invite.org_id, &invite.account_id)?;
     tenancy::ensure_device_grant(
         &transaction,

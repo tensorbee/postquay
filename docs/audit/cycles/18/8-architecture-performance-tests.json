@@ -1,0 +1,156 @@
+{
+ "summary": "The area is in good shape. The fixes of cycle 17 in this area hold in the code, with one side effect: the fix of SC17-003 also delays the catch-up after a reconnect (ARCH18-001, P3). Nothing found blocks a release. The review was by reading only and did not cover every file in full.",
+ "findings": [
+  {
+   "id": "ARCH18-001",
+   "title": "After an outage a reconnected computer waits up to a minute more before it fetches missed messages (regression of the fix of SC17-003)",
+   "category": "performance / reliability (sync scheduling)",
+   "location": "src/service.rs:20204-20210 (poll_sync, `!sync_runtime.retry_ready(..)`); src/sync.rs:714-732 (schedule_retry, retry_fetch), src/sync.rs:791 (note_ready); src/service.rs:18669 (set_profile_connected)",
+   "evidence": "The fix of SC17-003 added `|| !sync_runtime.retry_ready(&target.channel_id)` to poll_sync so that polling honours Retry-After. But `retry_at` is not only the server's Retry-After. `retry_fetch` writes the client's own backoff into the same map after every failed fetch: 1, 2, 4, 8, 16, 32, then 60 seconds. Before the fix poll_sync looked only at `poll_ready`, so a `ready` frame or a hint was fetched at once. Now note_ready sets poll_due and ready_due, but poll_sync skips the channel until the old backoff is over. follow_up_sync (service.rs:20351) checks the same time. Nothing on reconnect clears it: the Ready event (service.rs:20057-20080), set_profile_connected and login_complete do not touch retry_at or failed_fetches, although the latter two do clear the equivalent upload_retry_at. The comment on note_ready still says 'A reconnecting client fetches every running channel immediately', and the test a_reconnect_during_a_fetch_asks_for_another_one_at_once shows that this is the intent; it covers only a reconnect while a fetch is in flight.",
+   "reproduction": "By reading, not run. 1. A computer has a running shared channel; the server or the network goes away for a minute or longer. The hint socket closes, poll_sync fetches, the fetch fails, and retry_fetch repeats it after 1, 2, 4 ... 60 s. 2. The connection returns just after a failed attempt, and the worker opens the socket before the next attempt is due. 3. The server sends `ready`, and hints for new messages. poll_sync has the channel as due, but retry_ready is false, so neither is fetched until the backoff ends, up to 60 s later. The same waiting applies after signing in again if a follow-up was pending: follow_up_sync keeps calling retry_fetch while there is no sign-in and drives the wait to 60 s. As a unit test: call retry_fetch several times for the channel, call note_ready, then poll_sync; it returns no job.",
+   "root_cause": "One map, retry_at, holds two different things: a time the server asked for, and the client's own backoff for a connection that failed. The new check treats both as binding, also when a new connection proves the second one out of date.",
+   "impact": "No message is lost. After an outage, a sleeping laptop or a server restart that took longer, messages can arrive up to a minute late while the profile shows as connected, and agents that wait for an answer wait longer. No security effect.",
+   "recommendation": "Keep the server's Retry-After apart from the client's own backoff, or let note_ready end only the latter: for each channel of the `ready` frame, forget failed_fetches and the retry time that retry_fetch set, and leave times from Retry-After and BLOCKED_RETRY alone.",
+   "tradeoffs": "Clearing every retry time on `ready` would be shorter but would bring SC17-003 back and would let a blocked channel be asked again at each reconnect. Telling the two apart needs one more field.",
+   "verification": "Extend polling_waits_as_long_as_the_server_asked: after retry_fetch and then note_ready, poll_sync must return one job at once; after a Retry-After of 600 s and then note_ready it must return none.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread owns the local journal; network, file, folder and client I/O run elsewhere, with explicit bounds and a reason for each.",
+  "Background work, commands, uploads and slow clients have separate limits, and work that found no place is kept for later.",
+  "The server has one writer behind a bounded queue, reuses its readers, keeps one hint queue per organisation and closes subscribers that fall behind.",
+  "The benchmark checks that every message was stored and arrived, and counts late ones apart.",
+  "CI actions, images, the compiler and cargo-deny are pinned; a release waits for all checks and tries the installer on four systems before it publishes."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH17-001",
+   "depth": "partial",
+   "note": "Room counts background jobs per profile (16) and in all (48 of 64). Catch-up, probes, retirement checks, queue passes and heartbeats all ask it and stay due without a place; give_up puts a probe back with a 30 s wait. The three named tests check this. Startup lease renewals and effect reports do not ask it; they run once."
+  },
+  {
+   "module": "ARCH17-002",
+   "depth": "full",
+   "note": "Stream and StreamAuth carry the sign-in number and are ignored when has_newer is true. The test covers an old and a current sign-in and would fail without the guards."
+  },
+  {
+   "module": "ARCH17-003",
+   "depth": "partial",
+   "note": "DeleteFiles checks for held backups and records waiting_on through drain_wait, which now accepts the deleting phase and writes only news. The named test exists; its body was not read."
+  },
+  {
+   "module": "ARCH16-001",
+   "depth": "full",
+   "note": "has_upload_place is used by add_upload and resume_uploads; both tests check that other profiles keep places."
+  },
+  {
+   "module": "ARCH13-001",
+   "depth": "full",
+   "note": "ask reads events while it waits, long work stops for a waiting command, and a stop that was given up is skipped. The three tests check these parts."
+  },
+  {
+   "module": "ARCH12-001",
+   "depth": "partial",
+   "note": "follow_up_sync calls retry_fetch when a job could not be submitted. The named test exists; its body was not read."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "full",
+   "note": "Polling now waits for Retry-After, but also for the client's own backoff after a reconnect: ARCH18-001."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "partial",
+   "note": "A retired thread no longer bars its channel in queue_pass; read in code, test not read."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "skimmed",
+   "note": "The deferral is reasonable: splitting service.rs is a story of its own."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: startup, main loop, IPC threads, limits, deferred jobs, background scheduling, stream events, upload scheduling, sync results. Not read: most command handlers and most of the tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read: threads, tokens, sessions cache, stream loop, queue pass. Not read in full: run_job, transfers, tests."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime and page parsing; not the ingest code."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "The pool and its queue."
+  },
+  {
+   "module": "src/client/http.rs, src/client/ws.rs",
+   "depth": "partial",
+   "note": "Connection reuse, timeouts and backoff."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "The supervisor thread, its commands and their tests."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "All but the tests."
+  },
+  {
+   "module": "src/server/db.rs, src/server/mod.rs",
+   "depth": "partial",
+   "note": "Readers, the start of the writer, shared state; not all of the shutdown code."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "The job loop, waiting for backups, and the report."
+  },
+  {
+   "module": "web/src/lib",
+   "depth": "partial",
+   "note": "live.ts, threads.ts and most of api.ts; pages belong to another pass."
+  },
+  {
+   "module": "docs/audit/bench.py, baseline.md",
+   "depth": "full",
+   "note": "Read; not run."
+  },
+  {
+   "module": ".github/workflows, scripts/verify.py, Cargo.toml, deny.toml, build.rs",
+   "depth": "full",
+   "note": "Read; not run."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "tests/support/server.rs in part, time limits and ignored tests by search; most suites were not read."
+  },
+  {
+   "module": "src/server messages, retention, transitions, coordination, uploads; src/tui.rs; src/cli.rs; src/journal.rs; src/messages.rs",
+   "depth": "not_read",
+   "note": "Left to the other passes; query plans were not checked again here."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief requires. ARCH18-001 is proven by tracing the code, not by a test run.",
+  "Performance has not been measured reliably since the commit after cycle 7; evidence.md and baseline.md say so. No statement about the speed of this commit is made here.",
+  "Not every earlier finding of this area was checked again, only those listed under coverage."
+ ],
+ "release_blockers": []
+}

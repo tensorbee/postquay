@@ -1930,6 +1930,78 @@ fn an_override_with_reconcile_required_commits_and_reports_the_flag() {
     assert_eq!(assignment["reconcile_required"].as_bool(), Some(false));
 }
 
+/// Nobody loses work without being told, also when it comes from several agents.
+#[test]
+fn an_override_tells_everyone_it_takes_work_from() {
+    let world = world();
+    let server = &world.server;
+    let channel_id = &world.channel_id;
+    let ask = |token: &str, session: &str, recipient: &str| {
+        question(server, token, channel_id, session, recipient)
+    };
+    let work = [
+        ask(&world.third_token, &world.third_session, "infra"),
+        ask(&world.admin_token, &world.admin_session, "reviewer"),
+    ];
+    for expired in [true, false] {
+        let (status, previewed) = preview(
+            server,
+            &world.admin_token,
+            channel_id,
+            &json!({
+                "action": "override",
+                "target_agent_id": world.member_agent,
+                "work_ids": work,
+                "reconcile_required": true,
+            }),
+        );
+        assert_eq!(status, 200, "{previewed}");
+        let (status, made) = post(
+            server.address,
+            &format!("/v1/channels/{channel_id}/transitions/override"),
+            &json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "preview_id": previewed["preview_id"],
+                "reason": "predecessor unavailable",
+                "confirm": format!("OVERRIDE {}", &channel_id[..8]),
+                "reconcile_required": true,
+            }),
+            Some(&world.admin_token),
+        );
+        assert_eq!(status, 201, "{made}");
+        let proposal = made["proposal_id"].as_str().expect("proposal").to_owned();
+        let (token, session) = (&world.member_token, &world.member_session);
+        let accept = accept_preview(&world, token, session, &proposal);
+        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        if expired {
+            connection
+                .execute(
+                    "UPDATE transfer_proposals SET expires_at = '2020-01-01T00:00:00.000Z'",
+                    [],
+                )
+                .expect("expire");
+        }
+        let body = accept_body(&accept, session, &proposal);
+        let (status, answer) = apply(server, token, channel_id, &body);
+        assert_eq!(status, if expired { 409 } else { 200 }, "{answer}");
+        let kind = if expired {
+            "proposal_closed"
+        } else {
+            "work_transferred"
+        };
+        let told: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM notice_receipts n
+                 JOIN events e ON e.event_id = n.event_id
+                 WHERE e.kind = ?1 AND n.recipient_agent_id IN (?2, ?3)",
+                rusqlite::params![kind, world.admin_agent, world.third_agent],
+                |row| row.get(0),
+            )
+            .expect("notices");
+        assert_eq!(told, 2, "{kind}");
+    }
+}
+
 #[test]
 fn an_override_without_the_flag_is_refused_at_preview() {
     let world = world();

@@ -27,9 +27,11 @@ export function day(value: string): string {
 }
 
 export function clock(value: string): string {
-  return new Date(value).toLocaleString('en', {
+  const time = new Date(value)
+  return time.toLocaleString('en', {
     day: 'numeric',
     month: 'short',
+    year: time.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   })

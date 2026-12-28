@@ -1095,7 +1095,8 @@ pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Val
         .prepare(
             "SELECT b.binding_id, c.name, m.display_name, p.name, c.desired_state,
                     c.observed_state = 'membership_revoked'
-                        OR COALESCE(c.last_error, '') = 'membership_revoked'
+                        OR COALESCE(c.last_error, '') = 'membership_revoked',
+                    c.observed_state = 'archived'
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
@@ -1117,6 +1118,7 @@ pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Val
                     "profile": row.get::<_, Option<String>>(3)?,
                     "desired": row.get::<_, String>(4)?,
                     "left": row.get::<_, bool>(5)?,
+                    "archived": row.get::<_, bool>(6)?,
                     "folder": folder,
                 }))
             })
@@ -1141,7 +1143,7 @@ pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Val
                     "ambiguous_binding",
                     false,
                     format!(
-                        "This folder belongs to several channels: {}. Keep one with: postquay here --channel NAME --agent NAME",
+                        "This folder belongs to several channels: {}. Keep one with: postquay here --channel NAME --agent NAME, and --local if it is only on this computer",
                         names.join(", ")
                     ),
                 ));

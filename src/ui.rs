@@ -664,25 +664,42 @@ fn list_heading(title: &str, window: &std::ops::Range<usize>, len: usize) -> Lin
 /// Draw a view, scrolled just far enough to show its selected line.
 fn view_card(
     f: &mut Frame,
+    state: &crate::tui::LiveState,
     lines: Vec<Line<'static>>,
-    selected: Option<usize>,
+    marked: Option<(usize, usize)>,
     title: &str,
     area: Rect,
 ) {
-    let block = card(title.to_owned(), MINT);
-    let inner = block.inner(area);
+    let inner = card(title.to_owned(), MINT).inner(area);
+    let height = inner.height as usize;
     let wrap = Wrap { trim: false };
-    let above = selected.map_or(0, |line| {
-        Paragraph::new(lines[..=line].to_vec())
+    let rows = |lines: &[Line<'static>]| {
+        Paragraph::new(lines.to_vec())
             .wrap(wrap)
             .line_count(inner.width.max(1))
-    });
-    let scroll = above.saturating_sub(inner.height as usize) as u16;
+    };
+    let hidden = rows(&lines).saturating_sub(height);
+    let scroll = if state.view_held {
+        state.view_scroll.min(hidden)
+    } else {
+        marked.map_or(0, |(first, last)| {
+            rows(&lines[..=last])
+                .saturating_sub(height)
+                .min(rows(&lines[..first]))
+        })
+    };
+    state.view_rows.set(hidden);
+    state.view_at.set(scroll);
+    let title = match hidden.saturating_sub(scroll) {
+        0 if hidden == 0 => title.to_owned(),
+        0 => format!("{title} · PgUp"),
+        rows => format!("{title} · PgDn {rows} more rows"),
+    };
     f.render_widget(
         Paragraph::new(lines)
-            .block(block)
+            .block(card(title, MINT))
             .wrap(wrap)
-            .scroll((scroll, 0)),
+            .scroll((scroll.min(u16::MAX.into()) as u16, 0)),
         area,
     );
 }
@@ -808,7 +825,14 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    view_card(f, lines, selected, "C · COORDINATOR", area);
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "C · COORDINATOR",
+        area,
+    );
 }
 
 /// Who would get the work of a proposal.
@@ -935,7 +959,14 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    view_card(f, lines, selected, "H · HANDOVER", area);
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "H · HANDOVER",
+        area,
+    );
 }
 
 fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1098,7 +1129,14 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ),
         _ => "T · TRANSFER".to_owned(),
     };
-    view_card(f, lines, selected, &title, area);
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        &title,
+        area,
+    );
 }
 
 fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1255,7 +1293,14 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ));
     }
     view_staleness(state, &mut lines);
-    view_card(f, lines, selected, "V · DEPARTURE", area);
+    view_card(
+        f,
+        state,
+        lines,
+        selected.map(|line| (line, line)),
+        "V · DEPARTURE",
+        area,
+    );
 }
 
 fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -2090,7 +2135,7 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             for (index, binding) in block.bindings.iter().enumerate() {
                 let selected = index == state.selection;
                 if selected {
-                    chosen = Some(lines.len());
+                    chosen = Some((lines.len(), lines.len()));
                 }
                 let marker = if selected { "▸ " } else { "  " };
                 let mode = match (&binding.mode[..], &binding.host) {
@@ -2167,6 +2212,9 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                         .fg(ROSE),
                     ]));
                 }
+                if selected {
+                    chosen = chosen.map(|(first, _)| (first, lines.len() - 1));
+                }
             }
         }
     }
@@ -2174,7 +2222,7 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         "D disables the selected binding and cancels its pending wakes · W opens from the channel list."
             .fg(MUTED),
     ));
-    view_card(f, lines, chosen, "W · WAKE", area);
+    view_card(f, state, lines, chosen, "W · WAKE", area);
 }
 
 fn form_fact(name: &str, value: String) -> Line<'static> {
@@ -2242,6 +2290,9 @@ fn draw_coord_form(
                 tag(format!("@{}", fit(name, 32)), MINT),
                 format!("  {target_agent_id}").fg(MUTED),
             ]));
+            for warning in state.preview.iter().flat_map(|preview| &preview.warnings) {
+                lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+            }
             lines.push(Line::from(
                 format!(
                     "{} questions · {} duties{}",
@@ -2315,6 +2366,9 @@ fn draw_coord_form(
                         preview.unassigned_count, preview.item_count
                     ),
                 ));
+                for warning in &preview.warnings {
+                    lines.push(Line::from(format!("Warning · {warning}").fg(GOLD)));
+                }
             }
         }
         crate::tui::CoordFormKind::DetachConfirm => {

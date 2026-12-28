@@ -180,6 +180,32 @@ fn two_tenants_sign_in_and_only_see_their_own_organisation() {
 }
 
 #[test]
+fn a_person_who_comes_back_is_shown_as_they_are() {
+    let server = start();
+    let admin = access(&exchange_ok(&server, "subject-a", None, "host-a"));
+    let add = |kind: &str, returning: Option<&str>| {
+        let mut body = json!({"role": "member", "kind": kind, "name": "Maya"});
+        if let Some(returning) = returning {
+            body["returning"] = json!(returning);
+        }
+        let (status, person) = post(server.address, "/v1/admin/members", &body, Some(&admin));
+        assert_eq!(status, 201, "{person}");
+        person
+    };
+    let first = add("human", None);
+    let path = format!(
+        "/v1/admin/members/{}",
+        first["account_id"].as_str().unwrap()
+    );
+    let (status, _) = delete(server.address, &path, Some(&admin));
+    assert!(status < 300, "{status}");
+    let back = add("workload", Some("restore"));
+    for field in ["account_id", "kind", "created_at"] {
+        assert_eq!(back[field], first[field], "{field}");
+    }
+}
+
+#[test]
 fn exchange_resolves_memberships_and_pre_provisions_people() {
     let server = start();
     let a = exchange_ok(&server, "subject-a", None, "host-a");

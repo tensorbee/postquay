@@ -1,0 +1,253 @@
+{
+  "summary": "The earlier fixes in this area that were checked hold in the current code. One new minor finding: when an update fails, the program is switched back before the journal, so a failed restore leaves the old program with a journal it cannot read. Nothing was built or run, and some modules were read only in part (see coverage).",
+  "findings": [
+    {
+      "id": "C18-OPS-001",
+      "title": "A failed update switches back to the old program before the old journal is restored, so a failed restore leaves a program that cannot read its journal",
+      "severity": "P3",
+      "category": "reliability/recovery",
+      "location": "src/self_update.rs:2411-2439 (put_previous_back), called from finish_replacement at src/self_update.rs:2506",
+      "confidence": "medium",
+      "status": "confirmed",
+      "evidence": "put_previous_back first runs `let _ = restore_current(root, &pending.from_version);` and only then `restore_snapshot(state_dir, snapshot_id)` when schema_now > readable_schema. If the restore fails it sets the phase to failed and returns the error; `current` is not moved forward again. finish_replacement passes that error on with `?`, so restart_prior_service and write_health are skipped, and the caller ends the update as failed. rollback() uses the opposite, safe order: it restores the journal first and activates the old release only after that. The result of restore_current is also ignored. The journal refuses a newer schema (JournalError::UnsupportedSchema, src/journal.rs:190). The unit tests around lines 4382-4410 cover the refusals and the successful return, not a restore that fails.",
+      "reproduction": "Traced in code, not run. (1) Update from release A to release B, where B raises the local schema, with the service running. (2) B starts and migrates the journal, then its health check fails. (3) restore_snapshot fails: it writes a full second copy of the snapshot, so a full disk is enough; a damaged or missing copy does the same. (4) `current` now names A and the journal has the schema of B. A refuses to open it. `self rollback` does not help, because the recorded current release is still A. A crash between the two steps gives the same state: at the next start cannot_resume sees that the active release is not to_version and gives the update up, so the journal is never restored.",
+      "root_cause": "Two dependent changes are made in the order in which a failure of the second leaves an unusable pair, and the first is not undone.",
+      "impact": "After a failed update that also cannot restore its copy, the local service does not start and no Postquay command puts the copy back. The messages remain in the newer journal and the copy remains on disk unless it was the damaged part, so this is loss of service rather than of data. It needs two failures together, but a full disk can cause both.",
+      "recommendation": "Restore the journal first and switch `current` only after that succeeded, as rollback() does. When the restore fails, leave the new release and its journal in place, start the service that ran before, and say so in the error. Do not ignore a failure of restore_current. Check that a stop between the steps is finished at the next start: `current` is then still the new release, which can read the older journal.",
+      "tradeoffs": "On a failed restore the release that did not pass its health check stays in use. It can at least read the journal, and a later update or start can try again.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Unit test for put_previous_back with a journal of a newer schema and a missing or altered snapshot: it must return an error, `current` must still name the new release and the journal must be unchanged. A second test stops after the restore and before the switch, and checks that the next recovery ends with a release that can read the journal."
+    }
+  ],
+  "strengths": [
+    "Release metadata and archives are verified by signature and digest before use, with a replay floor that a rollback does not lower.",
+    "The updater keeps a phase journal and compares the journal under the service lock before it gives messages up.",
+    "Backups hold one snapshot, a lock and a lease; restore checks the set and needs a deletion log or an explicit override.",
+    "Workflow actions, images and tools are pinned, and a release depends on the check workflow."
+  ],
+  "coverage": [
+    {
+      "module": "C17-OPS-001",
+      "depth": "full",
+      "note": "Fixed. readable_before uses the previous limits when the state already names the new version, and the previous_* fields are kept. The unit test can fail."
+    },
+    {
+      "module": "C17-OPS-002",
+      "depth": "full",
+      "note": "Fixed by reading. Trimmed published messages are compared by role, kind and time, and the share digest stands in only for them; tests/legacy_cutover.rs trims a message and checks parity."
+    },
+    {
+      "module": "C17-OPS-003",
+      "depth": "full",
+      "note": "Fixed. The error of activation_check names the lock file and what to do."
+    },
+    {
+      "module": "C16-OPS-001",
+      "depth": "full",
+      "note": "Fixed. src/server/purge.rs checks backup leases again before DeleteFiles and waits with the reason `backup`. Whether a regression test covers this window was not checked."
+    },
+    {
+      "module": "C15-OPS-001",
+      "depth": "full",
+      "note": "Fixed. check, update and run_update all read the rotation beside the stable release."
+    },
+    {
+      "module": "C13-OPS-002 / C14-OPS-002",
+      "depth": "full",
+      "note": "Fixed. A key rotation is signed before anything is written."
+    },
+    {
+      "module": "C13-OPS-005",
+      "depth": "full",
+      "note": "Fixed. A bare bundle name works; tested in src/doctor.rs."
+    },
+    {
+      "module": "C13-OPS-006",
+      "depth": "full",
+      "note": "Fixed. npm audit runs in CI."
+    },
+    {
+      "module": "C12-OPS-003",
+      "depth": "full",
+      "note": "Fixed. remove_old_releases removes programs that no rollback needs."
+    },
+    {
+      "module": "C11-OPS-001 / C12-OPS-001",
+      "depth": "full",
+      "note": "Fixed. An unknown or changed journal fingerprint keeps the new release. The order of steps in the same function is C18-OPS-001."
+    },
+    {
+      "module": "C10-OPS-001",
+      "depth": "full",
+      "note": "Fixed. put_previous_back changes nothing when the service did not stop."
+    },
+    {
+      "module": "C10-OPS-003",
+      "depth": "full",
+      "note": "Fixed. sync_dir handles a bare name."
+    },
+    {
+      "module": "C9-OPS-001",
+      "depth": "full",
+      "note": "Fixed. A failed release that is not recorded is removed in both the program and the script."
+    },
+    {
+      "module": "C9-OPS-004",
+      "depth": "full",
+      "note": "Fixed. holds_state treats a folder with only control notes as new."
+    },
+    {
+      "module": "C7-OPS-001 / C9-OPS-006",
+      "depth": "full",
+      "note": "Fixed. finish_rollback records whichever program is in use."
+    },
+    {
+      "module": "C7-OPS-003",
+      "depth": "full",
+      "note": "Fixed. An update that can no longer be verified is ended and the service starts."
+    },
+    {
+      "module": "C7-OPS-006 / C7-OPS-007",
+      "depth": "full",
+      "note": "Fixed. Firewall persistence is described; the default log of Caddy drops address and headers."
+    },
+    {
+      "module": "C6-OPS-002 / C6-OPS-009",
+      "depth": "full",
+      "note": "Fixed. The backup holds one snapshot, and a full disk has its own error."
+    },
+    {
+      "module": "C6-OPS-003 / C6-OPS-006",
+      "depth": "full",
+      "note": "Present in the workflow and the unit (safe.directory; 45 s against 30 s). Not run."
+    },
+    {
+      "module": "C5-OPS-007 / C5-OPS-008 / C5-OPS-009",
+      "depth": "full",
+      "note": "Fixed. backup.lock; candidate checked before the replacement; publication can be repeated."
+    },
+    {
+      "module": "OPS3-02 / OPS4-05",
+      "depth": "full",
+      "note": "Fixed. Claims and leases end on restore; the rotation file is kept on publication."
+    },
+    {
+      "module": "OPS-01 to OPS-11",
+      "depth": "full",
+      "note": "The causes read in the current code are gone: doctor paths and bounds, signature order, login item, role mapping, installer checks, record re-read, backup limits, schema constants, pinned workflow inputs."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "partial",
+      "note": "The partial rejection looks reasonable; not examined in depth."
+    },
+    {
+      "module": "Other earlier OPS ids (rest of cycles 2-15)",
+      "depth": "partial",
+      "note": "Rows of review-context/findings.md read; their code was read as part of the modules below, but each regression test was not examined."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "All production code and the unit tests read."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "All production code (1-2622) read; tests by name only."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "Checks and updates_check read; platform disk code in part."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "partial",
+      "note": "macOS and Linux production code read; tests and Windows not."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "partial",
+      "note": "Production code read; tests not."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "partial",
+      "note": "cutover.rs 1-1760, adapter.rs 1-1640, import.rs 1-960 and writer.rs read. The rest of these, inventory.rs, share.rs and protocol.rs not read."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Only the job loop around the backup lease."
+    },
+    {
+      "module": "web/package-lock.json and Cargo.lock",
+      "depth": "partial",
+      "note": "Checked by script: every npm package that is not bundled has a digest, resolved entries come from the public registry, every external crate has a checksum. Versions were not compared with advisories."
+    },
+    {
+      "module": "tests/",
+      "depth": "partial",
+      "note": "Names of tests in the area listed; bodies mostly not read."
+    },
+    {
+      "module": "review-context/",
+      "depth": "partial",
+      "note": "findings.md in part, evidence.md in full; changes.diff, baseline.md and coverage.md not read."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Templates, scripts, unit, firewall and both runbooks read."
+    },
+    {
+      "module": "scripts/release.py and scripts/verify.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": ".github/workflows/release.yml and preview.yml",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "build.rs, Cargo.toml, deny.toml",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "docs/publishing.md and docs/release/RELEASE_DECISION.md",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "docs/release/RELEASE_CANDIDATE.md",
+      "depth": "not_read",
+      "note": "Not read."
+    },
+    {
+      "module": "scripts/: host_pilot, sprint_workflow, sync_agent_skills",
+      "depth": "not_read",
+      "note": "Not read."
+    }
+  ],
+  "checks_run": [
+    "Read and searched source with sed, grep, ls and cat.",
+    "Python script, read-only: digests, registry addresses and checksums in web/package-lock.json and Cargo.lock.",
+    "Compared schema constants: server 18 and local 20 agree with the pilot check and scripts/release.py."
+  ],
+  "limitations": [
+    "No build, test, product run, network, git or docker, as the brief requires. Finding and fix verification rest on reading.",
+    "Advisory databases were not consulted.",
+    "Workflows, macOS and Linux service registration, Caddy and nftables were not exercised.",
+    "Modules marked partial or not_read in coverage may hold defects that this pass did not see."
+  ],
+  "release_blockers": []
+}

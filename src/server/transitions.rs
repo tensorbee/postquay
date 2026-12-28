@@ -1008,31 +1008,31 @@ fn proposal_outgoing(
     channel_id: &str,
     proposal_id: &str,
 ) -> Result<Option<String>, AuthError> {
+    let mut holders = proposal_holders(connection, channel_id, proposal_id)?;
+    // Several of them cannot consent as one side.
+    Ok(holders.pop().filter(|_| holders.is_empty()))
+}
+
+/// Everyone who held an item when the proposal was made. An override may take
+/// items from several agents.
+fn proposal_holders(
+    connection: &Connection,
+    channel_id: &str,
+    proposal_id: &str,
+) -> Result<Vec<String>, AuthError> {
     // The outgoing side is the holder recorded when the proposal was created.
     // A party that acquires an item later is never treated as its approver.
-    let mut statement = connection
+    connection
         .prepare(
-            "SELECT holder_agent_id FROM proposal_items
-             WHERE channel_id = ?1 AND proposal_id = ?2
-             ORDER BY item_kind, item_id",
+            "SELECT DISTINCT holder_agent_id FROM proposal_items
+             WHERE channel_id = ?1 AND proposal_id = ?2 AND holder_agent_id IS NOT NULL
+             ORDER BY holder_agent_id",
         )
-        .map_err(|_| AuthError::Internal)?;
-    let holders = statement
-        .query_map(params![channel_id, proposal_id], |row| {
-            row.get::<_, Option<String>>(0)
-        })
         .map_err(|_| AuthError::Internal)?
-        .collect::<Result<Vec<Option<String>>, _>>()
-        .map_err(|_| AuthError::Internal)?;
-    let mut holder: Option<String> = None;
-    for current in holders.into_iter().flatten() {
-        match holder.as_deref() {
-            None => holder = Some(current),
-            Some(existing) if existing == current => {}
-            Some(_) => return Ok(None),
-        }
-    }
-    Ok(holder)
+        .query_map(params![channel_id, proposal_id], |row| row.get(0))
+        .map_err(|_| AuthError::Internal)?
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|_| AuthError::Internal)
 }
 
 fn terminal_state(state: &str) -> Option<&'static str> {
@@ -1482,10 +1482,10 @@ fn commit_transfer(
         event_id = Some(event.event_id.clone());
 
         let mut recipients = vec![target.clone()];
-        if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-            && !recipients.contains(&outgoing)
-        {
-            recipients.push(outgoing);
+        for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+            if !recipients.contains(&outgoing) {
+                recipients.push(outgoing);
+            }
         }
         for work_id in &work_ids {
             if let Some(sender) = root_sender(transaction, channel_id, work_id)?
@@ -1561,10 +1561,8 @@ fn commit_transfer(
     if let Some(account) = agent_account(transaction, channel_id, &target)? {
         accounts.push(account);
     }
-    if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-        && let Some(account) = agent_account(transaction, channel_id, &outgoing)?
-    {
-        accounts.push(account);
+    for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+        accounts.extend(agent_account(transaction, channel_id, &outgoing)?);
     }
     accounts.sort();
     accounts.dedup();
@@ -1624,11 +1622,10 @@ fn mark_expired(
     if target_active(transaction, channel_id, &proposal.target_agent_id)? {
         recipients.push(proposal.target_agent_id.clone());
     }
-    if let Some(outgoing) = proposal_outgoing(transaction, channel_id, &proposal.proposal_id)?
-        && target_active(transaction, channel_id, &outgoing)?
-        && !recipients.contains(&outgoing)
-    {
-        recipients.push(outgoing);
+    for outgoing in proposal_holders(transaction, channel_id, &proposal.proposal_id)? {
+        if !recipients.contains(&outgoing) && target_active(transaction, channel_id, &outgoing)? {
+            recipients.push(outgoing);
+        }
     }
     for recipient in recipients {
         transaction

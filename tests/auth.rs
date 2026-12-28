@@ -151,6 +151,32 @@ fn an_invite_connects_one_computer_once() {
     assert_eq!(credentials(&server), before, "a refusal issues nothing");
 }
 
+/// Somebody may have copied the old credential of a computer that connects again.
+#[test]
+fn a_computer_that_connects_again_ends_its_old_credential() {
+    let server = start();
+    let first = connect(&server);
+    let other = connect(&server);
+    let used = text(&first, "refresh_secret");
+    let (status, renewed) = refresh(&server, &used);
+    assert_eq!(status, 200, "{renewed}");
+    let mut device = device();
+    device["device_id"] = first["device"]["device_id"].clone();
+    let code = invite(server.address, "subject-1", None);
+    let (status, second) = exchange(&server, &json!({"invite": code, "device": device}));
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["device"]["device_id"], first["device"]["device_id"]);
+    let old = text(&renewed, "access_token");
+    assert_eq!(get(server.address, "/v1/session", Some(&old)).0, 401);
+    // Showing one of them does not end the new sign-in either.
+    for old in [used, text(&renewed, "refresh_secret")] {
+        assert_eq!(refresh(&server, &old).0, 401);
+    }
+    for still in [&second, &other] {
+        assert_eq!(refresh(&server, &text(still, "refresh_secret")).0, 200);
+    }
+}
+
 #[test]
 fn an_expired_invite_is_refused() {
     let server = start();

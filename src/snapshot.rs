@@ -817,6 +817,8 @@ struct MessageMeta {
     actor_device_id: String,
     actor_hostname: String,
     actor_session_id: String,
+    /// Why the text is not here any more.
+    removed: Option<String>,
 }
 
 struct Threads {
@@ -849,7 +851,9 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                     s.display_name, r.display_name, m.kind, m.subject, m.created_at,
                     m.requires_response, length(CAST(m.body AS BLOB)),
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id,
+                    CASE WHEN m.evicted_at IS NOT NULL
+                         THEN COALESCE(m.eviction_reason, 'local_trim') END
              FROM events e
              CROSS JOIN messages m ON m.channel_id = e.channel_id
                   AND m.message_id = json_extract(e.payload, '$.message_id')
@@ -883,6 +887,7 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                     actor_device_id: row.get(13)?,
                     actor_hostname: row.get(14)?,
                     actor_session_id: row.get(15)?,
+                    removed: row.get(16)?,
                 })
             },
         )
@@ -948,6 +953,7 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                 "subject": meta.subject,
                 "body": body,
                 "body_truncated": body_truncated,
+                "removed": meta.removed,
                 "requires_response": meta.requires_response,
                 "created_at": meta.created_at,
                 "attachments": crate::messages::message_attachments(
@@ -1990,6 +1996,28 @@ mod tests {
             assert_eq!(messages[0]["body_truncated"].as_bool(), Some(true));
             assert_eq!(channel["truncated"].as_bool(), Some(true));
         }
+    }
+
+    #[test]
+    fn a_message_that_is_gone_says_so() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, agent_id) = insert_channel(journal.connection(), "trimmed");
+        insert_message(journal.connection(), &channel_id, &agent_id, 1, "one", "");
+        let read = || {
+            let value = snapshot(
+                journal.connection(),
+                &ProfileRuntime::empty(),
+                std::path::Path::new("/tmp/postquay-snapshot-test"),
+                &CoordinationCache::default(),
+            )
+            .unwrap();
+            value["channels"][0]["threads"][0]["messages"][0]["removed"].clone()
+        };
+        assert!(read().is_null());
+        let sql = "UPDATE messages SET evicted_at = '2026-02-01T00:00:00Z',
+                       eviction_reason = 'local_trim'";
+        journal.connection().execute(sql, []).unwrap();
+        assert_eq!(read(), "local_trim");
     }
 
     #[test]

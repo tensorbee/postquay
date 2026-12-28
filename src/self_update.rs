@@ -2425,14 +2425,17 @@ fn put_previous_back(
             return Ok(false);
         }
     }
-    let _ = restore_current(root, &pending.from_version);
+    // The journal comes first. Until it is back, only the new release can read
+    // what is there, and that one can also read the old journal. If this stops
+    // here, the update stays open and the next start tries again.
     if schema_now > readable_schema
         && let Some(snapshot_id) = pending.snapshot_id.as_deref()
-        && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
     {
-        pending.phase = PHASE_FAILED.to_owned();
-        return Err(restore_error);
+        restore_snapshot(state_dir, snapshot_id)
+            .map_err(|error| still_in_place(&pending.to_version, &error))?;
     }
+    restore_current(root, &pending.from_version)
+        .map_err(|error| still_in_place(&pending.to_version, &error))?;
     drop(held);
     Ok(true)
 }
@@ -2445,6 +2448,15 @@ fn readable_before(state: &UpdateState, version: &str) -> i64 {
     } else {
         state.current_schema_max
     }
+}
+
+fn still_in_place(version: &str, error: &ErrorBody) -> ErrorBody {
+    let mut error = error.clone();
+    error.description = format!(
+        "{} Release {version} did not pass its check, and going back did not work. Release {version} and your messages stay in place. Check that the disk is not full, then run `postquay self update` again.",
+        error.description
+    );
+    error
 }
 
 fn still_running(version: &str) -> ErrorBody {
@@ -2503,8 +2515,11 @@ fn finish_replacement(
             Ok(None)
         };
         let readable = readable_before(state, &manifest.version);
-        let went_back = put_previous_back(root, state_dir, readable, pending, stopped, resumed)?;
-        let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
+        let went_back = put_previous_back(root, state_dir, readable, pending, stopped, resumed);
+        if !matches!(&went_back, Err(error) if error.code == "service_still_running") {
+            let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
+        }
+        let went_back = went_back?;
         let mut failed = error.clone();
         if went_back {
             failed.description = format!(
@@ -4395,6 +4410,25 @@ mod tests {
         );
         assert!(back.expect("back"));
         assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    /// The old release cannot read the new journal, so it must not come back alone.
+    #[test]
+    fn a_release_does_not_go_back_without_its_journal() {
+        let (root, mut pending) = stopped(PHASE_SERVICE_STARTED, "2", true);
+        let state = tempfile::tempdir().expect("state");
+        let journal = state.path().join(crate::ipc::JOURNAL_FILE);
+        Connection::open(&journal)
+            .and_then(|journal| journal.execute_batch("PRAGMA user_version = 21"))
+            .expect("journal");
+        pending.snapshot_id = Some("missing".to_owned());
+        let refused =
+            put_previous_back(root.path(), state.path(), 20, &mut pending, Ok(None), false);
+        let told = refused.unwrap_err().description;
+        assert!(told.contains("Release 2 and your messages stay"), "{told}");
+        assert_eq!(active_release(root.path()).as_deref(), Some("2"));
+        assert_eq!(pending.phase, PHASE_SERVICE_STARTED, "it can go on later");
+        assert!(journal.exists());
     }
 
     /// The update was left open, and the new release worked on.

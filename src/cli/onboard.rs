@@ -495,6 +495,18 @@ fn choose_profile(named: Option<String>) -> Result<Option<String>, ExitCode> {
         )));
     }
     if named.is_some() {
+        if connected.is_empty()
+            && let Some(ended) = others.first()
+        {
+            return Err(failure(ErrorBody::new(
+                "reauth_required",
+                false,
+                format!(
+                    "This computer is signed out of {}. Get a link from Computers in the web app, or ask whoever runs the server, then run: postquay connect LINK",
+                    ended.organisation
+                ),
+            )));
+        }
         return Ok(named);
     }
     if connected.len() > 1 {
@@ -551,6 +563,8 @@ struct FolderBinding {
     stopped: bool,
     /// The person left the channel or was removed from it.
     left: bool,
+    /// The channel was archived for everyone.
+    archived: bool,
     /// This folder or the nearest parent that is set up.
     folder: PathBuf,
 }
@@ -571,6 +585,7 @@ fn read_binding(found: &Value) -> Option<FolderBinding> {
             .map(str::to_owned),
         stopped: text(binding, "desired") == "stopped",
         left: binding["left"] == true,
+        archived: binding["archived"] == true,
         folder: PathBuf::from(text(binding, "folder")),
     })
 }
@@ -664,6 +679,13 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         read_binding(&data(Ok(found))?).filter(|binding| binding.folder == folder)
     };
     let mut profile = None;
+    if let Some(binding) = current.as_ref().filter(|_| !changes)
+        && binding.profile.is_some()
+    {
+        // Nothing arrives, and nothing can be joined, while this computer is
+        // signed out.
+        choose_profile(binding.profile.clone())?;
+    }
     let left = current.as_ref().filter(|binding| !changes && binding.left);
     if let Some(binding) = left {
         println!(
@@ -690,6 +712,12 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         );
         if binding.profile.is_none() {
             profile = choose_profile(None)?;
+        }
+        if binding.archived {
+            println!(
+                "That channel is archived, so nothing arrives. An administrator can restore it. To use another one: postquay here --channel NAME"
+            );
+            return Ok(ExitCode::SUCCESS);
         }
         let moves = profile.is_some()
             && interactive
@@ -719,6 +747,14 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             }
             println!("Start your agent with: postquay run claude");
             return Ok(ExitCode::SUCCESS);
+        }
+    } else if let Some(binding) = current
+        .as_ref()
+        .filter(|_| options.channel.is_none() && options.profile.is_none() && !options.local)
+    {
+        // Only the agent changes. The channel stays where it is.
+        if binding.profile.is_some() {
+            profile = choose_profile(binding.profile.clone())?;
         }
     } else if !options.local {
         profile = choose_profile(options.profile)?;
@@ -808,6 +844,9 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         eprintln!("The Claude Code skill was not added: {}", error.description);
     }
     println!("Ready: agent {agent} in channel {channel}.");
+    if profile.is_none() {
+        println!("The channel is only on this computer.");
+    }
     println!("Start your agent with: postquay run claude");
     Ok(ExitCode::SUCCESS)
 }

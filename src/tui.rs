@@ -2715,7 +2715,11 @@ impl ThreadView {
 
 impl MessageView {
     fn from_value(value: &Value) -> Result<Self, String> {
-        let (body, cut) = sanitize_lines(&text(value, "body")?, MAX_BODY);
+        let (body, cut) = match value.get("removed").and_then(Value::as_str) {
+            Some("server_retirement") => ("(deleted on the server)".to_owned(), false),
+            Some(_) => ("(removed from this computer)".to_owned(), false),
+            None => sanitize_lines(&text(value, "body")?, MAX_BODY),
+        };
         Ok(Self {
             id: text(value, "message_id")?,
             parent_id: value
@@ -2886,6 +2890,10 @@ pub struct LiveState {
     /// How far a view that is longer than the window was scrolled, and how far
     /// it can be.
     pub view_scroll: usize,
+    /// The person scrolled, so the view no longer follows the marked entry.
+    pub view_held: bool,
+    /// The first row that was drawn last.
+    pub view_at: Cell<usize>,
     pub view_rows: Cell<usize>,
     pub reconcile_required: bool,
     pub reconcile_after: u64,
@@ -3917,6 +3925,7 @@ impl LiveState {
             }
             OperatorAction::LifecyclePreview { .. } => {
                 self.view_scroll = 0;
+                self.view_held = false;
                 self.lifecycle_loading = false;
                 if outcome.ok {
                     match outcome
@@ -3965,6 +3974,7 @@ impl LiveState {
             }
             OperatorAction::HistoryPreview { .. } => {
                 self.view_scroll = 0;
+                self.view_held = false;
                 self.history_loading = false;
                 if outcome.ok {
                     match outcome
@@ -4206,6 +4216,12 @@ impl LiveState {
                             } else if check.replay {
                                 self.set_action_notice(
                                     "The checked release repeats a recorded sequence.",
+                                    true,
+                                    false,
+                                );
+                            } else if check.downgrade {
+                                self.set_action_notice(
+                                    "The offered release is older. Press B to go back to the previous one.",
                                     true,
                                     false,
                                 );
@@ -4768,6 +4784,7 @@ impl LiveState {
                 self.update_error = None;
                 self.update_loading = false;
                 self.view_scroll = 0;
+                self.view_held = false;
                 // What is not settled yet stays on the screen.
                 if self.action_pending {
                     self.set_action_notice("Closed · the last action goes on.", false, false);
@@ -4789,11 +4806,27 @@ impl LiveState {
                 .min(self.view_rows.get());
                 KeyAction::Continue
             }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let at = if self.view_held {
+                    self.view_scroll.min(self.view_rows.get())
+                } else {
+                    self.view_at.get()
+                };
+                self.view_scroll = if code == KeyCode::PageUp {
+                    at.saturating_sub(10)
+                } else {
+                    (at + 10).min(self.view_rows.get())
+                };
+                self.view_held = true;
+                KeyAction::Continue
+            }
             KeyCode::Up => {
+                self.view_held = false;
                 self.selection = self.selection.saturating_sub(1);
                 KeyAction::Continue
             }
             KeyCode::Down => {
+                self.view_held = false;
                 let len = self.view_list_len();
                 if self.selection + 1 < len {
                     self.selection += 1;
@@ -6705,12 +6738,12 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             channel,
             agent,
             profile,
-        } => service::bind(path, channel, agent, profile.as_deref()),
+        } => service::bind(path, channel, agent, profile.as_deref(), profile.is_none()),
         OperatorAction::StartChannel { name, profile } => {
-            service::channel_start(name, profile.as_deref(), false)
+            service::channel_start(name, profile.as_deref(), profile.is_none())
         }
         OperatorAction::StopChannel { name, profile } => {
-            service::channel_stop(name, profile.as_deref(), false)
+            service::channel_stop(name, profile.as_deref(), profile.is_none())
         }
         OperatorAction::Pause => service::pause(),
         OperatorAction::Resume => service::resume(),
@@ -8810,14 +8843,15 @@ mod tests {
             unassigned_count: 4,
             coordinator_disposition: None,
             required_approvals: Vec::new(),
-            warnings: Vec::new(),
+            warnings: vec!["synthetic_warning".into()],
             proposal_id: None,
             successor_agent_id: None,
         });
         state.open_leave_confirm(None);
         let screen = text(&render(&state, 80, 24, true));
         assert!(screen.contains("Leaves"), "{screen}");
-        for part in ["# remote", "ops", "nobody", "4 of 5 items", "a1"] {
+        let parts = ["# remote", "ops", "nobody", "4 of 5 items", "a1"];
+        for part in parts.into_iter().chain(["synthetic_warning"]) {
             assert!(screen.contains(part), "{part}: {screen}");
         }
     }
@@ -8842,6 +8876,77 @@ mod tests {
         assert!(screen.contains("off-host"), "{screen}");
         state.handle_key(KeyCode::Up);
         assert_eq!(state.view_scroll + 1, state.view_rows.get());
+    }
+
+    /// The end of a long list, and what was found out before a change, matter.
+    #[test]
+    fn every_view_shows_all_of_its_rows() {
+        let binding = |last: bool| {
+            let failure = |id: &str| serde_json::json!({"message_id": id, "failure_class": "timeout", "at": "2026"});
+            serde_json::json!({
+                "binding_id": if last { "last" } else { "first" },
+                "agent_id": "a1", "mode": "local", "enabled": true, "configured": true,
+                "failures": (0..8).map(|n| failure(&format!("m{n}{}", if last { "z" } else { "y" })))
+                    .collect::<Vec<_>>(),
+            })
+        };
+        let mut channel = remote_channel(false);
+        channel.wake = WakeBlockView::from_value(&serde_json::json!({
+            "bindings": [binding(false), binding(false), binding(true)], "truncated": false,
+        }));
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![channel]));
+        state.view = LiveView::Wake;
+        state.selection = 1;
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("m7y"), "all of the marked one: {screen}");
+        assert!(screen.contains("more rows"), "{screen}");
+        for _ in 0..4 {
+            state.handle_key(KeyCode::PageDown);
+        }
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("D disables"), "{screen}");
+        for _ in 0..6 {
+            state.handle_key(KeyCode::PageUp);
+            let _ = render(&state, 80, 24, true);
+        }
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("binding first"), "{screen}");
+        state.handle_key(KeyCode::Down);
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("m7z"), "the marked one again: {screen}");
+    }
+
+    #[test]
+    fn a_message_that_is_gone_is_not_shown_as_empty() {
+        let mut value = serde_json::json!({
+            "message_id": "m1", "sender": "a", "kind": "question", "subject": "",
+            "body": "", "created_at": "2026",
+        });
+        for (removed, shown) in [
+            ("server_retirement", "(deleted on the server)"),
+            ("local_trim", "(removed from this computer)"),
+        ] {
+            value["removed"] = removed.into();
+            assert_eq!(MessageView::from_value(&value).expect("view").body, shown);
+        }
+    }
+
+    #[test]
+    fn an_older_release_is_not_offered_as_an_update() {
+        let mut state = LiveState {
+            view: LiveView::Updates,
+            ..LiveState::default()
+        };
+        let value = serde_json::json!({"ok": true, "data": {
+            "available_version": "0.0.9", "current": false, "downgrade": true}});
+        state.apply_action(
+            &OperatorAction::UpdateCheck,
+            outcome_from_envelope(&OperatorAction::UpdateCheck, &value),
+        );
+        assert!(state.coord_form.is_none());
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("is older"), "{screen}");
     }
 
     #[test]

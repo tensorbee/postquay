@@ -284,6 +284,14 @@ fn a_new_person_needs_one_link_and_two_commands() {
     text(&sam.run_in(local.path(), &set_up, ""));
     let shown = text(&sam.run_in(local.path(), &["here", "--yes"], ""));
     assert!(shown.contains("only on this computer"), "{shown}");
+    // Another agent there does not bring the channel to the server.
+    let renamed = ["here", "--agent", "drafts", "--yes"];
+    let ready = text(&sam.run_in(local.path(), &renamed, ""));
+    assert!(
+        ready.contains("agent drafts in channel checkout"),
+        "{ready}"
+    );
+    assert!(ready.contains("only on this computer"), "{ready}");
 
     // Naming another channel moves the folder instead of giving it two.
     text(&sam.run(&["here", "--channel", "billing", "--agent", "web", "--yes"]));
@@ -341,8 +349,10 @@ fn a_new_person_needs_one_link_and_two_commands() {
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    let refused = maya.run_in(other.path(), &["here", "--yes"], "");
-    assert_eq!(error_code(&refused), "reauth_required");
+    for folder in [other.path(), maya.folder.path()] {
+        let refused = maya.run_in(folder, &["here", "--yes"], "");
+        assert_eq!(error_code(&refused), "reauth_required");
+    }
     assert_eq!(
         error_code(&maya.run(&["web", "--print"])),
         "reauth_required"
@@ -528,6 +538,52 @@ fn a_person_who_left_a_channel_can_join_it_again() {
     });
     let sent = maya.agent(&["send", "--stdin"], &sent.to_string());
     assert!(sent["message_id"].is_string(), "{context} {sent}");
+
+    // Whoever runs the channel finds out what an override would move, and
+    // confirms it with the phrase from the answer.
+    let profile = profiles(&sam)[0]["name"].clone();
+    let place = [
+        "--profile",
+        profile.as_str().expect("profile"),
+        "--channel",
+        "checkout",
+    ];
+    let ask = |command: &[&str], more: &[&str]| -> Value {
+        let output = sam.run(&[command, &place, more, &["--json"]].concat());
+        let answer: Value = serde_json::from_slice(&output.stdout).expect("an envelope");
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["data"].clone()
+    };
+    let roster = ask(&["roster"], &[]);
+    let named = |agent: &&Value| {
+        agent["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("api-"))
+    };
+    let api = roster["agents"]
+        .as_array()
+        .and_then(|agents| agents.iter().find(named))
+        .map(|agent| agent["agent_id"].clone())
+        .unwrap_or_else(|| panic!("{roster}"));
+    let duty = ask(
+        &["coordination", "duty", "create"],
+        &["--name", "Night watch"],
+    );
+    let duty = duty["duty_id"].as_str().expect("duty");
+    let target = ["--target", api.as_str().expect("agent")];
+    let moved = [&target[..], &["--duty", duty, "--reconcile-required"]].concat();
+    let shown = ask(&["coordination", "override-preview"], &moved);
+    let confirm = [
+        "--preview",
+        shown["preview_id"].as_str().expect("preview"),
+        "--reason",
+        "nobody holds it",
+        "--confirm",
+        shown["confirm"].as_str().expect("phrase"),
+        "--reconcile-required",
+    ];
+    let made = ask(&["coordination", "override"], &confirm);
+    assert_eq!(made["state"], "approved", "{made}");
 }
 
 /// Two organisations share one server. A key does not say which one it is for,

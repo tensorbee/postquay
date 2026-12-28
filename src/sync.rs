@@ -326,6 +326,8 @@ pub struct SyncRuntime {
     pub reconcile_due: std::collections::HashSet<String>,
     /// How often the last fetches of a channel failed in a row.
     pub failed_fetches: HashMap<String, u32>,
+    /// Channels whose wait in `retry_at` is this computer's own choice.
+    pub own_wait: std::collections::HashSet<String>,
     /// Profiles whose last pass left rows for later, and when that is.
     pub reconcile_later: HashMap<String, std::time::Instant>,
     /// Sends that got no answer lately. They go last, so that one of them does
@@ -407,6 +409,7 @@ impl Default for SyncRuntime {
             ready_due: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
             failed_fetches: HashMap::new(),
+            own_wait: std::collections::HashSet::new(),
             reconcile_later: HashMap::new(),
             unanswered: HashMap::new(),
             reconcile_waiting: HashMap::new(),
@@ -713,6 +716,7 @@ impl SyncRuntime {
     /// the backoff expires.
     pub fn schedule_retry(&mut self, channel_id: &str, delay: std::time::Duration) {
         self.more.insert(channel_id.to_owned());
+        self.own_wait.remove(channel_id);
         self.retry_at
             .insert(channel_id.to_owned(), std::time::Instant::now() + delay);
     }
@@ -728,6 +732,7 @@ impl SyncRuntime {
         *failed += 1;
         if !self.more.contains(channel_id) {
             self.schedule_retry(channel_id, delay);
+            self.own_wait.insert(channel_id.to_owned());
         }
     }
 
@@ -794,6 +799,12 @@ impl SyncRuntime {
             self.poll_due.insert(channel_id.clone(), now);
             self.last_activity.insert(channel_id.clone(), now);
             self.ready_due.insert(channel_id.clone());
+            // What failed before belongs to the outage. A wait that the server
+            // asked for still counts.
+            self.failed_fetches.remove(channel_id);
+            if self.own_wait.remove(channel_id) {
+                self.retry_at.remove(channel_id);
+            }
         }
     }
 
@@ -2091,6 +2102,10 @@ fn record_arrival(
     notify: bool,
     addressed: &mut Vec<AddressedItem>,
 ) {
+    // Nobody is woken for a message that is gone.
+    if message.retired {
+        return;
+    }
     let Some(recipient) = &message.recipient_agent_id else {
         return;
     };
@@ -4317,10 +4332,17 @@ mod tests {
             channel_id: channel_id.clone(),
             phase: "open".to_owned(),
             generation: 1,
-            snapshot_head: 2,
+            snapshot_head: 3,
             visible_from_seq: 1,
-            messages: vec![message(1, "2026-01-01T00:00:00.000Z"), missed.clone()],
-            next_after_seq: 2,
+            messages: vec![
+                message(1, "2026-01-01T00:00:00.000Z"),
+                missed.clone(),
+                RemoteMessage {
+                    retired: true,
+                    ..message(3, "2026-01-04T00:00:00.000Z")
+                },
+            ],
+            next_after_seq: 3,
             has_more: false,
             retention_revision: 0,
             own_agents: None,
@@ -5669,5 +5691,21 @@ mod tests {
         let start = std::time::Instant::now();
         runtime.retry_fetch("c1");
         assert_eq!((runtime.retry_at["c1"] - start).as_secs(), 1);
+    }
+
+    /// What failed during an outage says nothing about the server after it.
+    #[test]
+    fn a_reconnect_forgets_the_own_wait_but_not_the_one_the_server_asked_for() {
+        let mut runtime = SyncRuntime::default();
+        for _ in 0..8 {
+            runtime.more.clear();
+            runtime.retry_fetch("own");
+        }
+        runtime.retry_fetch("asked");
+        runtime.schedule_retry("asked", std::time::Duration::from_secs(60));
+        runtime.note_ready("p", &[("own".to_owned(), 1), ("asked".to_owned(), 1)]);
+        assert!(!runtime.retry_at.contains_key("own"));
+        assert!(!runtime.failed_fetches.contains_key("own"));
+        assert!(runtime.retry_at.contains_key("asked"));
     }
 }

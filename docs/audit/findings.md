@@ -716,7 +716,7 @@ A review of `5d7768e` in all eight areas by Claude subagents. The reports are in
 | WT13-02 | P3 | The keyboard lost its place when some dialogs closed | web and TUI | independently verified | a web test |
 | WT13-03 | P3 | An update could install another version than the one that was confirmed | web and TUI | independently verified | `an_update_takes_only_the_version_that_was_named` and a terminal test; that `self update` passes on the version it asked about has no test |
 | WT13-04 | P4 | A server that did not answer was shown as a refused request or link | web and TUI | independently verified | a web test |
-| ARCH13-001 | P3 | A command for a shared folder could wait for a thread that waited for the service | architecture | fixed pending review | `a_command_is_answered_although_the_event_line_is_full`, `a_stop_that_was_given_up_stops_nothing_later`, `long_work_makes_room_for_a_command` |
+| ARCH13-001 | P3 | A command for a shared folder could wait for a thread that waited for the service | architecture | independently verified | `a_command_is_answered_although_the_event_line_is_full`, `a_stop_that_was_given_up_stops_nothing_later`, `long_work_makes_room_for_a_command` |
 | ARCH13-002 | P4 | Calls that came while the service stopped got no answer | architecture | independently verified | no test of its own |
 | ARCH13-003 | P4 | A queued message that was taken, with an unreadable answer or a crash, counted as not sent | architecture | independently verified | `a_send_that_was_taken_is_not_failed_for_an_unreadable_answer`, `a_pass_that_broke_off_may_have_sent_its_messages` |
 
@@ -745,15 +745,15 @@ A review of `52d581c` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC15-01 | P4 | Sending a message of a local channel again gave a journal error | local core | fixed pending review | `a_message_of_a_local_channel_cannot_be_resubmitted` |
-| LC15-02 | P4 | The second of two overlapping resubmits gave a journal error | local core | fixed pending review | `a_receipt_settles_a_draft_that_another_resubmit_moved` |
-| LC15B-001 | P4 | A folder could be given to a detached channel, which switched its working channel off | local core | fixed pending review | refused with `channel_detached`; `local_channels_and_already_detached_channels_fail_closed`. Reattaching also switches an existing folder on, without a test |
+| LC15-01 | P4 | Sending a message of a local channel again gave a journal error | local core | independently verified | `a_message_of_a_local_channel_cannot_be_resubmitted` |
+| LC15-02 | P4 | The second of two overlapping resubmits gave a journal error | local core | independently verified | `a_receipt_settles_a_draft_that_another_resubmit_moved` |
+| LC15B-001 | P4 | A folder could be given to a detached channel, which switched its working channel off | local core | independently verified | refused with `channel_detached`; `local_channels_and_already_detached_channels_fail_closed`. Reattaching also switches an existing folder on, without a test |
 | SC15-001 | P3 | Rebuilding a channel with several own agents could skip older messages | sync client | independently verified | one function finds the start for all four places; `a_rebuild_starts_at_the_earliest_of_the_own_agents` |
 | SC15-002 | P3 | Large rosters made the terminal view fail as a whole | sync client | independently verified | at most 50 agents of a channel, then ever shorter lists; `many_colleagues_never_make_the_snapshot_too_large`, `every_list_gives_way_when_the_snapshot_is_too_large` |
 | 3SM15-01 | P3 | When an agent left, work that nobody had checked lost its mark | server messaging | independently verified | `work_to_be_checked_stays_so_when_its_new_holder_leaves` |
 | 3SM15-02 | P4 | Applying a transition accepted a lease and a number and never looked at them | server messaging | fixed pending review | both are refused as unknown fields, by the service and the server; no test of its own |
 | 4SS15-001 | P4 | A link or key that waited its turn was made after its sign-in had ended | server security | independently verified | the sign-in is read again in the same transaction, also for a change of rights; `a_sign_in_that_ended_while_a_request_waited_gives_nothing` |
-| 4SS15-002 | P4 | Two spellings of one name showed whether that person has a password | server security | fixed pending review | `every_spelling_of_an_unknown_name_is_counted_together` |
+| 4SS15-002 | P4 | Two spellings of one name showed whether that person has a password | server security | independently verified | `every_spelling_of_an_unknown_name_is_counted_together` |
 | C15-OPS-001 | P2 | After the signing key was replaced, only `self update --yes` worked; an update that a person confirms was refused | operations | independently verified | all three places read the one replacement file beside the stable release; `a_signed_rotation_is_persisted_and_used_for_the_next_release` |
 | C15-OPS-002 | P3 | The installer called a key different when only the comment after it differed | operations | independently verified | the type and data are compared; `rerun_merges_the_trust_store_and_never_unrevokes`. The keys built into the installer have no test of their own for this |
 | CLI15-001 | P4 | `wake configure` asked to confirm a request that was already refused | CLI and agents | independently verified | `tests/wake.rs` |
@@ -770,16 +770,16 @@ A review of `6ece9d9` in all eight areas by Claude subagents. The reports are in
 |---|---|---|---|---|---|
 | LC16-01 | P4 | The operator command for a transition still accepted a lease and a number that nothing reads | local core | independently verified | refused as unknown fields there and in the contract; no test of its own |
 | LC16B-001 | P3 | Joining again under the same name after a server was restored gave a journal error and stopped the channel list | local core | independently verified | the earlier holder gives the name up; `a_name_that_the_server_gave_again_moves_to_the_new_agent` |
-| SC16-001 | P4 | A late refusal for an old sign-in could end the new one | sync client | fixed pending review | the event names its sign-in and an older one is ignored; `a_locked_store_found_by_the_open_connection_ends_no_sign_in` |
+| SC16-001 | P4 | A late refusal for an old sign-in could end the new one | sync client | independently verified | the event names its sign-in and an older one is ignored; `a_locked_store_found_by_the_open_connection_ends_no_sign_in` |
 | 3SM16-01 | P4 | The same as LC16-01 | server messaging | independently verified | see LC16-01 |
 | 4SS16-001 | P3 | An administrator computer or script key can make somebody an administrator without a recent sign-in | server security | independently verified | documented, not refused: these are existing routes for programs, and refusing would break the public API. Now under Limits in docs/hld/17-keys-and-web-app.md, with what to check afterwards |
-| 4SS16-002 | P4 | Two spellings of a name still showed whether that person has a password | server security | fixed pending review | the same rule as for WT16-02, also for the second person of a name after the first was removed; same test |
+| 4SS16-002 | P4 | Two spellings of a name still showed whether that person has a password | server security | independently verified | the same rule as for WT16-02, also for the second person of a name after the first was removed; same test |
 | C16-OPS-001 | P4 | Deleting files after a purge did not look for a backup that had started since | operations | fixed pending review | it waits while a backup holds the files; `a_restart_resumes_deleting_without_a_second_tombstone` |
 | CLI16-001 | P4 | `postquay here` called a folder ready although its channel was stopped | CLI and agents | fixed pending review | it says how to start it; `a_new_person_needs_one_link_and_two_commands` |
-| CLI16-002 | P4 | The coordinator skill left out fields that leaving and proposals need | CLI and agents | fixed pending review | text of the skill; no test |
+| CLI16-002 | P4 | The coordinator skill left out fields that leaving and proposals need | CLI and agents | independently verified | text of the skill; no test |
 | WT16-01 | P2 | The web app showed unknown as the sender for an agent that left, and the new name after a rename | web and TUI | independently verified | the page shows the name the message was written under, the server falls back to it; a web test and `leave_without_a_successor_returns_everything_to_unassigned` |
 | WT16-02 | P4 | A sign-in name in another alphabet was not found in other capitals | web and TUI | independently verified | one rule finds a name and counts guesses at it; `a_name_in_any_alphabet_signs_in_in_any_capitals` |
-| ARCH16-001 | P3 | Uploads to one server that does not answer took all places | architecture | fixed pending review | at most 4 of the 16 for one profile; `a_server_that_does_not_answer`, `a_repeated_send_does_not` |
+| ARCH16-001 | P3 | Uploads to one server that does not answer took all places | architecture | independently verified | at most 4 of the 16 for one profile; `a_server_that_does_not_answer`, `a_repeated_send_does_not` |
 
 ## Cycle 17
 
@@ -787,24 +787,51 @@ A review of `475a23a` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC17-01 | P3 | Repeating a send while the first attempt was on its way could record as failed what had arrived | local core | fixed pending review | refused as `being_sent`, and a refusal leaves a send in doubt alone; `a_send_is_not_repeated_while_it_is_on_its_way`, `accepted_and_failed_rows_do_not_keep_a_replay_payload` |
+| LC17-01 | P3 | Repeating a send while the first attempt was on its way could record as failed what had arrived | local core | independently verified | refused as `being_sent`, and a refusal leaves a send in doubt alone; `a_send_is_not_repeated_while_it_is_on_its_way`, `accepted_and_failed_rows_do_not_keep_a_replay_payload` |
 | LC17B-01 | P3 | The names and checksums of sent files stayed after their message was trimmed or deleted on the server | local core | fixed pending review | they go with it, also for those trimmed earlier; `a_trim_that_stops_tells_what_it_removed`, `apply_retirements_clears_content_holds_replies_and_keeps_events`, `upgrades_nineteen_to_twenty_and_keeps_the_messages` |
-| LC17B-02 | P4 | A change of the local retention rules could be stored without its record | local core | fixed pending review | one transaction; `a_policy_change_and_its_record_go_together` |
-| SC17-001 | P2 | A message with files failed for good when its session had been closed in between, as after an archive | sync client | fixed pending review | a new session is opened once, or tells the reason; `a_file_is_reserved_again_with_a_new_session` |
-| SC17-002 | P3 | One conversation deleted on the server held back the other messages of the channel | sync client | fixed pending review | only that one is held; `a_refused_agent_does_not_bar_another_one` |
+| LC17B-02 | P4 | A change of the local retention rules could be stored without its record | local core | independently verified | one transaction; `a_policy_change_and_its_record_go_together` |
+| SC17-001 | P2 | A message with files failed for good when its session had been closed in between, as after an archive | sync client | independently verified | a new session is opened once, or tells the reason; `a_file_is_reserved_again_with_a_new_session` |
+| SC17-002 | P3 | One conversation deleted on the server held back the other messages of the channel | sync client | independently verified | only that one is held; `a_refused_agent_does_not_bar_another_one` |
 | SC17-003 | P4 | Polling did not wait as long as the server had asked | sync client | fixed pending review | it does; `polling_waits_as_long_as_the_server_asked` |
-| 4SS17-001 | P4 | Which refusal a sign-in got could still tell whether a name exists | server security | fixed pending review | it depends on the typed name alone; `the_answers_never_tell_whether_a_name_exists` |
-| 4SS17-002 | P4 | A sender that hung up during the password check was not counted | server security | fixed pending review | counted before the slow work and taken back if it was no guess; no test of its own for the hanging up |
-| C17-OPS-001 | P3 | An update that stopped after it was recorded could go back to a release that cannot read the journal | operations | fixed pending review | the limits of the right release are used; `an_update_that_was_almost_recorded_knows_what_the_old_release_reads` |
-| C17-OPS-002 | P3 | Trimming a published message made the comparison at the cutover fail for ever | operations | fixed pending review | compared by what is left, and counted as `trimmed`; `the_documented_runbook_order_with_live_traffic_reaches_parity` |
-| C17-OPS-003 | P3 | The other side of the cutover seemed active because its lock file stays behind | operations | fixed pending review | the error and the runbook say when to delete it; `activate_rechecks_the_share_and_the_peer_lock` |
+| 4SS17-001 | P4 | Which refusal a sign-in got could still tell whether a name exists | server security | independently verified | it depends on the typed name alone; `the_answers_never_tell_whether_a_name_exists` |
+| 4SS17-002 | P4 | A sender that hung up during the password check was not counted | server security | independently verified | counted before the slow work and taken back if it was no guess; no test of its own for the hanging up |
+| C17-OPS-001 | P3 | An update that stopped after it was recorded could go back to a release that cannot read the journal | operations | independently verified | the limits of the right release are used; `an_update_that_was_almost_recorded_knows_what_the_old_release_reads` |
+| C17-OPS-002 | P3 | Trimming a published message made the comparison at the cutover fail for ever | operations | independently verified | compared by what is left, and counted as `trimmed`; `the_documented_runbook_order_with_live_traffic_reaches_parity` |
+| C17-OPS-003 | P3 | The other side of the cutover seemed active because its lock file stays behind | operations | independently verified | the error and the runbook say when to delete it; `activate_rechecks_the_share_and_the_peer_lock` |
 | CLI17-001 | P3 | `postquay here` called a folder ready although the person had left its channel | CLI and agents | fixed pending review | it says so and how to join again; `a_person_who_left_a_channel_can_join_it_again` |
 | CLI17-002 | P4 | A local channel could not be started or stopped when a shared one has the same name | CLI and agents | fixed pending review | `--local`; `profiles_and_channels_end_to_end` and the suite `lifecycle` |
-| CLI17-003 | P4 | The coordinator skill did not say what applying a leave needs | CLI and agents | fixed pending review | text of the skill; no test |
-| CLI17-004 | P4 | The agent skill did not describe `evidence` | CLI and agents | fixed pending review | text of the skill; no test |
+| CLI17-003 | P4 | The coordinator skill did not say what applying a leave needs | CLI and agents | independently verified | text of the skill; no test |
+| CLI17-004 | P4 | The agent skill did not describe `evidence` | CLI and agents | independently verified | text of the skill; no test |
 | WT17-01 | P3 | The terminal view hid a channel after one agent left although another own agent is still there | web and TUI | fixed pending review | the answer says whether one stays; `a_leave_tells_whether_another_own_agent_stays`, `a_channel_with_another_own_agent_stays_after_one_left` |
-| WT17-02 | P3 | The confirmation of a departure did not name the agent that leaves | web and TUI | fixed pending review | it does; `a_confirmation_names_what_it_changes` |
-| WT17-03 | P4 | Direction characters in a file name could hide its real ending | web and TUI | fixed pending review | left out where the web app shows the name and in the download; a web test and `a_file_name_cannot_change_the_header` |
-| ARCH17-001 | P3 | One server that does not answer could take all places for background work and for commands | architecture | fixed pending review | at most 16 for one profile and 48 in all, and what found no place comes next time; `one_profile_leaves_places_for_the_others_and_for_commands`, `a_full_profile_keeps_its_catch_up_and_its_heartbeats_for_later`, `a_probe_without_an_answer_is_not_repeated_at_once` |
-| ARCH17-002 | P4 | A late connection event of an old sign-in changed the state of the new one | architecture | fixed pending review | it names its sign-in; `a_locked_store_found_by_the_open_connection_ends_no_sign_in` |
-| ARCH17-003 | P4 | The status of a purge did not say that it waits for a backup before it deletes files | architecture | fixed pending review | it says so; `a_restart_resumes_deleting_without_a_second_tombstone` |
+| WT17-02 | P3 | The confirmation of a departure did not name the agent that leaves | web and TUI | independently verified | it does; `a_confirmation_names_what_it_changes` |
+| WT17-03 | P4 | Direction characters in a file name could hide its real ending | web and TUI | independently verified | left out where the web app shows the name and in the download; a web test and `a_file_name_cannot_change_the_header` |
+| ARCH17-001 | P3 | One server that does not answer could take all places for background work and for commands | architecture | independently verified | at most 16 for one profile and 48 in all, and what found no place comes next time; `one_profile_leaves_places_for_the_others_and_for_commands`, `a_full_profile_keeps_its_catch_up_and_its_heartbeats_for_later`, `a_probe_without_an_answer_is_not_repeated_at_once` |
+| ARCH17-002 | P4 | A late connection event of an old sign-in changed the state of the new one | architecture | independently verified | it names its sign-in; `a_locked_store_found_by_the_open_connection_ends_no_sign_in` |
+| ARCH17-003 | P4 | The status of a purge did not say that it waits for a backup before it deletes files | architecture | independently verified | it says so; `a_restart_resumes_deleting_without_a_second_tombstone` |
+
+## Cycle 18
+
+A review of `613703c` in all eight areas by Claude subagents. The reports are in [cycles/18](cycles/18).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC18-01 | P4 | IDs typed in capital letters were accepted but not found | local core | fixed pending review | used as they are stored; `typed_ids_are_used_as_they_are_stored` |
+| LC18B-01 | P4 | The documents promised that files cited by a resolution are kept on a shared channel | local core | fixed pending review | they say what happens: only an attached legacy share keeps them, elsewhere the file can be fetched again; no test |
+| LC18B-02 | P4 | Repeating the creation of a channel with another agent name lost the first request and blamed somebody else | local core | fixed pending review | the first request is kept, and `channel list --all` brings the channel here; `a_channel_that_was_made_before_is_not_called_somebody_elses` |
+| SC18-001 | P3 | A message that was trimmed or deleted looked like an empty one | sync client | fixed pending review | `removed` says why, the terminal view shows it, and `inbox --open` leaves it out; `inbox_open_limit_cursor_and_head_are_session_bound`, `a_message_that_is_gone_says_so`, `a_message_that_is_gone_is_not_shown_as_empty` |
+| SC18-002 | P3 | An agent was started for a message that had been deleted | sync client | fixed pending review | no longer; `a_repair_wakes_an_agent_for_what_it_missed` |
+| SC18-003 | P3 | A send with files that an earlier run may have sent could be recorded as failed | sync client | fixed pending review | recorded as uncertain and asked about; `a_send_that_gives_up_says_when_an_earlier_run_may_have_sent_it` |
+| 3SM18-01 | P2 | An administrator could not override an unavailable holder: no command made the preview that the override needs | server messaging | fixed pending review | `coordination override-preview`, for administrators only, whose answer has the phrase to confirm; `an_override_preview_names_what_it_moves`, `a_person_who_left_a_channel_can_join_it_again` |
+| 3SM18-02 | P3 | When an override took work from several agents, none of them was told | server messaging | fixed pending review | all of them are, also when it expires; `an_override_tells_everyone_it_takes_work_from` |
+| 4SS18-001 | P3 | When a computer connected again, its old credential stayed valid | server security | fixed pending review | the old ones are removed, so showing one cannot end the new sign-in either; `a_computer_that_connects_again_ends_its_old_credential` |
+| 4SS18-002 | P4 | For a person who came back, the answer named the wrong kind and date | server security | fixed pending review | read from what is stored; `a_person_who_comes_back_is_shown_as_they_are` |
+| C18-OPS-001 | P3 | When the journal could not be put back after a failed update, the old release came back alone and could not read it | operations | fixed pending review | the journal comes first, and without it the new release stays and is started again; `a_release_does_not_go_back_without_its_journal` |
+| CLI18-001 | P3 | `postquay here` called a folder ready while the computer was signed out or the channel was archived | CLI and agents | fixed pending review | it says so and what to do; `a_new_person_needs_one_link_and_two_commands`, `a_folder_knows_that_its_channel_was_archived` |
+| CLI18-002 | P3 | The coordinator skill did not say that moving work needs a handover message first | CLI and agents | fixed pending review | text of the skill; no test |
+| CLI18-003 | P3 | `postquay here --agent NAME` in a folder with a local channel moved it to the server without a word | CLI and agents | fixed pending review | the channel stays where it is, and a local one is named as such; `a_new_person_needs_one_link_and_two_commands` |
+| CLI18-004 | P4 | Two details of docs/agents.md were wrong | CLI and agents | fixed pending review | corrected; no test |
+| WT18-01 | P4 | In the terminal view a local channel could not be started, stopped or bound when a shared one has the same name | web and TUI | fixed pending review | it says which one it means; no test of its own, the command behind it is tested in the suite `lifecycle` |
+| WT18-02 | P3 | The end of long views and the warnings before a transfer or departure could not be seen | web and TUI | fixed pending review | Page Up and Page Down, with the number of rows left, and the warnings are in the confirmation; `every_view_shows_all_of_its_rows`, `a_confirmation_names_what_it_changes` |
+| WT18-03 | P4 | The terminal view offered an older release as an update | web and TUI | fixed pending review | it says that it is older; `an_older_release_is_not_offered_as_an_update` |
+| WT18-04 | P4 | The web app showed old dates without their year | web and TUI | fixed pending review | the year is there when it is not this one; a web test |
+| ARCH18-001 | P3 | After a reconnect catching up could wait up to 60 seconds, because of the fix of SC17-003 | architecture | fixed pending review | the own wait is forgotten, the one that the server asked for is kept; `a_reconnect_forgets_the_own_wait_but_not_the_one_the_server_asked_for` |
