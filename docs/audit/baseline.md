@@ -165,3 +165,15 @@ Measured on `87ea65c`: the median of four short runs of each version, taking tur
 | Send on this computer with a full history | 1.3 ms | 1.6 ms | 1.6 ms |
 | Eight senders at once | 1,533 a second | 1,656 a second | 1,659 a second |
 | Start a program with `postquay run` | 2.7 ms | 3.0 ms | 2.85 ms |
+
+## After review cycle 7
+
+Measured on `b79b482`: the median of four short runs of each version, taking turns.
+
+| What | Before (`6cfe5ac`) | After cycle 6 | Now (`b79b482`) |
+|---|---|---|---|
+| List an inbox | 246.8 ms | 5.65 ms | 5.7 ms |
+| Send on this computer | 1.3 ms | 1.6 ms | 1.65 ms |
+| Send on this computer with a full history | 1.4 ms | 1.7 ms | 1.7 ms |
+| Eight senders at once | 1,481 a second | 1,631 a second | 1,635 a second |
+| Start a program with `postquay run` | 2.45 ms | 2.85 ms | 2.9 ms |
