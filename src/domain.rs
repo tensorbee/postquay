@@ -729,13 +729,14 @@ impl ErrorBody {
     }
 
     /// A rollback bundle could not be written after the target was validated
-    /// and the channel was stopped (F-056). The channel stays stopped and the
-    /// operator must start it again before retrying.
-    pub fn legacy_export_failed_after_stop(reason: &str) -> Self {
+    /// and the channel was stopped (F-056). `next` says what works now.
+    pub fn legacy_export_failed_after_stop(reason: &str, next: &str) -> Self {
         Self::new(
             "legacy_export_failed",
             false,
-            "The rollback bundle could not be written after the channel was stopped; the channel stays stopped. Run `postquay channel start NAME` to resume, then retry into a fresh target.",
+            format!(
+                "The rollback bundle could not be written after the channel was stopped. {next}"
+            ),
         )
         .with_details(json!({"reason": reason, "channel_stopped": true}))
     }
@@ -1421,12 +1422,12 @@ impl ErrorBody {
     }
 
     /// A consented queued send passed its 24-hour expiry. It is never published
-    /// late; the operator resubmits it as a new operation.
+    /// late; the agent has to send it again as a new message.
     pub fn queue_expired() -> Self {
         Self::new(
             "queue_expired",
-            true,
-            "The queued operation expired; resubmit with a new operation.",
+            false,
+            "The message was not sent within 24 hours and will not be sent any more. The agent has to send it again as a new message.",
         )
     }
 
@@ -1787,6 +1788,7 @@ mod tests {
             "exit 7 is introduced by F-023 and reused unchanged"
         );
         assert_eq!(ErrorBody::queue_expired().exit_code(), 4);
+        assert!(!ErrorBody::queue_expired().retryable);
         assert_eq!(ErrorBody::profile_logged_out().exit_code(), 5);
         assert_eq!(ErrorBody::grant_revoked().exit_code(), 5);
         assert_eq!(ErrorBody::membership_revoked().exit_code(), 5);
@@ -1863,6 +1865,7 @@ mod tests {
             "backup_schema_newer",
             "backup_application_newer",
             "backup_target_not_empty",
+            "decryption_failed",
             "decryption_required",
             "invalid_backup_arguments",
         ] {

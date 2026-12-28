@@ -815,6 +815,8 @@ fn run_flow() {
         resubmit_value["error"]["code"].as_str(),
         Some("queue_expired")
     );
+    // No command sends it any more, so nobody is told to try that again.
+    assert_eq!(resubmit_value["error"]["retryable"], false);
     let _ = device_id;
     daemon.kill();
 }

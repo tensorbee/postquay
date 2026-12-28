@@ -1015,7 +1015,8 @@ while [ "$#" -gt 0 ]; do
     --encrypt) mode=encrypt; shift ;;
     --decrypt) mode=decrypt; shift ;;
     --output) out="$2"; shift 2 ;;
-    --recipient|--identity) shift 2 ;;
+    --recipient) shift 2 ;;
+    --identity) [ -f "$2" ] || exit 1; shift 2 ;;
     *) input="$1"; shift ;;
   esac
 done
@@ -1094,6 +1095,30 @@ fi
         envelope(&without_identity)["error"]["code"].as_str(),
         Some("decryption_required")
     );
+    assert!(!restored_data.exists());
+
+    // The tool runs and refuses the key: that is not a missing tool, and
+    // trying the same again does not help.
+    let wrong = tool.path().join("no-such-identity.txt");
+    let refused = postquay(
+        &[
+            "backup",
+            "restore",
+            "--config",
+            config.as_str(),
+            "--set",
+            set_path.as_str(),
+            "--decrypt-with",
+            wrong.to_str().expect("identity path"),
+            "--no-independent-deletions",
+            "--json",
+        ],
+        Some(&tool_path),
+    );
+    let error = envelope(&refused)["error"].clone();
+    assert_eq!(error["code"].as_str(), Some("decryption_failed"), "{error}");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(refused.status.code(), Some(2));
     assert!(!restored_data.exists());
 
     let identity = tool.path().join("synthetic-identity.txt");

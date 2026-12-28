@@ -763,11 +763,25 @@ pub struct CoordinationView {
     pub proposals: Vec<ProposalView>,
     pub receipts: Vec<ReceiptView>,
     pub uncertain_effects: Vec<UncertainView>,
+    /// How many of each list the server left out.
+    pub omitted: OmittedView,
     pub can_request: bool,
     pub can_release: bool,
     pub can_grant: bool,
     pub can_accept: bool,
     pub fetched_at: Instant,
+}
+
+/// What did not fit into the server's answer, counted for each list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OmittedView {
+    pub eligible: usize,
+    pub assignments: usize,
+    pub duties: usize,
+    pub proposals: usize,
+    /// Those of every agent of this person, not only of the one shown.
+    pub receipts: usize,
+    pub uncertain_effects: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1006,7 +1020,6 @@ impl CoordinationView {
             .map(|items| {
                 items
                     .iter()
-                    .take(8)
                     .filter_map(|item| {
                         Some(UncertainView {
                             effect_id: item.get("effect_id")?.as_str()?.to_owned(),
@@ -1029,6 +1042,7 @@ impl CoordinationView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
+        let omitted = |list: &str| value["omitted"][list].as_u64().unwrap_or(0) as usize;
         let lease = value.get("lease").filter(|lease| !lease.is_null());
         Some(Self {
             channel_id,
@@ -1061,6 +1075,14 @@ impl CoordinationView {
             proposals,
             receipts,
             uncertain_effects,
+            omitted: OmittedView {
+                eligible: omitted("eligible_members"),
+                assignments: omitted("assignments"),
+                duties: omitted("duties"),
+                proposals: omitted("pending_proposals"),
+                receipts: omitted("receipts"),
+                uncertain_effects: omitted("uncertain_effects"),
+            },
             can_request: permission("can_request"),
             can_release: permission("can_release"),
             can_grant: permission("can_grant"),
@@ -4374,7 +4396,9 @@ impl LiveState {
     fn action_refused(&mut self, action: &OperatorAction, reason: &str) {
         self.set_action_notice(reason, true, self.reconcile_required);
         match action {
-            OperatorAction::CoordinationRead { .. } | OperatorAction::LeavePreview { .. } => {
+            OperatorAction::CoordinationRead { .. }
+            | OperatorAction::LeavePreview { .. }
+            | OperatorAction::TransitionPreview { .. } => {
                 self.coord_loading = false;
             }
             OperatorAction::LifecycleStatus { .. } | OperatorAction::LifecyclePreview { .. } => {
@@ -5644,13 +5668,14 @@ impl LiveState {
             duty_ids,
             include_coordinator,
         };
-        let body = pending.body();
-        self.pending_transfer = Some(pending);
-        KeyAction::Submit(OperatorAction::TransitionPreview {
+        let action = OperatorAction::TransitionPreview {
             channel: coord.channel.clone(),
             profile: coord.profile.clone(),
-            body,
-        })
+            body: pending.body(),
+        };
+        self.pending_transfer = Some(pending);
+        self.coord_loading = true;
+        KeyAction::Submit(action)
     }
 
     fn proposal_response(&mut self, action: &str) -> KeyAction {
@@ -9948,6 +9973,83 @@ mod tests {
         assert!(!screen.contains("secret-value"), "{screen}");
         assert!(!screen.contains("abcdef"), "{screen}");
         assert!(screen.contains('•'), "{screen}");
+    }
+
+    #[test]
+    fn a_masked_invitation_is_ascii_in_plain_mode() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.handle_key(KeyCode::Char('j'));
+        state.handle_key(KeyCode::Char('p'));
+        let options = ui::RenderOptions {
+            plain: true,
+            ..ui::RenderOptions::colored(true)
+        };
+        let screen = text(&render_with(&state, 100, 30, options));
+        assert!(screen.is_ascii(), "{screen}");
+    }
+
+    /// Whoever waits for a slow server sees that the program does too.
+    #[test]
+    fn a_lookup_that_takes_time_is_seen() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        join_preview_action(&mut state, "postquay://invite#secret");
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("Looking up the invitation"), "{screen}");
+        assert!(!screen.contains("Paste an invitation"), "{screen}");
+
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.view = LiveView::Transfer;
+        state.handle_key(KeyCode::Char(' '));
+        let KeyAction::Submit(action) = state.handle_key(KeyCode::Enter) else {
+            panic!("the selection must ask for a preview");
+        };
+        assert!(state.coord_loading);
+        state.action_refused(&action, BUSY);
+        assert!(!state.coord_loading);
+
+        // Nothing is read for a view whose read failed or never began.
+        state.view = LiveView::Updates;
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("No update state read yet"), "{screen}");
+        state.update_loading = true;
+        let screen = text(&render(&state, 100, 30, true));
+        assert!(screen.contains("Reading local update state"), "{screen}");
+    }
+
+    /// What stays unsettled refuses a transfer, so none of it may be missing
+    /// without a word.
+    #[test]
+    fn a_shortened_list_says_so() {
+        let mut value = coordination_value();
+        let effect = value["uncertain_effects"][0].clone();
+        value["uncertain_effects"] = Value::Array(vec![effect; 12]);
+        let receipt = value["receipts"][0].clone();
+        value["receipts"] = Value::Array(vec![receipt; 9]);
+        value["omitted"] = serde_json::json!({
+            "uncertain_effects": 5, "receipts": 4, "eligible_members": 3,
+            "assignments": 2, "duties": 6, "pending_proposals": 7,
+        });
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.coord = CoordinationView::from_value(&value);
+        let mut shown = |view| {
+            state.view = view;
+            text(&render(&state, 120, 60, true))
+        };
+        let screen = shown(LiveView::Handover);
+        assert!(screen.contains("(read-only)  1-12 of 17"), "{screen}");
+        assert_eq!(screen.matches("effect 0000").count(), 12, "{screen}");
+        assert_eq!(screen.matches("stand_down").count(), 9, "{screen}");
+        assert!(screen.contains("4 more for your agents"), "{screen}");
+        assert!(screen.contains("Pending proposals  0 of 7"), "{screen}");
+        let screen = shown(LiveView::Coordinator);
+        assert!(screen.contains("Eligible members  1-2 of 5"), "{screen}");
+        let screen = shown(LiveView::Transfer);
+        assert!(screen.contains("transfer  1-2 of 10"), "{screen}");
     }
 
     #[test]

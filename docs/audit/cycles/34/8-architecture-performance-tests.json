@@ -1,0 +1,181 @@
+{
+ "summary": "The structure, bounded queues, polling and shutdown that were read are sound, and the cycle 33 fixes for resting queue passes hold. One fix of cycle 33 (SC33-001) is wrong for queued messages: the queue never fails an answer refused as not_answerable, and it holds up its conversation. Nothing was built, run or measured.",
+ "findings": [
+  {
+   "id": "ARCH34-001",
+   "title": "SC33-001 is wrong for queued answers: a reply refused with `reason: not_answerable` is never failed by the queue, stays queued and blocks its conversation for up to 24 hours",
+   "category": "reliability / state machine",
+   "location": "src/workers.rs:5036-5052 (queue_pass, PublishAttempt::Refused), src/workers.rs:4782-4785 (Blocked::refuse), src/workers.rs:4711 (held_reason), src/workers.rs:4115-4133 (reconcile_publish)",
+   "evidence": "The server now answers 400 invalid_parent with a top-level `reason: not_answerable` (src/server/error.rs:694, src/server/messages.rs:457-462). `remote_failure` turns every refusal that has a reason into `WorkerFailure::RemoteDetailed` (workers.rs:3090-3099), and `held_reason` returns None for it (4711). In `queue_pass` the only arm that produces `QueueOutcome::Failed` for a refusal is `(WorkerFailure::Remote(code), None)` (5040). RemoteDetailed with None goes to `_ => blocked.refuse(...)`, which for a None reason returns `QueueOutcome::Retry` (4782-4785). `apply_queue_outcomes` does nothing for Retry, so the row stays `queued`. `passing` and `again` stay unset, so `note_queue_pass` plans no next pass either. Further entries of the thread get Retry through `waiting` (4882-4886), and `messages::waits_behind` counts the row, so later replies are queued behind it or, without consent, refused with remote_unavailable. The direct send (service.rs:17035) and the upload path (service.rs:5384) handle RemoteDetailed correctly; only the queue does not. The regression test `an_answer_that_is_refused_for_its_kind_is_not_set_aside` (workers.rs:8357) checks only that `held_reason` is None and never runs `queue_pass`. docs/agents.md:185 promises that the answer becomes `failed`. `reconcile_publish` has the same gap: its refusal arm matches only `Remote(code)`, so RemoteDetailed falls to `Refused(_) => Uncertain`, although a receipt lookup would settle it.",
+   "reproduction": "By reading, not run. 1. Agent on a server channel, profile offline. 2. `agent reply --stdin` with kind `ack` or `answer`, allow_queue true, and as parent a `status` message (or any visible message that takes no such reply). Replies to a server channel are not checked for this locally (messages.rs:504-580), so it is queued. 3. The profile reconnects; the pass gets 404 for the receipt, publishes, and gets 400 invalid_parent with reason not_answerable. 4. The outcome is Retry: the row stays queued with no error shown. 5. Send a valid reply in the same conversation: it waits behind the row although the profile is connected. Each later pass sends the refused message again.",
+   "root_cause": "The fix changed the refusal from `Remote` to `RemoteDetailed`, while queue_pass recognises a final refusal by the enum variant instead of by its code.",
+   "impact": "The sender is not told that the answer was refused. All later messages of that conversation from this computer are held up, until the row expires after 24 hours (then `queue_expired`, a false reason, with its text deleted) or a person discards it. No security impact and no wrong delivery.",
+   "recommendation": "In queue_pass match `(WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. }, None)` and return Failed with that code. In reconcile_publish take both variants in the refusal arm, look up the receipt, and return the original failure when there is none, so its details are kept.",
+   "tradeoffs": "None of note. Other publish refusals that may gain details later are then final too, as they are on the direct path.",
+   "verification": "Unit test: queue_pass with lookup_missing and a publish that answers 400 invalid_parent with reason not_answerable, and a second entry of the same thread. Expect Failed{invalid_parent} for the first and that the second is published. It fails on the current code (Retry, Retry). A second test for publish_message: an unanswered POST, a missing receipt, then this refusal must give the refusal, not Uncertain.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread owns the journal; slow clients, files and network work run on bounded threads of their own.",
+  "Background work has limits per profile and in all, which leaves places for commands.",
+  "Live connections borrow a database reader only for a check, and a subscriber that falls behind is closed and catches up from the durable feed.",
+  "A failed journal write or read is mostly kept as unknown and tried again with a pause."
+ ],
+ "coverage": [
+  {
+   "module": "SC33-001",
+   "depth": "full",
+   "note": "Incomplete, see ARCH34-001. Server side, direct send and upload path are right; the queue pass and reconcile_publish are not, and the test does not run the queue."
+  },
+  {
+   "module": "LC32-01",
+   "depth": "partial",
+   "note": "Superseded by SC33-001; its promise that such a send fails is not kept for queued answers (ARCH34-001)."
+  },
+  {
+   "module": "ARCH33-001",
+   "depth": "full",
+   "note": "after_a_fault gives at least 30 s on both write-failure paths, and a_send_ended is not called then. The test covers profiles, outbox and held_back."
+  },
+  {
+   "module": "ARCH33-002",
+   "depth": "full",
+   "note": "again.max(QUEUE_BACKOFF) when a passing failure was seen; the test covers a time limit of zero."
+  },
+  {
+   "module": "SC32-001",
+   "depth": "full",
+   "note": "note_queue_pass starts held-back work only when the pass left nothing."
+  },
+  {
+   "module": "ARCH32-001",
+   "depth": "full",
+   "note": "Same code as SC32-001."
+  },
+  {
+   "module": "LC33-01",
+   "depth": "full",
+   "note": "Disconnected ends the loop with why_it_ended and run_daemon returns the error. As stated, the test proves the reason only, not the exit."
+  },
+  {
+   "module": "LC33D-01",
+   "depth": "full",
+   "note": "Failed lookups mark the profile unread; its running channels are made ready once they can be read."
+  },
+  {
+   "module": "LC33D-02",
+   "depth": "full",
+   "note": "A failed channel_running read keeps the row and its conversation for the next pass; the test shows both cases."
+  },
+  {
+   "module": "LC32D-01",
+   "depth": "partial",
+   "note": "Read the test and the callers, not all of set_profile_connected."
+  },
+  {
+   "module": "LC33C-01",
+   "depth": "partial",
+   "note": "Read stop_legacy_share: one transaction and a restart after an error. Its callers in freeze and export were not read."
+  },
+  {
+   "module": "LC31D-02",
+   "depth": "full",
+   "note": "Direct publish: a refusal that cannot be written makes the queue due again."
+  },
+  {
+   "module": "ARCH31-003",
+   "depth": "full",
+   "note": "resume_uploads looks at the values in memory before the journal."
+  },
+  {
+   "module": "ARCH30-001",
+   "depth": "full",
+   "note": "Same place; the rest time is checked first."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read start, main loop, shutdown, attendants, accept loop, uploads (end, resume, failures), delivery, queue reconciliation, sync scheduling, worker events, publish and receipt results. Not read: most operator commands, imports, cutover, hydration and the test module except the tests named above."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read registry, worker loop, stream handling, failure mapping, publish recovery, queue pass and their tests. Other request handlers not read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Read SyncRuntime in full; ingest and snapshot code not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Read remote staging, reply, queue, expiry and upload queries."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "Read the reply rules."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "All code outside the tests."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Read serve from writer start to shutdown."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Read reader pool and start of the writer loop."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Read the parent and reply rule part of the commit."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read, not run. Counts and failures are checked before a number is reported."
+  },
+  {
+   "module": ".github/workflows/preview.yml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": ".github/workflows/release.yml",
+   "depth": "not_read",
+   "note": "Left to other passes."
+  },
+  {
+   "module": "src/server/purge.rs, retention.rs, uploads.rs, web/; src/legacy/, src/tui.rs, web/src",
+   "depth": "not_read",
+   "note": "Only searched for background tasks. Earlier fixes there were not verified again in this pass."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Another reviewer reads the tests; only searched for the refusal reason."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source by shell. No build, test, benchmark or program was run, as the brief requires."
+ ],
+ "limitations": [
+  "The finding was traced by reading and not reproduced by a run.",
+  "No performance was measured; baseline.md has no measurement after cycle 10.",
+  "Large parts of the area were not read again, see coverage.",
+  "Only the earlier findings listed in coverage were verified."
+ ],
+ "release_blockers": []
+}

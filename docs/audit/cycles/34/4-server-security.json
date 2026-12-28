@@ -1,0 +1,581 @@
+{
+ "summary": "The three fixes that waited for review and touch this area hold (WT33-01, SC33-001, TESTA33-01), and the earlier fixes of the area are present in the current code. The fresh review of sign-in, authorisation, deletion and the browser code found nothing that still needs a change. This rests on reading alone: nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "Rights are read again inside the write transaction: role, membership, computer, and for browsers the session and how recent it is.",
+  "Only hashes of secrets are stored, and a secret that is unknown or over is answered without the single writer.",
+  "Password checks count before the slow work, separately per source, person and typed name, and known and unknown names get the same answers.",
+  "A deletion is tied to what the person approved by digest, stops under a legal hold, and leaves a record without content.",
+  "The web app renders message text as plain text through React, sends files as downloads, and never acts for a person that another tab signed in."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-013",
+   "depth": "partial",
+   "note": "Purge keeps message_retirements until the transaction that writes the tombstone. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-025",
+   "depth": "partial",
+   "note": "Every candidate person is counted and checked separately; people and typed names have separate limiters. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-026",
+   "depth": "partial",
+   "note": "The file scan treats every error except 'absent' as unknown, so a purge cannot be certified over an unreadable folder. Read in code only."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "partial",
+   "note": "The session behind a passkey registration is looked up again in the transaction, and a reset deletes open challenges. Read in code only."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "The administrator role is read again inside the write transaction. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-029",
+   "depth": "partial",
+   "note": "A job that fails or is cancelled announces what it deleted under the next revision, and a resumed job takes a new one. Read in code only."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "partial",
+   "note": "The owner in deletion records is checked before anything is deleted (check_deletion). test exists by name; body not read"
+  },
+  {
+   "module": "PQ-031",
+   "depth": "partial",
+   "note": "The end date of a policy comes from the approved summary. Read in code only."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "partial",
+   "note": "Restore deletes web sessions, links, challenges and approvals and revokes pending invitations; the relevant part of backup.rs was searched, not read in full. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-033",
+   "depth": "partial",
+   "note": "The page holds the change token of its own sign-in and refuses when the cookie differs. First part of session.test.ts read; it asserts this."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "partial",
+   "note": "channel_membership takes an active row first. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-035",
+   "depth": "partial",
+   "note": "Direct joins count pending reservations and refuse a reserved name. test exists by name; body not read"
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "A refused read clears the messages, and a channel missing from the list is not drawn. Read in code only."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "partial",
+   "note": "Each organisation's password is checked and counted separately; body of the related daily-use test read."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "partial",
+   "note": "The permit moves into the blocking work, so a cancelled request keeps its slot until the work ends. Read in code only."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "partial",
+   "note": "Opening a passkey sign-in has its own limit per source; IPv6 is counted per /64. Test bodies in limiter.rs read."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "partial",
+   "note": "Cancelling an unknown job goes through purge::job_status, so outsiders get the uniform 404. Read in code only."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "partial",
+   "note": "People with one name are each tried. test exists by name; body not read"
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "partial",
+   "note": "announce_early_end covers cancel and failure. test exists by name; body not read"
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "partial",
+   "note": "A made-up refresh secret is answered from a reader. The rejected part (no per-address refresh limit) is still reasonable, since such a secret no longer reaches the writer. test exists by name; body not read"
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "partial",
+   "note": "The web app sets no-store and the common headers itself. test exists by name; body not read"
+  },
+  {
+   "module": "WT2-05",
+   "depth": "partial",
+   "note": "Same as 4SS2-004."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "partial",
+   "note": "approvals is in DELETE_TABLES and is cleared when access is revoked. test exists by name; body not read"
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "partial",
+   "note": "Secrets that are over are answered from a reader. test exists by name; body not read"
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "partial",
+   "note": "The membership lookup prefers the administrator row. test exists by name; body not read"
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "partial",
+   "note": "retire_batch skips the rest once the policy has ended; a failed job can be cancelled. test exists by name; body not read"
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "partial",
+   "note": "Restore pauses policies with the reason 'restored'. test body read"
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "partial",
+   "note": "A full table keeps blocked entries, and names are counted apart from people. test exists by name; body not read"
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "partial",
+   "note": "The default is 7,776,000 seconds (90 days). Read in code only."
+  },
+  {
+   "module": "CLI6-009",
+   "depth": "partial",
+   "note": "Same as 4SS6-004."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "partial",
+   "note": "trim_files_done clears name and checksum for removed and for deferred files. test body read"
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "partial",
+   "note": "A revoked membership is not replayed. test exists by name; body not read"
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "partial",
+   "note": "A stored pause reason is kept when an old job ends. test exists by name; body not read"
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "partial",
+   "note": "A longer age holds back a job that has begun. test exists by name; body not read"
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "partial",
+   "note": "The sweep clears name and checksum of uploads whose message was retired. test exists by name; body not read"
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "partial",
+   "note": "end_computer_links runs on a password change. test exists by name; body not read"
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "partial",
+   "note": "The same on passkey removal and browser sign-out. test exists by name; body not read"
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "partial",
+   "note": "An expired policy stops the running job. test exists by name; body not read"
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "partial",
+   "note": "lifecycle::computers lists only computers granted in this organisation; the previews use it. test exists by name; body not read"
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "partial",
+   "note": "Incoming WebSocket messages are capped at 4 KiB, any data ends the connection, and an account may hold 100. test exists by name; body not read"
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "partial",
+   "note": "still_recent is checked in the write transaction. Start of the test body read."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "partial",
+   "note": "Purge requires a human member. test exists by name; body not read"
+  },
+  {
+   "module": "4SS9-004",
+   "depth": "partial",
+   "note": "docs/hld/17 now describes the one-hour repeat of a lost renewal, as the code does."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "partial",
+   "note": "A role change upwards needs a recent sign-in. Start of the test body read."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "partial",
+   "note": "remove_expired deletes tokens and secrets that ran out. test exists by name; body not read"
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "partial",
+   "note": "A new password from a link ends computer links. test exists by name; body not read"
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "partial",
+   "note": "remove_expired includes the secrets of script keys. test exists by name; body not read"
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "partial",
+   "note": "The key list takes the revocation of its credentials into account. Read in code only."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "partial",
+   "note": "sessions::replace ends the session the new sign-in replaces. Start of the test body read."
+  },
+  {
+   "module": "4SS11-004",
+   "depth": "partial",
+   "note": "docs/hld/17 says that an administrator who knows a private channel can invite themselves and that members see it."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "partial",
+   "note": "In an archive the sweep takes only files of retired messages. test body read"
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "partial",
+   "note": "A test compares the routes named in documents with the router. test exists by name; body not read"
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "partial",
+   "note": "Used invites and revoked keys are answered from a reader. test exists by name; body not read"
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "partial",
+   "note": "The peer address is made canonical before the loopback test. test body read"
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "partial",
+   "note": "The sign-in is checked again in the transaction that makes the link or key. test exists by name; body not read"
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "partial",
+   "note": "Typed names are normalised to one key. test exists by name; body not read"
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "partial",
+   "note": "Documented in docs/hld/17 'Limits'; the text matches the /v1/admin/members code. Accepted as a deliberate limit."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "partial",
+   "note": "Covered by the same normalisation; test body of the_answers_never_tell_whether_a_name_exists read, it includes a second spelling."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "partial",
+   "note": "Known and unknown names give the same sequence of answers. test body read"
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "partial",
+   "note": "The attempt is counted before the slow check begins. Read in code only."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "partial",
+   "note": "forget_device_credentials runs when a computer connects again. test exists by name; body not read"
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "partial",
+   "note": "add_member answers with the stored kind and date. test exists by name; body not read"
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "partial",
+   "note": "Pending items are skipped for good when the grantor lost their rights. Start of the test body read."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "partial",
+   "note": "The outcome is written only to the grant the job belongs to. Start of the test body read; it sets a newer grant."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "partial",
+   "note": "require_active_member checks the computer too. test exists by name; body not read"
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "partial",
+   "note": "goes_on is checked in the write transactions. test body read"
+  },
+  {
+   "module": "4SS22-001",
+   "depth": "partial",
+   "note": "The same for removing a person; the test asks DELETE /people. test body read"
+  },
+  {
+   "module": "WT22-01",
+   "depth": "partial",
+   "note": "Same as 4SS22-001."
+  },
+  {
+   "module": "4SS23-001",
+   "depth": "partial",
+   "note": "A purge step answers Held under a legal hold in every phase that still deletes rows. test body read"
+  },
+  {
+   "module": "4SS23-002",
+   "depth": "partial",
+   "note": "Both periods are capped at 3,153,600,000 seconds in config.rs. test exists by name; body not read"
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "partial",
+   "note": "The sweep leaves stage files and unrecorded files alone while a purge of the channel is not complete. test body read"
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "partial",
+   "note": "lifecycle::computers leaves out browsers. Read in code only."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "partial",
+   "note": "Platform 'web' is refused in the exchange. test body read"
+  },
+  {
+   "module": "4SS27-001",
+   "depth": "partial",
+   "note": "validate_origin allows only letters, digits, dot, dash and underscore in a domain name. test body read"
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "partial",
+   "note": "assign chooses only a computer that is not a browser. test exists by name; body not read"
+  },
+  {
+   "module": "4SS28-002",
+   "depth": "partial",
+   "note": "The last X-Forwarded-For line and its last entry are used, and only from a local proxy. test body read"
+  },
+  {
+   "module": "4SS29-001",
+   "depth": "partial",
+   "note": "create_link checks the access token in its transaction. test exists by name; body not read"
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "partial",
+   "note": "Same as 3SM7-01. places_taken counts active agents and open invitations; read in code only."
+  },
+  {
+   "module": "4SS11-005",
+   "depth": "partial",
+   "note": "Not checked document by document; the test the_documents_name_only_routes_that_exist guards against it and exists by name."
+  },
+  {
+   "module": "WT33-01",
+   "depth": "partial",
+   "note": "Fix is right: account_disabled counts as refused in Join, so no Try again is shown and the person is told to ask an administrator. Test body read: it would fail without the change, because the other title would be shown."
+  },
+  {
+   "module": "SC33-001",
+   "depth": "partial",
+   "note": "Fix is right: the reason not_answerable is given only when the parent is in the thread and visible to the caller, so it does not tell an outsider that a message exists. Server test, HTTP test and client test bodies read (the first in part)."
+  },
+  {
+   "module": "TESTA33-01",
+   "depth": "partial",
+   "note": "The test now searches requester journal, handler journal, server database and captured outputs. Not proven here to fail when a secret leaks, since nothing was run."
+  },
+  {
+   "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+   "depth": "full",
+   "note": "Product code; tests only searched."
+  },
+  {
+   "module": "src/server/context.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/web/{mod,sessions,passwords,passkeys,api}.rs",
+   "depth": "full",
+   "note": "Product code; a few test bodies in passwords.rs."
+  },
+  {
+   "module": "src/server/{people,approvals,invitations,tenancy,lifecycle}.rs",
+   "depth": "full",
+   "note": "Product code; tests only searched."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "Product code; tests not studied."
+  },
+  {
+   "module": "src/server/limiter.rs",
+   "depth": "full",
+   "note": "Including its tests."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "full",
+   "note": "Product code; tests only searched."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Product code; one test body read."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Product code; a few test bodies read."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Product code; tests not studied."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "The kinds and their codes read; the status, description and detail tables only in part."
+  },
+  {
+   "module": "src/server/routes/{admin,org,channels,claims,coordination,invitations,lifecycle,messages,retention,sessions,transitions,uploads}.rs",
+   "depth": "full",
+   "note": "Product code; tests not studied."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Product code; two test bodies read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Product code."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Product code; tests not studied."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Product code."
+  },
+  {
+   "module": "src/server/schema/001-011",
+   "depth": "skimmed",
+   "note": "Table names and channel references only."
+  },
+  {
+   "module": "src/server/schema/012-018",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/{messages,claims,coordination,duties,transitions,account_leave,roster,db,migrate}.rs",
+   "depth": "skimmed",
+   "note": "Only the reply refusal in messages.rs was traced; these belong to another pass."
+  },
+  {
+   "module": "src/backup.rs, src/workers.rs, src/client/mod.rs",
+   "depth": "skimmed",
+   "note": "Only the places that earlier findings name."
+  },
+  {
+   "module": "web/src/lib/{api,session,passkeys,live,router,approvals,threads,clipboard,utils}.ts",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "web/src/pages/{welcome,approve,channels,settings,people,computers}.tsx, web/src/main.tsx, web/index.html",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "web/src/components/{password,recent-sign-in,layout,confirm,link,copy}.tsx",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "web/src/components/ui/",
+   "depth": "not_read",
+   "note": "Presentation only."
+  },
+  {
+   "module": "web/src tests",
+   "depth": "partial",
+   "note": "About the first 100 lines of session.test.ts and one test of pages.test.tsx."
+  },
+  {
+   "module": "docs/hld/17-keys-and-web-app.md",
+   "depth": "partial",
+   "note": "Limits read; the rest searched."
+  },
+  {
+   "module": "docs/retention.md, docs/removal.md",
+   "depth": "partial",
+   "note": "The first part of each."
+  },
+  {
+   "module": "docs/system.md, docs/release/",
+   "depth": "skimmed",
+   "note": "system.md searched; docs/release was not opened."
+  },
+  {
+   "module": "deploy/Caddyfile.template, deny.toml",
+   "depth": "partial",
+   "note": "The first part of the template; the ignore list of deny.toml."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands and file reads (sed, cat, grep, find, ls, wc) in the checkout.",
+  "A read-only Python search that the tests named in findings.md for this area exist.",
+  "Parsed this report and compared its fields with schema.json."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no server, no browser, no network, as the brief requires. Results in evidence.md are the implementer's and were not repeated.",
+  "Many regression tests were only confirmed to exist. Whether they fail without their fix was not tried; the notes say where a test body was read.",
+  "Races and time limits were judged from the code.",
+  "Dependencies were not audited; only the ignore list of deny.toml was read. PQ-079 stays deferred with its reason there.",
+  "The modules marked partial, skimmed or not_read were not fully covered."
+ ],
+ "release_blockers": []
+}

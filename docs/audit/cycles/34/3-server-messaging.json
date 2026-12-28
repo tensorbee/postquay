@@ -1,0 +1,80 @@
+{
+ "summary": "One defect found. The fix of SC33-001 is incomplete on the queue path: the server's new `reason: not_answerable` turns the client failure into `RemoteDetailed`, and `queue_pass` fails a row only for `Remote`, so a queued answer that the server refuses for good is retried until it expires instead of failing as documented. The server side of that fix is right. The rest of the server messaging area (publish, sync, sessions, claims, coordination, transitions, uploads, writer and readers, live events) showed no further defect on reading. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "3SM34-01",
+   "title": "SC33-001 is incomplete: a queued answer refused as not_answerable is retried for up to 24 hours instead of failing, and holds back its conversation",
+   "category": "messaging integrity",
+   "location": "src/workers.rs:5037-5054 (queue_pass, PublishAttempt::Refused); src/workers.rs:3085-3099 (remote_failure); src/workers.rs:4698-4715 (held_reason); src/workers.rs:4782-4786 (Blocked::refuse); src/server/error.rs:694",
+   "evidence": "The server adds `reason: not_answerable` to `invalid_parent`. `remote_failure` returns `WorkerFailure::RemoteDetailed` whenever `reason` is present. `held_reason` returns None for that answer, on purpose, so that it fails. But `queue_pass` makes `QueueOutcome::Failed` only in the arm `(WorkerFailure::Remote(code), None)`. `(RemoteDetailed, None)` falls to `_ => blocked.refuse(..)`, and there `let Some(..) = held_reason(failure) else { .. return QueueOutcome::Retry { operation_id } }`. `apply_queue_outcomes` does nothing for `Retry`, so the row stays `queued`. No guard elsewhere: `is_passing` is false for it, and `attempt_publish` passes the failure on unchanged. The other two paths are right: the direct send (src/service.rs:17011-17035) marks the message refused, and the upload path (src/service.rs:5384) matches `RemoteDetailed` too. docs/agents.md:185 says that in this case the answer becomes `failed`. The test `an_answer_that_is_refused_for_its_kind_is_not_set_aside` checks only that `held_reason` is None and never runs a queue pass, so it passes with the defect.",
+   "reproduction": "By reading, not run. Unit level: in the tests of src/workers.rs, give `queue_reconcile` one consented entry with a complete payload, a remote whose receipt lookup is 404 and whose publish answers 400 with code `invalid_parent` and top-level `reason: not_answerable`. The outcome is `Retry`; it should be `Failed` with code `invalid_parent`. In use: a reply waits in the queue with `allow_queue`, the local rules accept it (the local journal does not know who holds the work, src/messages.rs validate_local_reply), and the server has the parent but refuses that reply in `validate_reply`. The local and server rules mostly agree, so this needs a difference between the two, for example a clarification for which the server chose another recipient than the local journal did.",
+   "root_cause": "The new field changed the variant of the failure from `Remote` to `RemoteDetailed`, and the match in `queue_pass` that decides on a final refusal was not extended.",
+   "impact": "The sender is not told that the answer was refused. The row stays `queued` and is posted again at each queue pass until it expires after 24 hours, and then ends as `queue_expired`, a false reason. Later queued messages of the same conversation wait behind it (`waiting` in queue_pass). Before cycle 33 the same refusal ended as `Failed`. No message is lost or sent twice. Rare, because the local rules stop most such replies before they are queued.",
+   "recommendation": "In queue_pass match `(WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. }, None)` and push `QueueOutcome::Failed` with that code, as the upload path does.",
+   "tradeoffs": "Every other refusal with details and no hold reason then also fails in the queue. That is the documented rule (a documented rejection becomes `failed`) and what refusals without details do today.",
+   "verification": "A queue pass test as described above that expects `Failed` with `invalid_parent`, and a second queued row of the same conversation that is still tried in that pass. It must fail without the change.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One writer with immediate transactions; receipts are looked up before state checks, so a repeat gets its first answer.",
+  "Permission, session, claim and generation checks are repeated inside the writing transaction.",
+  "Events are contiguous and immutable by trigger, not only by code.",
+  "Live hints carry no content, use one bounded queue per organisation, and a slow consumer is closed and catches up by cursor.",
+  "Upload state is checked again under its lock and in the writer."
+ ],
+ "coverage": [
+  {"module": "src/server/messages.rs", "depth": "partial", "note": "All product code read; tests read around the reply rules only."},
+  {"module": "src/server/sync.rs", "depth": "partial", "note": "Product code read; tests not read."},
+  {"module": "src/server/sessions.rs, agents.rs", "depth": "partial", "note": "Product code read; tests not read."},
+  {"module": "src/server/claims.rs, work.rs", "depth": "partial", "note": "Product code read; of the tests only a_release_with_the_id_of_a_renewal_conflicts."},
+  {"module": "src/server/coordination.rs", "depth": "partial", "note": "Product code read to about line 2330; tests not read."},
+  {"module": "src/server/transitions.rs", "depth": "partial", "note": "Lines 325-4288 read; types before that and most tests not read. The receipt of a transfer of 50 items was estimated at about 3.6 KB, under its limit of 4,096 bytes."},
+  {"module": "src/server/duties.rs, roster.rs, events.rs, stream.rs", "depth": "partial", "note": "Product code read; tests not read."},
+  {"module": "src/server/uploads.rs, routes/uploads.rs", "depth": "partial", "note": "Product code read; tests of the route read, those of uploads.rs by name only."},
+  {"module": "src/server/db.rs", "depth": "partial", "note": "Writer loop, readers and shutdown read (395-1600); the try_* wrappers skimmed."},
+  {"module": "src/server/migrate.rs", "depth": "partial", "note": "Lines 1-787 read."},
+  {"module": "src/server/schema", "depth": "partial", "note": "001, 005, 006, 007, 008, 009, 010 and 018 read; indexes of 013 and 014 listed; the others not read."},
+  {"module": "src/server/mod.rs", "depth": "partial", "note": "Lines 60-840 read."},
+  {"module": "src/server/account_leave.rs", "depth": "partial", "note": "From line 60 to the end of account_leave."},
+  {"module": "src/server/error.rs", "depth": "partial", "note": "Codes, statuses and body fields read."},
+  {"module": "src/server/routes/{messages,channels,transitions,sessions}.rs", "depth": "partial", "note": "Handlers and parsers read, except the end of join in channels.rs."},
+  {"module": "src/server/routes/claims.rs, routes/coordination.rs", "depth": "skimmed", "note": "claims.rs not reached; coordination.rs lines 1-60 and 145-165 only."},
+  {"module": "src/server/membership.rs", "depth": "skimmed", "note": "Only the membership and agent helpers used by the area."},
+  {"module": "src/threads.rs", "depth": "partial", "note": "Rules read; tests not read."},
+  {"module": "src/workers.rs, src/service.rs, src/messages.rs", "depth": "skimmed", "note": "Followed only for what a refused publish does to a queued message."},
+  {"module": "src/server/{lifecycle,retention,purge,http}.rs", "depth": "not_read", "note": "Searched for calls and limits only."},
+  {"module": "SC33-001", "depth": "partial", "note": "Server part right: NotAnswerable only when the parent is in the thread and visible, else plain invalid_parent or thread_retired; tests in messages.rs and tests/server_messages.rs would fail without it. Client part incomplete in the queue pass, see 3SM34-01."},
+  {"module": "LC32-01", "depth": "partial", "note": "Its symptom is not back (the answer is not held for ever), but a queued answer no longer fails at once, see 3SM34-01."},
+  {"module": "PQ-041, PQ-042, PQ-043, PQ-044, PQ-045", "depth": "partial", "note": "Fixes seen in the current code; tests not read."},
+  {"module": "PQ-047, PQ-048, PQ-049, PQ-050, PQ-051", "depth": "partial", "note": "Fixes seen in the current code. For PQ-048 the test leaving_works_however_much_is_held_and_replays_exactly was read."},
+  {"module": "PQ-052, PQ-053, PQ-054, PQ-055, PQ-057", "depth": "partial", "note": "Fixes seen in the current code; tests not read."},
+  {"module": "PQ-009, PQ-010", "depth": "partial", "note": "Quota after a restart and a missing stage file seen handled in uploads.rs."},
+  {"module": "3SM2-01, 3SM2-02, 3SM2-03, 3SM2-04, 3SM2-05, 3SM2-06, 3SM2-07, 3SM2-09", "depth": "partial", "note": "Fixes seen in the current code. For 3SM2-06 the receipt names the event when the list of agents is long."},
+  {"module": "3SM3-01, 3SM3-02, 3SM3-05, 3SM3-06, 3SM3-07, 3SM3-08", "depth": "partial", "note": "Fixes seen in the current code; for 3SM3-06 also the check in account_leave."},
+  {"module": "3SM4-01, 3SM4-03, 3SM4-04, 3SM4-05", "depth": "partial", "note": "Fixes seen: is_open_to_others, require_heard, one queue per organisation, channel checked before bytes are written."},
+  {"module": "3SM5-01, 3SM5-04, 3SM5-05, 3SM5-06, 3SM5-07", "depth": "partial", "note": "Fixes seen in the current code."},
+  {"module": "3SM6-02, 3SM6-03, 3SM6-04, 3SM7-04", "depth": "partial", "note": "Fixes seen; the test the_order_in_which_items_are_named_does_not_matter uses both orders."},
+  {"module": "3SM7-02, 3SM7-03, 3SM8-03, 3SM9-01, 3SM10-01, 3SM10-02, 3SM11-01", "depth": "partial", "note": "Fixes seen in the current code."},
+  {"module": "3SM12-01, 3SM12-02, 3SM13-01, 3SM15-01, 3SM15-02", "depth": "partial", "note": "Fixes seen: both indexes in schema 018, an effect ID bound to its lease and reference, the view in one read transaction, the mark kept, unknown fields refused by the route."},
+  {"module": "3SM18-02, 3SM19-01, 3SM20-01, 3SM20-02, 3SM21-01, 3SM22-01, 3SM22-02", "depth": "partial", "note": "Server parts seen in the current code; what the client does with the hints was not read."},
+  {"module": "3SM25-01, 3SM26-01, 3SM26-02, 3SM30-01", "depth": "partial", "note": "Fixes seen. The test of 3SM25-01 was read and would fail without the check."},
+  {"module": "3SM2-08, 3SM3-03, 3SM3-04, 3SM4-02, 3SM5-02, 3SM5-03, 3SM6-01, 3SM7-01, 3SM8-01, 3SM8-02, 3SM16-01, 3SM18-01, 3SM25-02, 3SM31-01, PQ-046, PQ-056", "depth": "not_read", "note": "Not verified one by one in this pass. Parts of this code were read, or a name was found by search, but no conclusion about the fix is claimed."}
+ ],
+ "checks_run": [
+  "Reading and searching the checkout with sed, grep, cat, awk and wc.",
+  "Traced a not_answerable refusal from the server through remote_failure, held_reason, queue_pass and apply_queue_outcomes, and compared it with the direct send and the upload path.",
+  "Parsed this report as JSON and compared its keys with the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief demands. The finding is proven by reading only, and no live sequence that reaches it was carried out.",
+  "Most regression tests were not read, so whether they can fail is known only for those named in coverage.",
+  "The file with the changes of the cycle was not read as a whole.",
+  "The hourly upload sweep looks again at the rows of ended uploads and removed files each time. The comments call this deliberate; its cost was not measured and it is not reported."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,226 @@
+{
+ "summary": "The server, exit, web, sync, drill and backup tests are strong: nearly all send real requests to the real program and compare stored rows. The earlier fixes checked in this area are in place. Three gaps remain, all of them refusals that the product code makes today but that no test holds: the role rules of the web app's own routes, the rule that a second approver of a purge is another person, and the role check on the commands that archive, restore, purge, trim or cancel. No product defect was found.",
+ "findings": [
+  {
+   "id": "TESTA34-01",
+   "title": "No test holds that a member, or an administrator acting for somebody else, is refused by the web app's administrator routes",
+   "category": "tests / authorisation",
+   "location": "src/server/web/api.rs:134-143 (require_admin), used at 708, 862, 917, 1077, 1145, 1186; the key rule at 1146-1150; tests/web.rs",
+   "evidence": "Renaming the organisation, adding a person, making a link for a person, removing somebody else's computer, creating a key and turning off somebody else's key are guarded only by the private function require_admin in api.rs. The unit tests of that file (from line 1620) are about live updates. A search for /web/api/people, /keys, /computers and /organisation in tests and src finds requests only in tests/web.rs. There every session that may change things and calls these routes belongs to an administrator (sam, maya invited with --admin, the person invited with --admin). The plain member maya in removing_a_person_ends_their_browser_at_once and keys_and_changes_are_visible_to_the_person_they_act_as only reads, through a view-only link. Requests refused in the other tests get passkey_required or 401, which are answered before or instead of the role check. The rule that an administrator creates no key for another human (docs/hld/17-keys-and-web-app.md line 99) is also untested: the only created key is for the caller, and the request for ravi in a_sign_in_that_ended_while_a_request_waited_gives_nothing is refused for its old sign-in.",
+   "reproduction": "By reading, not run: let require_admin return Ok(()) or delete the check at line 862. No existing test sends such a request as a member with a recent password sign-in, so all would still pass. A member could then POST /web/api/people with {\"admin\": true} and receive a join link for a new administrator. Likewise, remove lines 1146-1150: no test asks for a key of another human after a recent sign-in.",
+   "root_cause": "The tests of the web routes were written around the kind and age of the sign-in, not around the role of the person. The role tests in src/server/tenancy.rs and tests/server_tenancy.rs cover other functions; only changing and removing a person share them.",
+   "impact": "A later change that drops or misorders one of these checks would give every signed-in person administrator rights in the web app, or let an administrator act as somebody else with a key, without a failing test. The code is right today.",
+   "recommendation": "Add one test in tests/web.rs: a member and an administrator both join with a password. The member tries rename, add person, link for a person, key for themselves, change and remove a person, and removal of the administrator's computer and key; each must be 403 forbidden and leave the rows unchanged. The administrator then asks for a key of the member and must get 403 forbidden.",
+   "tradeoffs": "One more server start in the suite; no product change.",
+   "verification": "Make require_admin return Ok(()) and, separately, remove the owner rule of add_key: the new test must fail each time.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA34-02",
+   "title": "No test holds that the second approver of a purge is another person, although one is named after it",
+   "category": "tests / authorisation",
+   "location": "src/server/purge.rs:2916 (a_second_approver_must_be_a_different_active_human_admin); guards at src/server/purge.rs:422-424, 575-583 and 586-596; tests/server_purge.rs:720-766",
+   "evidence": "The unit test calls only is_active_human_admin for two accounts, which are both accepted, and then for one turned into a workload. It never calls approve or request, so it does not look at 'different'. The test with second_approver = true in tests/server_purge.rs sends the purge without an approval, then lets a second administrator approve. Its only other call of purge/approve carries a session_id and is refused while the body is parsed. No other test calls the route or purge::approve; src/cli.rs, src/service.rs and the terminal tests cover only the command and its forwarding.",
+   "reproduction": "By reading, not run: remove 'if actor == context.account_id' in approve and 'approver_account_id <> ?3' in request. The administrator who made the preview can then approve their own ticket and purge the channel. Every existing test would still pass. The renewed check in request that the approver is still an active administrator is not held at the route either.",
+   "root_cause": "The unit test checks a helper and carries the name of the whole rule; the server test covers only the missing and the good approval.",
+   "impact": "The four-eyes rule for an irreversible deletion, promised in deploy/server.toml.template, docs/removal.md and docs/digitalocean.md, could be lost unnoticed. The code is right today and has two guards.",
+   "recommendation": "In legal_hold_and_second_approver_refuse_the_request_without_writing, let the requester call purge/approve for their own ticket first: expect 403 forbidden, no row in purge_approvals, and the purge still blocked with second_approver. Also turn the approver into a member after the approval and expect the block again. Rename the unit test to what it checks.",
+   "tradeoffs": "None of note. Both guards need a direct check, because either one alone hides the loss of the other: insert the requester's own row in purge_approvals to test the second.",
+   "verification": "Remove each of the two guards and the renewed check in turn; the extended test must fail each time.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA34-03",
+   "title": "The role check on archive, restore, purge, trim and cancel is tested only on their previews",
+   "category": "tests / authorisation",
+   "location": "src/server/lifecycle.rs:678 and 866; src/server/purge.rs:386 and 537; src/server/retention.rs:1292 and 1647; tests/server_lifecycle.rs:768-779, tests/server_retention.rs:200-215, tests/server_purge.rs:1230-1247, tests/server_trim.rs",
+   "evidence": "A channel member who is no administrator is seen refused for the lifecycle preview, the lifecycle status, the history preview and the retention policy (tests/retention_policy.rs:282). No test sends archive, restore, purge, purge/approve, history/trim or jobs/{id}/cancel as such a member, or as an administrator who lost that role after the preview. The unit test of trim_cancel with an outsider covers a purge job and an unknown job only, which end before the role check. src/server/lifecycle.rs has no unit tests of its own.",
+   "reproduction": "By reading, not run: remove require_channel_admin from any of these functions; no test found would fail. For the commands with a ticket, a plain member is still stopped because the ticket belongs to whoever made the preview, but an administrator who is demoted while their ticket and approval are valid would not be. Cancelling a trim needs no ticket, so there the check is the only one that stops a channel member who knows the job ID.",
+   "root_cause": "The refusals were tested where a flow begins. The second check, inside the transaction that writes, has no test.",
+   "impact": "The promise to check membership again within the write transaction (docs/retention.md) could be lost unnoticed for irreversible commands. The code is right today.",
+   "recommendation": "One test: an administrator previews and approves an archive, is made a member of the organisation and of the channel in the stopped database, and sends the archive: 403 forbidden and the channel stays open. Do the same for restore, purge and trim, and let a channel member cancel a running trim: 403 forbidden and the job goes on.",
+   "tradeoffs": "A few more requests in suites that already prepare these states.",
+   "verification": "Remove require_channel_admin from each function in turn; the new test must fail each time.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The suites start the real server and client programs and compare rows, files, status and error codes, not only that something was answered.",
+  "Refusals are mostly paired with proof that nothing was written, for example in the transfer, upload and purge tests.",
+  "Races use barriers or a held database lock, and lost answers go through a proxy that proves the answer was lost.",
+  "Secrets are used before the logs and databases are searched for them, and an empty log fails the test.",
+  "Homes, databases, key rings and origins are synthetic and disposable; the flows that need a key ring run in their own D-Bus session, and the login item test writes to a disposable HOME.",
+  "The restore of a purged channel is tested with a real attachment on disk (tests/backup.rs), and the removal of files by a live purge with a file in the channel's folder (tests/server_purge.rs)."
+ ],
+ "coverage": [
+  {
+   "module": "TESTA33-01",
+   "depth": "full",
+   "note": "tests/exit_s09.rs now searches both journals, the server database and the output of the join for the invitation and its code. Cause gone; by reading it would notice a leak."
+  },
+  {
+   "module": "SC33-001",
+   "depth": "partial",
+   "note": "Server test only: an acknowledgement of an acknowledgement gives not_answerable, an unknown parent gives no reason. Can fail."
+  },
+  {
+   "module": "WT33-01",
+   "depth": "partial",
+   "note": "The test 'a server that did not answer is not taken for a refusal' expects the refused page and its advice for account_disabled. The page code itself was not reviewed."
+  },
+  {
+   "module": "TESTA32-01",
+   "depth": "full",
+   "note": "A purge request is sent under a legal hold and refused with that reason."
+  },
+  {
+   "module": "TESTA32-02",
+   "depth": "full",
+   "note": "Both role tests compare the body that was sent."
+  },
+  {
+   "module": "TESTA31-01",
+   "depth": "full",
+   "note": "Turning off a key, signing out a computer and removing a person each check the request before and after the question."
+  },
+  {
+   "module": "TESTA28-01",
+   "depth": "full",
+   "note": "reserve is called with 14 and 30 percent free; refusal and row count are compared. The drill checks the text of the limits."
+  },
+  {
+   "module": "TESTA28-02",
+   "depth": "full",
+   "note": "A join is refused at the limit of active agents and at the limit of all agents ever, and works again below it."
+  },
+  {
+   "module": "TESTA27-01",
+   "depth": "full",
+   "note": "Request, grant, release and lease are each refused with an old revision, and the number of leases is compared."
+  },
+  {
+   "module": "TESTA27-02",
+   "depth": "full",
+   "note": "The proof of a purge is compared by time, reference and count."
+  },
+  {
+   "module": "TESTB27-006",
+   "depth": "full",
+   "note": "restart_with in tests/exit_s08.rs searches the log of the first server and requires one."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "The account that leaves holds a claim first."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "partial",
+   "note": "The part in the server suites is in place."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "One member of both organisations on one server."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "partial",
+   "note": "The part in the server suites is in place; tests/auth.rs belongs to others."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "The drill drops a sample taken after the transfer was published and requires at least one."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "partial",
+   "note": "tests/sync.rs seeds a signed-out profile. The other three suites belong to others."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Barriers are in the claim, coordination, leave and purge races."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "partial",
+   "note": "The first walk through the pages in tests/server_sync.rs compares the count before repeats are taken out."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "Any text before the close fails the test."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "tests/web.rs reads the log after the server stopped and requires it not to be empty."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "another_organisation_reaches_no_file uses a published file and an open upload, and the owner can reach both."
+  },
+  {
+   "module": "tests/support (9 files)",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server.rs and tests/server_*.rs (18 files)",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s07.rs to tests/exit_s11.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/**/*.test.* (6 files)",
+   "depth": "full",
+   "note": "Read in full; the pages they test were not."
+  },
+  {
+   "module": "src/server (purge, lifecycle, retention, membership, people, tenancy, uploads, web/api and routes)",
+   "depth": "partial",
+   "note": "Only the functions and unit tests that a test or finding led to."
+  },
+  {
+   "module": "Other tests in tests/ and the structure of the code",
+   "depth": "not_read",
+   "note": "Part of other reviewers; searched only for coverage of the three findings."
+  }
+ ],
+ "checks_run": [
+  "Read the files listed in coverage with shell commands and the file reader.",
+  "Searched tests and src for every use of the web administrator routes, of purge/approve, of the lifecycle and trim commands, and of refusals with forbidden.",
+  "Checked that the product calls launchctl or systemctl nowhere, so the login item in tests/exit_s11.rs cannot reach the services of whoever runs it.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. That a test would still pass without a guard follows from reading and searching.",
+  "The results in review-context/evidence.md are the implementer's and were not repeated.",
+  "Speed and stability on slow machines were judged from the code only."
+ ],
+ "release_blockers": []
+}

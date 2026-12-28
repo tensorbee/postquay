@@ -626,6 +626,23 @@ fn audit_actions(server: &TestServer, channel_id: &str) -> Vec<String> {
         .expect("actions")
 }
 
+/// Change somebody's role while the server runs: a restart would make its first
+/// administrator one again.
+fn set_role(server: &TestServer, account: &str, role: &str) {
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    for table in ["org_memberships", "channel_memberships"] {
+        connection
+            .execute(
+                &format!("UPDATE {table} SET role = ?1 WHERE account_id = ?2"),
+                [role, account],
+            )
+            .expect("role");
+    }
+}
+
 fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
@@ -1402,6 +1419,45 @@ fn tickets_are_one_use_expiring_and_bound_to_the_preview_revision() {
     );
     assert_eq!(status, 200, "{archived}");
     assert_eq!(archived["state"].as_str(), Some("archived"));
+}
+
+/// The ticket and its approval do not outlive the role.
+#[test]
+fn who_is_no_administrator_any_more_neither_archives_nor_restores() {
+    let world = world();
+    let server = &world.server;
+    let (token, channel_id) = (&world.admin_token, &world.channel_id);
+    let account: String = rusqlite::Connection::open(server.database())
+        .expect("database")
+        .query_row(
+            "SELECT account_id FROM channel_memberships WHERE channel_id = ?1 AND role = 'admin'",
+            [channel_id],
+            |row| row.get(0),
+        )
+        .expect("administrator");
+    type Step = fn(&TestServer, &str, &str, &str, &str, &str) -> (u16, Value);
+    for (action, step, before, after) in [
+        ("archive", archive as Step, "open", "archived"),
+        ("restore", restore as Step, "archived", "open"),
+    ] {
+        let (status, previewed) = preview(server, token, channel_id, action, json!({}));
+        assert_eq!(status, 200, "{previewed}");
+        let ticket = previewed["ticket_id"].as_str().expect("ticket").to_owned();
+        let confirm = previewed["phrase"].as_str().expect("phrase").to_owned();
+        let attempt = || {
+            let operation = uuid::Uuid::new_v4().to_string();
+            step(server, token, channel_id, &operation, &ticket, &confirm)
+        };
+        set_role(server, &account, "member");
+        let (status, refused) = attempt();
+        assert_eq!(status, 403, "{action} {refused}");
+        assert_eq!(refused["error"]["code"].as_str(), Some("forbidden"));
+        assert_eq!(channel_state(server, channel_id).0, before);
+        set_role(server, &account, "admin");
+        let (status, done) = attempt();
+        assert_eq!(status, 200, "{action} {done}");
+        assert_eq!(channel_state(server, channel_id).0, after);
+    }
 }
 
 #[test]

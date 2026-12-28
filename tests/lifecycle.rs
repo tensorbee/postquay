@@ -30,6 +30,7 @@ fn command_at(base: &Path, state: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .args(args)
+        .env("HOME", base)
         .env("POSTQUAY_HOME", state)
         .env("XDG_CONFIG_HOME", config(base));
     command

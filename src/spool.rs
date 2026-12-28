@@ -258,6 +258,7 @@ pub fn pending_ids(connection: &Connection, ids: &[String]) -> Vec<String> {
 
 /// Staged rows that no live outbox row, held draft, quarantined send or local
 /// message attachment references. They are the only reclaimable spool files (S5-R4).
+/// A message that ended while it was on its way may be held without its text.
 pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -275,7 +276,9 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
                AND NOT EXISTS (
                    SELECT 1 FROM held_drafts h
                    WHERE EXISTS (
-                       SELECT 1 FROM json_each(h.payload, '$.staged_files') e
+                       SELECT 1 FROM json_each(
+                           CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END,
+                           '$.staged_files') e
                        WHERE json_extract(e.value, '$.spool_id') = s.spool_id))
                AND NOT EXISTS (
                    SELECT 1 FROM upload_progress up
@@ -842,6 +845,35 @@ mod tests {
         for id in queued_ids.iter().chain(held_ids.iter()) {
             assert!(spool.file_path(id).exists(), "{id} must survive");
         }
+    }
+
+    /// A message that ended while it was on its way is held without its text.
+    #[test]
+    fn a_held_message_without_text_does_not_stop_the_clean_up() {
+        let (_directory, mut connection, channel, agent) = fixture();
+        let ids = reserve(&mut connection, &channel, None, &[candidate("old.txt", 1)]).unwrap();
+        let manifest = entries(&ids, &[candidate("old.txt", 1)]);
+        {
+            let transaction = connection.transaction().unwrap();
+            stage_rows(&transaction, &manifest, &channel, None).unwrap();
+            transaction.commit().unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO held_drafts
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, reason, held_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'digest', '', 'grant_revoked', ?5)",
+                params![
+                    channel,
+                    agent,
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    TIMESTAMP
+                ],
+            )
+            .unwrap();
+        assert_eq!(unreferenced_staged(&connection).expect("rows"), ids);
     }
 
     #[test]

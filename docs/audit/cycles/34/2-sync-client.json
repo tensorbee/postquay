@@ -1,0 +1,83 @@
+{
+ "summary": "The client side of remote messaging was read again and the earlier fixes of the area were checked in the code. One defect remains. The fix for SC33-001 made the server say `reason: not_answerable`, and that word turns the client's failure into the variant `RemoteDetailed`, which the queue pass does not treat as a definite refusal. Such a queued answer is therefore retried instead of failed, and it holds back every younger message of its conversation until it expires. Everything else that was traced (ordered catch-up, snapshots, regression quarantine, purge and removal gates, receipt-first recovery, uploads, downloads, wake supervisor, profile state) was sound.",
+ "findings": [
+  {
+   "id": "SC34-001",
+   "title": "SC33-001 is incomplete: a queued answer refused as `not_answerable` is retried for up to a day instead of failing, and blocks its conversation",
+   "category": "Messaging integrity / functional correctness (domains 1, 2, 5)",
+   "location": "src/workers.rs:5039 (queue_pass), :4785 (Blocked::refuse), :4131 (reconcile_publish), :4698 (held_reason); remote_failure at about :3062",
+   "evidence": "The server answers a wrong kind with 400 `invalid_parent` and a top-level `reason: \"not_answerable\"` (src/server/messages.rs:462, src/server/error.rs:694). `remote_failure` turns every refusal that carries a `reason` into `WorkerFailure::RemoteDetailed`. `held_reason` returns None for it on purpose (`\"invalid_parent\" if not_answerable(failure) => None`), so that the send fails. But `queue_pass` records a failure only for the other variant: `match (&failure, held_reason(&failure)) { (WorkerFailure::Remote(code), None) => Failed, _ => blocked.refuse(..) }`. The detailed failure goes to `Blocked::refuse`, where `held_reason` is None again and the result is `QueueOutcome::Retry`. That outcome leaves the row `queued`. The comment at 4707 and docs/agents.md (paragraph at line 185) say that the answer becomes `failed`. `reconcile_publish` has the same gap: only `Refused(WorkerFailure::Remote(code))` is settled with a receipt lookup; a detailed refusal falls to `Refused(_) => Err(Uncertain)`. Direct sends are right, because they use `remote_failure_body`, and the upload path handles both variants.",
+   "reproduction": "By reading, not run. 1. Agent A is bound to a remote channel and has received an `ack`, `answer` or `status`. 2. Its profile is offline. A replies to that message with kind `ack` and `allow_queue: true`. The remote reply path (`reply_remote`, `stage_remote`) does not run `threads::validate_reply`; only local channels do, so the row is queued. 3. A queues a second, valid reply in the same conversation. 4. The profile connects. The queue pass finds no receipt, publishes, and gets 400 `invalid_parent` with `reason: not_answerable`. 5. The outcome is Retry: the first row stays `queued` and is sent and refused again on later passes, and the second is not sent because an older one of its conversation is waiting.",
+   "root_cause": "`held_reason` and `not_answerable` look into both failure variants, but the places that act on their answer still match only `WorkerFailure::Remote`. Adding a detail to a server error silently changes the variant and so the decision. The test of the fix checks `held_reason` alone and never runs a queue pass.",
+   "impact": "The sender is told `queued` for an answer that the server has definitely refused. Valid younger messages of the same conversation are held back, and new replies are queued behind it or refused with `remote_unavailable` when queueing was not allowed, until `expire_queued` ends the row after 24 hours. It is then recorded as expired, which hides the true reason. After an ambiguous first attempt the row becomes `uncertain` although a receipt lookup could settle it. Other conversations are not affected.",
+   "recommendation": "In `queue_pass`, treat `WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. }` with `held_reason` None as `Failed`. In `reconcile_publish`, let the same two variants go through the receipt lookup and return the original failure when there is no receipt. A small helper that gives the code of either variant would keep the next detail from causing the same fault.",
+   "tradeoffs": "Every other detailed refusal without a hold reason would also become a definite failure in the queue, as the plain form already is. Passing failures are filtered out before this match; confirm that no passing code is ever sent with a detail.",
+   "verification": "Add a `queue_reconcile` test with `ScriptedRemote`: no receipt, a publish answered with 400 `invalid_parent` and `reason: not_answerable`, and a second entry of the same thread. Expect `Failed` with `invalid_parent` for the first and a publish attempt for the second. It fails on the present code. Add a second test where the first POST is ambiguous and the repeat gets that refusal: with a receipt expect Accepted, without one Failed.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A queued or uncertain send asks for its receipt before it is sent again, and an ambiguous answer is never recorded as a failure.",
+  "Purge and removal feeds are gates: an inconclusive answer keeps replay and ingest closed and is asked again after a pause.",
+  "A server regression moves all pending work to quarantine and rewinds the cursor in one transaction, in the order the messages were written.",
+  "A page that was planned against an old cursor is discarded by its epoch, and the single-flight slot is freed on every path that was traced.",
+  "The wake supervisor orders launches and cancellations by one sequence, never opens the journal, and ends whole process groups.",
+  "Hydration does everything that can refuse before the row says `hydrating`, and a result that arrives after a detach removes its file."
+ ],
+ "coverage": [
+  {"module": "SC33-001", "depth": "full", "note": "Incomplete, see SC34-001. The server part and `held_reason` are right; `queue_pass` and `reconcile_publish` do not handle the detailed variant. The named client test cannot catch it."},
+  {"module": "LC32-01", "depth": "full", "note": "Superseded by SC33-001. Its promise that such a send fails does not hold for queued sends, see SC34-001."},
+  {"module": "SC31-001", "depth": "full", "note": "A plain `invalid_parent` is held and the text is kept. Sound."},
+  {"module": "LC31-01", "depth": "full", "note": "Same rule for direct sends through `held_reason`. Sound."},
+  {"module": "SC25-001", "depth": "full", "note": "A refusal from a proxy is not taken for a decision of the server. Sound."},
+  {"module": "SC26-001", "depth": "full", "note": "Checked with SC25-001 (`decided_elsewhere`, `names_an_error`). Sound."},
+  {"module": "SC26-002", "depth": "full", "note": "Checked with SC25-001. Sound."},
+  {"module": "SC27-001", "depth": "full", "note": "An empty attachment still creates its file. Sound."},
+  {"module": "SC28-001", "depth": "partial", "note": "Only seen through `NEXT_PLACE` and its comments; the insertion order was not traced end to end."},
+  {"module": "SC28-002", "depth": "full", "note": "A snapshot that raises the generation stops the channel. Sound."},
+  {"module": "SC24-001", "depth": "full", "note": "Rehydration separates stored from unreadable events. Sound."},
+  {"module": "SC25-002", "depth": "full", "note": "`FIRST_VISIBLE` prefers the own membership. Sound."},
+  {"module": "SC31-002", "depth": "full", "note": "`QUEUE_AFTER_HELD` starts the next pass after a hold. Sound."},
+  {"module": "SC32-001", "depth": "full", "note": "Only a settled pass reports that a send ended. Sound."},
+  {"module": "SC3-005", "depth": "full", "note": "Upload cooldown is present. Sound."},
+  {"module": "ARCH33-001", "depth": "full", "note": "`after_a_fault` is present and used. Sound."},
+  {"module": "ARCH33-002", "depth": "full", "note": "A passing failure asks for another pass. Sound."},
+  {"module": "ARCH30-001", "depth": "full", "note": "The retry time is checked before the journal is read. Sound."},
+  {"module": "ARCH31-002", "depth": "full", "note": "A settled upload lets the next message of its conversation go. Sound."},
+  {"module": "ARCH31-003", "depth": "full", "note": "Checked with ARCH30-001. Sound."},
+  {"module": "LC33D-01", "depth": "full", "note": "Unread worker events are drained first. Sound."},
+  {"module": "LC33D-02", "depth": "full", "note": "Preparing the queue waits when the channel state cannot be read. Sound."},
+  {"module": "LC32D-01", "depth": "full", "note": "The part that can fail comes first when a profile connects. Sound."},
+  {"module": "LC33-01", "depth": "full", "note": "A failure to accept connections leaves the daemon loop with an error. Sound."},
+  {"module": "LC30C-02", "depth": "full", "note": "`wait_for_journal` is present and used. Sound."},
+  {"module": "src/sync.rs", "depth": "partial", "note": "All code outside tests read; its tests not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "All code outside tests read; of the tests only those near line 8357."},
+  {"module": "src/client/ws.rs, src/client/mod.rs, src/client/credential.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/client/http.rs", "depth": "partial", "note": "Request, retry, limit and download code read; the thin route wrappers only by name."},
+  {"module": "src/profiles.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/snapshot.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/attachments.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/wake.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/sync_quarantine.rs", "depth": "partial", "note": "Code outside tests read."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Read: daemon loop, deferred results, waits, hydration, uploads, sync, regression, purge, removal feed, scheduling and queue preparation. The local commands, lifecycle and import parts were not read."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Read: remote staging, queue order, expiry, doubt and reply checks. The rest not read."},
+  {"module": "src/threads.rs, src/server/messages.rs, src/server/error.rs, src/file_io.rs, tests/server_messages.rs", "depth": "partial", "note": "Only the parts that the paths above lead to."},
+  {"module": "src/spool.rs", "depth": "not_read", "note": "Seen only through its callers."},
+  {"module": "review-context", "depth": "partial", "note": "findings.md: cycles 30 to 33, the sync client rows of cycles 23 to 29 and the deferred list. evidence.md in full. changes.diff, baseline.md and coverage.md not opened."}
+ ],
+ "checks_run": [
+  "Reading and searching the source with sed, grep, cat, wc and ls. Nothing was built or run.",
+  "The report was parsed and compared with the schema's required keys and allowed values."
+ ],
+ "limitations": [
+  "The rules of this pass forbid building and running, so no test was run and nothing was measured. SC34-001 is proven by tracing the code, not by an execution.",
+  "Most unit tests of the area were not read, so whether they can fail was judged only for SC33-001.",
+  "Fixes of cycles before 23 were not checked one by one, except SC3-005.",
+  "Real network faults, process crashes and disk-full conditions were only reasoned about."
+ ],
+ "release_blockers": []
+}

@@ -57,7 +57,7 @@ fn ascii_cells(f: &mut Frame) {
                 '\u{2500}' | '\u{2501}' => "-",
                 _ => "+",
             },
-            '●' => "*",
+            '●' | '•' => "*",
             '↑' => "^",
             '↓' => "v",
             '←' => "<",
@@ -659,6 +659,9 @@ fn list_heading(title: &str, window: &std::ops::Range<usize>, len: usize) -> Lin
     if window.len() == len {
         return Line::from(title.to_owned().fg(MUTED));
     }
+    if window.is_empty() {
+        return Line::from(format!("{title}  0 of {len}").fg(MUTED));
+    }
     Line::from(format!("{title}  {}-{} of {len}", window.start + 1, window.end).fg(MUTED))
 }
 
@@ -794,7 +797,7 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(list_heading(
             "Eligible members",
             &window,
-            coord.eligible.len(),
+            coord.eligible.len() + coord.omitted.eligible,
         ));
         for index in window {
             let member = &coord.eligible[index];
@@ -864,7 +867,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(list_heading(
             "Pending proposals",
             &window,
-            coord.proposals.len(),
+            coord.proposals.len() + coord.omitted.proposals,
         ));
         if coord.proposals.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
@@ -908,7 +911,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         if coord.receipts.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for receipt in coord.receipts.iter().take(6) {
+        for receipt in &coord.receipts {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
                 tag(fit(&receipt.notice, 16), SKY),
@@ -920,6 +923,15 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(MUTED),
             ]));
+        }
+        if coord.omitted.receipts > 0 {
+            lines.push(Line::from(
+                format!(
+                    "  {} more for your agents did not fit",
+                    coord.omitted.receipts
+                )
+                .fg(GOLD),
+            ));
         }
         if let Some(receipt) = &state.last_receipt {
             lines.push(Line::from(vec![
@@ -945,13 +957,16 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 format!("{operation_id} · {kind} · press I to read the receipt").fg(MUTED),
             ]));
         }
-        lines.push(Line::from(
-            "Outstanding uncertain effects (read-only)".fg(MUTED),
+        let effects = coord.uncertain_effects.len();
+        lines.push(list_heading(
+            "Outstanding uncertain effects (read-only)",
+            &(0..effects),
+            effects + coord.omitted.uncertain_effects,
         ));
         if coord.uncertain_effects.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for effect in coord.uncertain_effects.iter().take(8) {
+        for effect in &coord.uncertain_effects {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
                 tag(fit(&effect.phase, 16), GOLD),
@@ -982,7 +997,7 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(list_heading(
             "Select items to transfer",
             &window,
-            work + duties + 1,
+            work + duties + 1 + coord.omitted.assignments + coord.omitted.duties,
         ));
         let shown = coord.assignments.iter().enumerate().take(window.end);
         for (index, assignment) in shown.skip(window.start) {
@@ -1170,6 +1185,8 @@ fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 "Enter opened the confirmation · type JOIN there".fg(MUTED),
             ));
         }
+    } else if state.pending_join.is_some() {
+        lines.push(Line::from("Looking up the invitation…".fg(MUTED)));
     } else if let Some(error) = &state.coord_error {
         lines.push(Line::from(format!("Preview failed · {error}").fg(ROSE)));
     } else {
@@ -2023,7 +2040,12 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .fg(MUTED),
             ));
         }
-        None => lines.push(Line::from("Reading local update state…".fg(MUTED))),
+        None if state.update_loading => {
+            lines.push(Line::from("Reading local update state…".fg(MUTED)));
+        }
+        None => lines.push(Line::from(
+            "No update state read yet · R reads it.".fg(MUTED),
+        )),
     }
     if let Some(check) = &state.update_check {
         lines.push(Line::from(

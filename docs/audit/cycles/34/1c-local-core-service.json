@@ -1,0 +1,171 @@
+{
+ "summary": "Lines 4180-12920 of src/service.rs were read in full, with the calls out of them as far as listed. The earlier fixes of this part hold where they were checked. One new minor defect: after a rollback export that fails before the activation, the error advises a command that is always refused.",
+ "findings": [
+  {
+   "id": "LC34C-01",
+   "title": "A rollback export that fails before the activation tells the operator to run a command that is always refused",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:10595-10612 channel_stopped_error; src/service.rs:10672-10676 PendingCutover::stopped_error; src/service.rs:8016-8025 channel_start; src/domain.rs:734-741 legacy_export_failed_after_stop",
+   "evidence": "legacy_cutover_rollback_export accepts the states frozen, delta_imported, parity_ok and active (src/service.rs:7925-7935). In the first three the attachment is frozen with freeze_reason 'cutover' (src/legacy/cutover.rs:352-376 freeze_attachment; only activate, rollback and detach change it). Every failure after the target was validated goes through channel_stopped_error, whatever the state: 'Run `postquay channel start NAME` to resume, then retry into a fresh target.' or '... run `postquay channel start NAME` to resume.' channel_start refuses exactly such an attachment with legacy_conflict {reason:cutover_frozen}. tests/legacy_cutover.rs asserts that refusal after a freeze. The only end-to-end test of the advice, a_write_failure_after_validation_reports_the_stopped_channel, activates first, where the attachment is retired and the start works.",
+   "reproduction": "By reading, not run: legacy cutover plan, then freeze, for a channel; legacy cutover rollback-export --out DIR so that the write fails after validation (full disk, a missing spool file) or the share scan fails or the caller's time runs out. The answer says to run channel start. channel start NAME answers legacy_conflict / cutover_frozen, exit 6.",
+   "root_cause": "The advice was written for an activated cutover, whose attachment is retired, and is used for every state the export accepts.",
+   "impact": "In the middle of undoing a migration the operator is sent to a command that cannot work, and its refusal only says that the attachment cannot do this in its current state. Nothing is lost: repeating the export needs no start and works. docs/legacy-protocol.md:296-299 and docs/delivery.md:91-93 repeat the advice without the exception. No security effect.",
+   "recommendation": "When the cutover is not active, say that the channel stays frozen for the cutover and that the export can be repeated into a fresh target (or the share detached). Keep the present text for an active one and for a failed freeze. Correct the two documents.",
+   "tradeoffs": "One more distinction in the text. PendingCutover must know whether the attachment was frozen when the export began.",
+   "verification": "Let an export fail from the state frozen and assert that the answer does not name channel start and that a second export into a fresh folder succeeds; keep the present test for active.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An upload never gives up a message or its files because the journal failed; every such path waits and goes on from stored progress.",
+  "Changes of an old share are one transaction, and the share is read on when that cannot be written.",
+  "Sends without an answer are recorded as uncertain and settled only by a receipt, also when the service stops.",
+  "Files are read, hashed and copied off the service thread, with bounded numbers of waiting jobs."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs lines 4180-12920",
+   "depth": "full",
+   "note": "Read completely in pieces: hydration, wait, uploads, checksums, evidence, dispatch_async, old shares, import, cutover, remote_command, channel create/join/leave, history preview/apply/policy."
+  },
+  {
+   "module": "src/service.rs lines 725-1450, 3795-4180, 12920-13100",
+   "depth": "full",
+   "note": "Read to follow callers: the service loop, its end, staging of files, the scheduled local policy."
+  },
+  {
+   "module": "src/service.rs, other lines",
+   "depth": "partial",
+   "note": "Only called helpers (16290-16480, 19451-19610, 21977-22285) and the tests named below. The rest was not read."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "StartRequest, LegacyRuntime commands, run, handle_command, start_adapter, attachment and share queries. Scanning, writing and ingest were not read."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "State transitions and freeze_attachment only; build_export, write_bundle and compare were not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Limits, abandon_running_batches and most of commit_chunk; build_plan and the scan were not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Upload progress, outbox states, expiry, hold, discard (in part) and waits_behind only."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Eligibility, local preview and trim; the policy storage was not read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Channel resolution, set_resolved_state, pending_remote_channel."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "reserve, release, reclaim and part of sweep."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "hash_file, quarantine and submission of copies and chunks."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "WorkerFailure, held_reason, is_passing, not_answerable only."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/",
+   "depth": "not_read",
+   "note": "Left to the other passes, except single error texts in domain.rs."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "full",
+   "note": "checksum and is_gone separate gone, changed and unreadable; an unreadable file gives a retryable error and marks nothing. Test not read."
+  },
+  {
+   "module": "LC29C-01",
+   "depth": "full",
+   "note": "import_in_progress ends a batch this service does not run, and every caller in the range uses it. Test read; it can fail."
+  },
+  {
+   "module": "LC30C-02",
+   "depth": "full",
+   "note": "reset_expired, reset_publish_expired, resume_after_break, hold and fail all go to wait_for_journal. Test read; it covers reads and writes and can fail."
+  },
+  {
+   "module": "LC31B-01",
+   "depth": "full",
+   "note": "A corrupt cache file is removed only after mark_hydrating succeeded. Test not read."
+  },
+  {
+   "module": "LC31C-04",
+   "depth": "full",
+   "note": "legacy_detach makes all its changes in one transaction. Test read; it aborts each of three tables."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "full",
+   "note": "Detach and stop use stop_legacy_share, which reads the share on after a failed write. The start resumes the adapter when the stop cannot be written; that branch has no test, as findings.md says. Test for detach and stop read."
+  },
+  {
+   "module": "LC33C-01",
+   "depth": "full",
+   "note": "Freeze and export use stop_legacy_share too. Both tests read; they check the order stop, start and that the answer does not claim a stop."
+  },
+  {
+   "module": "LC32-01",
+   "depth": "partial",
+   "note": "held_reason no longer guesses; superseded by SC33-001. Test not read."
+  },
+  {
+   "module": "SC33-001",
+   "depth": "partial",
+   "note": "Client side only: not_answerable fails an upload's message, any other invalid_parent holds it. Server side and tests not read."
+  },
+  {
+   "module": "SC32-001",
+   "depth": "partial",
+   "note": "note_upload_end, a_send_ended and hold_back read; the queue pass itself was not."
+  },
+  {
+   "module": "C32-OPS-001",
+   "depth": "partial",
+   "note": "The service tells the adapter of refusals for an ID conflict, a digest and a name. How the adapter repeats them was not read."
+  },
+  {
+   "module": "C31-OPS-001",
+   "depth": "partial",
+   "note": "Only the service side: which errors a good scan clears. Adapter side not read."
+  },
+  {
+   "module": "C33-OPS-001",
+   "depth": "partial",
+   "note": "A failed read in hand_over is handed over again on a later round. pending_publish_jobs itself not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only. The report was parsed and its keys and enums compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, so no test result here is my own; that regression tests can fail is judged from their text.",
+  "The finding was traced in the code and in existing tests, not reproduced.",
+  "Many older findings marked independently verified were not checked again one by one.",
+  "review-context/changes.diff was not used."
+ ],
+ "release_blockers": []
+}

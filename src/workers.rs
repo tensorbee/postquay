@@ -826,13 +826,8 @@ pub enum WorkerFailure {
     Locked,
     /// No refresh secret is stored for the profile.
     MissingSecret,
-    /// A server error code, mapped by the service to the documented exit code.
-    Remote(String),
-    /// A server error code with content-free lifecycle details (F-043).
-    RemoteDetailed {
-        code: String,
-        details: Box<ErrorDetails>,
-    },
+    /// The server refused, mapped by the service to the documented exit code.
+    Remote(Refusal),
     /// The server response could not be parsed.
     InvalidResponse,
     /// The invitation belongs to another organisation than the profile.
@@ -844,10 +839,53 @@ pub enum WorkerFailure {
     GrantRevoked,
 }
 
+/// An error code of the server, which reads like its text, with content-free
+/// details if it sent any (F-043).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: String,
+    pub details: Option<Box<ErrorDetails>>,
+}
+
+impl Refusal {
+    pub fn as_str(&self) -> &str {
+        &self.code
+    }
+}
+
+impl std::ops::Deref for Refusal {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.code
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            details: None,
+        }
+    }
+}
+
+impl PartialEq<str> for Refusal {
+    fn eq(&self, code: &str) -> bool {
+        self.code == code
+    }
+}
+
+impl PartialEq<&str> for Refusal {
+    fn eq(&self, code: &&str) -> bool {
+        self.code == *code
+    }
+}
+
 impl WorkerFailure {
     /// The server does not know the channel, or no longer for this person.
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Remote(code) | Self::RemoteDetailed { code, .. } if code == "not_found")
+        matches!(self, Self::Remote(code) if code == "not_found")
     }
 }
 
@@ -905,10 +943,9 @@ fn status_for(failure: &WorkerFailure) -> WorkerStatus {
         WorkerFailure::Uncertain => WorkerStatus::Offline {
             error: "remote_unavailable".to_owned(),
         },
-        WorkerFailure::Remote(_)
-        | WorkerFailure::RemoteDetailed { .. }
-        | WorkerFailure::InvalidResponse
-        | WorkerFailure::OrgMismatch => WorkerStatus::Connected,
+        WorkerFailure::Remote(_) | WorkerFailure::InvalidResponse | WorkerFailure::OrgMismatch => {
+            WorkerStatus::Connected
+        }
     }
 }
 
@@ -1714,10 +1751,9 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
         WorkerFailure::GrantRevoked => {
             ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
         }
-        WorkerFailure::Remote(_)
-        | WorkerFailure::RemoteDetailed { .. }
-        | WorkerFailure::OrgMismatch
-        | WorkerFailure::Uncertain => ws::StreamError::transport(ClientError::ServiceUnavailable),
+        WorkerFailure::Remote(_) | WorkerFailure::OrgMismatch | WorkerFailure::Uncertain => {
+            ws::StreamError::transport(ClientError::ServiceUnavailable)
+        }
     }
 }
 
@@ -3089,14 +3125,10 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                 job_id: field("job_id"),
                 approval_url: field("approval_url"),
             };
-            if details == ErrorDetails::default() {
-                WorkerFailure::Remote(other.to_owned())
-            } else {
-                WorkerFailure::RemoteDetailed {
-                    code: other.to_owned(),
-                    details: Box::new(details),
-                }
-            }
+            WorkerFailure::Remote(Refusal {
+                code: other.to_owned(),
+                details: (details != ErrorDetails::default()).then(|| Box::new(details)),
+            })
         }
     }
 }
@@ -3116,7 +3148,9 @@ fn create_channel(
             let created = parse_created(&response.body)?;
             Ok(created)
         }
-        409 => Err(WorkerFailure::Remote(remote_code(&response))),
+        409 => Err(WorkerFailure::Remote(
+            remote_code(&response).as_str().into(),
+        )),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -3441,7 +3475,7 @@ fn coordination_transition(
                 .pointer("/coordinator/holder_agent_id")
                 .and_then(Value::as_str)
                 .filter(|holder| *holder == agent_id)
-                .ok_or_else(|| WorkerFailure::Remote("not_coordinator".to_owned()))?;
+                .ok_or_else(|| WorkerFailure::Remote("not_coordinator".into()))?;
             // A holder has no lease after a grant by an administrator, or once
             // its computer slept. The server gives one to its present session.
             let taken_up;
@@ -3495,7 +3529,7 @@ fn coordination_transition(
                     receipt.get("event_id").and_then(Value::as_str) == Some(event_id)
                         && receipt_is_for(receipt, Some(agent_id))
                 })
-                .ok_or_else(|| WorkerFailure::Remote("not_found".to_owned()))?;
+                .ok_or_else(|| WorkerFailure::Remote("not_found".into()))?;
             let revision = receipt
                 .get("revision")
                 .and_then(Value::as_i64)
@@ -3666,7 +3700,7 @@ fn fetch_receipt(
             }
             Ok(Value::Object(receipt))
         }
-        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
+        404 => Err(WorkerFailure::Remote("not_found".into())),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -4230,8 +4264,10 @@ fn upload_chunk(
             .get("offset")
             .and_then(Value::as_u64)
             .ok_or(WorkerFailure::InvalidResponse),
-        413 => Err(WorkerFailure::Remote("request_too_large".to_owned())),
-        409 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        413 => Err(WorkerFailure::Remote("request_too_large".into())),
+        409 => Err(WorkerFailure::Remote(
+            remote_code(&response).as_str().into(),
+        )),
         // A route timeout or a proxy's own timeout/gateway error is retryable:
         // the server's durable offset is authoritative, so the service resumes
         // through the status route instead of failing the send and releasing
@@ -4274,8 +4310,8 @@ fn upload_status(
             body_string(&response.body, "sha256")?,
             optional_string(&response.body, "expires_at"),
         )),
-        404 => Err(WorkerFailure::Remote("not_found".to_owned())),
-        410 => Err(WorkerFailure::Remote("upload_expired".to_owned())),
+        404 => Err(WorkerFailure::Remote("not_found".into())),
+        410 => Err(WorkerFailure::Remote("upload_expired".into())),
         _ => Err(remote_failure(&response)),
     }
 }
@@ -4307,7 +4343,9 @@ fn complete_upload(
                 .ok_or(WorkerFailure::InvalidResponse)?,
             body_string(&response.body, "sha256")?,
         )),
-        400 => Err(WorkerFailure::Remote(remote_code(&response).to_owned())),
+        400 => Err(WorkerFailure::Remote(
+            remote_code(&response).as_str().into(),
+        )),
         409 | 410 | 404 => Err(remote_failure(&response)),
         // Completion may be answered by the server's 600 s route or by a proxy
         // timeout. Treat it as a broken link so the service resumes from the
@@ -4508,11 +4546,11 @@ fn download_attachment(
                     }
                     404 => {
                         files.remove(temp);
-                        return Err(WorkerFailure::Remote("not_found".to_owned()));
+                        return Err(WorkerFailure::Remote("not_found".into()));
                     }
                     416 => {
                         files.remove(temp);
-                        return Err(WorkerFailure::Remote("range_not_satisfiable".to_owned()));
+                        return Err(WorkerFailure::Remote("range_not_satisfiable".into()));
                     }
                     status => {
                         files.remove(temp);
@@ -4686,8 +4724,9 @@ fn claim_lease(
 
 /// The server has the message, and refused the answer for what it is.
 fn not_answerable(failure: &WorkerFailure) -> bool {
-    matches!(failure, WorkerFailure::RemoteDetailed { details, .. }
-        if details.reason.as_deref() == Some(crate::threads::NOT_ANSWERABLE))
+    matches!(failure, WorkerFailure::Remote(refusal)
+        if refusal.details.as_ref().and_then(|details| details.reason.as_deref())
+            == Some(crate::threads::NOT_ANSWERABLE))
 }
 
 /// The S4-R3 refusal mapping: which documented server answer holds a row and
@@ -4698,7 +4737,7 @@ fn not_answerable(failure: &WorkerFailure) -> bool {
 pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
     let code = match failure {
         WorkerFailure::GrantRevoked => return Some(("grant_revoked", true)),
-        WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. } => code,
+        WorkerFailure::Remote(code) => code,
         _ => return None,
     };
     match code.as_str() {
@@ -4718,13 +4757,7 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
 /// A `channel_not_open` refusal proves the channel is archived (F-040). The
 /// caller records the observed phase so the rest of the queue is held locally.
 pub(crate) fn archived_refusal(failure: &WorkerFailure) -> bool {
-    matches!(
-        failure,
-        WorkerFailure::Remote(code) if code == "channel_not_open"
-    ) || matches!(
-        failure,
-        WorkerFailure::RemoteDetailed { code, .. } if code == "channel_not_open"
-    )
+    matches!(failure, WorkerFailure::Remote(code) if code == "channel_not_open")
 }
 
 fn status_rank(status: &WorkerStatus) -> u8 {
@@ -4828,13 +4861,13 @@ fn read_thread(
         let next = body.get("next_after_seq").and_then(Value::as_i64);
         let next = next.unwrap_or(after);
         if kept > bytes {
-            return Err(WorkerFailure::Remote("response_too_large".to_owned()));
+            return Err(WorkerFailure::Remote("response_too_large".into()));
         }
         if body.get("has_more").and_then(Value::as_bool) != Some(true) || next <= after {
             return Ok(());
         }
         if started.elapsed() >= time {
-            return Err(WorkerFailure::Remote("service_busy".to_owned()));
+            return Err(WorkerFailure::Remote("service_busy".into()));
         }
         after = next;
     }
@@ -5040,7 +5073,7 @@ fn queue_pass(
                             (WorkerFailure::Remote(code), None) => {
                                 outcomes.push(QueueOutcome::Failed {
                                     operation_id,
-                                    code: code.clone(),
+                                    code: code.to_string(),
                                 })
                             }
                             _ => outcomes.push(blocked.refuse(
@@ -5130,8 +5163,7 @@ fn failure_code(failure: &WorkerFailure) -> String {
         WorkerFailure::ReauthRequired => "invalid_token".to_owned(),
         WorkerFailure::Locked => "credential_store_unavailable".to_owned(),
         WorkerFailure::MissingSecret => "credential_not_found".to_owned(),
-        WorkerFailure::Remote(code) => code.clone(),
-        WorkerFailure::RemoteDetailed { code, .. } => code.clone(),
+        WorkerFailure::Remote(code) => code.to_string(),
         WorkerFailure::InvalidResponse => "invalid_response".to_owned(),
         WorkerFailure::OrgMismatch => "profile_org_mismatch".to_owned(),
         WorkerFailure::Uncertain => "uncertain_outcome".to_owned(),
@@ -5955,7 +5987,7 @@ mod tests {
         };
         let (long, large) = (Duration::from_secs(60), 1024 * 1024);
         assert_eq!(read(700, long, large), (Ok(()), 700, 700));
-        let refused = |code: &str| Err(WorkerFailure::Remote(code.to_owned()));
+        let refused = |code: &str| Err(WorkerFailure::Remote(code.into()));
         let (result, _, fetched) = read(700, Duration::ZERO, large);
         assert_eq!((result, fetched), (refused("service_busy"), 1));
         let (result, _, fetched) = read(700, long, 20);
@@ -8349,6 +8381,30 @@ mod tests {
         ));
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
         assert_eq!(again, Some(QUEUE_AFTER_HELD), "it may be free to go now");
+        // An answer that is wrong in itself leaves the queue, and the next goes on.
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| {
+                let mut answer = refused_response(400, "invalid_parent");
+                answer.body["reason"] = crate::threads::NOT_ANSWERABLE.into();
+                Ok(answer)
+            }),
+            ..ScriptedRemote::default()
+        };
+        let (outcomes, _status, again) = queue_pass(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+            Duration::from_secs(3600),
+        );
+        let failed = |outcome: &QueueOutcome| matches!(outcome, QueueOutcome::Failed { code, .. } if code == "invalid_parent");
+        assert!(outcomes.iter().all(failed), "{outcomes:?}");
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 2);
+        assert_eq!(again, None);
     }
 
     /// It has the message, so the answer itself is wrong. Without that word the
@@ -8368,7 +8424,7 @@ mod tests {
     fn a_refused_agent_does_not_bar_another_one() {
         let mut blocked = Blocked::default();
         let mut refuse = |agent: &str, code: &str| {
-            let failure = WorkerFailure::Remote(code.to_owned());
+            let failure = WorkerFailure::Remote(code.into());
             blocked.refuse("operation".into(), "channel".into(), agent, &failure);
             ["one", "two"].map(|agent| blocked.reason("channel", agent))
         };
@@ -8389,14 +8445,14 @@ mod tests {
         // failed, and the second row must be held locally without another
         // request once the channel is known archived (F-040).
         assert_eq!(
-            held_reason(&WorkerFailure::Remote("channel_not_open".to_owned())),
+            held_reason(&WorkerFailure::Remote("channel_not_open".into())),
             Some(("stale_generation", false))
         );
         assert!(archived_refusal(&WorkerFailure::Remote(
-            "channel_not_open".to_owned()
+            "channel_not_open".into()
         )));
         assert!(!archived_refusal(&WorkerFailure::Remote(
-            "stale_generation".to_owned()
+            "stale_generation".into()
         )));
 
         let channel = publish_request().channel_id;

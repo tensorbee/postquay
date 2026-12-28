@@ -373,6 +373,15 @@ impl BackupError {
         )
     }
 
+    /// The tool was there and gave the set no plain text back.
+    pub fn decryption_failed() -> Self {
+        Self::new(
+            "decryption_failed",
+            false,
+            "The backup set could not be decrypted; the target was left untouched. Check the file given with --decrypt-with: it must be the identity for the recipient the set was encrypted to, and it must need no passphrase.",
+        )
+    }
+
     pub fn decryption_required() -> Self {
         Self::new(
             "decryption_required",
@@ -533,6 +542,7 @@ impl Decryptor for AgeTool {
             &plaintext,
             &ciphertext,
         ])
+        .map_err(|_| BackupError::decryption_failed())
     }
 }
 
@@ -1015,6 +1025,11 @@ fn create_set(
                 let ciphertext = set_dir.join(format!("{relative}{CIPHERTEXT_SUFFIX}"));
                 encryptor.encrypt(&plaintext, &ciphertext, recipient)?;
                 secure_file(&ciphertext).map_err(|_| BackupError::write_failed())?;
+                // The tool does not flush what it wrote, and the only other copy
+                // goes next.
+                File::open(&ciphertext)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|_| BackupError::write_failed())?;
                 let digest = sha256_file(&ciphertext).map_err(|_| BackupError::write_failed())?;
                 std::fs::remove_file(&plaintext).map_err(|_| BackupError::write_failed())?;
                 if let Some(parent) = ciphertext.parent() {

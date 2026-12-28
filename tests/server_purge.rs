@@ -735,6 +735,40 @@ fn legal_hold_and_second_approver_refuse_the_request_without_writing() {
     assert_eq!(status, 409, "{blocked}");
     assert_eq!(blocked["reason"].as_str(), Some("second_approver"));
 
+    // Whoever asked for it is not the second person.
+    let approve = |token: &str| {
+        post(
+            server.address,
+            &format!("/v1/admin/channels/{channel_id}/purge/approve"),
+            &json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "ticket_id": ticket,
+            }),
+            Some(token),
+        )
+    };
+    let approvals = "SELECT count(*) FROM purge_approvals WHERE channel_id = ?1";
+    let (status, refused) = approve(&token);
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("forbidden"));
+    assert_eq!(count_rows(&server, approvals, &channel_id), 0);
+    // Nor would a row of theirs count.
+    let database = rusqlite::Connection::open(server.database()).expect("database");
+    database
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    database
+        .execute(
+            "INSERT INTO purge_approvals (channel_id, ticket_id, approver_account_id, approved_at)
+             SELECT channel_id, ticket_id, actor_account_id, '2026-01-01T00:00:00Z'
+             FROM lifecycle_tickets WHERE ticket_id = ?1",
+            [&ticket],
+        )
+        .expect("an approval of their own");
+    let (status, blocked) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["reason"].as_str(), Some("second_approver"));
+
     // Add a second human administrator and approve the same ticket.
     let (status, body) = post(
         server.address,
@@ -749,23 +783,66 @@ fn legal_hold_and_second_approver_refuse_the_request_without_writing() {
     assert_eq!(status, 201, "{body}");
     let approver = exchange(&server, "subject-b", ORG);
     let approver_token = access(&approver);
-    let (status, approved) = post(
-        server.address,
-        &format!("/v1/admin/channels/{channel_id}/purge/approve"),
-        &json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-            "ticket_id": ticket,
-        }),
-        Some(&approver_token),
-    );
+    let (status, approved) = approve(&approver_token);
     assert_eq!(status, 200, "{approved}");
     assert_eq!(approved["approved"].as_bool(), Some(true));
+    // An approver who is no administrator any more does not count either.
+    let role = |role: &str| {
+        let account = approver["account"]["account_id"].as_str().expect("account");
+        let changed = database
+            .execute(
+                "UPDATE org_memberships SET role = ?1 WHERE account_id = ?2",
+                [role, account],
+            )
+            .expect("role");
+        assert_eq!(changed, 1);
+    };
+    role("member");
+    let (status, blocked) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["reason"].as_str(), Some("second_approver"));
+    role("admin");
     let (status, requested) = purge(&server, &token, &channel_id, &ticket, &phrase);
     assert_eq!(status, 200, "{requested}");
     let job_id = requested["job_id"].as_str().expect("job id");
     wait_for_phase(&server, &approver_token, job_id, |body| {
         body["phase"].as_str() == Some("completed")
     });
+}
+
+/// The ticket and its approval do not outlive the role.
+#[test]
+fn who_is_no_administrator_any_more_neither_purges_nor_approves() {
+    let server = start("");
+    let admin = exchange(&server, "subject-a", ORG);
+    let token = access(&admin);
+    let channel = create_channel(&server, &token, "pilot");
+    let channel_id = channel["channel_id"]
+        .as_str()
+        .expect("channel id")
+        .to_owned();
+    archive_channel(&server, &token, &channel_id);
+    let server = stop_edit_deadline(server, &channel_id);
+    let (status, body) = preview(&server, &token, &channel_id, "purge");
+    assert_eq!(status, 200, "{body}");
+    let ticket = body["ticket_id"].as_str().expect("ticket").to_owned();
+    let phrase = body["phrase"].as_str().expect("phrase").to_owned();
+    set_role(&server, "member");
+    let (status, refused) = purge(&server, &token, &channel_id, &ticket, &phrase);
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("forbidden"));
+    let (status, refused) = post(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/purge/approve"),
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "ticket_id": uuid::Uuid::new_v4().to_string(),
+        }),
+        Some(&token),
+    );
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("forbidden"));
+    assert_eq!(phase_of(&server, &channel_id), "archived");
 }
 
 #[test]
@@ -1009,6 +1086,20 @@ fn purging_refuses_data_and_waits_for_a_held_backup() {
         sibling.join("keep.bin").exists(),
         "another channel's files must survive"
     );
+}
+
+/// Change somebody's role while the server runs: a restart would make its first
+/// administrator one again.
+fn set_role(server: &TestServer, role: &str) {
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    for table in ["org_memberships", "channel_memberships"] {
+        connection
+            .execute(&format!("UPDATE {table} SET role = ?1"), [role])
+            .expect("role");
+    }
 }
 
 fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {

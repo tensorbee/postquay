@@ -439,7 +439,8 @@ impl ProfileRuntime {
 /// Pause only the channels owned by one profile: desired state is unchanged and
 /// observed state becomes `reauth_required` (or `locked`). Local channels and
 /// every other profile are untouched. So is a channel whose state records
-/// something signing in cannot undo, such as a purge or an archive.
+/// something signing in cannot undo, such as a purge or an archive. The end of
+/// a membership stays in `last_error` too: it protects the local history.
 pub fn pause_profile_channels(
     connection: &Connection,
     profile_id: &str,
@@ -450,7 +451,10 @@ pub fn pause_profile_channels(
     connection
         .execute(
             "UPDATE channels
-             SET observed_state = ?1, last_error = ?2, updated_at = ?3
+             SET observed_state = ?1,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error ELSE ?2 END,
+                 updated_at = ?3
              WHERE profile_id = ?4
                AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
                                           'detached', 'provisioning')",
@@ -471,7 +475,10 @@ pub fn resume_profile_channels(
     connection
         .execute(
             "UPDATE channels
-             SET observed_state = desired_state, last_error = NULL, updated_at = ?1
+             SET observed_state = desired_state,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error END,
+                 updated_at = ?1
              WHERE profile_id = ?2
                AND observed_state NOT IN ('purged', 'membership_revoked', 'archived',
                                           'detached', 'provisioning')",
@@ -491,7 +498,10 @@ pub fn reopen_profile_channels(
     connection
         .execute(
             "UPDATE channels
-             SET observed_state = desired_state, last_error = NULL, updated_at = ?1
+             SET observed_state = desired_state,
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
+                                   THEN last_error END,
+                 updated_at = ?1
              WHERE profile_id = ?2 AND observed_state IN (?3, ?4)",
             params![
                 crate::server::events::rfc3339_utc(now),
@@ -1000,6 +1010,51 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(observed, state);
+        }
+    }
+
+    /// Somebody restored or stopped the channel this person had left. Its text
+    /// may be the only copy they can still read.
+    #[test]
+    fn signing_in_again_keeps_the_end_of_a_membership_on_record() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("engineering")).expect("profile");
+        insert_profile_channels(connection, &row.profile_id, 1);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(5_000);
+        for (mark, kept) in [
+            ("membership_revoked", Some("membership_revoked")),
+            ("channel_purged", Some("channel_purged")),
+            ("unavailable", None),
+        ] {
+            type Step = fn(&Connection, &str, SystemTime) -> Result<(), ProfileError>;
+            let pause: Step =
+                |connection, id, now| pause_profile_channels(connection, id, REAUTH_REQUIRED, now);
+            for (first, then) in [
+                (None, resume_profile_channels as Step),
+                (Some(pause), resume_profile_channels as Step),
+                (Some(pause), reopen_profile_channels as Step),
+            ] {
+                connection
+                    .execute(
+                        "UPDATE channels SET observed_state = 'stopped', last_error = ?1
+                         WHERE name = 'remote-a'",
+                        params![mark],
+                    )
+                    .expect("state");
+                if let Some(pause) = first {
+                    pause(connection, &row.profile_id, now).expect("pause");
+                }
+                then(connection, &row.profile_id, now).expect("again");
+                let error: Option<String> = connection
+                    .query_row(
+                        "SELECT last_error FROM channels WHERE name = 'remote-a'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(error.as_deref(), kept, "{mark}");
+            }
         }
     }
 

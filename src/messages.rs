@@ -20,9 +20,9 @@ const MAX_BODY: usize = crate::contract::BODY_BYTES;
 const MAX_SUBJECT: usize = crate::contract::SUBJECT_BYTES;
 const MAX_INBOX: usize = crate::contract::INBOX_MAX;
 const MAX_THREAD: usize = crate::contract::THREAD_MAX;
-/// What the messages of one page of a thread may take, so that its answer stays
+/// What the messages of one page of a thread or inbox may take, so that it stays
 /// below the limit for one answer. The longest message fits several times.
-const THREAD_BYTES: usize = crate::ipc::RESPONSE_LIMIT / 4 * 3;
+const PAGE_BYTES: usize = crate::ipc::RESPONSE_LIMIT / 4 * 3;
 
 const SEND_FIELDS: &[&str] = &[
     "operation_id",
@@ -3475,6 +3475,7 @@ pub fn inbox(
     let mut last_scanned = None;
     let mut last_included = None;
     let mut stopped_at_limit = false;
+    let mut bytes = 0;
     for mut value in rows {
         let sequence = value["sequence"].as_i64().ok_or_else(journal_error)?;
         last_scanned = Some(sequence);
@@ -3516,6 +3517,12 @@ pub fn inbox(
             for (key, field) in fields {
                 target.insert(key.clone(), field.clone());
             }
+        }
+        bytes += value.to_string().len();
+        // One message always fits, so every page goes on.
+        if !messages.is_empty() && bytes > PAGE_BYTES {
+            stopped_at_limit = true;
+            break;
         }
         last_included = Some(sequence);
         messages.push(value);
@@ -3712,7 +3719,7 @@ pub fn thread(
         }
         bytes += value.to_string().len();
         // One message always fits, so every page goes on.
-        if messages.len() == MAX_THREAD || (!messages.is_empty() && bytes > THREAD_BYTES) {
+        if messages.len() == MAX_THREAD || (!messages.is_empty() && bytes > PAGE_BYTES) {
             more = true;
             break;
         }
@@ -4987,6 +4994,53 @@ mod tests {
         assert_eq!(page["count"], 1, "{page}");
         assert_eq!(page["messages"][0]["only_here"], true);
         assert_eq!(page["messages"][0]["body"], "one");
+    }
+
+    /// Names somebody made as long as they can be must not keep the rest away.
+    #[test]
+    fn a_page_of_the_inbox_stays_below_the_limit_for_an_answer() {
+        const SENT: usize = 100;
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (_, infra, owner, attribution, _) = local_pair(&mut journal);
+        for number in 0..SENT {
+            send(
+                journal.connection_mut(),
+                &infra,
+                &attribution,
+                &send_fields(&Uuid::new_v4().to_string(), false, &number.to_string()),
+            )
+            .unwrap();
+        }
+        journal
+            .connection()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, verification_state, created_at)
+                 SELECT channel_id, message_id, i, 'remote', ?2, 1, ?3, 'blob', 'remote', 'now'
+                 FROM messages, n",
+                params![
+                    attachments::MAX_ATTACHMENTS as i64,
+                    "\"".repeat(255),
+                    "a".repeat(64)
+                ],
+            )
+            .unwrap();
+        let mut seen = HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = inbox(journal.connection(), &owner, false, SENT, cursor.as_deref()).unwrap();
+            assert!(page.to_string().len() < crate::ipc::RESPONSE_LIMIT * 9 / 10);
+            for message in page["messages"].as_array().unwrap() {
+                assert!(seen.insert(message["message_id"].to_string()), "only once");
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), SENT);
     }
 
     #[test]

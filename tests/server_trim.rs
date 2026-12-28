@@ -130,6 +130,20 @@ fn cancel_job(server: &TestServer, token: &str, job_id: &str, body: &Value) -> (
     )
 }
 
+/// Change somebody's role while the server runs: a restart would make its first
+/// administrator one again.
+fn set_role(server: &TestServer, role: &str) {
+    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    for table in ["org_memberships", "channel_memberships"] {
+        connection
+            .execute(&format!("UPDATE {table} SET role = ?1"), [role])
+            .expect("role");
+    }
+}
+
 fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
@@ -946,6 +960,30 @@ fn a_terminal_trim_job_cannot_be_cancelled() {
     assert!(!text.contains("synthetic"));
     assert!(!text.contains("/tmp"));
     assert_eq!(body["kind"].as_str(), Some("trim"));
+
+    // Who is a member of the channel and no administrator any more is told so
+    // before anything about the job, and starts no other.
+    set_role(&server, "member");
+    let (status, body) = cancel_job(
+        &server,
+        &admin_token,
+        &job_id,
+        &json!({"operation_id": Uuid::new_v4().to_string()}),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("forbidden"));
+    let (status, body) = trim_request(
+        &server,
+        &admin_token,
+        &channel_id,
+        &json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "preview_id": preview_id,
+            "confirm": phrase,
+        }),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"].as_str(), Some("forbidden"));
 
     let _ = server.stop_gracefully();
 }

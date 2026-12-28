@@ -1374,6 +1374,49 @@ fn a_write_failure_after_validation_reports_the_stopped_channel() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Before the activation the share stays frozen, a start is refused, and the
+/// export can simply be repeated.
+#[test]
+fn a_write_failure_before_the_activation_asks_for_no_start() {
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    base_share(&share);
+    let mut node = Node::new();
+    create_channel(&node, "early", "owner");
+    attach(&node, &share, "early");
+    import(&node, &share, "early");
+    let channel = channel_id(&node, "early");
+    for action in ["plan", "freeze"] {
+        let (value, code) = cutover(&node, action, "early");
+        assert_eq!(code, Some(0), "{action}: {value}");
+    }
+    node.guard.take();
+    seed_local_missing_attachment(&node.home, "early");
+    node.restart();
+
+    let (failed, code) = cutover_export(&node, "early", &root.join("bundle"));
+    assert_eq!(code, Some(2), "{failed}");
+    let error = &failed["error"];
+    assert_eq!(error["details"]["reason"].as_str(), Some("write_failed"));
+    let text = error["message"].as_str().or(error["description"].as_str());
+    let text = text.expect("what happened");
+    assert!(!text.contains("channel start"), "{text}");
+    assert!(text.contains("Run the export again"), "{text}");
+    let (refused, _) = start_channel(&node, "early");
+    assert_eq!(
+        refused["error"]["details"]["reason"].as_str(),
+        Some("cutover_frozen")
+    );
+
+    fs::write(node.home.join("spool").join(MISSING_SPOOL), MISSING_BYTES)
+        .expect("the file is back");
+    let (value, code) = cutover_export(&node, "early", &root.join("again"));
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(cutover_state(&node.home, &channel), "rolled_back");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Finding 1 (S10-R8): the documented runbook order imports history first, then
 /// attaches and starts the adapter, which live-ingests peer traffic and
 /// publishes our own messages. Parity must count both as present through their

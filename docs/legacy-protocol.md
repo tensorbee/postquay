@@ -295,8 +295,10 @@ place. The target is validated before the channel is stopped, so a refusal
 (`not_empty`, `inside_share`, `write_failed`) leaves a running channel running.
 Once the target is validated the channel is stopped; a later write failure
 leaves it stopped and returns `legacy_export_failed` with
-`details.channel_stopped:true` and a message telling the operator to run
-`postquay channel start NAME` before retrying into a fresh target.
+`details.channel_stopped:true`. After the activation the message tells the
+operator to run `postquay channel start NAME` before retrying into a fresh
+target. Before it the channel stays frozen for the cutover, a start is refused,
+and the export can be repeated into a fresh target at once.
 
 A post-cutover message is representable when its kind is one of the six, its
 sender maps to a role, its parent is exported or absent and its ID does not

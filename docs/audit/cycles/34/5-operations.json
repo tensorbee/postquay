@@ -1,0 +1,454 @@
+{
+ "summary": "The area is sound. The earlier fixes that were checked hold, including those of cycles 31 to 33. Two optional improvements remain, both in backups encrypted with an external tool. Everything was judged by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "C34-OPS-001",
+   "title": "An encrypted backup is called complete before its files are flushed to the disk, and the plain copies are already gone",
+   "category": "reliability/recovery",
+   "location": "src/backup.rs:1005-1027 (create_set, encryption branch), src/backup.rs:477-508 (AgeTool)",
+   "evidence": "Every other file of a set is flushed: copy_file (line 2458) and write_file (line 2483) call sync_all, and restore flushes the whole tree with sync_tree (line 1487). For --encrypt-to, `age` writes <file>.age in its own process; create_set then only sets the mode, reads the file back for its digest, removes the plaintext, and calls sync_dir on the folder. sync_dir makes the name durable, not the contents. No sync_all or sync_tree follows for the .age files. checksums.sha256 and manifest.json (complete: true) are flushed after that.",
+   "reproduction": "By reading, not run: 1. `postquay backup create ... --encrypt-to RECIPIENT` ends with success. 2. The host loses power before the kernel writes the pages of the .age files back. 3. After the restart the manifest says complete, while one or more .age files can be empty or short. verify_checksums refuses the set at the restore. Whether it happens depends on the file system and the moment.",
+   "root_cause": "Flushing is done by the functions that write a file, and here an external program writes it.",
+   "impact": "A set reported as complete can turn out to be unusable after a power loss. It fails closed, by checksum, but possibly only when it is needed. Sets without encryption are not affected.",
+   "recommendation": "Open each ciphertext and call sync_all on it before its plaintext is removed, or call the existing sync_tree(set_dir) before the manifest is written.",
+   "tradeoffs": "One more flush for each file; for a large set some seconds.",
+   "verification": "Read in code; it shows only in a power cut, as for LC10-04. The existing encryption tests must still pass.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C34-OPS-002",
+   "title": "A restore with the wrong key says that the encryption tool could not run and that nothing was encrypted",
+   "category": "operations/error messages",
+   "location": "src/backup.rs:477-488 (AgeTool::run), src/backup.rs:332-338 (encryptor_unavailable), src/backup.rs:1174-1176 (restore_into)",
+   "evidence": "AgeTool::run turns every outcome other than exit 0 into encryptor_unavailable: \"The configured external encryption tool could not run; nothing was encrypted.\", retryable. Its stderr goes to /dev/null. Decryptor::decrypt uses the same function, so a tool that ran and refused the identity gives this error, although available() has just shown that the tool runs.",
+   "reproduction": "By reading, not run: 1. Make a set with --encrypt-to. 2. `postquay backup restore --config C --set S --decrypt-with OTHER_IDENTITY --no-independent-deletions`. 3. `age --version` succeeds, `age --decrypt` ends with an error, and the command answers encryptor_unavailable with the text above and retryable: true. A missing identity file, or one that needs a passphrase (stdin is /dev/null), gives the same.",
+   "root_cause": "One error stands for a missing tool, a failed encryption and a failed decryption.",
+   "impact": "During a recovery the operator is sent to look at the installation of the tool, and told to try again, while the key is wrong. No data is harmed: the temporary tree is removed.",
+   "recommendation": "Give a failed decrypt its own message, not retryable: the set could not be decrypted with this identity; check the file named with --decrypt-with. Do not pass on the output of the tool.",
+   "tradeoffs": "One more error text, and a line in the documentation if it gets its own code.",
+   "verification": "In tests/backup.rs let the synthetic tool exit 1 for --decrypt and check code, text and retryable, and that no data_dir was made.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates and rollbacks keep a flushed record of each step and refuse to give up newer messages.",
+  "A backup copies from a held snapshot, checks every blob and is protected by a lease that sweep, trim and purge respect.",
+  "A restore is built beside its target, verified and flushed before it takes its place.",
+  "Stopping an old share is one step used by detach, stop, freeze and export, and is undone when it cannot be written.",
+  "Releases are signed, protected against replay, and published only from a pushed tag; actions, images and toolchain are pinned."
+ ],
+ "coverage": [
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "Doctor finds the install through managed_install_root."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "doctor_check_bounds reads the fields under data."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "An update answers current only after verification."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "The login entry points to current/."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "full",
+   "note": "The role of the other side comes from peer_role."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "Replay floor, checked base URL and PATH edit are in install.sh."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "The install record is read again after a recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "30 s limit without progress, renewal once a minute. No test of its own, as recorded."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "check.rs uses SCHEMA_VERSION; the pilot check expects 18, the same number."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "Actions, images and the toolchain are pinned."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "events_work_transferred is in the list for schema 18 in migrate.rs."
+  },
+  {
+   "module": "C14-OPS-001",
+   "depth": "full",
+   "note": "apply_pending_rotation passes over a file whose keys are all trusted and not revoked."
+  },
+  {
+   "module": "C15-OPS-002",
+   "depth": "full",
+   "note": "same_key compares the key data without the comment."
+  },
+  {
+   "module": "C16-OPS-001",
+   "depth": "full",
+   "note": "The purge, the trim and the hourly sweep all look at the leases before they delete."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "release.yml compares release_seq with what is published."
+  },
+  {
+   "module": "C27-OPS-001",
+   "depth": "full",
+   "note": "unresolved_share_ids uses parents_first, the rule of the import."
+  },
+  {
+   "module": "C30-OPS-001",
+   "depth": "full",
+   "note": "enqueue_publication refuses a message of the other role."
+  },
+  {
+   "module": "C30-OPS-002",
+   "depth": "full",
+   "note": "The problem is told once and no scan is reported; the test would fail without it."
+  },
+  {
+   "module": "C31-OPS-001",
+   "depth": "full",
+   "note": "tell_problems_again is in place and tested."
+  },
+  {
+   "module": "C31-OPS-002",
+   "depth": "full",
+   "note": "release.yml publishes for a push event only."
+  },
+  {
+   "module": "C32-OPS-001",
+   "depth": "full",
+   "note": "The map refused is told again by the scan; every refusal in service.rs feeds it. The test asserts told, silent, told."
+  },
+  {
+   "module": "C33-OPS-001",
+   "depth": "full",
+   "note": "The error reaches pending_publish_jobs; hand_over then marks the channel and the next round tries again. The test fails if the error is swallowed; it does not cover the later round."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "full",
+   "note": "stop_legacy_share stops, writes in one transaction and asks for a start again after an error. The test covers failure and success."
+  },
+  {
+   "module": "LC33C-01",
+   "depth": "full",
+   "note": "Freeze and export use the same function; both tests check the order of stop and start."
+  },
+  {
+   "module": "LC33-01",
+   "depth": "full",
+   "note": "Both ends of the listener set accept_failure and daemon_loop returns it as an error. The test proves the reason, not the exit, as recorded."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "The cause is gone in the current code. Checked in the code; its test was not read."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "Only the lockfiles were read. The statement about cargo tree was not run."
+  },
+  {
+   "module": "Other C5 to C29 operations findings",
+   "depth": "partial",
+   "note": "Not checked id by id. Their code was read as part of the modules below and no return was noticed."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read; of the tests only those named above."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 900 read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "All but the small readers after build_plan and the tests."
+  },
+  {
+   "module": "src/legacy/inventory.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read."
+  },
+  {
+   "module": "src/legacy/share.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read."
+  },
+  {
+   "module": "src/legacy/protocol.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read."
+  },
+  {
+   "module": "src/legacy/writer.rs",
+   "depth": "partial",
+   "note": "All code outside the tests read."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Read to line 880; not the last helpers and the tests."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, listener, legacy events, ingest, import, cutover up to the scan, and the tests named above."
+  },
+  {
+   "module": "src/server/uploads.rs, retention.rs, purge.rs",
+   "depth": "partial",
+   "note": "Only how they treat backup leases."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "build.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "Cargo.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "deny.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/publishing.md",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/release/RELEASE_DECISION.md",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/release.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/verify.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/host_pilot.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/sprint_workflow.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/sync_agent_skills.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "docs/release/RELEASE_CANDIDATE.md",
+   "depth": "partial",
+   "note": "First 150 lines."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "partial",
+   "note": "Sources, checksums and install scripts only; not checked for known holes."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  },
+  {
+   "module": "tests/ and scripts/test_*.py",
+   "depth": "skimmed",
+   "note": "Only parts of tests/backup.rs and tests/test_portable.py."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files of the checkout with shell commands only.",
+  "Parsed web/package.json and web/package-lock.json: every entry from registry.npmjs.org has an integrity value except six packages bundled in @tailwindcss/oxide-wasm32-wasi; only fsevents has an install script.",
+  "Counted in Cargo.lock: 377 packages, 376 from crates.io, each with a checksum.",
+  "Parsed this report as JSON and compared its fields with the schema."
+ ],
+ "limitations": [
+  "No build, test, network, git, docker or product run, so no test result is confirmed here.",
+  "C34-OPS-001 rests on `age` not flushing its output itself; its source was not looked at.",
+  "Not every earlier finding of cycles 5 to 29 was checked on its own; see coverage.",
+  "Known holes in dependencies were not looked up.",
+  "Two command outputs that were too long were saved by the review tool under the home directory. They were not opened."
+ ],
+ "release_blockers": []
+}

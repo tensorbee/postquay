@@ -4348,7 +4348,6 @@ impl PendingHydration {
                     WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
                     WorkerFailure::Locked => credential_store_unavailable(),
                     WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
-                    WorkerFailure::RemoteDetailed { code, .. } => ErrorBody::invite_error(code),
                     WorkerFailure::InvalidResponse => invalid_remote_response(),
                     WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
                     WorkerFailure::Uncertain => ErrorBody::uncertain_outcome(),
@@ -5300,7 +5299,7 @@ impl PendingUpload {
         // channel. A new reservation tells which, and the second is held below.
         if matches!(
             &failure,
-            WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. }
+            WorkerFailure::Remote(code)
                 if code == "not_found"
         ) {
             if matches!(self.phase, UploadPhase::Publish) && self.publish_resets == 0 {
@@ -5381,7 +5380,7 @@ impl PendingUpload {
             WorkerFailure::ReauthRequired
             | WorkerFailure::Locked
             | WorkerFailure::MissingSecret => true,
-            WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. } => {
+            WorkerFailure::Remote(code) => {
                 self.fail(journal, files, spool_dir, &code);
                 true
             }
@@ -7665,8 +7664,8 @@ fn dispatch_async(
                         &resolved.channel_id,
                     ));
                 }
-                let (receiver, handle) =
-                    start_scan(row.share_root.clone()).map_err(channel_stopped_error)?;
+                let (receiver, handle) = start_scan(row.share_root.clone())
+                    .map_err(|error| channel_stopped_error(error, START_AGAIN))?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7958,7 +7957,9 @@ fn dispatch_async(
                     timed_out: false,
                     channel_id: resolved.channel_id,
                     channel: resolved.name,
-                    action: CutoverAction::RollbackExport,
+                    action: CutoverAction::RollbackExport {
+                        active: row.state == crate::legacy::cutover::STATE_ACTIVE,
+                    },
                     attachment: None,
                     cutover_id: Some(row.cutover_id),
                     out: Some(out.to_owned()),
@@ -10590,26 +10591,26 @@ impl PendingImport {
     }
 }
 
+/// What to do about a channel that a cutover step has stopped.
+const START_AGAIN: &str = "The channel stays stopped. Run `postquay channel start NAME` to resume.";
+
 /// A rollback export error after the target was validated and the channel was
-/// stopped. The error says so and how to restart it (S10-R4).
-fn channel_stopped_error(mut error: ErrorBody) -> ErrorBody {
+/// stopped. The error says so and what works now (S10-R4).
+fn channel_stopped_error(mut error: ErrorBody, next: &str) -> ErrorBody {
     let reason = error
         .details
         .as_ref()
         .and_then(|details| details["reason"].as_str())
         .unwrap_or("write_failed");
     if error.code == "legacy_export_failed" {
-        return ErrorBody::legacy_export_failed_after_stop(reason);
+        return ErrorBody::legacy_export_failed_after_stop(reason, next);
     }
     let mut details = error.details.take().unwrap_or_else(|| json!({}));
     if let Some(object) = details.as_object_mut() {
         object.insert("channel_stopped".into(), json!(true));
     }
     error.details = Some(details);
-    error.description = format!(
-        "{} The channel stays stopped; run `postquay channel start NAME` to resume.",
-        error.description
-    );
+    error.description = format!("{} {next}", error.description);
     error
 }
 
@@ -10653,7 +10654,10 @@ enum CutoverAction {
     Freeze,
     Parity,
     Activate,
-    RollbackExport,
+    /// Whether the cutover had been activated when the export was asked for.
+    RollbackExport {
+        active: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10669,9 +10673,15 @@ impl PendingCutover {
     /// and the caller is told.
     fn stopped_error(&self, error: ErrorBody) -> ErrorBody {
         match self.action {
-            CutoverAction::Freeze => channel_stopped_error(error),
-            CutoverAction::RollbackExport if self.phase != CutoverPhase::Validate => {
-                channel_stopped_error(error)
+            CutoverAction::RollbackExport { .. } if self.phase == CutoverPhase::Validate => error,
+            // Before the activation the share is still frozen, and a start is
+            // refused.
+            CutoverAction::RollbackExport { active: false } => channel_stopped_error(
+                error,
+                "The channel stays frozen for the cutover and needs no start. Run the export again into a fresh target.",
+            ),
+            CutoverAction::Freeze | CutoverAction::RollbackExport { active: true } => {
+                channel_stopped_error(error, START_AGAIN)
             }
             _ => error,
         }
@@ -10943,7 +10953,7 @@ impl PendingCutover {
                             self.phase = CutoverPhase::Done;
                             return true;
                         }
-                        CutoverAction::RollbackExport => {
+                        CutoverAction::RollbackExport { .. } => {
                             let cutover_id = self.cutover_id.clone().expect("cutover");
                             let out = self.out.clone().expect("out");
                             let result = (|| -> Result<(), ErrorBody> {
@@ -10987,7 +10997,7 @@ impl PendingCutover {
                                 Err(error) => {
                                     self.outcome = Some(failure(
                                         self.request_id.clone(),
-                                        channel_stopped_error(error),
+                                        self.stopped_error(error),
                                     ));
                                     self.phase = CutoverPhase::Done;
                                     return true;
@@ -11015,10 +11025,8 @@ impl PendingCutover {
                     let report = match result {
                         Ok(report) => report,
                         Err(error) => {
-                            self.outcome = Some(failure(
-                                self.request_id.clone(),
-                                channel_stopped_error(error),
-                            ));
+                            self.outcome =
+                                Some(failure(self.request_id.clone(), self.stopped_error(error)));
                             self.phase = CutoverPhase::Done;
                             return true;
                         }
@@ -11050,10 +11058,8 @@ impl PendingCutover {
                             ));
                         }
                         Err(error) => {
-                            self.outcome = Some(failure(
-                                self.request_id.clone(),
-                                channel_stopped_error(error),
-                            ));
+                            self.outcome =
+                                Some(failure(self.request_id.clone(), self.stopped_error(error)));
                         }
                     }
                     self.phase = CutoverPhase::Done;
@@ -16287,8 +16293,11 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
         }
         WorkerFailure::GrantRevoked => ErrorBody::grant_revoked(),
         WorkerFailure::Locked => credential_store_unavailable(),
-        WorkerFailure::Remote(code) => ErrorBody::invite_error(code),
-        WorkerFailure::RemoteDetailed { code, details } => {
+        WorkerFailure::Remote(refusal) => {
+            let error = ErrorBody::invite_error(refusal);
+            let Some(details) = &refusal.details else {
+                return error;
+            };
             let mut map = serde_json::Map::new();
             if let Some(reason) = &details.reason {
                 map.insert("reason".into(), json!(reason));
@@ -16305,7 +16314,7 @@ fn remote_failure_body(failure: &WorkerFailure, class: RemoteFailureClass) -> Er
             if let Some(url) = &details.approval_url {
                 map.insert("approval_url".into(), json!(url));
             }
-            ErrorBody::invite_error(code).with_details(Value::Object(map))
+            error.with_details(Value::Object(map))
         }
         WorkerFailure::InvalidResponse => invalid_remote_response(),
         WorkerFailure::OrgMismatch => ErrorBody::profile_org_mismatch(),
@@ -25159,7 +25168,7 @@ mod tests {
             timed_out: false,
             channel_id: channel_id.clone(),
             channel: "local".into(),
-            action: CutoverAction::RollbackExport,
+            action: CutoverAction::RollbackExport { active: true },
             attachment: None,
             cutover_id: None,
             out: None,
@@ -25490,7 +25499,7 @@ mod tests {
         ask_whether_removed(&harness.journal, runtime, &profile_id, &remote_id);
         assert!(runtime.purge_due.contains(&channel_id));
         for (code, not_found) in [("not_found", true), ("session_closed", false)] {
-            let failure = WorkerFailure::Remote(code.to_owned());
+            let failure = WorkerFailure::Remote(code.into());
             assert_eq!(failure.is_not_found(), not_found);
         }
 
@@ -27500,10 +27509,10 @@ mod tests {
                 "membership_revoked",
             ),
             (
-                WorkerFailure::RemoteDetailed {
-                    code: "thread_retired".into(),
-                    details,
-                },
+                WorkerFailure::Remote(crate::workers::Refusal {
+                    details: Some(details),
+                    ..crate::workers::Refusal::from("thread_retired")
+                }),
                 "thread_retired",
             ),
             (
@@ -27994,7 +28003,7 @@ mod tests {
                 again: false,
             };
             let report = WorkerReport {
-                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.to_owned())),
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.into())),
                 status: WorkerStatus::Connected,
                 last_sync: None,
             };
@@ -35177,7 +35186,7 @@ mod tests {
                 timed_out: false,
                 channel_id: channel_id.clone(),
                 channel: channel.into(),
-                action: CutoverAction::RollbackExport,
+                action: CutoverAction::RollbackExport { active: true },
                 attachment: None,
                 cutover_id: None,
                 out: None,

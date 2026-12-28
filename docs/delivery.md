@@ -89,8 +89,8 @@ leaves a running channel running), writes a legacy-layout bundle plus
 `quarantine.json` to a separate empty directory outside the share, verifies
 every manifest, CASes to `rolled_back`, re-enables the legacy writer and returns
 held publications to `pending`. A write failure after validation leaves the
-channel stopped and the error tells the operator to run `postquay channel start
-NAME` before retrying. Unrepresentable events (claims, handovers, coordinator
+channel stopped; the error tells the operator to run `postquay channel start
+NAME` before retrying, or, before the activation, only to repeat the export. Unrepresentable events (claims, handovers, coordinator
 changes, membership and every non-`message_published` event) are quarantined by
 ID and reason for the operator's decision; they are never invented as v1
 messages. A crash leaves the last committed state and the next command

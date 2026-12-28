@@ -555,6 +555,85 @@ fn a_link_or_key_needs_a_recent_sign_in() {
     }
 }
 
+/// Who may only take part changes nothing that belongs to others, and an
+/// administrator gets no key that acts as somebody else.
+#[test]
+fn a_member_has_no_rights_of_an_administrator() {
+    let server = start();
+    operator(server.address, &["invite", "ravi"]);
+    let join = |name: &str| {
+        let code = invite(server.address, name, None);
+        let body = json!({"code": code, "password": "a synthetic pass phrase"});
+        password_browser(&server, &open_post(&server, "/join/password", body))
+    };
+    let (sam, maya) = (join("sam"), join("maya"));
+    let account = |browser: &Browser| {
+        let state = browser.get("/web/api/state").body;
+        let id = state["me"]["account_id"].as_str().expect("account");
+        id.to_owned()
+    };
+    let (sam_id, maya_id) = (account(&sam), account(&maya));
+    let key = json!({"account_id": sam_id, "label": "release", "days": 30});
+    let key = sam.post("/web/api/keys", key).body;
+    let key = key["key_id"].as_str().expect("key").to_owned();
+    // A computer of the administrator.
+    token(&server, "sam");
+    let database = rusqlite::Connection::open(server.database()).expect("database");
+    let device: String = database
+        .query_row(
+            "SELECT device_id FROM devices WHERE account_id = ?1",
+            [&sam_id],
+            |row| row.get(0),
+        )
+        .expect("computer");
+    // Whatever these would change, in one text.
+    let rows = || -> String {
+        database
+            .query_row(
+                "SELECT (SELECT group_concat(name) FROM organisations) || '/'
+                     || (SELECT group_concat(account_id || role || state) FROM org_memberships)
+                     || '/' || (SELECT count(*) FROM invites)
+                     || '/' || (SELECT group_concat(key_id || COALESCE(revoked_at, '-'))
+                                FROM script_keys)
+                     || '/' || (SELECT group_concat(device_id || COALESCE(revoked_at, '-'))
+                                FROM devices)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("rows")
+    };
+    let before = rows();
+    let person = format!("/web/api/people/{sam_id}");
+    let link = format!("/web/api/people/{maya_id}/link");
+    let computer = format!("/web/api/computers/{device}");
+    let removed = format!("/web/api/keys/{key}");
+    let own_key = json!({"account_id": maya_id, "label": "mine", "days": 30});
+    for (method, path, body) in [
+        ("PATCH", "/web/api/organisation", json!({"name": "Mine"})),
+        (
+            "POST",
+            "/web/api/people",
+            json!({"name": "eve", "admin": true}),
+        ),
+        ("POST", link.as_str(), json!({"purpose": "passkey"})),
+        ("POST", "/web/api/keys", own_key.clone()),
+        ("PATCH", person.as_str(), json!({"role": "member"})),
+        ("PATCH", person.as_str(), json!({"state": "disabled"})),
+        ("DELETE", person.as_str(), json!({})),
+        ("DELETE", computer.as_str(), json!({})),
+        ("DELETE", removed.as_str(), json!({})),
+    ] {
+        let refused = maya.change(method, path, body);
+        assert_eq!(refused.status, 403, "{method} {path} {}", refused.body);
+        assert_eq!(code_of(&refused), Some("forbidden"), "{method} {path}");
+        assert_eq!(rows(), before, "{method} {path}");
+    }
+    let refused = sam.post("/web/api/keys", own_key);
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(code_of(&refused), Some("forbidden"));
+    assert_eq!(rows(), before);
+}
+
 /// SQLite compares only ASCII letters without regard to capitals.
 #[test]
 fn a_name_in_any_alphabet_signs_in_in_any_capitals() {

@@ -2913,7 +2913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_approver_must_be_a_different_active_human_admin() {
+    fn only_an_active_human_administrator_can_be_the_second_approver() {
         let connection = migrated_connection();
         let org = Uuid::new_v4().to_string();
         connection

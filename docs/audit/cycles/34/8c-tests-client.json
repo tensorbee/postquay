@@ -1,0 +1,153 @@
+{
+ "summary": "Two small isolation gaps remain in the client tests: two suites let the installer run doctor on the real state folder on Linux, and one suite reads the real login item on macOS. No test that cannot fail was proven in what I read, and the earlier fixes I could check are in place, one of them incompletely. A large part of the Rust tests was only searched, so this is not a statement about them.",
+ "findings": [
+  {
+   "id": "TESTB34-001",
+   "title": "Update tests run doctor on the real state folder where XDG_STATE_HOME is set",
+   "category": "test isolation",
+   "location": "tests/self_update.rs:241-258 (install); tests/exit_s11.rs:177-197 (run_install); packaging/install.sh:945-953",
+   "evidence": "Both helpers run packaging/install.sh with a disposable HOME and with POSTQUAY_HOME removed, but leave XDG_STATE_HOME as inherited. At its end the installer runs \"$installed_bin\" doctor. Here that is the real postquay binary (a stripped CARGO_BIN_EXE_postquay), not the stub of tests/installer.rs. On Linux service::state_dir() (src/service.rs:193-201) prefers XDG_STATE_HOME over HOME, so doctor opens $XDG_STATE_HOME/postquay/journal.sqlite of the person who runs the tests, reads its profiles and channels, and asks that person's running service. tests/installer.rs:72 does remove XDG_STATE_HOME; these two suites do not.",
+   "reproduction": "By reading, not run: on Linux with XDG_STATE_HOME exported and a Postquay journal below it, run any test of tests/self_update.rs that calls prepare(). The doctor output of the installer describes the real journal, and a failed assertion prints it, because it formats the whole output.",
+   "root_cause": "The environment of the installer was isolated separately in each suite, and only one of them removed XDG_STATE_HOME.",
+   "impact": "Tests read a developer's real client state, which the project rules forbid. Read-only, exit status is ignored by the installer, and CI and macOS are not affected.",
+   "recommendation": "Add .env_remove(\"XDG_STATE_HOME\") and .env_remove(\"XDG_CONFIG_HOME\") to install() and run_install(), as tests/installer.rs does.",
+   "tradeoffs": "None.",
+   "verification": "Set XDG_STATE_HOME to a disposable folder holding a synthetic journal, run both suites, and check that the installer output reports the journal as absent.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB34-002",
+   "title": "Lifecycle tests read the real login item on macOS, and one fails if it exists",
+   "category": "test isolation",
+   "location": "tests/lifecycle.rs:29-36 (command_at) and :318",
+   "evidence": "command_at sets POSTQUAY_HOME and XDG_CONFIG_HOME but not HOME, and the suite runs on every Unix. `service state` calls installed_at_login() (src/service.rs:3041) and supervisor::is_installed(), which on macOS looks at HOME/Library/LaunchAgents/dev.postquay.service.plist (src/supervisor.rs:163-181). state_reports_and_persists_pause_offline asserts installed_at_login == false.",
+   "reproduction": "By reading, not run: on a Mac whose user ran `postquay service install-at-login`, run cargo test --test lifecycle state_reports_and_persists_pause_offline. The assertion at line 318 sees true and fails.",
+   "root_cause": "XDG_CONFIG_HOME isolates the login unit only on Linux. The fix of TESTB24-003 gave the removal tests a home of their own but not this suite.",
+   "impact": "The result of a test depends on the developer's own installation. Nothing real is written: the install and uninstall tests of this file are Linux-only.",
+   "recommendation": "Add .env(\"HOME\", base) in command_at.",
+   "tradeoffs": "None.",
+   "verification": "On macOS, run the suite with HOME pointing at a disposable folder that holds a Postquay-managed plist; it must pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests that sign in run in a session bus and keyring of their own, and CI fails when they are left out.",
+  "Update and recovery tests stop the real program at recorded phases and check the resulting files and links.",
+  "Refusals are mostly checked by error code and exit code together, and by what was left unchanged."
+ ],
+ "coverage": [
+  {
+   "module": "TESTB33-001",
+   "depth": "full",
+   "note": "Seen by reading; not run. Every text read and write found in the Python files names UTF-8, and test_portable.py checks its own detector on a sample. Cause gone; the test can fail."
+  },
+  {
+   "module": "TESTA33-01",
+   "depth": "partial",
+   "note": "Seen by reading; not run. The final sweep of exit_s09.rs searches both journals, the server database with its WAL, and the captured output for token, invite and code. I did not see where the join output is captured."
+  },
+  {
+   "module": "CLI33-001",
+   "depth": "full",
+   "note": "Seen by reading; not run. tests/cli.rs a_reader_that_leaves_early_is_no_crash closes the reader first and checks the codes. It can fail."
+  },
+  {
+   "module": "LC33-01, LC33C-01, LC33D-02, ARCH33-001, C33-OPS-001, WT33-02",
+   "depth": "skimmed",
+   "note": "Only checked that the tests named for them exist; bodies not read."
+  },
+  {
+   "module": "TESTB24-003",
+   "depth": "full",
+   "note": "Seen by reading; not run. Fixed for release.rs, self_update.rs and the uninstall in exit_s11.rs. The same cause remains in lifecycle.rs: TESTB34-002."
+  },
+  {
+   "module": "TESTB25-001, TESTB22-006",
+   "depth": "full",
+   "note": "Seen by reading; not run. session.rs uses a five-second session counted from launch; native_macos.rs does the same."
+  },
+  {
+   "module": "TESTB23-004, TESTB23-005",
+   "depth": "full",
+   "note": "Seen by reading; not run. wake.rs waits for two answered calls; agent_wait.rs lets the wait begin first."
+  },
+  {
+   "module": "TESTB23-001, TESTB24-001, TESTB28-003, TESTB31-001, TESTB32-004",
+   "depth": "full",
+   "note": "Seen by reading; not run. The changes are in guide.rs."
+  },
+  {
+   "module": "TESTB28-004, TESTB32-002",
+   "depth": "full",
+   "note": "Seen by reading; not run. cli.rs gives each history spelling its own code; queue.rs lists the IDs and looks for the subject."
+  },
+  {
+   "module": "TESTB22-002, TESTB22-005",
+   "depth": "full",
+   "note": "Seen by reading; not run. skip.rs, the CI variable and verify.py report tests that were left out; the host pilot PATH holds only stubs."
+  },
+  {
+   "module": ".github/workflows",
+   "depth": "full",
+   "note": "preview.yml and release.yml."
+  },
+  {
+   "module": "scripts",
+   "depth": "full",
+   "note": "All eight Python files."
+  },
+  {
+   "module": "tests, Python",
+   "depth": "full",
+   "note": "test_portable, test_release, test_deploy, test_installer, test_pipe_install, test_preview, linux_reboot/test_linux_reboot."
+  },
+  {
+   "module": "tests, Rust, read in full",
+   "depth": "full",
+   "note": "doctor, agent_wait, cli_retention, agent_contract, guide, session, skills, lifecycle, cli, release_reproduction; support/host, leak, mod, scratch, skip, terminal, agent."
+  },
+  {
+   "module": "tests, Rust, read in part",
+   "depth": "partial",
+   "note": "wake, queue, exit_s09, onboard, profiles, tui, service (1-1100 and 1950-2000), release, self_update, installer, exit_s11, native_macos (1-1000), credential_store (40-460)."
+  },
+  {
+   "module": "tests, Rust, searched only",
+   "depth": "skimmed",
+   "note": "Loose assertions, sleeps, early returns and use of HOME and environment: attachments, attribution, auth, backup, claims, cli_lifecycle, coordination, deploy.rs, detach, exit_s07, exit_s08, exit_s10, journal_schema, leave, legacy_*, lifecycle_admin, local_trim, operational_drills, purge_job, restore_regression, retention_*, retirement_convergence, sync, threads, transitions, trim_job, tui_coordination, tui_lifecycle, tui_retention, tui_wake, web."
+  },
+  {
+   "module": "tests/support/server.rs, tests/support/proxy.rs",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": "tests/server*.rs",
+   "depth": "not_read",
+   "note": "Not reviewed; only their use of HOME was searched."
+  },
+  {
+   "module": "src, scripts of packaging",
+   "depth": "partial",
+   "note": "Only to follow calls: supervisor, service, doctor, cli, onboard, packaging/install.sh."
+  }
+ ],
+ "checks_run": [
+  "Read files and searched with grep, sed and similar; followed both findings through the product code.",
+  "Checked that this report parses as JSON and has the required fields."
+ ],
+ "limitations": [
+  "Nothing was built or run, so both findings are confirmed by reading only.",
+  "Many Rust test files were only searched and some were not opened; see coverage.",
+  "Behaviour on Linux, macOS and Windows was not observed."
+ ],
+ "release_blockers": []
+}
