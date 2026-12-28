@@ -977,6 +977,9 @@ struct RunningChild {
     message_id: String,
     started: Instant,
     max_runtime: Duration,
+    /// The launcher ended and was reported, but it left programs behind. They
+    /// are stopped at the same limit and by the same events as the launcher.
+    ended: bool,
 }
 
 fn supervise(
@@ -1037,6 +1040,7 @@ fn supervise(
                         message_id: request.message_id,
                         started: Instant::now(),
                         max_runtime: request.max_runtime,
+                        ended: false,
                     });
                 }
                 Err(_) => {
@@ -1052,6 +1056,17 @@ fn supervise(
         let mut index = 0;
         while index < running.len() {
             let entry = &mut running[index];
+            if entry.ended {
+                if !group_exists(&entry.child) {
+                    running.remove(index);
+                } else if entry.started.elapsed() >= entry.max_runtime {
+                    kill_tree(&mut entry.child);
+                    running.remove(index);
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
             match entry.child.try_wait() {
                 Ok(Some(_)) => {
                     let _ = reports.send(WakeReport::Finished {
@@ -1060,7 +1075,7 @@ fn supervise(
                         message_id: entry.message_id.clone(),
                         outcome: OUTCOME_LAUNCHED,
                     });
-                    running.remove(index);
+                    entry.ended = true;
                 }
                 Ok(None) => {
                     if entry.started.elapsed() >= entry.max_runtime {
@@ -1121,6 +1136,19 @@ fn spawn(request: &LaunchRequest) -> std::io::Result<Child> {
         command.process_group(0);
     }
     command.spawn()
+}
+
+/// Whether a program of this wake still runs after its launcher ended. No other
+/// process gets the number of a group that has members, and a group is asked for
+/// every few milliseconds, long before a number comes round again.
+#[cfg(unix)]
+fn group_exists(child: &Child) -> bool {
+    unsafe { libc::kill(-(child.id() as libc::pid_t), 0) == 0 }
+}
+
+#[cfg(windows)]
+fn group_exists(_: &Child) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -2185,6 +2213,68 @@ mod tests {
         }
         supervisor.stop();
         assert_eq!(outcome, Some(OUTCOME_TIMEOUT));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A launcher may start a program and end at once.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_launcher_leaves_behind_is_stopped_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!("pq-wake-left-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("launcher.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 60 &\necho $! > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Where nobody collects orphans, as in some containers, an ended process
+        // keeps its number and is shown as `Z`.
+        let alive = |pid: i32| {
+            let shown = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            let state = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+            !state.is_empty() && !state.starts_with('Z')
+        };
+        let gone = |pid: i32| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while alive(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(25));
+            }
+            !alive(pid)
+        };
+        let mut supervisor = WakeSupervisor::start();
+        for (name, seconds) in [("limit", 1), ("cancelled", 60), ("stopped", 60)] {
+            let file = directory.join(name);
+            assert!(supervisor.submit(LaunchRequest {
+                binding_id: BINDING.to_owned(),
+                channel_id: CHANNEL.to_owned(),
+                message_id: MESSAGE.to_owned(),
+                program: script.clone(),
+                args: vec![file.to_str().unwrap().to_owned()],
+                cwd: directory.clone(),
+                max_runtime: Duration::from_secs(seconds),
+            }));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let outcome = loop {
+                assert!(Instant::now() < deadline, "{name}");
+                if let Some(WakeReport::Finished { outcome, .. }) = supervisor.try_report() {
+                    break outcome;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(outcome, OUTCOME_LAUNCHED);
+            let pid = std::fs::read_to_string(&file).unwrap();
+            let pid = pid.trim().parse().unwrap();
+            assert!(name == "limit" || alive(pid), "{name}");
+            match name {
+                "cancelled" => supervisor.cancel(&[BINDING.to_owned()]),
+                "stopped" => supervisor.stop(),
+                _ => {}
+            }
+            assert!(gone(pid), "{name}");
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

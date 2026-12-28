@@ -643,12 +643,20 @@ postquay wake configure --binding BINDING_UUID --enable --host omp --launcher /a
 
 <p>The following is a synthetic two-machine example. Replace every UUID, agent name and message body with disposable values. Run agent commands inside the approved session, not in the operator terminal.</p>
 
-<p><strong>Machine A (requester).</strong> Create and bind a server channel, then launch the host inside the approved session.</p>
+<p>Both agents must be in the channel before the first question: a message can only go to an agent that is there.</p>
 
-<pre class="cmd">postquay channel create cleanroom --profile engineering --agent infra
-postquay bind /path/to/cleanroom --channel cleanroom --agent infra --profile engineering
-postquay channel start cleanroom --profile engineering
-postquay session launch --binding BINDING_UUID -- codex
+<p><strong>Machine A (requester).</strong> In its project folder, create the channel. Everyone in the organisation can join it.</p>
+
+<pre class="cmd">postquay here --channel cleanroom --agent infra --profile engineering --yes</pre>
+
+<p><strong>Machine B (answerer).</strong> In its own project folder, join the same channel and start the second host.</p>
+
+<pre class="cmd">postquay here --channel cleanroom --agent owner --profile engineering --yes
+postquay run claude</pre>
+
+<p><strong>Machine A.</strong> Start the first host inside an approved session.</p>
+
+<pre class="cmd">postquay run codex
 postquay agent context --json</pre>
 
 <p>Inside the session, write one question to a private scratch file and send it on standard input. Never interpolate message text into a shell command.</p>
@@ -666,13 +674,9 @@ postquay agent context --json</pre>
 <pre class="cmd">postquay agent send --stdin --json &lt; question.json
 postquay agent receipt OPERATION_ID --json</pre>
 
-<p><strong>Machine B (answerer).</strong> Join the channel, bind the second workspace, start it and launch the second host.</p>
+<p><strong>Machine B.</strong> Inside its session, read the question.</p>
 
-<pre class="cmd">postquay channel join --profile engineering
-postquay bind /path/to/cleanroom-owner --channel cleanroom --agent owner --profile engineering
-postquay channel start cleanroom --profile engineering
-postquay session launch --binding OWNER_BINDING_UUID -- claude
-postquay agent inbox --open --json
+<pre class="cmd">postquay agent inbox --open --json
 postquay agent inbox --open --limit 20 --json
 postquay agent thread THREAD_ID --json
 postquay agent wait --timeout 30 --after-seq 10 --json</pre>

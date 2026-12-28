@@ -16,10 +16,22 @@ import {
 } from '@/lib/api'
 import { useLive } from '@/lib/live'
 import { useTitle } from '@/lib/router'
-import { groupThreads, mergeMessages, threadsWithoutStart, type Thread } from '@/lib/threads'
+import {
+  coalesced,
+  groupThreads,
+  inBatches,
+  mergeMessages,
+  threadsWithoutStart,
+  type Thread,
+} from '@/lib/threads'
 import { ago, clock, cn, fileSize } from '@/lib/utils'
 
 const WINDOW = 200
+/** Conversations whose beginning is fetched at the same time. */
+const THREADS_AT_ONCE = 4
+
+/** Messages were deleted while they were being read, page by page. */
+class Trimmed extends Error {}
 
 /** Load the newest messages, follow new ones, and page backwards on request. */
 function useMessages(channel: ChannelDetail | undefined) {
@@ -48,18 +60,39 @@ function useMessages(channel: ChannelDetail | undefined) {
     return queue.current
   }, [])
 
+  // Set once the person went to another channel. What is still being read for
+  // this one stops at its next page.
+  const left = useRef(false)
+  useEffect(() => {
+    left.current = false
+    return () => {
+      left.current = true
+    }
+  }, [])
+
+  // All pages must be from before a deletion or all from after it. A mixture
+  // would keep the deleted text and look up to date.
   const readPages = useCallback(
-    async (channelId: string, after: number, until = Infinity, thread = '') => {
+    async (
+      channelId: string,
+      after: number,
+      until = Infinity,
+      thread = '',
+      revision?: number,
+    ) => {
       const found: Message[] = []
       for (;;) {
+        if (left.current) throw new Error('This channel is no longer shown.')
         const page = await api<MessagePage>(
           'GET',
           `/channels/${channelId}/messages?after_seq=${after}${thread && `&thread_id=${thread}`}`,
         )
+        revision ??= page.retention_revision
+        if (page.retention_revision !== revision) throw new Trimmed()
         found.push(...page.messages.filter((message) => message.seq <= until))
         after = page.next_after_seq
         if (!page.has_more || after >= until) {
-          return { found, after, floor: page.visible_from_seq, revision: page.retention_revision }
+          return { found, after, floor: page.visible_from_seq, revision }
         }
       }
     },
@@ -71,21 +104,25 @@ function useMessages(channel: ChannelDetail | undefined) {
   const whole = useRef(new Set<string>())
   const read = useCallback(
     async (channelId: string, after: number, until = Infinity) => {
-      const reading = await readPages(channelId, after, until)
-      const started = threadsWithoutStart(reading.found, whole.current)
-      const rest = await Promise.all(
-        started.map((thread) =>
-          readPages(channelId, 0, Infinity, thread).then(
-            ({ found }) => found,
-            (cause) => {
-              if (cause instanceof ApiError && cause.code === 'content_unavailable') return []
-              throw cause
-            },
-          ),
-        ),
-      )
-      for (const message of reading.found) whole.current.add(message.thread_id)
-      return { ...reading, found: mergeMessages(rest.flat(), reading.found) }
+      for (;;) {
+        try {
+          const reading = await readPages(channelId, after, until)
+          const started = threadsWithoutStart(reading.found, whole.current)
+          const rest = await inBatches(started, THREADS_AT_ONCE, (thread) =>
+            readPages(channelId, 0, Infinity, thread, reading.revision).then(
+              ({ found }) => found,
+              (cause) => {
+                if (cause instanceof ApiError && cause.code === 'content_unavailable') return []
+                throw cause
+              },
+            ),
+          )
+          for (const message of reading.found) whole.current.add(message.thread_id)
+          return { ...reading, found: mergeMessages(rest.flat(), reading.found) }
+        } catch (cause) {
+          if (!(cause instanceof Trimmed)) throw cause
+        }
+      }
     },
     [readPages],
   )
@@ -143,13 +180,15 @@ function useMessages(channel: ChannelDetail | undefined) {
     setBusy(true)
     await inTurn(async () => {
       const start = Math.max(0, from.current - WINDOW)
-      const { found, floor } = await read(id, start, from.current)
+      const { found, floor, revision: now } = await read(id, start, from.current)
       from.current = start
+      // Something was deleted since: what is on the page is read again too.
+      if (now !== revision.current) return load(id)
       setMessages((before) => mergeMessages(found, before))
       setRange({ from: start, floor })
     })
     setBusy(false)
-  }, [id, read, inTurn])
+  }, [id, read, load, inTurn])
 
   return {
     messages,
@@ -259,12 +298,16 @@ function ChannelView({
   useEffect(() => {
     if (lost) listChanged.current()
   }, [lost])
+  // Agents can write faster than this page reads. One more reading finds all of
+  // it, so a burst of hints does not start one for each.
+  const catchUp = useRef(async () => {})
+  catchUp.current = async () => {
+    await Promise.all([follow(), detail.reload()])
+  }
+  const [hinted] = useState(() => coalesced(() => catchUp.current()))
   const live = useLive((changed) => {
     if (changed === undefined) onListChanged()
-    if (changed === undefined || changed === channelId) {
-      void follow()
-      void detail.reload()
-    }
+    if (changed === undefined || changed === channelId) hinted()
   })
 
   return (

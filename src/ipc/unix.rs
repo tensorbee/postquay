@@ -27,6 +27,8 @@ pub struct Connection {
     read_timeout: Duration,
     /// A service reads requests: each must arrive in full within the timeout.
     accepted: bool,
+    /// Dropped with the connection.
+    kept: Option<Box<dyn Send>>,
 }
 
 /// Read to the end of the stream. The timeout covers each wait for more data,
@@ -63,6 +65,11 @@ fn read_message(
 }
 
 impl Connection {
+    /// Keep something for as long as this connection is open.
+    pub fn keep(&mut self, value: Box<dyn Send>) {
+        self.kept = Some(value);
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         self.stream.write_all(data)?;
         Ok(())
@@ -115,6 +122,7 @@ impl Listener {
             stream,
             read_timeout: IO_TIMEOUT,
             accepted: true,
+            kept: None,
         })
     }
 
@@ -161,6 +169,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
         stream,
         read_timeout: IO_TIMEOUT,
         accepted: false,
+        kept: None,
     })
 }
 
@@ -551,6 +560,7 @@ mod tests {
             stream: server,
             read_timeout: IO_TIMEOUT,
             accepted: false,
+            kept: None,
         };
         connection
             .set_read_timeout(std::time::Duration::from_millis(50))

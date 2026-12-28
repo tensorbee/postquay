@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import axe from 'axe-core'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { Me, ServerState } from '@/lib/api'
+import { App } from '../main'
+import { Approve } from './approve'
 import { Channels } from './channels'
+import { Computers } from './computers'
 import { Settings } from './settings'
 import { Setup } from './welcome'
 
@@ -60,7 +63,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', async (url: string, { method }: { method: string }) => {
     const path = url.replace('/web/api', '')
     asked.push(`${method} ${path}`)
-    const answer = answers[`${method} ${path.split('?')[0]}`]?.()
+    const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
     if (answer instanceof Refusal) {
       return Response.json({ error: { code: answer.code } }, { status: answer.status })
     }
@@ -144,4 +147,151 @@ test('a list of channels that failed to load still has a heading', async () => {
   await screen.findByRole('alert')
   expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Channels')
   await isAccessible()
+})
+
+const channel = {
+  channel_id: 'c1',
+  name: 'checkout',
+  display_name: 'checkout',
+  phase: 'open',
+  visibility: 'team',
+}
+const hint = () => Feed.last.listeners.get('channel')?.({ data: '{"channel_id":"c1"}' })
+const written = (seq: number, body: string) => ({
+  seq,
+  message_id: `m${seq}`,
+  thread_id: `m${seq}`,
+  sender_agent_id: 'g1',
+  sender: 'web',
+  recipient: null,
+  kind: 'status',
+  subject: `Synthetic ${seq}`,
+  body,
+  created_at: '2026-01-01T00:00:00Z',
+  attribution: { username: 'alex', hostname: 'synthetic' },
+  attachments: [],
+})
+
+test('a deletion between two pages leaves nothing of the first one', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 2, agents: [] })
+  let reads = 0
+  answers['GET /channels/c1/messages'] = () => {
+    reads += 1
+    const more = asked[asked.length - 1]!.includes('after_seq=0')
+    return {
+      messages: more ? [written(1, reads === 1 ? 'deleted words' : '')] : [written(2, 'kept words')],
+      next_after_seq: more ? 1 : 2,
+      visible_from_seq: 1,
+      head_seq: 2,
+      retention_revision: reads === 1 ? 0 : 1,
+      has_more: more,
+    }
+  }
+  render(<Channels />)
+  await screen.findByText(/kept words/)
+  fireEvent.click(screen.getByRole('button', { name: /Synthetic 1/ }))
+  expect(screen.queryByText(/deleted words/)).toBeNull()
+  expect(reads).toBe(4)
+})
+
+test('a page catches up when it connects, and once for a burst of hints', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })
+  let found = [written(1, 'first words')]
+  let hold: Promise<void> | undefined
+  answers['GET /channels/c1/messages'] = () => {
+    const page = {
+      messages: found,
+      next_after_seq: found[found.length - 1]!.seq,
+      visible_from_seq: 1,
+      head_seq: 2,
+      retention_revision: 0,
+      has_more: false,
+    }
+    return hold ? hold.then(() => page) : page
+  }
+  render(<Channels />)
+  await screen.findByText(/first words/)
+  // Sent after the messages were read and before the live connection was there.
+  found = [written(2, 'second words')]
+  Feed.last.onopen?.()
+  await screen.findByText(/second words/)
+
+  const reads = () => asked.filter((path) => path.includes('/messages')).length
+  await waitFor(() => expect(reads()).toBe(2))
+  let release = () => {}
+  hold = new Promise((done) => (release = done))
+  for (let count = 0; count < 20; count += 1) hint()
+  await waitFor(() => expect(reads()).toBe(3))
+  hold = undefined
+  release()
+  await waitFor(() => expect(reads()).toBe(4))
+  await new Promise((done) => setTimeout(done, 50))
+  expect(reads()).toBe(4)
+})
+
+test('a refusal that comes late does not appear in the next dialog', async () => {
+  const computer = (name: string) => ({
+    device_id: name,
+    name,
+    platform: null,
+    last_seen_at: '2026-01-01T00:00:00Z',
+    mine: true,
+    person: 'Alex',
+  })
+  answers['GET /computers'] = () => ({ computers: [computer('north'), computer('south')] })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['GET /people'] = () => ({ people: [] })
+  let refuse = () => {}
+  answers['DELETE /computers/north'] = () =>
+    new Promise((done) => (refuse = () => done(new Refusal(403, 'forbidden'))))
+  render(<Computers me={me} />)
+  await screen.findByText('north')
+  press('Disconnect north')
+  press('Disconnect')
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  press('Disconnect south')
+  refuse()
+  const told = await screen.findByText(/Disconnect north: You are not allowed/)
+  expect(screen.getByRole('dialog').contains(told)).toBe(false)
+})
+
+test('a form is not kept for another person, whoever finds out first', async () => {
+  history.replaceState(null, '', '/settings')
+  const admin = { ...me, admin: true }
+  const other = { ...admin, account_id: 'b1', organisation_id: 'o2', organisation: 'Elsewhere' }
+  let now = admin
+  answers['GET /state'] = () => ({ ...state, me: now })
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['GET /passkeys'] = () => ({ passkeys: [] })
+  answers['GET /activity'] = () => ({ activity: [] })
+  // Another tab signs in while the server answers this one.
+  answers['PATCH /organisation'] = () => void (now = other)
+  render(<App />)
+  fireEvent.change(await screen.findByDisplayValue('Synthetic'), {
+    target: { value: 'Synthetic Tools' },
+  })
+  press('Save name')
+  await screen.findByDisplayValue('Elsewhere')
+  expect(screen.queryByDisplayValue('Synthetic Tools')).toBeNull()
+  await screen.findByText(/sign-in changed in another tab/)
+})
+
+test.each([
+  ['trim', /deletion was started/],
+  ['archive', /has been done/],
+])('a used approval for %s says what is known', async (action, words) => {
+  answers['GET /approvals/p1'] = () => ({
+    approval_id: 'p1',
+    person: 'Alex',
+    action,
+    summary: {},
+    expires_at: '2099-01-01T00:00:00Z',
+    approved: true,
+    used: true,
+  })
+  render(<Approve id="p1" me={me} state={state} />)
+  await screen.findByText(words)
 })

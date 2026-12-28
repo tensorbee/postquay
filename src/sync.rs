@@ -312,6 +312,11 @@ pub struct SyncRuntime {
     /// pass. Filled at daemon start, on reconnect, on re-login and after a
     /// resubmit; process-local only.
     pub reconcile_due: std::collections::HashSet<String>,
+    /// Profiles whose last pass left rows for later, and when that is.
+    pub reconcile_later: HashMap<String, std::time::Instant>,
+    /// Sends that got no answer lately. They go last, so that one of them does
+    /// not keep the others waiting.
+    pub unanswered: HashMap<String, std::time::Instant>,
     /// Channels whose rows a pass skipped because their checks were not done,
     /// with their profile. The profile is due again once the checks are.
     pub reconcile_waiting: HashMap<String, String>,
@@ -387,6 +392,8 @@ impl Default for SyncRuntime {
             last_activity: HashMap::new(),
             ready_due: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
+            reconcile_later: HashMap::new(),
+            unanswered: HashMap::new(),
             reconcile_waiting: HashMap::new(),
             being_sent: std::collections::HashSet::new(),
             remote_full: false,
@@ -614,6 +621,11 @@ impl SyncRuntime {
             channel_id.to_owned(),
             (next_after_revision, next_after_message_id),
         );
+    }
+
+    /// The feed had nothing more to give, so the cursor within it is over.
+    pub fn end_retirement_pass(&mut self, channel_id: &str) {
+        self.retirement_cursor.remove(channel_id);
     }
 
     pub fn mark_retirement_applied(&mut self, channel_id: &str) {
@@ -1792,9 +1804,53 @@ pub fn ingest_snapshot(
     }
 }
 
+/// Who wrote a message that this account may not read. Only the server knows.
+const UNKNOWN_AGENT: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Stand in for a message that this account may not read, so a reply to it can
+/// be kept. It holds nothing but the ID that the reply names.
+fn insert_unreadable(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    message_id: &str,
+    reply: &RemoteMessage,
+) -> Result<(), ErrorBody> {
+    ensure_actor(connection, channel_id, own, UNKNOWN_AGENT, "unknown")?;
+    let root = message_id == reply.thread_id;
+    let kind = if root && reply.kind != crate::threads::STATUS {
+        crate::threads::QUESTION
+    } else {
+        crate::threads::STATUS
+    };
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id, kind,
+              requires_response, subject, body, created_at, actor_agent_name,
+              actor_account_id, actor_username, actor_device_id, actor_hostname,
+              actor_session_id, evicted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, '', '', ?7, 'unknown', 'unknown',
+                     'unknown', 'unknown', 'unknown', 'unknown', ?8)",
+            params![
+                channel_id,
+                message_id,
+                reply.thread_id,
+                (!root).then_some(&reply.thread_id),
+                UNKNOWN_AGENT,
+                kind,
+                reply.created_at,
+                now_text(),
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 /// Store one message when its local foreign keys can be satisfied. A reply
-/// whose root or parent predates the caller's join is event-only; the inbox is
-/// unaffected because replies are addressed to the root's sender.
+/// whose root or parent predates the caller's join is event-only, unless it is
+/// addressed to an agent of this computer: a handed-over agent is still written
+/// to in threads that its new account cannot read.
 #[allow(clippy::too_many_arguments)]
 fn insert_message(
     connection: &Connection,
@@ -1854,7 +1910,16 @@ fn insert_message(
             )
             .map_err(|_| journal_error())?;
         if !parent_exists || !root_exists {
-            return Ok(false);
+            let addressed = message
+                .recipient_agent_id
+                .as_ref()
+                .is_some_and(|recipient| own.contains(recipient));
+            if !addressed || message.retired {
+                return Ok(false);
+            }
+            for missing in [&message.thread_id, parent_id] {
+                insert_unreadable(connection, channel_id, own, missing, message)?;
+            }
         }
     }
     if let Some(seq) = seq {
@@ -1900,13 +1965,29 @@ fn insert_message(
     };
     let inserted = connection
         .execute(
-            "INSERT OR IGNORE INTO messages
+            // It replaces only a stand-in, once the message can be read after all.
+            &format!(
+                "INSERT INTO messages
              (channel_id, message_id, thread_id, parent_id, sender_agent_id,
               recipient_agent_id, kind, requires_response, subject, body, created_at,
               actor_agent_name, actor_account_id, actor_username, actor_device_id,
               actor_hostname, actor_session_id, remote_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                     ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                     ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(channel_id, message_id) DO UPDATE SET
+              parent_id = excluded.parent_id, sender_agent_id = excluded.sender_agent_id,
+              recipient_agent_id = excluded.recipient_agent_id, kind = excluded.kind,
+              requires_response = excluded.requires_response, subject = excluded.subject,
+              body = excluded.body, created_at = excluded.created_at,
+              actor_agent_name = excluded.actor_agent_name,
+              actor_account_id = excluded.actor_account_id,
+              actor_username = excluded.actor_username,
+              actor_device_id = excluded.actor_device_id,
+              actor_hostname = excluded.actor_hostname,
+              actor_session_id = excluded.actor_session_id,
+              remote_seq = excluded.remote_seq, evicted_at = NULL, eviction_reason = NULL
+             WHERE messages.sender_agent_id = '{UNKNOWN_AGENT}'"
+            ),
             params![
                 channel_id,
                 message.message_id,
@@ -2062,8 +2143,8 @@ pub fn rehydrate_thread(
         let existing: Option<Option<String>> = transaction
             .query_row(
                 "SELECT evicted_at FROM messages
-                 WHERE channel_id = ?1 AND message_id = ?2",
-                params![channel_id, parsed.message_id],
+                 WHERE channel_id = ?1 AND message_id = ?2 AND sender_agent_id <> ?3",
+                params![channel_id, parsed.message_id, UNKNOWN_AGENT],
                 |row| row.get(0),
             )
             .optional()
@@ -3161,14 +3242,7 @@ mod tests {
         let mut journal = Journal::open_in_memory().unwrap();
         let channel_id = remote_channel(journal.connection_mut(), 1);
         let peer = Uuid::new_v4().to_string();
-        let own = journal
-            .connection()
-            .query_row(
-                "SELECT agent_id FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
-                params![channel_id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap();
+        let third = Uuid::new_v4().to_string();
         let parent = Uuid::new_v4().to_string();
         let root = Uuid::new_v4().to_string();
         let mut reply = event(1, &peer, "builder");
@@ -3179,9 +3253,9 @@ mod tests {
             thread_id: root,
             parent_id: Some(parent),
             sender_agent_id: peer.clone(),
-            recipient_agent_id: Some(own.clone()),
+            recipient_agent_id: Some(third.clone()),
             sender: "builder".to_owned(),
-            recipient: Some("infra".to_owned()),
+            recipient: Some("third".to_owned()),
             kind: "answer".to_owned(),
             requires_response: false,
             subject: String::new(),
@@ -3965,6 +4039,55 @@ mod tests {
             retired: false,
             attachments: Vec::new(),
         }
+    }
+
+    /// An agent that moved to another account is written to in a thread that
+    /// began before that account could read the channel.
+    #[test]
+    fn a_reply_to_an_unreadable_message_still_reaches_its_agent() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let own = own_agents(connection, &channel_id).unwrap();
+        let id = |end: &str| format!("00000000-0000-4000-8000-0000000000{end}");
+        let (root, parent, reply) = (id("e1"), id("e2"), id("e3"));
+        let put = |message: &RemoteMessage| {
+            let attribution = message.attribution.as_ref();
+            let seq = Some(message.seq);
+            insert_message(connection, &channel_id, &own, message, attribution, seq, 1).unwrap()
+        };
+        let mut message = remote_message(9, &reply, &root, Some(&parent), "please explain");
+        message.kind = "clarification".to_owned();
+        assert!(!put(&message), "it is not for this computer");
+        message.recipient_agent_id = Some(own[0].clone());
+        assert!(put(&message));
+        let stored = |message_id: &str| -> (String, String, String, bool) {
+            connection
+                .query_row(
+                    "SELECT body, sender_agent_id, kind, evicted_at IS NULL FROM messages
+                     WHERE channel_id = ?1 AND message_id = ?2",
+                    params![channel_id, message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(stored(&reply).0, "please explain");
+        for hidden in [&root, &parent] {
+            let (body, sender, _, readable) = stored(hidden);
+            assert_eq!((body.as_str(), sender.as_str()), ("", UNKNOWN_AGENT));
+            assert!(!readable);
+        }
+        // Once the account may read it, the real one takes its place.
+        let mut question = remote_message(1, &root, &root, None, "the question");
+        question.kind = "question".to_owned();
+        assert!(put(&question));
+        let (body, sender, _, readable) = stored(&root);
+        assert_eq!(body, "the question");
+        assert_eq!(sender, question.sender_agent_id);
+        assert!(readable);
+        question.body = "something else".to_owned();
+        put(&question);
+        assert_eq!(stored(&root).0, "the question");
     }
 
     #[test]

@@ -417,11 +417,13 @@ pub fn publish_with_hints(
         // F-036: the current work holder of the thread root may acknowledge and
         // answer in place of the original recipient. A thread without a work row
         // (a standalone status or a pre-008 thread) keeps the F-027 rule.
-        let work_holder = work::holder(&transaction, &channel.channel_id, &parent_thread)?;
+        let assigned = work::holder(&transaction, &channel.channel_id, &parent_thread)?;
+        let returned = assigned == Some(None);
+        let work_holder = assigned.flatten();
         let mut rules = std::borrow::Cow::Borrowed(&thread);
         // A question to one agent that went back to the queue is answered like
         // one that was asked of everybody.
-        if work_holder == Some(None)
+        if returned
             && threads::root_of(&thread).is_some_and(|root| root.recipient_agent_id.is_some())
         {
             for message in rules.to_mut() {
@@ -434,7 +436,7 @@ pub fn publish_with_hints(
             &agent_id,
             &context.account_id,
             &rules,
-            work_holder.flatten().as_deref(),
+            work_holder.as_deref(),
             &input.subject,
         )
         .map_err(reply_error)?;
@@ -445,7 +447,13 @@ pub fn publish_with_hints(
         (
             Some(parent_id.clone()),
             parent.thread_id.clone(),
-            threads::reply_recipient(&input.kind, &thread, parent, &agent_id),
+            threads::reply_recipient(
+                &input.kind,
+                &rules,
+                parent,
+                &agent_id,
+                work_holder.as_deref(),
+            ),
         )
     } else {
         match input.kind.as_str() {

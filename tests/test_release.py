@@ -53,6 +53,46 @@ class DownloadSiteTests(unittest.TestCase):
             self.assertTrue((pinned / "manifest.json").exists())
 
 
+    @unittest.skipIf(os.name == "nt", "the site is published from Linux")
+    def test_a_publication_that_stopped_after_the_push_can_go_on(self):
+        lines = (ROOT / ".github" / "workflows" / "release.yml").read_text().splitlines()
+        at = lines.index("      - name: Push to the download site") + 2
+        script = []
+        for line in lines[at:]:
+            if line and not line.startswith(" " * 10):
+                break
+            script.append(line[10:])
+        script = "git() { echo \"git $*\"; }\n" + "\n".join(script)
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            release = temp / "site" / TARGET / "releases" / VERSION
+            release.mkdir(parents=True)
+            (temp / "public").mkdir()
+            (release / "manifest.json").write_text("{}")
+
+            def publish():
+                return subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=temp,
+                    env={**os.environ, "GITHUB_REF_NAME": "v" + VERSION},
+                    capture_output=True,
+                    text=True,
+                )
+
+            first = publish()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("git push", first.stdout)
+            again = publish()
+            self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+            (release / "manifest.json").write_text("another build")
+            other = publish()
+            self.assertEqual(other.returncode, 1)
+            self.assertIn("already published", other.stderr)
+        workflow = "\n".join(lines)
+        self.assertLess(workflow.index("git push"), workflow.index("/pages/builds"))
+        self.assertIn("pages: write", workflow)
+
+
 class ReleaseScriptTests(unittest.TestCase):
     def test_archive_is_reproducible_and_fixed(self):
         with tempfile.TemporaryDirectory() as temp:

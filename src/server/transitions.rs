@@ -73,6 +73,9 @@ pub const KIND_TRANSFER: &str = "transfer";
 pub const KIND_LEAVE: &str = "leave";
 /// The most items a departure's receipt lists itself.
 const MAX_RECEIPT_ITEMS: usize = 25;
+/// How many items an answer lists. The counts beside them are always exact, and
+/// the events of a departure name every item.
+const MAX_LISTED_ITEMS: usize = 500;
 
 /// The notice word for a work change (schema 009's fixed vocabulary).
 pub const NOTICE_WORK_CHANGED: &str = "work_changed";
@@ -148,6 +151,9 @@ pub struct PreviewOutcome {
     /// F-037: work and duty IDs that return to the unassigned queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub will_be_unassigned: Option<Vec<String>>,
+    /// How many there are, also when the list above is cut short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unassigned_count: Option<i64>,
     /// F-037: the coordinator disposition, present only when the caller holds
     /// the role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +226,11 @@ pub struct ApplyOutcome {
     /// F-037: `transfer` or `vacant` when the caller held the role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_disposition: Option<String>,
+    /// F-037: how much a departure returned or moved. `revisions` may list less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duty_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1547,6 +1558,8 @@ fn commit_transfer(
         agent_id: None,
         successor_agent_id: None,
         coordinator_disposition: None,
+        work_count: None,
+        duty_count: None,
     };
     let result = json!({
         "proposal_id": outcome.proposal_id,
@@ -2206,6 +2219,8 @@ pub(crate) fn whole_result(
                 }
             }
         }
+        work.truncate(MAX_LISTED_ITEMS);
+        duties.truncate(MAX_LISTED_ITEMS);
         result["revisions"]["work"] = work.into();
         result["revisions"]["duties"] = duties.into();
     }
@@ -2271,6 +2286,8 @@ fn leave_preview(
         )
         .collect();
     will_be_unassigned.sort();
+    let unassigned_count = will_be_unassigned.len() as i64;
+    will_be_unassigned.truncate(MAX_LISTED_ITEMS);
 
     let coordinator = scope.coordinator.as_ref().map(|item| {
         let transfer = proposal.is_some_and(|value| value.proposal.include_coordinator);
@@ -2317,6 +2334,7 @@ fn leave_preview(
         .work
         .iter()
         .chain(scope.duty.iter())
+        .take(MAX_LISTED_ITEMS)
         .chain(scope.coordinator.iter())
         .map(|item| PreviewItem {
             kind: item.kind.clone(),
@@ -2347,6 +2365,7 @@ fn leave_preview(
         },
         agent_id: Some(agent_id),
         will_be_unassigned: Some(will_be_unassigned),
+        unassigned_count: Some(unassigned_count),
         coordinator,
         proposal_id: proposal.map(|value| value.proposal.proposal_id.clone()),
     };
@@ -2847,8 +2866,8 @@ fn commit_leave(
         approvals: None,
         expires_at: None,
         revisions: Some(TransferRevisions {
-            work: work_revisions,
-            duties: duty_revisions,
+            work: work_revisions.into_iter().take(MAX_LISTED_ITEMS).collect(),
+            duties: duty_revisions.into_iter().take(MAX_LISTED_ITEMS).collect(),
             coordinator: coordinator_revision,
         }),
         event_id: Some(member_event.event_id.clone()),
@@ -2857,6 +2876,8 @@ fn commit_leave(
         agent_id: Some(agent_id.to_owned()),
         successor_agent_id: successor.clone(),
         coordinator_disposition: coordinator_disposition.clone(),
+        work_count: Some(scope.work.len() as i64),
+        duty_count: Some(scope.duty.len() as i64),
     };
     let mut result = json!({
         "proposal_id": outcome.proposal_id,
@@ -3196,6 +3217,7 @@ pub fn preview(
         },
         agent_id: None,
         will_be_unassigned: None,
+        unassigned_count: None,
         coordinator: None,
         proposal_id: None,
     };
@@ -3502,6 +3524,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -3665,6 +3689,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -3760,6 +3786,8 @@ pub fn apply(
                 agent_id: None,
                 successor_agent_id: None,
                 coordinator_disposition: None,
+                work_count: None,
+                duty_count: None,
             };
             write_receipt(
                 &transaction,
@@ -6539,7 +6567,16 @@ mod tests {
                 ids
             };
             assert!(again.replayed);
-            assert_eq!(items(&left).len(), held);
+            assert_eq!(items(&left).len(), held.min(MAX_LISTED_ITEMS));
+            // What is not listed is still counted.
+            let unassigned = shown.will_be_unassigned.as_ref().expect("unassigned");
+            assert!(shown.items.len() <= MAX_LISTED_ITEMS + 1);
+            assert!(unassigned.len() <= MAX_LISTED_ITEMS);
+            assert_eq!(shown.unassigned_count, Some(held as i64 + 1));
+            for outcome in [&left, &again] {
+                assert_eq!(outcome.work_count, Some(held as i64));
+                assert_eq!(outcome.duty_count, Some(1));
+            }
             // Every item, the duty included, is named in one of the events.
             let named: Vec<i64> = connection
                 .prepare(

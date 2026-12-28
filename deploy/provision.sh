@@ -143,22 +143,33 @@ else
 fi
 install -d -m 0755 -o root -g root /etc/caddy
 
-# Install the operator-provided binary. Never fetch one.
-if [ "$BINARY" != "/usr/local/bin/postquay" ]; then
-	install -m 0755 -o root -g root "$BINARY" /usr/local/bin/postquay
+# Refuse early: nothing in use may change before every check has passed.
+for file in server.toml.template Caddyfile.template firewall.nft postquay.service; do
+	[ -f "$SCRIPT_DIR/$file" ] || die "$file is missing next to provision.sh"
+done
+unit_path=/etc/systemd/system/postquay.service
+if [ -f "$unit_path" ] && ! grep -q '^Description=Postquay self-hosted server$' "$unit_path"; then
+	die "refusing to overwrite an unrelated unit at $unit_path"
+fi
+
+# The operator-provided binary, next to the one in use. Never fetch one.
+installed=/usr/local/bin/postquay
+candidate="$installed"
+if [ "$BINARY" != "$installed" ]; then
+	candidate="$installed.new"
+	trap 'rm -f "$candidate"' EXIT
+	install -m 0755 -o root -g root "$BINARY" "$candidate"
 fi
 
 # Render the server configuration from the template. Placeholder substitution
 # is literal bash replacement, not sed, so no value is reinterpreted.
-if [ ! -f "$SCRIPT_DIR/server.toml.template" ]; then
-	die "server.toml.template is missing next to provision.sh"
-fi
 server_content="$(<"$SCRIPT_DIR/server.toml.template")"
 server_content="${server_content//__POSTQUAY_PUBLIC_ORIGIN__/https://$DOMAIN}"
 
 tmp_config="$(mktemp /etc/postquay/server.toml.XXXXXX)"
 cleanup() {
 	rm -f "$tmp_config"
+	[ "$candidate" = "$installed" ] || rm -f "$candidate"
 }
 trap cleanup EXIT
 printf '%s\n' "$server_content" >"$tmp_config"
@@ -168,9 +179,6 @@ chown root:postquay "$tmp_config"
 chmod 0640 "$tmp_config"
 
 # Render the Caddyfile from the template.
-if [ ! -f "$SCRIPT_DIR/Caddyfile.template" ]; then
-	die "Caddyfile.template is missing next to provision.sh"
-fi
 caddy_content="$(<"$SCRIPT_DIR/Caddyfile.template")"
 caddy_content="${caddy_content//'{$POSTQUAY_DOMAIN}'/$DOMAIN}"
 caddy_content="${caddy_content//'{$POSTQUAY_ACME_EMAIL}'/$ACME_EMAIL}"
@@ -188,11 +196,17 @@ caddy validate --config "$tmp_caddy" --adapter caddyfile
 # The diagnostic is strictly read-only: no bind, no lock, no migration. Run it
 # as the service user so the data-directory permissions are checked as they
 # will be at runtime.
-if ! runuser -u postquay -- /usr/local/bin/postquay serve --config "$tmp_config" --check-config; then
+if ! runuser -u postquay -- "$candidate" serve --config "$tmp_config" --check-config; then
 	die "serve --check-config failed; the service and Caddy were not enabled"
 fi
 
 # Install the validated files, keeping the previous versions.
+if [ "$candidate" != "$installed" ]; then
+	if [ -f "$installed" ]; then
+		cp -p "$installed" "$installed.previous"
+	fi
+	mv -f "$candidate" "$installed"
+fi
 if [ -f /etc/postquay/server.toml ]; then
 	cp -p /etc/postquay/server.toml /etc/postquay/server.toml.previous
 fi
@@ -204,22 +218,11 @@ install -m 0644 -o root -g root "$tmp_caddy" /etc/caddy/Caddyfile
 
 # Render the firewall policy but do not apply it: the operator reviews it and
 # applies it together with the DigitalOcean Cloud Firewall.
-if [ ! -f "$SCRIPT_DIR/firewall.nft" ]; then
-	die "firewall.nft is missing next to provision.sh"
-fi
 firewall_content="$(<"$SCRIPT_DIR/firewall.nft")"
 firewall_content="${firewall_content//__POSTQUAY_ADMIN_CIDR__/$ADMIN_CIDR}"
 printf '%s\n' "$firewall_content" >/etc/postquay/firewall.nft
 chmod 0644 /etc/postquay/firewall.nft
 
-# Install the unit without overwriting an unrelated one.
-unit_path=/etc/systemd/system/postquay.service
-if [ -f "$unit_path" ] && ! grep -q '^Description=Postquay self-hosted server$' "$unit_path"; then
-	die "refusing to overwrite an unrelated unit at $unit_path"
-fi
-if [ ! -f "$SCRIPT_DIR/postquay.service" ]; then
-	die "postquay.service is missing next to provision.sh"
-fi
 install -m 0644 -o root -g root "$SCRIPT_DIR/postquay.service" "$unit_path"
 systemctl daemon-reload
 

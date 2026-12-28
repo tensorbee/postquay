@@ -1027,6 +1027,11 @@ fallback_uninstall() {
   if [ "$PURGE_DATA" -eq 1 ]; then
     state=$(state_dir)
     if [ -n "$state" ] && [ -d "$state" ]; then
+      # With the programs gone no other one can start. One that did before keeps
+      # its data.
+      if state_in_use "$state"; then
+        fail service_still_running 1 "the local service was started again; its data was kept in $state"
+      fi
       rm -rf "$state" || fail uninstall_conflict 6 "could not erase the state directory"
     fi
   fi

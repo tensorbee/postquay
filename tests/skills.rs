@@ -1074,6 +1074,42 @@ fn update_and_uninstall_leave_another_programs_folder_alone() {
     assert_eq!(fs::read_to_string(&other).unwrap(), "someone else's\n");
 }
 
+/// Another host may keep its skills somewhere else, behind a link.
+#[cfg(unix)]
+#[test]
+fn update_and_uninstall_do_not_look_at_folders_that_are_not_ours() {
+    let project = TempDir::new().expect("temp project");
+    let elsewhere = TempDir::new().expect("other folder");
+    success(&run(
+        project.path(),
+        &["install", "--host", "codex", "--json"],
+    ));
+    fs::create_dir(project.path().join(".claude")).expect("folder");
+    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".claude/skills"))
+        .expect("link");
+    success(&run(project.path(), &["update", "--json"]));
+    success(&run(project.path(), &["uninstall", "--json"]));
+}
+
+/// A first install that stopped halfway goes on when it is run again.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_first_install_can_be_repeated() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TempDir::new().expect("temp project");
+    // The second skill cannot be written.
+    let blocked = project.path().join(".agents/skills/postquay-coordinator");
+    fs::create_dir_all(&blocked).expect("folder");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).expect("mode");
+    let install = ["install", "--host", "codex", "--json"];
+    failure(&run(project.path(), &install), 2, "write_failed");
+    let first = project.path().join(".agents/skills/postquay/SKILL.md");
+    assert!(first.exists(), "it had begun");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).expect("mode");
+    let done = success(&run(project.path(), &install));
+    assert_eq!(done["state"].as_str(), Some("installed"));
+}
+
 #[test]
 fn a_non_directory_component_is_refused_before_any_write() {
     let project = TempDir::new().expect("temp project");

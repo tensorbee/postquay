@@ -578,9 +578,13 @@ fn is_home(folder: &Path) -> bool {
 }
 
 fn current_folder() -> Result<PathBuf, ExitCode> {
+    // The service gets the path as text. One that is not text would be sent as
+    // another path, which may be another agent's folder.
     std::env::current_dir()
         .and_then(|folder| folder.canonicalize())
-        .map_err(|_| failure(invalid_path()))
+        .ok()
+        .filter(|folder| folder.to_str().is_some())
+        .ok_or_else(|| failure(invalid_path()))
 }
 
 /// A folder name turned into a valid channel or agent name.

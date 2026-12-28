@@ -31,6 +31,8 @@ pub struct Connection {
     /// Read budget for one response. Local commands keep `ANSWER_TIMEOUT`; a
     /// client raises it for a command answered by a profile worker.
     read_timeout: Duration,
+    /// Dropped with the connection.
+    kept: Option<Box<dyn Send>>,
 }
 
 // SAFETY: a `Connection` only owns a pipe handle, a role flag and a read
@@ -51,6 +53,11 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Keep something for as long as this connection is open.
+    pub fn keep(&mut self, value: Box<dyn Send>) {
+        self.kept = Some(value);
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > RESPONSE_LIMIT {
             return Err(Error::InvalidState("message exceeds size limit".into()));
@@ -152,6 +159,7 @@ impl Listener {
             handle,
             server: true,
             read_timeout: IO_TIMEOUT,
+            kept: None,
         })
     }
 
@@ -214,6 +222,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
                 handle,
                 server: false,
                 read_timeout: IO_TIMEOUT,
+                kept: None,
             });
         }
         let error = unsafe { GetLastError() };

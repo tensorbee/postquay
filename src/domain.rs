@@ -1157,6 +1157,8 @@ impl ErrorBody {
                 false,
                 "The local preview exceeds its bounded size; narrow the cutoff and retry.",
             ),
+            "response_too_large" => (false, "The result exceeds the local response limit."),
+            "service_busy" => (true, "It took too long. Nothing was changed. Try again."),
             "insufficient_storage" => (
                 true,
                 "The server does not have enough free space for this upload.",
@@ -1250,6 +1252,8 @@ impl ErrorBody {
             "content_unavailable" => "content_unavailable",
             "job_not_cancellable" => "job_not_cancellable",
             "preview_too_large" => "preview_too_large",
+            "response_too_large" => "response_too_large",
+            "service_busy" => "service_busy",
             _ => "remote_error",
         };
         Self::new(static_code, retryable, description)

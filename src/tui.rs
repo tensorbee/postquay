@@ -654,6 +654,16 @@ impl OperatorAction {
     }
 }
 
+/// The approval is for exactly this preview, so the trim is sent again with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimApproval {
+    pub channel: String,
+    pub profile: String,
+    pub preview_id: String,
+    pub phrase: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionOutcome {
     pub ok: bool,
@@ -1063,6 +1073,9 @@ pub struct PreviewView {
     pub expires_at: String,
     pub items: Vec<PreviewItem>,
     pub unassigned: Vec<String>,
+    /// The lists above may be cut short; these are not.
+    pub item_count: usize,
+    pub unassigned_count: usize,
     pub coordinator_disposition: Option<String>,
     pub required_approvals: Vec<String>,
     pub warnings: Vec<String>,
@@ -1104,7 +1117,7 @@ impl PreviewView {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let unassigned = value
+        let unassigned: Vec<String> = value
             .get("will_be_unassigned")
             .and_then(Value::as_array)
             .map(|items| {
@@ -1132,6 +1145,19 @@ impl PreviewView {
                     .unwrap_or(""),
                 32,
             ),
+            item_count: ["work_count", "duty_count"]
+                .iter()
+                .filter_map(|key| value.get("impact")?.get(key)?.as_u64())
+                .sum::<u64>()
+                .try_into()
+                .map_or(items.len(), |count: usize| {
+                    let role = items.iter().filter(|item| item.kind == "coordinator");
+                    items.len().max(count + role.count())
+                }),
+            unassigned_count: value
+                .get("unassigned_count")
+                .and_then(Value::as_u64)
+                .map_or(unassigned.len(), |count| count as usize),
             items,
             unassigned,
             coordinator_disposition: coordinator
@@ -2779,6 +2805,9 @@ pub struct LiveState {
     pub too_small: bool,
     pub paused: bool,
     pub show_roster: bool,
+    /// How far the roster is scrolled, and how far it can be.
+    pub roster_scroll: usize,
+    pub roster_rows: Cell<usize>,
     /// The active pane on a one-pane layout below 86 columns (F-058).
     pub pane: Pane,
     /// The text-only key and phrase help overlay opened with `?` (F-058).
@@ -2808,6 +2837,8 @@ pub struct LiveState {
     pub history_loading: bool,
     /// The last local apply, opened with F (F-045).
     pub history_apply_result: Option<HistoryApplyView>,
+    /// A trim that waits for its approval in the web app.
+    pub trim_approval: Option<TrimApproval>,
     /// Set by F so the fresh local preview is applied once it returns.
     pub history_apply_after_preview: bool,
     /// The last requested scope (`local` or `server`), so R re-runs it.
@@ -3476,6 +3507,20 @@ impl LiveState {
                         })
             }
             OperatorAction::UpdateStatus => self.view == LiveView::Updates,
+            OperatorAction::Receipt {
+                channel,
+                profile,
+                operation_id,
+            } => {
+                self.view == LiveView::Handover
+                    && self
+                        .selected_remote()
+                        .is_some_and(|(name, owner)| name == *channel && owner == *profile)
+                    && self
+                        .coordination_block()
+                        .and_then(|block| block.last_transition.as_ref())
+                        .is_some_and(|(operation, _)| operation == operation_id)
+            }
             _ => true,
         }
     }
@@ -3754,8 +3799,27 @@ impl LiveState {
                     self.history_error = Some(outcome.message.clone());
                 }
             }
-            OperatorAction::HistoryTrim { .. } => {
+            OperatorAction::HistoryTrim {
+                channel,
+                profile,
+                preview_id,
+                confirm,
+            } => {
                 self.history_loading = false;
+                let error = outcome.data.as_ref().filter(|_| !outcome.ok);
+                let error = |pointer: &str| {
+                    error
+                        .and_then(|error| error.pointer(pointer))
+                        .and_then(Value::as_str)
+                };
+                self.trim_approval =
+                    (error("/code") == Some("approval_required")).then(|| TrimApproval {
+                        channel: channel.clone(),
+                        profile: profile.clone(),
+                        preview_id: preview_id.clone(),
+                        phrase: confirm.clone(),
+                        url: sanitize(error("/details/approval_url").unwrap_or_default(), 300),
+                    });
                 if outcome.ok {
                     if let Some(preview) = self.history.as_mut() {
                         preview.preview_id = None;
@@ -4527,6 +4591,12 @@ impl LiveState {
                 self.preview_history("server")
             }
             KeyCode::Char('f') | KeyCode::Char('F') if self.view == LiveView::History => {
+                // It removes text as soon as the preview is there, so it must
+                // have been pressed where the view can be read.
+                if let Some(reason) = self.size_block() {
+                    self.set_action_notice(reason, true, false);
+                    return KeyAction::Continue;
+                }
                 // Apply the local preview in flight, or start a fresh local
                 // preview and apply it once it returns. A second local preview
                 // would replace the first ticket and make it stale, and a
@@ -4775,7 +4845,18 @@ impl LiveState {
         })
     }
 
+    /// The trim of the open channel that only waits for its approval.
+    pub fn waiting_trim(&self) -> Option<&TrimApproval> {
+        let (_, channel, profile) = self.history_target.as_ref()?;
+        self.trim_approval
+            .as_ref()
+            .filter(|trim| trim.channel == *channel && trim.profile == *profile)
+    }
+
     fn preview_history_trim(&mut self) -> KeyAction {
+        if let Some(trim) = self.waiting_trim().cloned() {
+            return self.open_trim_form(trim.preview_id, trim.phrase);
+        }
         if self.history.is_some()
             && let Some(reason) = self.history_trim_mutation_block()
         {
@@ -4823,10 +4904,14 @@ impl LiveState {
             );
             return KeyAction::Continue;
         };
+        let phrase = preview.phrase.clone().unwrap_or_else(|| "TRIM".to_owned());
+        self.open_trim_form(preview_id, phrase)
+    }
+
+    fn open_trim_form(&mut self, preview_id: String, phrase: String) -> KeyAction {
         let Some((channel_id, channel, profile)) = self.history_target.clone() else {
             return KeyAction::Continue;
         };
-        let phrase = preview.phrase.clone().unwrap_or_else(|| "TRIM".to_owned());
         self.coord_form = Some(CoordForm {
             kind: CoordFormKind::HistoryTrimConfirm {
                 preview_id,
@@ -5576,18 +5661,25 @@ impl LiveState {
                 KeyAction::Submit(OperatorAction::Detach { channel, profile })
             }
             CoordFormKind::HistoryTrimConfirm { preview_id, phrase } => {
-                if let Some(reason) = self.history_trim_mutation_block() {
-                    form.error = reason.to_owned();
-                    self.coord_form = Some(form);
-                    return KeyAction::Continue;
-                }
-                let Some(preview) = self.history.as_ref() else {
-                    form.error = "The server preview expired; preview again with S.".to_owned();
-                    self.coord_form = Some(form);
-                    return KeyAction::Continue;
+                // The approval keeps its preview valid, and the server checks
+                // whether the channel changed since.
+                let approved = self
+                    .waiting_trim()
+                    .is_some_and(|trim| trim.preview_id == *preview_id);
+                let current = self
+                    .history
+                    .as_ref()
+                    .and_then(|preview| preview.preview_id.as_ref())
+                    == Some(preview_id);
+                let refused = if approved {
+                    self.mutation_block()
+                } else if !current {
+                    Some("The server preview changed; preview again with S.")
+                } else {
+                    self.history_trim_mutation_block()
                 };
-                if preview.preview_id.as_deref() != Some(preview_id.as_str()) {
-                    form.error = "The server preview changed; preview again with S.".to_owned();
+                if let Some(reason) = refused {
+                    form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
@@ -5888,8 +5980,13 @@ impl LiveState {
         }
         // The roster covers the view, so no other key may act behind it.
         if self.show_roster {
-            if matches!(code, KeyCode::Esc | KeyCode::Char('i' | 'I')) {
-                self.show_roster = false;
+            match code {
+                KeyCode::Esc | KeyCode::Char('i' | 'I') => self.show_roster = false,
+                KeyCode::Up => self.roster_scroll = self.roster_scroll.saturating_sub(1),
+                KeyCode::Down => {
+                    self.roster_scroll = (self.roster_scroll + 1).min(self.roster_rows.get());
+                }
+                _ => {}
             }
             return KeyAction::Continue;
         }
@@ -5970,6 +6067,7 @@ impl LiveState {
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 self.show_roster = !self.show_roster;
+                self.roster_scroll = 0;
                 KeyAction::Continue
             }
             _ => KeyAction::Continue,
@@ -6372,12 +6470,23 @@ fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcom
             .and_then(|error| error.get("description"))
             .and_then(Value::as_str)
             .unwrap_or("The service rejected the action.");
+        let detail = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
+        let mut message = format!("{code} · {}", sanitize(description, 200));
+        // Without these nobody could look the action up or approve it.
+        if let Some(operation) = detail("/error/operation_id") {
+            message.push_str(&format!(" · operation {}", sanitize(operation, 36)));
+        }
+        if let Some(url) = detail("/error/details/approval_url") {
+            message.push_str(&format!(" · {}", sanitize(url, 300)));
+        }
         ActionOutcome {
             ok: false,
-            message: format!("{code} · {}", sanitize(description, 200)),
+            message,
             channel_id: None,
-            uncertain: false,
-            data: None,
+            // The server may have done it. Nothing else starts before a newer
+            // reading.
+            uncertain: code == "uncertain_outcome",
+            data: value.get("error").cloned(),
         }
     }
 }
@@ -8119,6 +8228,129 @@ mod tests {
         ));
     }
 
+    fn history_state() -> LiveState {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::History;
+        state.history_scope = "server".into();
+        state.history_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state
+    }
+
+    /// The approval takes longer than a preview stays fresh.
+    #[test]
+    fn an_approved_trim_is_sent_again_with_the_same_preview() {
+        let mut state = history_state();
+        let action = OperatorAction::HistoryTrim {
+            channel: "remote".into(),
+            profile: "ops".into(),
+            preview_id: "00000000-0000-4000-8000-0000000000a1".into(),
+            confirm: "TRIM remote 1".into(),
+        };
+        let url = "https://comms.example.test/approve/a1";
+        let asked = serde_json::json!({"ok": false, "error": {
+            "code": "approval_required", "description": "Approve it first.",
+            "details": {"approval_url": url},
+        }});
+        state.apply_action(&action, outcome_from_envelope(&action, &asked));
+        assert!(state.action_notice.as_ref().unwrap().contains(url));
+        assert!(text(&render(&state, 120, 34, true)).contains(url));
+        // There is no fresh preview, and reading another one changes nothing.
+        assert!(state.history_preview_is_stale());
+        state.handle_key(KeyCode::Char('t'));
+        let form = state.coord_form.as_mut().expect("the confirmation");
+        form.fields[0].value = "TRIM remote 1".into();
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            KeyAction::Submit(action.clone())
+        );
+        // The server refused it for good, so the next one starts afresh.
+        let refused = serde_json::json!({"ok": false, "error": {
+            "code": "stale_preview", "description": "It changed.",
+        }});
+        state.apply_action(&action, outcome_from_envelope(&action, &refused));
+        assert!(state.waiting_trim().is_none());
+    }
+
+    #[test]
+    fn a_change_the_server_may_have_made_blocks_the_next_one() {
+        let action = OperatorAction::Pause;
+        let answer = serde_json::json!({"ok": false, "error": {
+            "code": "uncertain_outcome", "description": "Nobody knows.",
+            "operation_id": "00000000-0000-4000-8000-0000000000b1",
+        }});
+        let outcome = outcome_from_envelope(&action, &answer);
+        assert!(outcome.uncertain);
+        assert!(outcome.message.contains("0000000000b1"));
+        let answer = serde_json::json!({"ok": false, "error": {"code": "forbidden"}});
+        assert!(!outcome_from_envelope(&action, &answer).uncertain);
+    }
+
+    #[test]
+    fn a_hidden_view_does_not_arm_the_local_removal() {
+        let mut state = history_state();
+        state.history_scope = "local".into();
+        state.history_loading = true;
+        state.too_small = true;
+        assert_eq!(state.handle_key(KeyCode::Char('f')), KeyAction::Continue);
+        assert!(!state.history_apply_after_preview);
+        state.too_small = false;
+        state.handle_key(KeyCode::Char('f'));
+        assert!(state.history_apply_after_preview);
+    }
+
+    #[test]
+    fn a_receipt_is_shown_only_where_it_was_asked_for() {
+        let mut state = history_state();
+        state.view = LiveView::Handover;
+        let action = OperatorAction::Receipt {
+            channel: "another".into(),
+            profile: "ops".into(),
+            operation_id: "op-1".into(),
+        };
+        let answer = serde_json::json!({"ok": true, "data": {"operation_id": "op-1"}});
+        state.apply_action(&action, outcome_from_envelope(&action, &answer));
+        assert!(state.last_receipt.is_none());
+    }
+
+    #[test]
+    fn a_long_roster_can_be_read_to_its_end() {
+        let mut state = history_state();
+        state.view = LiveView::Channels;
+        let channel = &mut state.snapshot.as_mut().unwrap().channels[0];
+        channel.roster = (0..30)
+            .map(|index| RosterView {
+                agent_id: format!("id-{index}"),
+                account_id: "a1".into(),
+                device_id: "d1".into(),
+                session_id: None,
+                agent: format!("agent-{index}"),
+                username: "alex".into(),
+                hostname: "synthetic".into(),
+                kind: "session".into(),
+                status: "active".into(),
+                tool: None,
+                last_seen: None,
+            })
+            .collect();
+        state.show_roster = true;
+        let screen = |state: &LiveState| text(&render(state, 64, 20, true));
+        assert!(screen(&state).contains("agent-0 "));
+        assert!(!screen(&state).contains("agent-29"));
+        for _ in 0..80 {
+            state.handle_key(KeyCode::Down);
+        }
+        let last = screen(&state);
+        assert!(
+            last.contains("agent-29") && last.contains("Bindings"),
+            "{last}"
+        );
+        for _ in 0..80 {
+            state.handle_key(KeyCode::Up);
+        }
+        assert!(screen(&state).contains("agent-0 "));
+    }
+
     /// Where the forms are not drawn, nothing may be changed either.
     #[test]
     fn a_window_that_hides_the_view_blocks_changes() {
@@ -8690,6 +8922,14 @@ mod tests {
             },
         );
         assert!(state.coord_form.is_some());
+        // Who gets what is part of the question, however small the window.
+        let target = &state.transfer_targets()[state.transfer_target];
+        let small = text(&render(&state, SUPPORTED_WIDTH, SUPPORTED_HEIGHT, true));
+        assert!(
+            small.contains(&format!("To  @{}", target.agent_name)),
+            "{small}"
+        );
+        assert!(small.contains("1 questions · 0 duties"), "{small}");
         let screen = text(&render(&state, 120, 34, true));
         assert!(screen.contains("TRANSFER"), "{screen}");
         assert!(

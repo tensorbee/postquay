@@ -103,6 +103,8 @@ mod unsupported {
     pub struct Listener;
 
     impl Connection {
+        pub fn keep(&mut self, _value: Box<dyn Send>) {}
+
         pub fn send(&mut self, _data: &[u8]) -> Result<()> {
             Err(Error::InvalidState("local IPC is unsupported".into()))
         }

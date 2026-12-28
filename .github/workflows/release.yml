@@ -148,6 +148,7 @@ jobs:
     environment: release
     permissions:
       contents: write
+      pages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -159,12 +160,18 @@ jobs:
           path: site
       - name: Push to the download site
         run: |
+          # Running this job again after it was pushed goes on with these same
+          # files. Another build of a published version is refused.
+          pushed=0
           for release in site/*/releases/*; do
-            if [ -e "public/${release#site/}" ]; then
+            [ -e "public/${release#site/}" ] || continue
+            if ! diff -r "$release" "public/${release#site/}" >/dev/null; then
               echo "${release#site/} is already published" >&2
               exit 1
             fi
+            pushed=1
           done
+          [ "$pushed" -eq 0 ] || exit 0
           # Older pinned releases stay; the stable copy is replaced. A key
           # rotation stays too: a computer that missed it still needs it.
           find public -path '*/stable/*' -type f ! -name 'rotation.json*' -delete
@@ -175,6 +182,11 @@ jobs:
           git -c user.name=postquay-release -c user.email=release@users.noreply.github.com \
             commit -m "Publish $GITHUB_REF_NAME"
           git push
+      # A push with the token of a workflow does not make Pages build the branch.
+      - name: Ask GitHub Pages to serve it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
       - name: Install from the public address
         env:
           BASE_URL: ${{ vars.POSTQUAY_INSTALL_URL || 'https://tensorbee.github.io/postquay' }}

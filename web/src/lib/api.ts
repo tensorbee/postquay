@@ -33,6 +33,11 @@ const MESSAGES: Record<string, string> = {
 /** What a page says instead of acting for somebody it does not show. */
 const CHANGED = 'The sign-in changed in another tab. Check who you are signed in as, then try again.'
 
+const OFFLINE = 'The server did not answer. Check your connection.'
+
+/** In milliseconds. A read that takes longer keeps the next ones waiting. */
+const LONGEST_READ = 30_000
+
 export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
   if (isStale(path)) throw new ApiError('identity_changed', CHANGED)
   let response: Response
@@ -45,10 +50,12 @@ export async function api<T = void>(method: string, path: string, body?: unknown
           ...(method === 'GET' ? {} : { 'x-postquay-csrf': token() }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
+        // Reading can start again. Whether a change was made is worth the wait.
+        signal: method === 'GET' ? AbortSignal.timeout(LONGEST_READ) : undefined,
       }),
     )
   } catch {
-    throw new ApiError('offline', 'The server did not answer. Check your connection.')
+    throw new ApiError('offline', OFFLINE)
   }
   // Another tab may have signed in while the server was answering. What it said
   // is then about that person. A change was still refused, or made for this one.
@@ -65,6 +72,8 @@ export async function api<T = void>(method: string, path: string, body?: unknown
       MESSAGES[code] ?? value?.error?.description ?? 'The server could not do that.',
     )
   }
+  // The connection broke within the answer.
+  if (value === null) throw new ApiError('offline', OFFLINE)
   return value as T
 }
 
@@ -113,22 +122,33 @@ export function useData<T>(path: string) {
 export function useAction() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const run = useCallback(async (work: () => Promise<void>) => {
+  // What went wrong after its form was closed. The page itself shows it.
+  const [late, setLate] = useState<string>()
+  const form = useRef(0)
+  /** `what` names the action where its form is no longer there to do that. */
+  const run = useCallback(async (work: () => Promise<void>, what?: string) => {
+    const mine = form.current
     setBusy(true)
     setError(undefined)
+    setLate(undefined)
     try {
       await work()
       return true
     } catch (cause) {
-      setError(messageOf(cause))
+      const message = messageOf(cause)
+      if (form.current === mine) setError(message)
+      else setLate(what ? `${what}: ${message}` : message)
       return false
     } finally {
       setBusy(false)
     }
   }, [])
-  /** Forget the last error, for example when another dialog opens. */
-  const clear = useCallback(() => setError(undefined), [])
-  return { busy, error, run, clear }
+  /** A form opens or closes. It gets no error of the one before it. */
+  const clear = useCallback(() => {
+    form.current += 1
+    setError(undefined)
+  }, [])
+  return { busy, error, late, run, clear }
 }
 
 export interface Me {

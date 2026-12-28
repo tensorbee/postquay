@@ -215,7 +215,7 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
         "the script must enable the unit"
     );
     let check_at = PROVISION
-        .find("runuser -u postquay -- /usr/local/bin/postquay serve --config")
+        .find("runuser -u postquay -- \"$candidate\" serve --config")
         .expect("the script must run the diagnostic as the service user");
     let enable_at = PROVISION
         .find("systemctl enable --now postquay.service")
@@ -223,6 +223,16 @@ fn the_provision_script_is_explicit_and_never_provisions_from_the_network() {
     assert!(
         check_at < enable_at,
         "--check-config must run before the unit is enabled"
+    );
+    let replaced_at = PROVISION
+        .find("mv -f \"$candidate\" \"$installed\"")
+        .expect("the script must replace the program");
+    let unit_at = PROVISION
+        .find("refusing to overwrite an unrelated unit")
+        .expect("the script must keep an unrelated unit");
+    assert!(
+        check_at < replaced_at && unit_at < replaced_at,
+        "a refused candidate must leave the program in use alone"
     );
     for forbidden in [
         "api.digitalocean.com",
@@ -264,6 +274,10 @@ fn the_pilot_check_script_is_read_only_and_never_provisions() {
     ] {
         assert!(PILOT.contains(step), "missing pilot step {step}");
     }
+    assert!(
+        PILOT.contains("_SYSTEMD_INVOCATION_ID"),
+        "an earlier server must not answer for the one that runs"
+    );
     assert!(
         !PILOT.contains("systemctl enable"),
         "the pilot script must not enable a service"

@@ -181,12 +181,13 @@ class DeployPackageTests(unittest.TestCase):
         ):
             self.assertIn(flag, provision)
         self.assertIn("--check-config", provision)
-        self.assertLess(
-            provision.index(
-                "runuser -u postquay -- /usr/local/bin/postquay serve --config"
-            ),
+        # The new program is checked before it replaces the old one and starts.
+        order = [
+            provision.index('runuser -u postquay -- "$candidate" serve --config'),
+            provision.index('mv -f "$candidate" "$installed"'),
             provision.index("systemctl enable --now postquay.service"),
-        )
+        ]
+        self.assertEqual(order, sorted(order))
         self.assertNotIn("systemctl enable --now postquay.service", pilot)
         self.assertNotIn("useradd", pilot)
 

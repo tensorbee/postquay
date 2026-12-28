@@ -3088,8 +3088,36 @@ mod tests {
         let own = claim_input(&fixture, &message_id, &fixture.admin_session.session_id);
         let refused = claim(&mut connection, &fixture.admin, &own, now);
         assert_eq!(refused.err(), Some(AuthError::Forbidden), "its requester");
+        // Whoever takes it next should see what its requester adds to it.
+        let more = crate::server::messages::PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: fixture.admin_session.session_id.clone(),
+            kind: "clarification".to_owned(),
+            recipient: None,
+            reply_to: Some(message_id.clone()),
+            subject: String::new(),
+            body: "One more thing".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        crate::server::messages::publish(&mut connection, &fixture.admin, &more, now)
+            .expect("clarification");
+        let to: Option<String> = connection
+            .query_row(
+                "SELECT recipient_agent_id FROM messages WHERE message_id = ?1",
+                params![more.message_id],
+                |row| row.get(0),
+            )
+            .expect("recipient");
+        assert_eq!(to, None, "it went back to everybody");
         let granted = claim(&mut connection, &fixture.member, &input, now).expect("claim");
-        for kind in ["ack", "answer"] {
+        for kind in ["ack", "clarification", "answer"] {
             let reply = crate::server::messages::PublishInput {
                 channel_id: fixture.channel_id.clone(),
                 message_id: Uuid::new_v4().to_string(),

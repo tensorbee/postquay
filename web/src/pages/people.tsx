@@ -39,22 +39,22 @@ export function People({ me }: { me: Me }) {
   const [open, setOpen] = useState<Open>()
   const [name, setName] = useState('')
   const [admin, setAdmin] = useState(false)
-  const { busy, error, run, clear } = useAction()
+  const { busy, error, late, run, clear } = useAction()
   // Each dialog starts without the error of the one before it.
   const show = (next?: Open) => {
     clear()
     setOpen(next)
   }
   const manage = me.admin && me.can_change
-  const act = (work: () => Promise<void>) =>
+  const act = (what: string, work: () => Promise<void>) =>
     void run(async () => {
       await work()
       await people.reload()
-    })
+    }, what)
   const change = (person: Person, body: object) =>
-    act(() => api('PATCH', `/people/${person.account_id}`, body))
+    act(`Change ${person.name}`, () => api('PATCH', `/people/${person.account_id}`, body))
   const link = (person: Person, purpose: 'person' | 'passkey') =>
-    act(async () => {
+    act(`Make a link for ${person.name}`, async () => {
       const made = await api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
         purpose,
       })
@@ -69,7 +69,7 @@ export function People({ me }: { me: Me }) {
       })
     })
   const add = (returning?: 'restore' | 'new') =>
-    act(async () => {
+    act(`Add ${name.trim()}`, async () => {
       try {
         const made = await api<{ link: string }>('POST', '/people', {
           name,
@@ -105,7 +105,7 @@ export function People({ me }: { me: Me }) {
         ) : null
       }
     >
-      <Problem>{open ? people.error : (error ?? people.error)}</Problem>
+      <Problem>{late ?? (open ? people.error : (error ?? people.error))}</Problem>
       {people.data ? (
         <Rows>
           {people.data.people.map((person) => (
@@ -236,9 +236,10 @@ export function People({ me }: { me: Me }) {
             onClick={() => {
               if (open?.kind !== 'remove') return
               const { person } = open
-              act(async () => {
+              act(`Remove ${person.name}`, async () => {
                 await api('DELETE', `/people/${person.account_id}`)
-                setOpen(undefined)
+                // Another dialog may have been opened since.
+                setOpen((now) => (now === open ? undefined : now))
               })
             }}
           >

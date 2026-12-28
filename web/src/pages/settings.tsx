@@ -244,7 +244,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
   const [current, setCurrent] = useState('')
   const [password, setPassword] = useState('')
   const [saved, setSaved] = useState(false)
-  const { busy, error, run, clear } = useAction()
+  const { busy, error, late, run, clear } = useAction()
   const verb = me.has_password ? 'Change password' : 'Set a password'
   const save = async () => {
     const send = () =>
@@ -285,10 +285,14 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
         ) : null
       }
     >
+      <Problem>{late}</Problem>
       <p role="status">{saved ? 'Password saved. Your other browsers were signed out.' : ''}</p>
       <Dialog
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={() => {
+          clear()
+          setOpen(false)
+        }}
         title={verb}
         description="This signs out your other browsers. Your computers stay connected."
       >
@@ -296,7 +300,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
           className="grid gap-5"
           onSubmit={(event) => {
             event.preventDefault()
-            void run(save)
+            void run(save, verb)
           }}
         >
           <AccountName handle={me.handle} />

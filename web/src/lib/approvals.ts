@@ -18,6 +18,11 @@ export function duration(seconds: number | string | null | undefined): string {
   return count === 1 ? `1 ${unit}` : `${count} ${unit}s`
 }
 
+/** Deleting messages or a channel goes on after the server accepted it. */
+export function isJob({ action }: Approval): boolean {
+  return !['archive', 'retention_policy', 'purge_approve'].includes(action)
+}
+
 /** What will happen, in one heading and one sentence. */
 export function describe({ action, summary }: Approval): {
   title: string

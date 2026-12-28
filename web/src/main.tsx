@@ -29,7 +29,7 @@ import { Join, Setup, SignIn } from './pages/welcome'
 const nonce = document.querySelector<HTMLMetaElement>('meta[name=csp-nonce]')?.content
 if (nonce) setNonce(nonce)
 
-function App() {
+export function App() {
   const path = usePath()
   const [state, setState] = useState<ServerState>()
   const [error, setError] = useState<string>()
@@ -37,12 +37,13 @@ function App() {
   const [visit, setVisit] = useState(0)
   const refresh = useCallback(async () => {
     try {
-      setState(await identify(() => api<ServerState>('GET', '/state')))
+      const now = await identify(() => api<ServerState>('GET', '/state'))
+      setState(now)
       setError(undefined)
-      return true
+      return now
     } catch (cause) {
       setError(messageOf(cause))
-      return false
+      return undefined
     }
   }, [])
   const signedIn = useCallback(async () => void (await refresh()), [refresh])
@@ -86,14 +87,24 @@ function App() {
   if (!state.me || path === '/sign-in') return <SignIn state={state} onSignedIn={signedIn} />
   return (
     <SignedIn
-      key={visit}
+      // Nothing typed for one person is kept for another, whatever found out.
+      key={`${visit} ${identityOf(state.me)}`}
       me={state.me}
       state={state}
       path={path}
       switched={visit > 0}
-      onChanged={signedIn}
+      onChanged={async () => {
+        const now = await refresh()
+        if (now?.me && identityOf(now.me) !== identityOf(state.me)) {
+          setVisit((before) => before + 1)
+        }
+      }}
     />
   )
+}
+
+function identityOf(me: Me | null): string {
+  return me ? `${me.account_id} ${me.organisation_id}` : ''
 }
 
 function SignedIn({
@@ -183,8 +194,11 @@ function SignedIn({
   )
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+const root = document.getElementById('root')
+if (root) {
+  createRoot(root).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  )
+}

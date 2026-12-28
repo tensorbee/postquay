@@ -222,6 +222,17 @@ pub fn record_effect(
     Ok(())
 }
 
+/// Forget an intent that never left this computer.
+pub fn forget_effect(connection: &Connection, effect_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM claim_effect_intents WHERE effect_id = ?1 AND phase = 'intent'",
+            params![effect_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 pub fn find_effect(
     connection: &Connection,
     effect_id: &str,

@@ -551,13 +551,15 @@ fn managed_roots(
     manifest: &ManifestState,
     project: &Path,
 ) -> Result<Vec<(&'static str, Vec<String>)>, ErrorBody> {
-    let mut roots = selected_roots(selection, manifest, project)?;
-    if matches!(selection, Selection::Default) {
-        roots.retain(|(root, _)| {
-            manifest
-                .entries()
-                .is_some_and(|state| state.entry(root).is_some())
-        });
+    if !matches!(selection, Selection::Default) {
+        return selected_roots(selection, manifest, project);
+    }
+    let mut roots = Vec::new();
+    for (root, _) in ALL_ROOTS {
+        if let Some(entry) = manifest.entries().and_then(|state| state.entry(root)) {
+            safe_path(project, root)?;
+            roots.push((*root, entry.hosts.clone()));
+        }
     }
     Ok(roots)
 }
@@ -836,6 +838,20 @@ fn install(
         ManifestState::Valid(manifest) => manifest,
         ManifestState::Missing | ManifestState::Corrupt => Manifest::empty(),
     };
+    // Written down first where nothing was installed yet: if this run stops
+    // halfway, its files are known as ours and the next one can go on.
+    let mut intended = false;
+    for (root, hosts, _, installed_at) in &planned {
+        if installed_at.is_none() {
+            manifest
+                .roots
+                .push(installed_entry(root, hosts, now_text()));
+            intended = true;
+        }
+    }
+    if intended {
+        save_manifest(project, &manifest)?;
+    }
     let mut wrote = false;
     let mut root_values = Vec::new();
     for (root, hosts, files, installed_at) in &planned {

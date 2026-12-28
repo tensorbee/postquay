@@ -79,3 +79,45 @@ export function groupThreads(messages: Message[]): Thread[] {
     })
     .sort((a, b) => b.messages[b.messages.length - 1]!.seq - a.messages[a.messages.length - 1]!.seq)
 }
+
+/** Do `work` for each item, at most `limit` at once. The results keep the order. */
+export async function inBatches<T, R>(
+  items: T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await work(items[index]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
+
+/**
+ * Run `work` when asked, never twice at once. However often it is asked for in
+ * the meantime, it runs one more time, which finds all that happened.
+ */
+export function coalesced(work: () => Promise<void>): () => void {
+  let running = false
+  let again = false
+  const start = async () => {
+    running = true
+    try {
+      do {
+        again = false
+        await work()
+      } while (again)
+    } finally {
+      running = false
+    }
+  }
+  return () => {
+    if (running) again = true
+    else void start()
+  }
+}

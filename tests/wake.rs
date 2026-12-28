@@ -137,6 +137,10 @@ impl Harness {
     }
 
     fn send(&self, subject: &str, body: &str) -> Value {
+        self.send_with(subject, body, &[])
+    }
+
+    fn send_with(&self, subject: &str, body: &str, files: &[&str]) -> Value {
         let payload = json!({
             "operation_id": Uuid::new_v4().to_string(),
             "to": "owner",
@@ -148,7 +152,7 @@ impl Harness {
             &self.home,
             &self.infra_ws,
             &self.infra_binding,
-            &["agent", "send", "--stdin", "--json"],
+            &[&["agent", "send", "--stdin", "--json"], files].concat(),
             payload.to_string().as_bytes(),
         );
         let value = agent::envelope(&output);
@@ -468,6 +472,12 @@ fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_t
     assert!(harness.launches().is_empty(), "no launcher without opt-in");
     assert_eq!(harness.status()["counts"]["received"].as_i64(), Some(1));
     assert_eq!(harness.status()["counts"]["notified"].as_i64(), Some(1));
+
+    // A message with a file arrives like any other.
+    fs::write(harness.infra_ws.join("Report.txt"), b"report").expect("file");
+    let filed = harness.send_with("With a file", "see it", &["--attach", "Report.txt"]);
+    let filed = harness.record(filed["message_id"].as_str().expect("message id"));
+    assert!(filed.received.is_some() && filed.notified.is_some());
 
     let configured = harness.enable(&[]);
     assert_eq!(configured["configured"].as_bool(), Some(true));

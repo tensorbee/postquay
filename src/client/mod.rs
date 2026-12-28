@@ -164,8 +164,21 @@ pub fn open_browser(url: &str) -> Result<(), ClientError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
         .map_err(|_| ClientError::UnsupportedPlatform)
+        .and_then(wait_for_opener)
+}
+
+/// The programs that hand a link to the browser end at once and say whether it
+/// worked. One that still runs after a moment is the browser itself.
+fn wait_for_opener(mut opener: std::process::Child) -> Result<(), ClientError> {
+    for _ in 0..40 {
+        match opener.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) | Err(_) => return Err(ClientError::UnsupportedPlatform),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    Ok(())
 }
 
 /// A parsed `postquay://<origin>/join/<invite_id>#<secret>` invitation. The
@@ -276,6 +289,14 @@ pub fn platform() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_did_not_open_is_noticed() {
+        let opener = |program: &str| std::process::Command::new(program).spawn().unwrap();
+        assert!(wait_for_opener(opener("true")).is_ok());
+        assert!(wait_for_opener(opener("false")).is_err());
+    }
 
     #[test]
     fn accepts_documented_profile_names() {

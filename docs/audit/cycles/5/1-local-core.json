@@ -1,0 +1,505 @@
+{
+ "checks_run": [
+  "Static code review only; no build, test, or shell commands were run because the audit sandbox is read-only with no execution or network access."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "src/service.rs",
+   "note": "Read all production code (lines 1-20414) and reviewed regression tests in mod tests (lines 20415-31241) for all local-core fixes, daemon loop, deferred pipelines, claims/effects, attachments, uploads, hydrations, wake, legacy cutover/import, and shutdown."
+  },
+  {
+   "depth": "full",
+   "module": "src/journal.rs",
+   "note": "Read complete file (lines 1-3819), including WAL/pragma setup, migration 19->20 upgrade path, and tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/messages.rs",
+   "note": "Read complete file (lines 1-5988), including publish/send/reply/resolve, outbox/held_drafts/upload_progress, barrier_for, event_sequence queries, and tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/bindings.rs",
+   "note": "Read complete file (lines 1-2297), including validate_session_context, detach/reattach, roster, channel state transitions, and tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs",
+   "note": "Read complete file (lines 1-1687), including error codes, exit code mapping, request/envelope structures, and tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read complete file (lines 1-471), including IPC/protocol limits and constants."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/mod.rs",
+   "note": "Read complete file (lines 1-187)."
+  },
+  {
+   "depth": "full",
+   "module": "src/ipc/unix.rs",
+   "note": "Read complete file (lines 1-688), including bounded deadlines, fallback_dir, macOS missed-wakeup retry, and peercred checks."
+  },
+  {
+   "depth": "not_read",
+   "module": "src/ipc/windows.rs",
+   "note": "Not read; Windows is unsupported in this release."
+  },
+  {
+   "depth": "full",
+   "module": "src/retention.rs",
+   "note": "Read complete file (lines 1-3018), including local history cleanup, attached legacy share floors, pending reply_to guards, and tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/spool.rs",
+   "note": "Read full production code (lines 1-800 of 1171); remaining lines are unit tests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/file_io.rs",
+   "note": "Read full production code (lines 1-800 of 1451); remaining lines are unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/profiles.rs",
+   "note": "Traced profile restore, pause/resume, logout, and ended_by_server across full file (lines 1-958)."
+  },
+  {
+   "depth": "full",
+   "module": "src/sync_quarantine.rs",
+   "note": "Traced quarantine staged_files and detach export/discard across full file (lines 1-619)."
+  },
+  {
+   "depth": "full",
+   "module": "src/claims.rs",
+   "note": "Traced local claim leases, effect intents, mark_interrupted_uncertain, and uncertain_blocks across full file (lines 1-546)."
+  },
+  {
+   "depth": "full",
+   "module": "src/lifecycle.rs",
+   "note": "Traced daemon lock, preferences, and pause state across full file (lines 1-273)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/attachments.rs",
+   "note": "Read full production code (lines 1-800 of 1349) for cache, verification states, mark_hydrating/mark_corrupt/reset_hydration, and evidence digests."
+  },
+  {
+   "depth": "partial",
+   "module": "src/session.rs",
+   "note": "Read full production code (lines 1-800 of 1104) for grant lifecycle, active cap, and revocation."
+  },
+  {
+   "depth": "partial",
+   "module": "src/threads.rs",
+   "note": "Read full production code (lines 1-800 of 866) for thread state transitions and kinds."
+  },
+  {
+   "depth": "partial",
+   "module": "src/sync.rs",
+   "note": "Read production code (lines 1-2400 of 4808) tracing ingest_events, ingest_snapshot, rehydrate_thread, and tombstone/retirement handling."
+  },
+  {
+   "depth": "partial",
+   "module": "src/workers.rs",
+   "note": "Read full production code (lines 1-4800) and key tests (6600-8181) tracing worker submit/stop/ensure, publish reconciliation, and downloads."
+  },
+  {
+   "depth": "partial",
+   "module": "src/wake.rs",
+   "note": "Read lines 1-800 of 2190 tracing wake_records, record_delivery, request_wake, record_handled, cancel_channel, and WakeSupervisor::cancel."
+  },
+  {
+   "depth": "full",
+   "module": "src/legacy/adapter.rs",
+   "note": "Read full file (lines 1-3064) tracing legacy publish/ingest and retention safety floor."
+  },
+  {
+   "depth": "full",
+   "module": "src/schema.sql",
+   "note": "Read complete schema and verified schema-20 parity with src/schema_020.sql."
+  },
+  {
+   "depth": "full",
+   "module": "src/schema_020.sql",
+   "note": "Read complete migration 20 SQL: messages.event_sequence column, backfill, triggers, and composite indexes."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-005",
+   "note": "Verified fixed in src/messages.rs::complete_progress (scoped by manifest_index) with regression test finishing_one_file_leaves_the_others_to_upload."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-006",
+   "note": "Verified fixed in src/service.rs::PendingUpload::poll; uploads continue after the sending agent session ends while still checking barrier_for, channel_running, may_replay, and auth state."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-007",
+   "note": "Verified fixed in src/messages.rs (idempotent replay lookup precedes closed-thread check) with test repeating_a_reply_or_resolution_returns_the_first_receipt."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-008",
+   "note": "Verified fixed in src/service.rs::dispatch_async (\"reply\" allows lease_id and fencing) and src/messages.rs (lease_digest included in outbox digest)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-011",
+   "note": "Verified fixed in src/session.rs (ended sessions excluded from active session cap) with test ended_sessions_do_not_use_up_the_limit."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-014",
+   "note": "Verified fixed in src/retention.rs and src/legacy/adapter.rs (retention only frees messages persisted on the attached share) with test an_attached_share_only_frees_messages_it_holds."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-016",
+   "note": "Verified fixed in src/ipc/unix.rs (retries read after poll timeout before failing) with test a_missed_wake_up_does_not_lose_a_complete_message."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-018",
+   "note": "Verified fixed in src/service.rs (100ms idle loop timeout, condvar-driven wake and legacy worker threads)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-021",
+   "note": "Verified fixed in src/schema_020.sql, src/messages.rs, and src/journal.rs with a_thread_is_read_without_scanning_the_channel and upgrades_nineteen_to_twenty_and_keeps_the_messages."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-041",
+   "note": "Verified fixed across src/messages.rs and src/service.rs; receipt lookups and outbox keys scope by (channel_id, sender_agent_id, operation_id)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-062",
+   "note": "Verified fixed in src/service.rs (sync_runtime.remote_full / attachments_full / downloads_full checked before submitting work) with test a_full_service_refuses_before_it_starts_remote_work."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-063",
+   "note": "Verified fixed in src/service.rs; delayed resubmit checks row state before restoring, covered by a_message_discarded_during_a_resubmit_stays_discarded."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-064",
+   "note": "Verified fixed in src/service.rs; discard checks sync_runtime.being_sent and refuses with being_sent, covered by a_message_on_its_way_cannot_be_discarded."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-065",
+   "note": "Verified fixed in src/service.rs and src/messages.rs; discarding queued messages releases spool copies and upload_progress, covered by discarding_a_queued_message_removes_its_attachment_copies."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-066",
+   "note": "Verified fixed in src/retention.rs; pending replies checked via reply_to in outbox/held_drafts, covered by the_local_adapter_selects_a_resolved_thread_and_counts_one_unique_file."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-067",
+   "note": "Verified fixed in src/service.rs; reconcile_due stays set until all channels of a profile have passed readiness checks, covered by a_channel_that_is_ready_later_still_gets_its_queue_sent."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-068",
+   "note": "Verified fixed in src/service.rs::keep_for_a_late_result; logout and queue reconciliation get one extra wait window while reads do not, covered by a_late_queue_result_is_awaited_once_more_but_a_late_read_is_not."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-075",
+   "note": "Verified fixed and further improved by ARCH4-001 (event_sequence composite indexes in src/schema_020.sql and src/messages.rs), covered by an_inbox_stays_cheap_in_a_busy_channel."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-076",
+   "note": "Verified fixed in src/schema.sql and src/schema_020.sql (outbox_by_operation index), covered by an_operation_id_is_checked_without_reading_every_send."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-077",
+   "note": "Verified fixed in src/service.rs::PendingUpload; consented uploads rest after repeated outage failures without deleting spool files, covered by a_long_outage_keeps_a_message_that_may_be_queued."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-082",
+   "note": "Verified fixed in src/service.rs::resolve_deferred (DeferredKind::Receipt); refused receipt lookup leaves outbox row intact without marking failed, covered by a_refused_receipt_lookup_settles_nothing_without_consent."
+  },
+  {
+   "depth": "full",
+   "module": "LC-001",
+   "note": "Verified fixed in src/profiles.rs (pause/resume filters out purged, revoked, archived, detached, and provisioning channels) with test signing_in_again_never_revives_a_channel_that_is_gone."
+  },
+  {
+   "depth": "full",
+   "module": "LC-002",
+   "note": "Verified fixed in src/bindings.rs:429-435 (on-disk cache files are removed only when options.remove_cache / cache_cleared is true); still has no dedicated regression test as noted in findings.md."
+  },
+  {
+   "depth": "full",
+   "module": "LC-003",
+   "note": "Verified fixed in src/service.rs::PendingUpload::poll and daemon_loop (checks REAUTH_REQUIRED|LOCKED, records sign_in_lost, applies via apply_worker_status_guarded) with test an_upload_waits_for_a_new_sign_in_instead_of_trying_on."
+  },
+  {
+   "depth": "full",
+   "module": "LC-004",
+   "note": "Verified fixed in src/service.rs::PendingChecksums (file checksums offloaded to FilePool workers) with test files_are_checked_away_from_the_thread_that_answers."
+  },
+  {
+   "depth": "full",
+   "module": "LC-005",
+   "note": "Verified fixed in src/service.rs (timed-out DeferredKind::Publish marks outbox uncertain and schedules reconciliation) with test a_send_whose_answer_never_came_is_uncertain_and_checked_again."
+  },
+  {
+   "depth": "full",
+   "module": "LC-006",
+   "note": "Verified fixed for capacity checks (sync_runtime.downloads_full at src/service.rs:5822 and sync_runtime.remote_full at src/service.rs:6202). Note: start_hydration still calls mark_hydrating before checking worker availability and marks corrupt on None, reported separately as LC5-03."
+  },
+  {
+   "depth": "full",
+   "module": "LC-007",
+   "note": "Verified fixed in src/bindings.rs::roster (origin and binding_count tuple order corrected) with test only_this_computers_agent_stands_for_a_remote_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC-008",
+   "note": "Verified fixed in src/service.rs:15140-15155, 15685-15693 (DeferredKind::Roster stores local_channel_id and passes it to bindings::binding_count)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-009",
+   "note": "Verified fixed in src/bindings.rs, src/sync_quarantine.rs, and src/spool.rs (quarantined staged_files preserved across detach and exported/discarded consistently) with test a_quarantined_send_is_exported_and_discarded_with_the_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC-010",
+   "note": "Verified fixed in src/service.rs::resume_uploads (counts active non-resting uploads against MAX_PENDING_ATTACHMENTS)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-011",
+   "note": "Verified fixed in src/ipc/unix.rs::fallback_dir (tries private user-scoped fallback when /tmp name is taken) with test a_taken_name_in_tmp_does_not_keep_the_service_from_starting."
+  },
+  {
+   "depth": "full",
+   "module": "LC-012",
+   "note": "Verified fixed in src/service.rs::stop_daemon (answers waiting clients, marks unanswered publishes and uploads uncertain, drains ANSWERING up to LAST_ANSWERS, stops workers)."
+  },
+  {
+   "depth": "full",
+   "module": "LC-013",
+   "note": "Verified superseded by PQ-075 and ARCH4-001 (event_sequence column and composite indexes in src/schema_020.sql)."
+  },
+  {
+   "depth": "full",
+   "module": "CONC-01",
+   "note": "Verified fixed via ARCH2-001 in src/service.rs (READING and ANSWERING Attendants capped at MAX_SLOW_CLIENTS=32) and src/ipc/unix.rs (2s total request budget), covered by a_slow_client_keeps_nobody_else_waiting and a_request_sent_byte_by_byte_cannot_hold_up_the_service."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH-01",
+   "note": "Deferral of splitting monolithic src/service.rs (~31k lines) reviewed and accepted as reasonable for this release."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-01",
+   "note": "Verified fixed in src/service.rs and src/messages.rs (resubmitted upload retains staged_files and upload_progress) with test a_resubmitted_upload_keeps_its_files."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-02",
+   "note": "Verified fixed in src/service.rs::PendingUpload (busy FilePool retries with backoff instead of failing and deleting spool copies) with test a_busy_disk_delays_an_upload_instead_of_losing_it."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-03",
+   "note": "Verified fixed in src/service.rs::PendingUpload::poll (checks barrier_for and sync_runtime.may_replay before ensuring worker or uploading) with tests an_upload_waits_until_the_channel_was_checked and signing_out_during_an_upload_starts_no_new_worker."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-04",
+   "note": "Verified fixed in src/service.rs (WorkerFailure::Uncertain records outbox state=uncertain immediately) with test a_send_reported_as_uncertain_is_recorded_as_uncertain; rejection of same-worker ordering race is sound."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-05",
+   "note": "Verified fixed in src/service.rs::PendingUpload::poll and fail (rechecks waiting_upload; stops upload once outbox row leaves queue) with test discarding_a_message_ends_its_upload."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-06",
+   "note": "Verified fixed in src/service.rs::release_settled_uploads and src/messages.rs::settled_upload_operations with test every_way_to_settle_an_upload_frees_its_files."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-07",
+   "note": "Verified fixed in src/bindings.rs::set_resolved_state (preserves server-observed archived/purged/revoked state across start/stop) with test stopping_and_starting_keeps_what_the_server_said_about_a_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-08",
+   "note": "Verified fixed in src/service.rs::PendingChecksums (bounded deadline and preserves original request_id) with test files_are_checked_away_from_the_thread_that_answers."
+  },
+  {
+   "depth": "full",
+   "module": "LC2-09",
+   "note": "Verified fixed in src/service.rs (remote work runs off the service thread with bounded pending slots) with test a_hung_server_does_not_stop_a_local_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-01",
+   "note": "Verified fixed with SC3-003 and SC3-004 in src/service.rs::PendingAttach::poll and PendingUpload::poll with tests a_repeated_send_does_not_start_a_second_upload and an_uncertain_send_with_files_is_left_to_its_receipt."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-02",
+   "note": "Verified fixed in src/service.rs::deliver_staged (dispatches only queued rows, reconciles uncertain via receipt, returns stored receipt for settled rows) with tests a_repeated_send_never_goes_out_again_once_it_is_settled and an_accepted_message_stays_accepted."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-03",
+   "note": "Verified fixed with SC3-005 in src/service.rs::PendingUpload (1-minute rest window after 12 attempts) with test a_waiting_upload_rests_between_attempts_after_a_long_outage; rejection of treating 5xx as offline is reasonable."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-04",
+   "note": "Verified fixed in src/service.rs::dispatch_async (\"channel_detach\" checks sync_runtime.being_sent before detaching with keep_held/discard_pending) with test a_channel_is_not_detached_while_its_message_is_on_its_way."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-05",
+   "note": "Verified fixed in src/bindings.rs::set_resolved_state (returns post-update stored state) with test stopping_and_starting_keeps_what_the_server_said_about_a_channel."
+  },
+  {
+   "depth": "full",
+   "module": "LC3-06",
+   "note": "Verified fixed in src/messages.rs::OPERATION_IN_USE (checks outbox, held_drafts, and sync_quarantine) with test a_quarantined_operation_id_is_not_free_for_another_send."
+  },
+  {
+   "depth": "full",
+   "module": "LC4-01",
+   "note": "Verified fixed with SC4-001 in src/profiles.rs::restore (ended_by_server preserves REAUTH_REQUIRED) and src/service.rs (holds queue as grant_revoked on revocation) with tests a_revoked_sign_in_holds_its_queue_and_an_expired_one_does_not and restore_remembers_that_the_server_ended_a_sign_in."
+  },
+  {
+   "depth": "full",
+   "module": "LC4-02",
+   "note": "Verified fixed with SC4-004 in src/service.rs::PendingUpload (publish-phase timeout and daemon stop mark outbox uncertain and preserve spool copies) with test a_message_with_files_that_got_no_answer_may_have_arrived."
+  },
+  {
+   "depth": "full",
+   "module": "LC4-03",
+   "note": "Verified fixed in src/service.rs::resolve_deferred (DeferredKind::Receipt refuses to hold or fail on error without consent) with test a_refused_receipt_lookup_settles_nothing_without_consent."
+  },
+  {
+   "depth": "full",
+   "module": "LC4-04",
+   "note": "Verified fixed in src/service.rs:7715-7745 (channel_detach cancels WakeSupervisor launchers only after bindings::detach succeeds) with test a_refused_detach_leaves_pending_wakes_alone. An analogous omission in PendingCutover::Validate is reported as LC5-04."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH4-001",
+   "note": "Verified fixed in src/schema_020.sql, src/messages.rs, and src/journal.rs (event_sequence maintained by triggers across insert/delete orders and indexed for inbox/wait/sender queries), covered by an_inbox_stays_cheap_in_a_busy_channel and upgrades_nineteen_to_twenty_and_keeps_the_messages."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH4-004",
+   "note": "Rejection reviewed and accepted based on measured release-build snapshot timings in evidence.md/findings.md."
+  }
+ ],
+ "findings": [
+  {
+   "category": "Functional correctness and contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:8235-8249` (`\"send\"`) and `src/service.rs:8379-8393` (`\"reply\"`), non-empty attachments return `DispatchResult::DeferredAttach` via `start_attachment` and a dummy `Value::Null` `Envelope`, so `wake_after_delivery` at `src/service.rs:8751` exits immediately (`data.get(\"message_id\")` is `None`). When `PendingAttach::poll` later commits the local message via `messages::send_with_attachments` / `messages::reply_with_attachments` (`src/service.rs:3752-3776`; `src/messages.rs:3150-3292` does not touch `wake_records`), `daemon_loop` at `src/service.rs:755-762` calls `legacy_publish_after_commit(journal, Some(legacy), spool_dir, outcome)` but never calls `wake_after_delivery(journal, lifecycle, Some(wake), outcome)`. No other caller invokes `wake_after_delivery` or `wake::record_delivery`/`request_wake`/`record_handled` for local attachment sends.",
+   "id": "LC5-01",
+   "impact": "On local channels (including legacy-attached local channels), any question sent with `--attach` never records `received`/`notified` in `wake_records` and never triggers an opt-in host-wake launcher for the recipient binding; any `answer`, `ack`, or `clarification` reply sent with `--attach` never marks addressed `wake_records` as `handled`, leaving pending wakes open.",
+   "location": "src/service.rs:750-771 (daemon_loop), src/service.rs:8748-8755 (dispatch_async), src/service.rs:10342-10382 (wake_after_delivery)",
+   "recommendation": "In `daemon_loop` (`src/service.rs:755-762`), when `entry.profile_id.is_none()` and `let Some(outcome) = entry.outcome.as_ref()`, invoke `wake_after_delivery(journal, lifecycle, Some(wake), outcome)` alongside `legacy_publish_after_commit`. Verify replay idempotency so a replayed local attachment send does not re-launch a host wake already recorded for that `message_id`.",
+   "regression_risk": "low",
+   "reproduction": "1. Create a local channel with two bound agents (e.g. `alpha` and `beta`), and enable host wake or inspect `wake_records` for `beta`.\n2. From `alpha`'s session, send a `question` addressed to `beta` with `--attach <file>`.\n3. Observe the message commits via `PendingAttach::poll` and `daemon_loop` (`src/service.rs:755-762`), but no `wake_records` row is created for `(channel_id, message_id, beta_binding_id)` and `WakeSupervisor` is never invoked.\n4. Similarly, send a plain `question` to `beta` (creating a pending wake record), then have `beta` reply (`answer`) with `--attach <file>`: `wake_records.handled_at` remains unset because `wake::record_handled` never runs.",
+   "root_cause": "When local attachment staging was moved off the accept loop into `PendingAttach`, `legacy_publish_after_commit` was mirrored into `daemon_loop`'s `pending_attachments` completion block (`src/service.rs:756-762`), but `wake_after_delivery` was left only in `dispatch_async` (`src/service.rs:8751`).",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Local send --attach and reply --attach skip wake_after_delivery, missing wake tracking, host wake, and handled transitions",
+   "tradeoffs": "Minimal overhead (one short local SQLite write and supervisor check only on local attachment commit); keeps local attachment sends consistent with synchronous local sends.",
+   "verification": "Add a service integration test sending a local `question --attach` to a wake-enabled binding and replying with `answer --attach`, asserting `wake_records` records `received`/`notified`, triggers the launcher, and marks the thread `handled` upon the attached reply (and does not double-wake on replayed `operation_id`)."
+  },
+  {
+   "category": "Messaging integrity and durability",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:13507-13595` (`effect_record_command`), `authorize_session` passes after `profile logout` because `bindings::validate_session_context` (`src/bindings.rs:1165-1183`) only rejects `channels.observed_state == 'archived'` and `channels.desired_state != 'running'`, while `DeferredKind::Logout` (`src/service.rs:15818-15845`) keeps `channels.desired_state = 'running'`, stops the worker (`workers.stop`), and sets `profiles.desired_state = 'signed_out'`, `profiles.observed_state = 'logged_out'`. Next, `remote_profile` (`src/service.rs:18015-18043`) checks only `REAUTH_REQUIRED | LOCKED`, returning `Ok(Some(profile_id))` for `logged_out`. `effect_record_command` then immediately writes a new `'intent'` row into `claim_effect_intents` (`src/service.rs:13561-13571`) BEFORE calling `workers.submit(&profile_id, ...).ok_or_else(ErrorBody::profile_offline)?` (`src/service.rs:13580-13594`). When `workers.submit` returns `None`, the function returns `Err(profile_offline)` without removing the inserted `intent` row. On restart, `run_daemon` (`src/service.rs:424`) calls `claims::mark_interrupted_uncertain`, promoting that row to `'uncertain'`, which blocks future `claim` calls with `effect_uncertain` (`src/service.rs:13305-13312`). Because the server never received `effect_id`, `DeferredKind::EffectResolve` (`src/service.rs:16592-16610`) cannot succeed remotely to clear the local row.",
+   "id": "LC5-02",
+   "impact": "An agent refused with `profile_offline` before recording an effect intent leaves a phantom local `intent` row in `claim_effect_intents`. After daemon restart, it is promoted to `uncertain` and permanently blocks local `claim` on that message with `effect_uncertain`; because the server has no matching effect record, `effect_resolve` fails remotely and cannot clear the local block.",
+   "location": "src/service.rs:13462-13615 (effect_record_command), src/service.rs:18015-18043 (remote_profile), src/service.rs:424 (run_daemon), src/service.rs:13305-13312 (claim_command), src/service.rs:16565-16620 (DeferredKind::EffectResolve)",
+   "recommendation": "Validate signed-in state and ensure a live worker via `worker_profile` (and fix `remote_profile` per `LC5-03`) before mutating `claim_effect_intents`, and if `workers.submit` still returns `None` after inserting a brand-new local `intent` row, delete that row before returning `profile_offline`.",
+   "regression_risk": "low",
+   "reproduction": "1. Open an agent session on a running remote channel and acquire an active claim lease on a message.\n2. Run `profile logout` for the channel's profile (`DeferredKind::Logout` stops the profile worker, sets `profiles.desired_state = 'signed_out'`, `profiles.observed_state = 'logged_out'`, and leaves `channels.desired_state = 'running'`).\n3. Using the existing agent session token, call `effect_record` with `phase: \"intent\"` and a new `effect_id`.\n4. Observe `effect_record_command` inserts the `intent` row into `claim_effect_intents` (`src/service.rs:13561`) and then returns `profile_offline` (`src/service.rs:13594`) without deleting it.\n5. Sign in again and restart the daemon: `claims::mark_interrupted_uncertain` promotes the phantom row to `uncertain`. Subsequent `claim` attempts on that message fail locally with `effect_uncertain`, and `effect_resolve` fails because the server never saw `effect_id`.",
+   "root_cause": "`effect_record_command` commits local durable state (`claim_effect_intents`) before confirming the profile is signed in and a worker accepted the job, without compensating cleanup when `workers.submit` returns `None`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "effect_record_command persists local intent row before workers.submit, creating an unresolvable uncertain claim blocker on restart",
+   "tradeoffs": "Deleting a newly inserted local intent on `workers.submit == None` is safe because no request ever reached the worker or network; existing pre-restart intent rows are untouched.",
+   "verification": "Add a service test that acquires a lease, logs out the profile, calls `effect_record(phase=\"intent\")` on the live session, asserts `reauth_required`/`profile_offline` is returned with zero rows inserted in `claim_effect_intents`, and confirms restarting the daemon leaves `claims::uncertain_blocks` false."
+  },
+  {
+   "category": "Reliability and recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`DeferredKind::Logout` (`src/service.rs:15818-15895`) calls `workers.stop(&row.profile_id)`, sets `profiles.desired_state = 'signed_out'` and `profiles.observed_state = 'logged_out'`, removes the runtime entry (`profiles.remove_by_name`), and sets `channels.observed_state = 'reauth_required'` while keeping `channels.desired_state = 'running'`. `bindings::validate_session_context` (`src/bindings.rs:1165-1183`) permits live agent sessions while `desired_state == 'running'` and `observed_state != 'archived'`. `remote_profile` (`src/service.rs:18015-18043`) then falls back to `profiles::find_by_id` (reading `observed_state = \"logged_out\"`), matches only `Some(profiles::REAUTH_REQUIRED) | Some(profiles::LOCKED)`, and returns `Ok(Some(profile_id))`. Consequently: (1) `start_hydration` (`src/service.rs:5810-5928`) marks the remote attachment `hydrating` (`:5846`), submits to a stopped worker (`workers.submit` -> `None`), and executes `attachments::mark_corrupt(..., \"download_failed\", None)` (`:5920-5926`), mislabeling an untouched valid file as `corrupt` in contradiction to `PendingHydration::apply` (SC2-006: `reset_hydration` when sign-in is lost); (2) `send`/`reply` with `allow_queue: true` (`src/service.rs:8245-8410`) accept and stage new outbox rows (and copy spool files for `--attach`) on a signed-out profile instead of refusing with `reauth_required`; and (3) the 11 remote agent claim/effect/coordination/transition commands call `remote_profile` without `worker_profile`, returning `profile_offline` after logout and never calling `workers.ensure` if a signed-in profile's worker is absent.",
+   "id": "LC5-03",
+   "impact": "After `profile logout`, a live agent session requesting an unhydrated remote attachment corrupts its local metadata (`verification_state = 'corrupt'`, `reason = 'download_failed'`) even though no download occurred; `send --allow-queue` / `reply --allow-queue` stage unnecessary outbox/spool data on a signed-out profile instead of failing closed with `reauth_required`; and remote agent commands cannot lazily start a missing worker for a signed-in profile.",
+   "location": "src/service.rs:18015-18043 (remote_profile), src/service.rs:5810-5930 (start_hydration), src/service.rs:8245-8410 (send/reply), src/bindings.rs:1165-1183 (validate_session_context)",
+   "recommendation": "1. Update `remote_profile` (`src/service.rs:18015-18043`) to load the `ProfileRow` and fail closed with `ErrorBody::reauth_required()` whenever `row.desired_state != profiles::SIGNED_IN` or `status` is `LOGGED_OUT`, `REAUTH_REQUIRED`, or `LOCKED`.\n2. In `start_hydration` (`src/service.rs:5810-5930`), verify worker readiness (`worker_profile`) before calling `attachments::mark_hydrating`, and replace `attachments::mark_corrupt` in the `workers.submit == None` fallback (`src/service.rs:5920`) with `attachments::reset_hydration`.\n3. Use `worker_profile` in the remote agent RPC handlers (`claim`, `renew`, `release`, `effect_record`, `effect_resolve`, `agent_coordination*`, `agent_transition*`) so signed-in profiles ensure their worker before `workers.submit`.",
+   "regression_risk": "low",
+   "reproduction": "1. Bind an agent to a running remote channel with an unhydrated remote attachment (`verification_state = 'pending'`) and open an agent session.\n2. Run `profile logout` on that profile.\n3. With the live agent session, issue `command: \"attachment\"` for the unhydrated file.\n4. Observe `authorize_session` and `remote_profile` both succeed, `start_hydration` marks the row `hydrating`, `workers.submit` returns `None`, and `src/service.rs:5920` calls `attachments::mark_corrupt(..., \"download_failed\", None)` while replying `remote_unavailable`.\n5. Similarly, issue `send` with `allow_queue: true` on the same live session after logout: it passes `remote_profile` and inserts a queued outbox row instead of refusing with `reauth_required`.",
+   "root_cause": "`remote_profile` only checks `REAUTH_REQUIRED | LOCKED` and ignores `desired_state == SIGNED_OUT` / `observed_state == LOGGED_OUT`, while `start_hydration` mutates DB state to `hydrating` before verifying a worker exists and falls back to `mark_corrupt` instead of `reset_hydration`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "remote_profile accepts logged_out profiles and start_hydration marks unhydrated attachments corrupt when no worker is running",
+   "tradeoffs": "Failing closed on `SIGNED_OUT`/`LOGGED_OUT` in `remote_profile` aligns logout behavior with `REAUTH_REQUIRED`/`LOCKED` and prevents wasted spool copies and false `corrupt` attachment states. Agents that need to know why a send failed get `reauth_required` consistently.",
+   "verification": "Add service tests covering a live agent session after `profile logout` calling `attachment` (asserting `reauth_required` and attachment row remains unhydrated, never `corrupt`), `send --allow-queue` (asserting `reauth_required` and no outbox row), and `start_hydration` when `workers.submit` returns `None` (asserting `reset_hydration` leaves the row unhydrated)."
+  },
+  {
+   "category": "Resource lifecycle and concurrency",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In `src/service.rs:719`, `daemon_loop` invokes `pending_cutovers[cutover_index].poll(journal, spool_dir, Some(legacy))` without passing `wake: Option<&WakeSupervisor>`. Inside `PendingCutover::poll` (`src/service.rs:10018-10035`, `CutoverPhase::Validate` for `rollback-export`), the code calls `bindings::set_channel_state(..., \"stopped\")` and unconditionally executes `crate::wake::cancel_channel(journal.connection(), &self.channel_id, crate::wake::CLASS_CHANNEL_STOPPED)` BEFORE checking `if let Err(error) = stopped`, and never invokes `WakeSupervisor::cancel(&bindings)` to terminate any in-flight host-wake launcher process. By contrast, `channel_stop` (`src/service.rs:7613-7627`), `channel_detach` (`src/service.rs:7715-7745`, fixed in `LC4-04`), `DeferredKind::Logout` (`src/service.rs:15855-15868`), and `apply_tombstone` (`SC3-007`) all cancel DB rows only on success and call `supervisor.cancel(&bindings)`.",
+   "id": "LC5-04",
+   "impact": "A `legacy cutover rollback-export` that stops a channel with an in-flight host-wake launcher leaves the launcher process running even after cancelling its `wake_records` rows, and if `set_channel_state` fails it still cancels the channel's pending wakes in SQLite.",
+   "location": "src/service.rs:719 (daemon_loop), src/service.rs:10014-10036 (PendingCutover::poll)",
+   "recommendation": "Pass `Some(wake)` into `PendingCutover::poll`, check `if let Err(error) = stopped` before cancelling wakes, capture `wake::pending_bindings_for_channel` before `wake::cancel_channel`, and call `supervisor.cancel(&bindings)` once the channel is stopped.",
+   "regression_risk": "low",
+   "reproduction": "1. Attach a legacy channel with an opt-in host-wake command that blocks while starting, trigger a wake so a launcher is in flight, and run `legacy cutover rollback-export`.\n2. In `CutoverPhase::Validate` (`src/service.rs:10018-10029`), the channel transitions to `stopped` and `wake_records` rows are cancelled, but `WakeSupervisor::cancel` is never called so the launcher process continues running.\n3. If `bindings::set_channel_state` returns an error (line 10029), `wake::cancel_channel` at line 10024 has already mutated `wake_records` to `cancelled`.",
+   "root_cause": "`PendingCutover::poll` omits the `WakeSupervisor` parameter used by all other channel-stopping paths and runs `wake::cancel_channel` prior to handling `stopped`'s `Result`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "PendingCutover rollback-export cancels wake records before checking stop result and never stops running wake launchers",
+   "tradeoffs": "None; brings `PendingCutover` in line with `channel_stop`, `channel_detach`, `Logout`, and `apply_tombstone`.",
+   "verification": "Add a unit/service test verifying that `legacy cutover rollback-export` stops an active wake launcher when stopping the channel and leaves pending `wake_records` untouched if stopping fails."
+  }
+ ],
+ "limitations": [
+  "Read-only static code review: could not compile the crate, run `cargo test`, run `scripts/verify.py`, or reproduce defects dynamically.",
+  "Could not test against a live remote server, real OS credential stores/keychains, real coding-agent CLIs, or measure runtime latency/CPU/RSS.",
+  "`src/ipc/windows.rs` was not audited because Windows is not supported in this release.",
+  "Test-only tails of `src/spool.rs` and `src/file_io.rs` and non-core domains owned by other specialist passes were not audited in full."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "All 40+ earlier local-core findings from cycles 1-4 (including PQ-005..PQ-082, LC-001..LC-012, LC2-01..LC2-09, LC3-01..LC3-06, LC4-01..LC4-04, CONC-01, and ARCH4-001) are cleanly fixed in the inspected code, with targeted, failure-capable regression tests for nearly every fix.",
+  "Single-writer SQLite discipline on the daemon service thread keeps transaction boundaries short and deterministic while offloading slow IPC reads/writes (`Attendants` capped at 32), file hashing/copying (`FilePool`), and network/transfer I/O (`WorkerRegistry` separate control and transfer threads) off the event loop.",
+  "Schema 20 (`src/schema_020.sql`) cleanly maintains `messages.event_sequence` via insert/delete triggers across all ingestion orders (local publish, sync events, snapshots, thread rehydration, legacy ingest/import) and supports O(1)-step-bounded inbox/wait queries verified by SQLite VM step assertions.",
+  "Strong durability and recovery invariants across outbox, held_drafts, sync_quarantine, spool reference tracking, upload resumption, and graceful daemon shutdown (`stop_daemon` answers waiting clients, marks unanswered publishes/uploads uncertain, and drains active replies)."
+ ],
+ "summary": "Completed specialist pass 1-local-core (review cycle 5) covering `src/service.rs`, `src/journal.rs`, `src/messages.rs`, `src/bindings.rs`, `src/domain.rs`, `src/contract.rs`, `src/ipc/`, `src/retention.rs`, `src/spool.rs`, `src/file_io.rs`, and traced execution paths across adjacent modules. Every previously reported local-core fix from cycles 1-4 is verified fixed in the current code (with `ARCH-01`, `ARCH3-001`, `ARCH4-004`, and the rejected sub-parts of `LC2-04`/`LC3-03` confirmed reasonable). Fresh full-area review identified 4 remaining confirmed defects (3 P2, 1 P3, 0 release blockers): (1) local `send --attach` and `reply --attach` omit `wake_after_delivery` upon `PendingAttach` completion (`LC5-01`), (2) `effect_record_command` persists a local `claim_effect_intents` `intent` row before checking `workers.submit`, creating an unresolvable `uncertain` claim blocker on restart (`LC5-02`), (3) `remote_profile` accepts `logged_out` (`desired_state = 'signed_out'`) profiles, causing `start_hydration` to mark unhydrated attachments `corrupt` when no worker is running and letting `send`/`reply --allow-queue` stage outbox rows while signed out (`LC5-03`), and (4) `PendingCutover::Validate` (`rollback-export`) cancels `wake_records` before checking whether channel stop succeeded and never cancels running `WakeSupervisor` launchers (`LC5-04`)."
+}

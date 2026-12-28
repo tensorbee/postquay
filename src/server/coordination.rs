@@ -65,6 +65,9 @@ pub const KIND_ACKNOWLEDGE: &str = "coordinator_acknowledge";
 /// JSON response at 64 KiB; the view stays well inside that with its envelope.
 pub const MAX_VIEW_BYTES: usize = 60 * 1024;
 
+/// How many unsettled effects one view shows, so they leave room for the rest.
+const MAX_VIEW_EFFECTS: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestInput {
     pub channel_id: String,
@@ -1741,6 +1744,46 @@ pub fn coordination_view_with(
     let transitions =
         crate::server::transitions::read_state(connection, channel_id, &caller_agents, now)?;
     let mut used = transitions.to_string().len();
+    // These stop work until somebody looks at them, so they come before what is
+    // only history. The oldest come first and make room when they are settled.
+    let unsettled = format!(
+        "FROM claim_effects WHERE channel_id = ?1 AND resolution IS NULL
+         AND (phase = 'uncertain' OR {})",
+        crate::server::claims::abandoned_effect("?2")
+    );
+    let mut uncertain_effects = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT effect_id, message_id, 'uncertain' {unsettled}
+                 ORDER BY created_at, effect_id LIMIT {MAX_VIEW_EFFECTS}"
+            ))
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![channel_id, rfc3339_utc(now)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            let (effect_id, work_id, phase) = row.map_err(|_| AuthError::Internal)?;
+            if !bounded_push(
+                &mut uncertain_effects,
+                json!({
+                    "effect_id": effect_id,
+                    "work_id": work_id,
+                    "phase": phase,
+                }),
+                &mut used,
+            ) {
+                break;
+            }
+        }
+    }
+
     let mut eligible = Vec::new();
     {
         let mut statement = connection
@@ -1850,42 +1893,6 @@ pub fn coordination_view_with(
         }
     }
 
-    let mut uncertain_effects = Vec::new();
-    {
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT effect_id, message_id, 'uncertain' FROM claim_effects
-                     WHERE channel_id = ?1 AND resolution IS NULL
-                       AND (phase = 'uncertain' OR {})
-                     ORDER BY created_at, effect_id",
-                crate::server::claims::abandoned_effect("?2")
-            ))
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, rfc3339_utc(now)], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        for row in rows {
-            let (effect_id, work_id, phase) = row.map_err(|_| AuthError::Internal)?;
-            if !bounded_push(
-                &mut uncertain_effects,
-                json!({
-                    "effect_id": effect_id,
-                    "work_id": work_id,
-                    "phase": phase,
-                }),
-                &mut used,
-            ) {
-                break;
-            }
-        }
-    }
-
     let mut assignments = Vec::new();
     {
         let mut statement = connection
@@ -1940,6 +1947,13 @@ pub fn coordination_view_with(
             .map(|total| (total - shown as i64).max(0))
             .map_err(|_| AuthError::Internal)
     };
+    let unsettled_effects: i64 = connection
+        .query_row(
+            &format!("SELECT count(*) {unsettled}"),
+            params![channel_id, rfc3339_utc(now)],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
     let omitted = json!({
         "assignments": omitted("work_assignments", "", assignments.len())?,
         "receipts": omitted(
@@ -1947,11 +1961,7 @@ pub fn coordination_view_with(
             &format!("AND recipient_agent_id IN ({OWN_AGENTS})"),
             receipts.len(),
         )?,
-        "uncertain_effects": omitted(
-            "claim_effects",
-            "AND phase = 'uncertain' AND resolution IS NULL",
-            uncertain_effects.len(),
-        )?,
+        "uncertain_effects": unsettled_effects - uncertain_effects.len() as i64,
         "eligible_members": omitted(
             "channel_memberships",
             "AND state = 'active' AND agent_id IN
@@ -3571,6 +3581,26 @@ mod tests {
                     CASE WHEN i > 1 THEN '2026-01-01T00:00:00Z' END, '2026-01-01T00:00:00Z'
              FROM n"
         ));
+        // One action was abandoned: its lease is over and nobody marked it.
+        for sql in [
+            "INSERT INTO claims
+             (channel_id, lease_id, message_id, holder_agent_id, session_id, device_id,
+              fencing, granted_at, expires_at, state)
+             VALUES (?1, '00000000-0000-4000-8000-0000000000a1',
+                     '00000000-0000-4000-8000-0000000000a2', ?2, '00000000-0000-4000-8000-0000000000a3',
+                     '00000000-0000-4000-8000-0000000000a4', 1,
+                     '1970-01-01T00:00:00Z', '1970-01-01T00:00:01Z', 'active')",
+            "INSERT INTO claim_effects
+             (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+              effect_ref, phase, created_at, updated_at)
+             VALUES (?1, '00000000-0000-4000-8000-0000000000ef', '00000000-0000-4000-8000-0000000000a2',
+                     '00000000-0000-4000-8000-0000000000a1', 1, ?2,
+                     'job', 'started', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        ] {
+            connection
+                .execute(sql, params![fixture.channel_id, fixture.member_agent])
+                .expect(sql);
+        }
         // The one being looked at comes first, whether or not it was read.
         let view = coordination_view_with(
             &connection,
@@ -3587,6 +3617,31 @@ mod tests {
         let shown = view["receipts"].as_array().map_or(0, Vec::len) as i64;
         assert!(shown > 0 && shown < 400, "{shown}");
         assert_eq!(view["omitted"]["receipts"].as_i64(), Some(400 - shown));
+        assert_eq!(view["uncertain_effects"].as_array().map(Vec::len), Some(1));
+        assert_eq!(view["omitted"]["uncertain_effects"].as_i64(), Some(0));
+        connection
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 149)
+                 INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 SELECT channel_id, printf('10000000-0000-4000-8000-%012d', i), message_id, lease_id, fencing,
+                        holder_agent_id, effect_ref, phase, created_at, updated_at
+                 FROM claim_effects, n",
+            )
+            .expect("more effects");
+        let view = coordination_view(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 11).now(),
+        )
+        .expect("view");
+        assert_eq!(
+            view["uncertain_effects"].as_array().map(Vec::len),
+            Some(MAX_VIEW_EFFECTS)
+        );
+        assert_eq!(view["omitted"]["uncertain_effects"].as_i64(), Some(50));
     }
 
     #[test]

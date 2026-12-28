@@ -280,6 +280,23 @@ fn a_new_person_needs_one_link_and_two_commands() {
     let ready = text(&sam.run_in(&inside, &["here", "--yes"], ""));
     assert!(ready.contains("in channel inside."), "{ready}");
 
+    // A folder whose name is not text is refused. It must not pass for the one
+    // that has the replacement character there.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let twin = sam.folder.path().join("caf\u{fffd}");
+        fs::create_dir(&twin).expect("folder");
+        text(&sam.run_in(&twin, &["here", "--yes"], ""));
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xff");
+        let odd = sam.folder.path().join(odd);
+        fs::create_dir(&odd).expect("folder");
+        for command in [&["run", "pwd"][..], &["here", "--yes"]] {
+            let refused = sam.run_in(&odd, command, "");
+            assert_eq!(error_code(&refused), "invalid_path", "{command:?}");
+        }
+    }
+
     // A computer the server disconnected says so, and a new link brings the
     // same profile and folders back.
     let before = profiles(&maya);

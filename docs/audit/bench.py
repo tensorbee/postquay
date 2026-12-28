@@ -11,7 +11,7 @@ os.chmod(ROOT,0o755)
 SESSION='''import json,subprocess,sys,time
 b,cmds=json.load(sys.stdin); out=[]
 for args,inp in cmds:
-    t=time.time(); r=subprocess.run([b,*args],input=inp,capture_output=True,text=True,pass_fds=(3,)); out.append(time.time()-t)
+    t=time.monotonic(); r=subprocess.run([b,*args],input=inp,capture_output=True,text=True,pass_fds=(3,)); out.append(time.monotonic()-t)
     if r.returncode: sys.exit(f"{args}: {r.stdout[-400:]} {r.stderr[-400:]}")
 print(json.dumps(out))'''
 R={}
@@ -40,9 +40,9 @@ class User:
         if ok and r.returncode: raise SystemExit(f'{a}: {r.returncode} {r.stdout[-600:]} {r.stderr[-600:]}')
         return r
     def start(s):
-        t=time.time(); s.p=sp.Popen([B,'service','start'],env=s.env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+        t=time.monotonic(); s.p=sp.Popen([B,'service','start'],env=s.env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         while '"state":"running"' not in s.run('service','status',ok=False).stdout.replace(' ',''): time.sleep(.005)
-        return time.time()-t
+        return time.monotonic()-t
     def here(s,folder,channel,agent,*x):
         d=f'{s.home}/{folder}'; os.makedirs(d,exist_ok=True); s.dir[agent]=d
         s.run('here','--channel',channel,'--agent',agent,'--yes',*x,cwd=d)
@@ -57,7 +57,7 @@ class User:
 def disk(u): return sum(os.path.getsize(os.path.join(p,f)) for p,_,fs in os.walk(u.home+'/pq') for f in fs)
 def timed(n,f):
     o=[]
-    for _ in range(n): t=time.time(); f(); o.append(time.time()-t)
+    for _ in range(n): t=time.monotonic(); f(); o.append(time.monotonic()-t)
     return o
 def idle(pid,secs=20):
     a=proc(pid); time.sleep(secs); b=proc(pid)
@@ -70,10 +70,14 @@ R['idle_empty']=idle(u.p.pid)
 R['run_wrapper']=pct(timed(30,lambda:u.run('run','true',cwd=u.dir['api'])))
 R['local_send_empty']=pct(u.sends('api','web',N))
 d0=disk(u); c0=u.db().execute('select count(*) from messages').fetchone()[0]
+FAILED=[]
 def fill(k):
-    u.sends('api','web',k,'x'*1000)
-t=time.time(); W=8; ts=[threading.Thread(target=fill,args=(HIST//W,)) for _ in range(W)]; [x.start() for x in ts]; [x.join() for x in ts]; dt=time.time()-t
+    try: u.sends('api','web',k,'x'*1000)
+    except BaseException as e: FAILED.append(e)  # a thread may not end the program
+t=time.monotonic(); W=8; ts=[threading.Thread(target=fill,args=(HIST//W,)) for _ in range(W)]; [x.start() for x in ts]; [x.join() for x in ts]; dt=time.monotonic()-t
+if FAILED: raise SystemExit(f'fill: {FAILED[0]}')
 c1=u.db().execute('select count(*) from messages').fetchone()[0]
+if c1-c0!=HIST//W*W: raise SystemExit(f'fill: {c1-c0} of {HIST//W*W} messages are stored')
 R['concurrent']={'senders':W,'sent':HIST//W*W,'stored':c1-c0,'per_s':round((c1-c0)/dt,1)}
 R['disk_bytes_per_1000B_message']=round((disk(u)-d0)/max(1,c1-c0))
 R['history']=c1
@@ -81,7 +85,7 @@ R['local_send_history']=pct(u.sends('api','web',N))
 R['inbox']=pct(u.batch('web',[[['agent','inbox','--json'],'']]*30))
 R['service_status']=pct(timed(30,lambda:u.run('service','status')))
 R['idle_history']=idle(u.p.pid)
-t=time.time(); u.p.send_signal(signal.SIGKILL); u.p.wait(); R['restart_after_kill_ms']=round(u.start()*1000,1)
+t=time.monotonic(); u.p.send_signal(signal.SIGKILL); u.p.wait(); R['restart_after_kill_ms']=round(u.start()*1000,1)
 R['kept_after_kill']=u.db().execute('select count(*) from messages').fetchone()[0]
 u.run('service','stop'); u.p.wait()
 # remote
@@ -93,9 +97,9 @@ def srv(*a):
     if r.returncode: raise SystemExit(f'{a} {r.stdout} {r.stderr}')
     return json.loads(r.stdout)
 def serve():
-    t=time.time(); p=sp.Popen([B,'serve'],env=se,stdin=sp.DEVNULL,stdout=open(sv+'/log','a'),stderr=sp.STDOUT)
+    t=time.monotonic(); p=sp.Popen([B,'serve'],env=se,stdin=sp.DEVNULL,stdout=open(sv+'/log','a'),stderr=sp.STDOUT)
     while sp.run(['curl','-fs','-o','/dev/null','http://127.0.0.1:8799/readyz']).returncode: time.sleep(.01)
-    return p,time.time()-t
+    return p,time.monotonic()-t
 p,_=serve()
 link=lambda o:(o.get('data') or o)['link']
 L1=link(srv('setup','--organisation','Acme','--name','Sam','--address','http://127.0.0.1:8799')); L2=link(srv('invite','Maya'))
@@ -105,18 +109,27 @@ prof=json.loads(sam.run('profile','list','--json',ok=False).stdout or '{}')
 sam.here('api','checkout','api'); maya.here('web','checkout','web'); time.sleep(2)
 R['remote_send']=pct(sam.sends('api','web',N//2))
 q=lambda:maya.db().execute('select count(*) from messages').fetchone()[0]
-lat=[]
+def counts(): return sam.db().execute('select count(*) from messages').fetchone()[0],q()
+def settled(secs=30):
+    """Wait until everything that was sent has arrived."""
+    t=time.monotonic()
+    while len(set(counts()))>1:
+        if time.monotonic()-t>secs: raise SystemExit(f'sent and arrived differ: {counts()}')
+        time.sleep(.05)
+settled(); lat=[]; late=0
 for _ in range(60):
-    c=q(); sam.send('api','web'); t=time.time()
-    while q()<=c and time.time()-t<10: time.sleep(.002)
-    lat.append(time.time()-t)
-R['remote_arrival_after_send_returns']=pct(lat)
-time.sleep(2); R['remote_counts']={'sam':sam.db().execute('select count(*) from messages').fetchone()[0],'maya':q()}
+    sent=json.loads(sam.send('api','web').stdout); m=(sent.get('data') or sent)['message_id']; t=time.monotonic()
+    here=lambda:maya.db().execute('select 1 from messages where message_id=?',(m,)).fetchone()
+    while not (found:=here()) and time.monotonic()-t<10: time.sleep(.002)
+    if found: lat.append(time.monotonic()-t)
+    else: late+=1  # never mixed with the measured ones
+R['remote_arrival_after_send_returns']={**pct(lat),'not_within_10_s':late} if lat else {'not_within_10_s':late}
+settled(); R['remote_counts']=dict(zip(('sam','maya'),counts()))
 R['server_idle_two_clients']=idle(p.pid); R['client_idle_remote']=idle(sam.p.pid)
 p.send_signal(signal.SIGKILL); p.wait(); p,s2=serve(); R['server_start_ms']=round(s2*1000,1)
-t=time.time(); r=1
-while r and time.time()-t<60: r=sam.send('api','web',ok=False).returncode
-R['send_works_after_server_restart_s']=round(time.time()-t,2)
+t=time.monotonic(); r=1
+while r and time.monotonic()-t<60: r=sam.send('api','web',ok=False).returncode
+R['send_works_after_server_restart_s']=round(time.monotonic()-t,2)
 for x in(sam,maya): x.run('service','stop'); x.p.wait()
-p.send_signal(signal.SIGTERM); t=time.time(); p.wait(); R['server_stop_ms']=round((time.time()-t)*1000,1)
+p.send_signal(signal.SIGTERM); t=time.monotonic(); p.wait(); R['server_stop_ms']=round((time.monotonic()-t)*1000,1)
 print(json.dumps(R,indent=1))

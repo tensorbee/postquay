@@ -200,7 +200,7 @@ fn state_after(
 /// Validate one reply against the kind/parent/actor table and return the state
 /// the thread reaches if it commits. `work_holder` is the current durable holder
 /// of the thread root's work row when one exists (F-036): it may acknowledge and
-/// answer in place of the original recipient, never resolve. `status_marker` is
+/// answer or ask back in place of the original recipient, never resolve. `status_marker` is
 /// the bounded marker for a `status` reply and empty for every other kind.
 pub fn validate_reply(
     kind: &str,
@@ -240,6 +240,7 @@ pub fn validate_reply(
         return Err(ReplyRuleError::ThreadResolved);
     }
     let participant = caller_agent == requester_agent
+        || work_holder == Some(caller_agent)
         || root.recipient_agent_id.as_deref() == Some(caller_agent)
         || thread.iter().any(|message| {
             message.sender_agent_id == caller_agent
@@ -376,17 +377,21 @@ pub fn validate_reply(
 /// The recipient the server or local journal stores for a reply. A reply is
 /// addressed to its parent's sender, except a clarification the caller sends on
 /// its own message: that addresses the other participant so it can be answered.
-/// A broadcast question keeps `None`, which lets any active non-requester answer.
+/// Work that changed hands addresses its current holder. A broadcast question
+/// keeps `None`, which lets any active non-requester answer.
 pub fn reply_recipient(
     kind: &str,
     thread: &[ThreadMessage],
     parent: &ThreadMessage,
     caller_agent: &str,
+    work_holder: Option<&str>,
 ) -> Option<String> {
     if kind == CLARIFICATION && parent.sender_agent_id == caller_agent {
         let root = root_of(thread)?;
         if root.sender_agent_id == caller_agent {
-            root.recipient_agent_id.clone()
+            work_holder
+                .map(str::to_owned)
+                .or_else(|| root.recipient_agent_id.clone())
         } else {
             Some(root.sender_agent_id.clone())
         }
@@ -804,18 +809,41 @@ mod tests {
     }
 
     #[test]
+    fn who_holds_the_work_now_asks_back_and_is_asked() {
+        let thread = vec![root()];
+        let asks = |agent, holder| {
+            validate_reply(
+                CLARIFICATION,
+                "root",
+                agent,
+                "account-c",
+                &thread,
+                holder,
+                "",
+            )
+            .is_ok()
+        };
+        assert!(asks("c", Some("c")));
+        assert!(!asks("c", Some("d")));
+        assert!(!asks("c", None));
+        let to = |holder| reply_recipient(CLARIFICATION, &thread, &thread[0], "a", holder);
+        assert_eq!(to(Some("c")).as_deref(), Some("c"));
+        assert_eq!(to(None).as_deref(), Some("b"));
+    }
+
+    #[test]
     fn a_requester_clarification_on_its_own_question_addresses_the_answerer() {
         let thread = vec![root()];
         let parent = &thread[0];
         assert_eq!(
-            reply_recipient(CLARIFICATION, &thread, parent, "a"),
+            reply_recipient(CLARIFICATION, &thread, parent, "a", None),
             Some("b".to_owned())
         );
         // A broadcast root keeps the clarification open to any non-requester.
         let mut broadcast = vec![root()];
         broadcast[0].recipient_agent_id = None;
         assert_eq!(
-            reply_recipient(CLARIFICATION, &broadcast, &broadcast[0], "a"),
+            reply_recipient(CLARIFICATION, &broadcast, &broadcast[0], "a", None),
             None
         );
         // A non-requester clarifying its own answer addresses the requester.
@@ -830,12 +858,12 @@ mod tests {
             "account-b",
         ));
         assert_eq!(
-            reply_recipient(CLARIFICATION, &answered, &answered[1], "b"),
+            reply_recipient(CLARIFICATION, &answered, &answered[1], "b", None),
             Some("a".to_owned())
         );
         // Every other reply addresses its parent's sender.
         assert_eq!(
-            reply_recipient(ANSWER, &thread, parent, "b"),
+            reply_recipient(ANSWER, &thread, parent, "b", None),
             Some("a".to_owned())
         );
     }

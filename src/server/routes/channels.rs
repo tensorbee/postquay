@@ -191,12 +191,20 @@ pub async fn roster(
     let now = state.clock().now();
     let result = tokio::task::spawn_blocking(move || {
         let connection = readers.get().map_err(|_| AuthError::Internal)?;
-        roster::roster(&connection, &context, &channel_id, now)
+        roster::roster_part(
+            &connection,
+            &context,
+            &channel_id,
+            now,
+            roster::MAX_SESSIONS,
+        )
     })
     .await;
     match result {
-        Ok(Ok(agents)) => Json(json!({
+        Ok(Ok((agents, truncated))) => Json(json!({
             "agents": agents.iter().map(roster_json).collect::<Vec<_>>(),
+            // Only the sessions seen last are listed then.
+            "truncated": truncated,
         }))
         .into_response(),
         Ok(Err(error)) => error.into_response(),

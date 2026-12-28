@@ -1487,22 +1487,36 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--ttl",
 ];
 
+/// The word after it goes to the launcher, whatever it is.
+const LAUNCHER_ARG: &str = "--launcher-arg";
+
+/// The words that are for Postquay: without what is passed on to a program,
+/// be it all that follows `--` or the word after `--launcher-arg`.
+fn own_words(args: &[String]) -> impl Iterator<Item = &String> {
+    let mut passed_on = false;
+    args.iter()
+        .filter(move |word| {
+            let own = !std::mem::take(&mut passed_on);
+            passed_on = own && *word == LAUNCHER_ARG;
+            own
+        })
+        .take_while(|word| *word != "--")
+}
+
 /// False when a flag is given twice or is followed by another flag instead of
 /// its value. Only `--launcher-arg` may repeat and take anything: it is passed on.
 fn flags_are_clear(args: &[String]) -> bool {
     let mut seen = HashSet::new();
-    let mut args = args.iter().take_while(|argument| *argument != "--");
+    let mut args = own_words(args);
     while let Some(flag) = args.next() {
-        if !flag.starts_with("--") {
+        if !flag.starts_with("--") || flag == LAUNCHER_ARG {
             continue;
         }
-        let passed_on = flag == "--launcher-arg";
-        if !passed_on && !seen.insert(flag) {
+        if !seen.insert(flag) {
             return false;
         }
         if FLAGS_WITH_VALUE.contains(&flag.as_str())
             && args.next().is_some_and(|value| value.starts_with("--"))
-            && !passed_on
         {
             return false;
         }
@@ -3337,8 +3351,6 @@ fn route_agent(args: &[String]) -> Route {
         Some(operation) => operation,
         None => return Route::Failure(ErrorBody::missing_command()),
     };
-    // One that forgot its input is told so; any other mistake is another one.
-    let without_stdin = !args.iter().any(|arg| arg == "--stdin");
     if !domain::AGENT_OPERATIONS.contains(&operation) {
         return Route::Failure(ErrorBody::unsupported());
     }
@@ -3428,7 +3440,8 @@ fn route_agent(args: &[String]) -> Route {
             {
                 Route::AgentEffectResolve
             }
-            [_, verb, ..] if without_stdin && (verb == "record" || verb == "resolve") => {
+            // It only forgot its input.
+            [_, verb, json] if (verb == "record" || verb == "resolve") && json == "--json" => {
                 Route::Failure(ErrorBody::stdin_required())
             }
             _ => Route::Failure(ErrorBody::unsupported_argument()),
@@ -3476,7 +3489,9 @@ fn route_agent(args: &[String]) -> Route {
             Err(error) => Route::Failure(error),
         },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
-        "resolve" if without_stdin => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" if exact(args, &["resolve", "--json"]) => {
+            Route::Failure(ErrorBody::stdin_required())
+        }
         _ => Route::Failure(ErrorBody::unsupported_argument()),
     }
 }
@@ -3855,10 +3870,7 @@ fn may_ask() -> bool {
 /// What follows `run` belongs to the program it names.
 fn wants_json(args: &[String]) -> bool {
     args.first().is_some_and(|command| command != "run")
-        && args
-            .iter()
-            .take_while(|argument| *argument != "--")
-            .any(|argument| argument == "--json")
+        && own_words(args).any(|argument| argument == "--json")
 }
 
 fn print_failure(envelope: &serde_json::Value) {
@@ -4599,7 +4611,9 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
             .and_then(|impact| impact.get("duty_count"))
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        count("will_be_unassigned"),
+        data.get("unassigned_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(count("will_be_unassigned") as i64),
     );
     if let Some(local) = data.get("local").and_then(Value::as_object) {
         eprintln!(
@@ -5486,7 +5500,8 @@ Run a server for your team:
   postquay server approve LINK_OR_ID
                                 Approve a deletion someone asked for.
                                 Every server command takes --config PATH,
-                                --organisation NAME and --json.
+                                --organisation NAME and --json. Only approve
+                                has no --organisation: the approval knows it.
 
 All commands:
   postquay connect LINK [--profile NAME] [--yes] [--json]
@@ -6387,6 +6402,8 @@ mod tests {
                 "unsupported_command",
             ),
             ("agent resolve --json", "stdin_required"),
+            ("agent resolve --bogus --json", "unsupported_command"),
+            ("agent effect record --bogus --json", "unsupported_command"),
         ] {
             match route(&words(line), line.starts_with("agent")) {
                 Route::Failure(error) => assert_eq!(error.code, code, "{line}"),
@@ -6414,6 +6431,17 @@ mod tests {
         assert!(wants_json(&words("doctor --json")));
         assert!(!wants_json(&words("run my-tool --json")));
         assert!(!wants_json(&words("session launch -- tool --json")));
+        // The launcher's own words, and one of ours after them.
+        assert!(!wants_json(&words("wake configure --launcher-arg --json")));
+        assert!(wants_json(&words(
+            "wake configure --launcher-arg -- --json"
+        )));
+        assert!(!flags_are_clear(&words(
+            "--launcher-arg -- --yes --launcher-arg --yes --yes"
+        )));
+        assert!(flags_are_clear(&words(
+            "--launcher-arg --json --launcher-arg --json --json"
+        )));
     }
 
     #[test]

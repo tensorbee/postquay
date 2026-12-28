@@ -29,7 +29,7 @@ export function Computers({ me }: { me: Me }) {
   const computers = useData<{ computers: Computer[] }>('/computers')
   const [link, setLink] = useState<string>()
   const [leaving, setLeaving] = useState<Computer>()
-  const { busy, error, run, clear } = useAction()
+  const { busy, error, late, run, clear } = useAction()
   return (
     <Page
       title="Computers"
@@ -48,7 +48,7 @@ export function Computers({ me }: { me: Me }) {
         ) : null
       }
     >
-      <Problem>{leaving ? undefined : (error ?? computers.error)}</Problem>
+      <Problem>{late ?? (leaving ? undefined : (error ?? computers.error))}</Problem>
       {computers.data ? (
         <Rows>
           {computers.data.computers.map((computer) => (
@@ -114,13 +114,15 @@ export function Computers({ me }: { me: Me }) {
         <div className="flex gap-3">
           <Button
             disabled={busy}
-            onClick={() =>
+            onClick={() => {
+              if (!leaving) return
               void run(async () => {
-                await api('DELETE', `/computers/${leaving!.device_id}`)
-                setLeaving(undefined)
+                await api('DELETE', `/computers/${leaving.device_id}`)
+                // Another one may have been chosen since.
+                setLeaving((now) => (now === leaving ? undefined : now))
                 await computers.reload()
-              })
-            }
+              }, `Disconnect ${leaving.name}`)
+            }}
           >
             Disconnect
           </Button>
@@ -155,7 +157,7 @@ function Keys({ me }: { me: Me }) {
   const [label, setLabel] = useState('')
   const [account, setAccount] = useState(me.account_id)
   const [days, setDays] = useState('90')
-  const { busy, error, run, clear } = useAction()
+  const { busy, error, late, run, clear } = useAction()
   // A key acts as its owner, so nobody makes one for another person here.
   const workloads =
     people.data?.people.filter((person) => person.workload && person.state === 'active') ?? []
@@ -184,7 +186,7 @@ function Keys({ me }: { me: Me }) {
         ) : null
       }
     >
-      <Problem>{adding ? undefined : (error ?? keys.error)}</Problem>
+      <Problem>{late ?? (adding ? undefined : (error ?? keys.error))}</Problem>
       {keys.data?.keys.length ? (
         <Rows>
           {keys.data.keys.map((key) => (
@@ -254,7 +256,7 @@ function Keys({ me }: { me: Me }) {
                   }),
                 )
                 await keys.reload()
-              })
+              }, 'Create key')
             }}
           >
             <Field

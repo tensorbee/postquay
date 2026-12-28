@@ -544,6 +544,9 @@ fn path_argument(path: &Path) -> Result<String, BackupError> {
         .ok_or_else(BackupError::encryptor_unavailable)
 }
 
+/// Next to the leases; it stays when no backup runs.
+const BACKUP_LOCK: &str = "backup.lock";
+
 /// One held maintenance lease: `maintenance/lease-<backup_id>.json`, 0600, with
 /// an owner process, a creation time and an expiry of at most six hours
 /// (S5-R6). It is renewed while the backup runs and removed on success or a
@@ -554,6 +557,8 @@ pub struct Lease {
     backup_id: String,
     created_at: i64,
     renewed_at: std::cell::Cell<i64>,
+    /// Held as long as the backup runs, and freed by the system if it dies.
+    _lock: std::fs::File,
 }
 
 impl Lease {
@@ -564,6 +569,19 @@ impl Lease {
     ) -> Result<Self, BackupError> {
         let directory = data_dir.join(uploads::MAINTENANCE_DIR);
         server_fs::prepare_state_dir(&directory).map_err(|_| BackupError::write_failed())?;
+        // The lease files tell the clean-up jobs that a backup runs. Only a lock
+        // keeps two that start at the same moment apart.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(directory.join(BACKUP_LOCK))
+            .map_err(|_| BackupError::write_failed())?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(BackupError::in_progress()),
+            Err(std::fs::TryLockError::Error(_)) => return Err(BackupError::write_failed()),
+        }
         let now = epoch_seconds(clock.now());
         remove_expired_leases(&directory, now)?;
         if first_active_lease(&directory, now, Some(backup_id))?.is_some() {
@@ -573,21 +591,12 @@ impl Lease {
         let path = directory.join(format!("{}{backup_id}.json", uploads::LEASE_PREFIX));
         write_lease_file(&path, backup_id, now, now + LEASE_SECONDS)?;
 
-        // Two backups can pass the check above at the same instant. The
-        // lexicographically smaller backup ID wins; the other removes its own
-        // lease and reports `backup_in_progress`.
-        if let Some((other, _)) = first_active_lease(&directory, now, Some(backup_id))?
-            && other.as_str() < backup_id
-        {
-            let _ = std::fs::remove_file(&path);
-            return Err(BackupError::in_progress());
-        }
-
         Ok(Self {
             path,
             backup_id: backup_id.to_owned(),
             created_at: now,
             renewed_at: std::cell::Cell::new(now),
+            _lock: lock,
         })
     }
 
@@ -1344,6 +1353,34 @@ fn restore_into(
         if table_exists(&transaction, table) {
             transaction
                 .execute(&format!("UPDATE {table} SET {change}"), params![now_text])
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+    }
+    // The server that this copy replaces may have announced deletions the copy
+    // does not know. A computer that saw them would skip new ones under the same
+    // numbers, so numbering goes on from the time: a channel never announces one
+    // deletion each second. A trim under way continues from there.
+    if table_exists(&transaction, "channel_retention") {
+        let now_seconds = clock
+            .now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        transaction
+            .execute(
+                "UPDATE channel_retention SET revision = MAX(revision + 1, ?1), updated_at = ?2",
+                params![now_seconds, now_text],
+            )
+            .map_err(|_| BackupError::restore_failed())?;
+        if table_exists(&transaction, "trim_jobs") {
+            transaction
+                .execute(
+                    "UPDATE trim_jobs SET retention_revision =
+                         (SELECT r.revision FROM channel_retention r
+                          WHERE r.channel_id = trim_jobs.channel_id)
+                     WHERE phase NOT IN ('completed', 'failed', 'cancelled')
+                       AND channel_id IN (SELECT channel_id FROM channel_retention)",
+                    [],
+                )
                 .map_err(|_| BackupError::restore_failed())?;
         }
     }
@@ -3153,6 +3190,24 @@ mod tests {
                     params![fixture.org_id, account_id, fixture.device_id, now, later],
                 )
                 .unwrap();
+            // A trim that was under way.
+            connection
+                .execute(
+                    "INSERT INTO trim_jobs
+                     (job_id, channel_id, org_id, source, actor_account_id, generation,
+                      retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                      checkpoint_json, counts_json, report_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'restore', NULL, 1, 0, '', 0, ?4, 'retiring',
+                             '{}', '{}', '{}', ?5, ?5)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        fixture.channel_id,
+                        fixture.org_id,
+                        "0".repeat(64),
+                        now
+                    ],
+                )
+                .unwrap();
             // An unused channel invitation, and a purge with its second approval.
             let ticket = uuid::Uuid::new_v4().to_string();
             connection
@@ -3277,6 +3332,11 @@ mod tests {
             "SELECT count(*) FROM invitations WHERE state = 'pending'",
             "SELECT count(*) FROM lifecycle_tickets WHERE consumed_at IS NULL",
             "SELECT count(*) - 1 FROM purge_approvals",
+            // No number that the replaced server announced comes again, and the
+            // trim goes on from the new one.
+            "SELECT count(*) FROM channel_retention WHERE revision < 1767225600",
+            "SELECT count(*) - 1 FROM trim_jobs j JOIN channel_retention r
+             ON r.channel_id = j.channel_id AND r.revision = j.retention_revision",
         ] {
             assert_eq!(
                 connection

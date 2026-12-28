@@ -760,9 +760,12 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     }
     // One that starts, ends or is stuck does not answer, and still writes its
     // journal. Only its lock tells when it is gone.
-    if running.join(crate::ipc::LOCK_FILE).exists() {
-        wait_until_stopped(&running, STOP_TIMEOUT)?;
-    }
+    // It is kept until the programs are gone, so that nothing starts again.
+    let mut held = if ran_here(&running) {
+        Some(wait_until_stopped(&running, STOP_TIMEOUT)?)
+    } else {
+        None
+    };
     let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
         .map_err(|_| ErrorBody::uninstall_conflict())?
         .is_some();
@@ -798,9 +801,14 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
         && state.exists()
     {
         state_present = true;
+        if cfg!(windows) {
+            // An open file cannot be deleted there, and no program is left.
+            held = None;
+        }
         fs::remove_dir_all(&state).map_err(|_| ErrorBody::uninstall_conflict())?;
         data_purged = true;
     }
+    drop(held);
 
     Ok(UninstallReport {
         removed_files,
@@ -1715,10 +1723,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
         false,
     );
     if result.is_err() {
-        let _ = cleanup_staging(&root);
-        pending.phase = PHASE_FAILED.to_owned();
-        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-        let _ = write_pending(&root, &pending);
+        fail_pending(&root, &mut pending);
     }
     drop(lock);
     result.map(|mut report| {
@@ -1749,12 +1754,14 @@ pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, Erro
                 PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK
             )
     });
-    let recovered = recover_pending_locked(&root, state, false);
+    // Before the update is marked as finished: after that nothing tells any more
+    // whose pause it was. Nothing is sent until this start is through.
     if pause_is_ours {
         crate::lifecycle::Lifecycle::load(state)
             .and_then(|mut lifecycle| lifecycle.set_paused(false))
             .map_err(|_| write_failed())?;
     }
+    let recovered = recover_pending_locked(&root, state, false);
     drop(lock);
     recovered
 }
@@ -1856,7 +1863,17 @@ fn recover_pending_locked(
 /// Every recovery path that cannot finish marks the journal terminal and
 /// removes the referenced staging tree, so a later command never fails on a
 /// stale journal (S11-R12).
+///
+/// Once the new release is in use, only its health check may turn it down, and
+/// that sets the phase itself. Anything else that went wrong, such as a full
+/// disk, leaves the update to be finished later, with all it needs for that.
 fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
+    if matches!(
+        pending.phase.as_str(),
+        PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED | PHASE_COMMITTED
+    ) {
+        return;
+    }
     pending.phase = PHASE_FAILED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     let _ = write_pending(root, pending);
@@ -2021,6 +2038,8 @@ fn run_update(
     let prior = if resume && pending.prior_service_state != "unknown" {
         // The interrupted run may have stopped the service already.
         pending.prior_service_state.clone()
+    } else if spawn_service {
+        prior_service_state(state_dir)
     } else {
         service_state()
     };
@@ -2033,16 +2052,21 @@ fn run_update(
     if prior == "running" {
         let _ = service::pause();
     }
-    if spawn_service
-        && (prior == "running" || paused)
-        && let Err(error) = stop_service_and_wait(state_dir)
-    {
-        // The old program still runs, so nothing may change underneath it.
-        if !paused {
-            let _ = service::resume();
+    // A service that finishes the update while it starts holds the lock itself.
+    let held = if spawn_service {
+        match stop_service_and_hold(state_dir) {
+            Ok(held) => held,
+            Err(error) => {
+                // The old program still runs, so nothing may change underneath it.
+                if prior == "running" {
+                    let _ = service::resume();
+                }
+                return Err(error);
+            }
         }
-        return Err(error);
-    }
+    } else {
+        None
+    };
 
     // The new program changes the journal when it knows a newer schema, and the
     // old one cannot read the result. Copy it now that nothing writes to it.
@@ -2050,6 +2074,7 @@ fn run_update(
         match snapshot(None) {
             Ok(report) => pending.snapshot_id = Some(report.snapshot_id),
             Err(error) => {
+                drop(held);
                 let _ = restart_prior_service(&prior, paused, spawn_service);
                 return Err(error);
             }
@@ -2061,12 +2086,18 @@ fn run_update(
 
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
         let _ = restore_current(root, &pending.from_version);
+        drop(held);
         let _ = restart_prior_service(&prior, paused, spawn_service);
         return Err(error);
     }
     pending.phase = PHASE_REPLACED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-    write_pending(root, pending)?;
+    let recorded = write_pending(root, pending);
+    drop(held);
+    if let Err(error) = recorded {
+        let _ = restart_prior_service(&prior, paused, spawn_service);
+        return Err(error);
+    }
 
     finish_replacement(
         root,
@@ -2140,9 +2171,11 @@ fn finish_replacement(
     if let Err(error) = health {
         // In `service start` recovery no daemon is running, and the state lock
         // is already held by this process, so never send a stop request there.
-        if spawn_service {
-            let _ = stop_service_and_wait(state_dir);
-        }
+        let held = if spawn_service {
+            stop_service_and_hold(state_dir).ok().flatten()
+        } else {
+            None
+        };
         let _ = restore_current(root, &pending.from_version);
         // The previous program must be able to read the journal it gets back.
         let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
@@ -2150,8 +2183,10 @@ fn finish_replacement(
             && let Some(snapshot_id) = pending.snapshot_id.as_deref()
             && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
         {
+            pending.phase = PHASE_FAILED.to_owned();
             return Err(restore_error);
         }
+        drop(held);
         let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         let mut failed = error.clone();
         failed.description = format!(
@@ -2166,6 +2201,10 @@ fn finish_replacement(
         return Err(failed);
     }
 
+    // Messages flow again also when the rest cannot be written down.
+    if spawn_service && prior == "running" {
+        let _ = service::resume();
+    }
     pending.phase = PHASE_HEALTH_CHECKED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
@@ -2180,10 +2219,6 @@ fn finish_replacement(
         state,
     )?);
     write_pending(root, pending)?;
-
-    if spawn_service && prior == "running" {
-        let _ = service::resume();
-    }
 
     let fingerprint = journal_fingerprint(state_dir).unwrap_or_default();
     let compiled =
@@ -2215,6 +2250,14 @@ fn finish_replacement(
     if next.previous_version.as_deref() == Some(manifest.version.as_str()) {
         next.previous_version = state.previous_version.clone();
         next.previous_seq = state.previous_seq;
+    }
+    if state.current_version == manifest.version {
+        // An earlier attempt got this far: what was current before is not in
+        // `current_*` any more.
+        next.previous_schema_min = state.previous_schema_min;
+        next.previous_schema_max = state.previous_schema_max;
+        next.previous_protocol_major = state.previous_protocol_major;
+        next.previous_archive_sha256 = state.previous_archive_sha256.clone();
     }
     write_update_state(root, &next)?;
     update_install_record(
@@ -2366,8 +2409,8 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         .journal_fingerprint
         .as_deref()
         .is_some_and(|recorded| recorded != fingerprint);
-    if newer_writes {
-        return Err(ErrorBody::rollback_would_lose_writes().with_details(json!({
+    let would_lose_writes = || {
+        ErrorBody::rollback_would_lose_writes().with_details(json!({
             "current_release": state.current_version,
             "previous_release": previous,
             "queued": queued,
@@ -2376,33 +2419,47 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 "keep the current release",
                 "or restore the pre-update snapshot explicitly and accept the data loss"
             ],
-        })));
+        }))
+    };
+    if newer_writes {
+        return Err(would_lose_writes());
     }
 
-    let prior = service_state();
+    let prior = prior_service_state(&state_dir);
     let prior_state = if prior == "unknown" {
         state.last_service_state.clone()
     } else {
         prior
     };
     let mut snapshot_restored = false;
+    let lock_held;
     if schema > state.previous_schema_max || schema < state.previous_schema_min {
         let snapshot_id = state
             .snapshot_id
             .as_deref()
             .ok_or_else(ErrorBody::rollback_unavailable)?;
-        stop_for_rollback(&state_dir, &prior_state)?;
-        if let Err(error) = restore_snapshot(&state_dir, snapshot_id) {
+        lock_held = stop_for_rollback(&state_dir, &prior_state)?;
+        // The service could still take messages after the first look. Now it is
+        // gone and cannot come back, so this one counts.
+        let restored = if journal_fingerprint(&state_dir).unwrap_or_default() == fingerprint {
+            restore_snapshot(&state_dir, snapshot_id)
+        } else {
+            Err(would_lose_writes())
+        };
+        if let Err(error) = restored {
             // The journal is as it was, so the current program can go on.
+            drop(lock_held);
             let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
             return Err(error);
         }
         snapshot_restored = true;
     } else {
-        stop_for_rollback(&state_dir, &prior_state)?;
+        lock_held = stop_for_rollback(&state_dir, &prior_state)?;
     }
 
-    if let Err(error) = activate_release(&root, &previous, &previous_binary) {
+    let activated = activate_release(&root, &previous, &previous_binary);
+    drop(lock_held);
+    if let Err(error) = activated {
         let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
         return Err(ErrorBody::rollback_failed().with_details(json!({
             "reason": error.description,
@@ -2430,7 +2487,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     })();
     if let Err(error) = health {
         // Best effort: keep the current release active again.
-        let _ = stop_service_and_wait(&state_dir);
+        let held = stop_service_and_hold(&state_dir).ok().flatten();
         let _ = activate_release(
             &root,
             &state.current_version,
@@ -2439,6 +2496,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 .join(&state.current_version)
                 .join(BIN_NAME),
         );
+        drop(held);
         let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
         return Err(ErrorBody::rollback_failed().with_details(json!({
             "reason": error.description,
@@ -2860,18 +2918,61 @@ fn service_state() -> String {
     }
 }
 
-/// Stop the service and wait until its process is gone. Only the lock proves
-/// that: a service that does not answer may still be running.
-fn stop_service_and_wait(state_dir: &Path) -> Result<(), ErrorBody> {
-    let _ = service::stop();
-    wait_until_stopped(state_dir, STOP_TIMEOUT)
+/// `service_state` before files are replaced. One that is only starting does not
+/// answer yet, and neither does one that is stuck, but both hold the lock.
+fn prior_service_state(state_dir: &Path) -> String {
+    let state = service_state();
+    // To try the lock makes its file, so not where no service ever ran.
+    if matches!(state.as_str(), "running" | "paused")
+        || !ran_here(state_dir)
+        || !matches!(
+            crate::ipc::acquire_lock(state_dir),
+            Err(crate::ipc::Error::AlreadyRunning)
+        )
+    {
+        return state;
+    }
+    let paused = crate::lifecycle::Lifecycle::load(state_dir)
+        .is_ok_and(|lifecycle| lifecycle.preferences().paused);
+    if paused { "paused" } else { "running" }.to_owned()
 }
 
-fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<(), ErrorBody> {
+/// Whether a service ever started with this folder. The first thing it does is
+/// to make its lock.
+fn ran_here(state_dir: &Path) -> bool {
+    [crate::ipc::LOCK_FILE, crate::ipc::JOURNAL_FILE]
+        .iter()
+        .any(|name| state_dir.join(name).exists())
+}
+
+/// Stop the service and keep its lock. Only the lock proves that the process is
+/// gone, and while it is held no other one starts. `None` when no service
+/// ever ran here.
+fn stop_service_and_hold(state_dir: &Path) -> Result<Option<fs::File>, ErrorBody> {
+    if !ran_here(state_dir) {
+        return Ok(None);
+    }
+    if let Ok(lock) = crate::ipc::acquire_lock(state_dir) {
+        return Ok(Some(lock));
+    }
+    let asked_before = crate::lifecycle::Lifecycle::load(state_dir)
+        .is_ok_and(|lifecycle| lifecycle.preferences().manual_stop);
+    let _ = service::stop();
+    let lock = wait_until_stopped(state_dir, STOP_TIMEOUT)?;
+    // This stop is not the user's wish: a login item may start the service
+    // again when this process does not get to it.
+    if !asked_before {
+        let _ = crate::lifecycle::Lifecycle::load(state_dir)
+            .and_then(|mut lifecycle| lifecycle.set_manual_stop(false));
+    }
+    Ok(Some(lock))
+}
+
+fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<fs::File, ErrorBody> {
     let deadline = Instant::now() + limit;
     loop {
         match crate::ipc::acquire_lock(state_dir) {
-            Ok(_) => return Ok(()),
+            Ok(lock) => return Ok(lock),
             Err(_) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -2886,14 +2987,11 @@ fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<(), ErrorBody
     }
 }
 
-fn stop_for_rollback(state_dir: &Path, prior: &str) -> Result<(), ErrorBody> {
+fn stop_for_rollback(state_dir: &Path, prior: &str) -> Result<Option<fs::File>, ErrorBody> {
     if prior == "running" {
         let _ = service::pause();
     }
-    if prior != "running" && prior != "paused" {
-        return Ok(());
-    }
-    let stopped = stop_service_and_wait(state_dir);
+    let stopped = stop_service_and_hold(state_dir);
     if stopped.is_err() && prior == "running" {
         let _ = service::resume();
     }
@@ -3033,29 +3131,37 @@ fn doctor_check_bounds(binary: &Path, schema_min: i64, schema_max: i64) -> Resul
             "check": "doctor",
         })));
     }
-    if let Some(protocol) = report.get("protocol_major").and_then(Value::as_u64)
-        && protocol != crate::domain::PROTOCOL_VERSION
-    {
+    let protocol = report.get("protocol_major").and_then(Value::as_u64);
+    if protocol != Some(crate::domain::PROTOCOL_VERSION) {
         return Err(ErrorBody::update_health_failed().with_details(json!({
             "check": "protocol_major",
             "found": protocol,
         })));
     }
-    if let Some(schema) = report.get("schema_version").and_then(Value::as_i64)
-        && (schema < schema_min || schema > schema_max)
-    {
+    // `null` where there is no journal yet.
+    let schema = report.get("schema_version");
+    if !schema.is_some_and(|schema| {
+        schema.is_null()
+            || schema
+                .as_i64()
+                .is_some_and(|schema| (schema_min..=schema_max).contains(&schema))
+    }) {
         return Err(ErrorBody::update_health_failed().with_details(json!({
             "check": "schema",
             "found": schema,
         })));
     }
-    if report
+    if !report
         .get("checks")
         .and_then(Value::as_array)
         .is_some_and(|checks| {
-            checks
-                .iter()
-                .any(|check| check.get("status").and_then(Value::as_str) == Some("fail"))
+            !checks.is_empty()
+                && checks.iter().all(|check| {
+                    check
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|status| status != "fail")
+                })
         })
     {
         return Err(ErrorBody::update_health_failed().with_details(json!({
@@ -3539,6 +3645,27 @@ mod update_tests {
         assert!(free_space_allows(HEADROOM_BYTES, HEADROOM_BYTES));
     }
 
+    fn sample_pending() -> PendingUpdate {
+        PendingUpdate {
+            phase: PHASE_REQUESTED.to_owned(),
+            from_version: "0.1.0".to_owned(),
+            to_version: "0.1.1".to_owned(),
+            target: env!("POSTQUAY_TARGET").to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 1,
+            local_schema_min: 1,
+            local_schema_max: 19,
+            protocol_major: 1,
+            snapshot_id: None,
+            prior_service_state: "running".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: Some("staging-test".to_owned()),
+            trust_rotation_seq: Some(4),
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        }
+    }
+
     #[test]
     fn every_phase_round_trips_and_an_unknown_phase_is_refused() {
         for phase in [
@@ -3556,21 +3683,7 @@ mod update_tests {
         ] {
             let pending = PendingUpdate {
                 phase: phase.to_owned(),
-                from_version: "0.1.0".to_owned(),
-                to_version: "0.1.1".to_owned(),
-                target: env!("POSTQUAY_TARGET").to_owned(),
-                archive_sha256: "0".repeat(64),
-                archive_size: 1,
-                local_schema_min: 1,
-                local_schema_max: 19,
-                protocol_major: 1,
-                snapshot_id: None,
-                prior_service_state: "running".to_owned(),
-                prior_channel_states: Vec::new(),
-                staging: Some("staging-test".to_owned()),
-                trust_rotation_seq: Some(4),
-                started_at: "2026-01-01T00:00:00Z".to_owned(),
-                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+                ..sample_pending()
             };
             let parsed = PendingUpdate::from_json(&pending.to_json()).unwrap();
             assert_eq!(parsed.phase, phase);
@@ -3666,8 +3779,42 @@ mod update_tests {
         let limit = Duration::from_millis(60);
         let refused = wait_until_stopped(directory.path(), limit).unwrap_err();
         assert_eq!(refused.code, "service_still_running");
+        let unused = tempdir().unwrap();
+        prior_service_state(unused.path());
+        assert!(stop_service_and_hold(unused.path()).unwrap().is_none());
+        assert_eq!(fs::read_dir(unused.path()).unwrap().count(), 0);
+        // It does not answer, as one that only starts.
+        assert_eq!(prior_service_state(directory.path()), "running");
         drop(lock);
-        wait_until_stopped(directory.path(), limit).unwrap();
+        let held = stop_service_and_hold(directory.path()).unwrap();
+        assert!(held.is_some());
+        assert!(
+            crate::ipc::acquire_lock(directory.path()).is_err(),
+            "nothing starts while files are replaced"
+        );
+        drop(held);
+        assert!(crate::ipc::acquire_lock(directory.path()).is_ok());
+    }
+
+    #[test]
+    fn an_update_in_use_is_finished_later_when_it_cannot_be_recorded() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let staging = root.join("updates/staging-live");
+        for (phase, kept) in [
+            (PHASE_VERIFIED, false),
+            (PHASE_REPLACED, true),
+            (PHASE_HEALTH_CHECKED, true),
+        ] {
+            std::fs::create_dir_all(&staging).unwrap();
+            let mut pending = PendingUpdate {
+                phase: phase.to_owned(),
+                ..sample_pending()
+            };
+            fail_pending(root, &mut pending);
+            assert_eq!(staging.exists(), kept, "{phase}");
+            assert_eq!(pending.phase == PHASE_FAILED, !kept, "{phase}");
+        }
     }
 
     #[test]
@@ -3720,16 +3867,39 @@ mod update_tests {
             fs::write(&answer, text).expect("answer");
             doctor_check_bounds(&binary, 1, 20).is_ok()
         };
-        let good = r#"{"ok":true,"data":{"ok":true,"schema_version":20,"checks":[]}}"#;
-        assert!(check(good));
+        let report = |protocol: &str, schema: &str, checks: &str| {
+            format!(r#"{{"ok":true,"data":{{"ok":true{protocol}{schema}{checks}}}}}"#)
+        };
+        let protocol = format!(r#","protocol_major":{}"#, crate::domain::PROTOCOL_VERSION);
+        let (schema, checks) = (
+            r#","schema_version":20"#,
+            r#","checks":[{"status":"pass"}]"#,
+        );
+        assert!(check(&report(&protocol, schema, checks)));
+        // A computer without a journal.
+        assert!(check(&report(
+            &protocol,
+            r#","schema_version":null"#,
+            checks
+        )));
+        for bad in [
+            report("", schema, checks),
+            report(r#","protocol_major":99"#, schema, checks),
+            report(&protocol, "", checks),
+            report(&protocol, r#","schema_version":"20""#, checks),
+            report(&protocol, r#","schema_version":21"#, checks),
+            report(&protocol, schema, ""),
+            report(&protocol, schema, r#","checks":[]"#),
+            report(&protocol, schema, r#","checks":[{}]"#),
+            report(&protocol, schema, r#","checks":[{"status":"fail"}]"#),
+        ] {
+            assert!(!check(&bad), "{bad}");
+        }
         for bad in [
             "{}",
             r#"{"ok":true}"#,
             r#"{"ok":false,"data":{"ok":true}}"#,
             r#"{"ok":true,"data":{"ok":false}}"#,
-            r#"{"ok":true,"data":{"ok":true,"schema_version":21}}"#,
-            r#"{"ok":true,"data":{"ok":true,"protocol_major":99}}"#,
-            r#"{"ok":true,"data":{"ok":true,"checks":[{"status":"fail"}]}}"#,
         ] {
             assert!(!check(bad), "{bad}");
         }

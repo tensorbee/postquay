@@ -316,7 +316,7 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         draw_form(f, form, area);
     }
     if let Some(form) = &state.coord_form {
-        draw_coord_form(f, form, area);
+        draw_coord_form(f, state, form, area);
     }
     if state.show_help {
         draw_help(f, state, area);
@@ -390,6 +390,18 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 
 /// A centred window that is as tall as its text needs after wrapping.
 fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, width: u16, area: Rect) {
+    draw_scrolled_popup(f, title, lines, width, area, 0);
+}
+
+/// The same for text that may not fit. Returns how far it can be scrolled.
+fn draw_scrolled_popup(
+    f: &mut Frame,
+    title: &str,
+    lines: Vec<Line>,
+    width: u16,
+    area: Rect,
+    scroll: usize,
+) -> usize {
     let width = area.width.clamp(1, width);
     let block = card(title.into(), MINT);
     let inside = block.inner(Rect::new(0, 0, width, area.height));
@@ -403,8 +415,11 @@ fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, width: u16, area: Re
         width,
         height,
     );
+    let hidden = rows.saturating_add(frame).saturating_sub(height);
+    let scroll = (scroll as u16).min(hidden);
     f.render_widget(Clear, popup);
-    f.render_widget(text.block(block), popup);
+    f.render_widget(text.block(block).scroll((scroll, 0)), popup);
+    usize::from(hidden)
 }
 
 fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -444,8 +459,34 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             }
         }
     }
-    lines.push(Line::from("I or Esc close · full IDs in JSON".fg(MUTED)));
-    draw_popup(f, "ROSTER · SESSIONS", lines, 92, area);
+    // The channel itself shows only the first folder.
+    if let Some(channel) = state.selected_channel() {
+        lines.push(Line::from(
+            format!(
+                "Bindings  {}/{}",
+                channel.bindings.len(),
+                channel.binding_count
+            )
+            .fg(MUTED),
+        ));
+        for binding in &channel.bindings {
+            lines.push(Line::from(vec![
+                tag(format!("  @{}", fit(&binding.agent, 32)), SKY),
+                format!("  {}", binding.root).fg(MUTED),
+                if binding.enabled { "" } else { "  disabled" }.fg(ROSE),
+            ]));
+        }
+    }
+    lines.push(Line::from("Full IDs in JSON".fg(MUTED)));
+    let hidden = draw_scrolled_popup(
+        f,
+        "ROSTER · SESSIONS · ↑↓ scroll · I or Esc close",
+        lines,
+        92,
+        area,
+        state.roster_scroll,
+    );
+    state.roster_rows.set(hidden);
 }
 
 fn draw_form(f: &mut Frame, form: &crate::tui::FormState, area: Rect) {
@@ -975,7 +1016,18 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    view_card(f, lines, selected, "T · TRANSFER", area);
+    // In the frame, where a long list cannot push it away.
+    let targets = state.transfer_targets();
+    let title = match targets.get(state.transfer_target) {
+        Some(target) if loaded => format!(
+            "T · TRANSFER to @{} ({} of {})",
+            fit(&target.agent_name, 24),
+            state.transfer_target + 1,
+            targets.len()
+        ),
+        _ => "T · TRANSFER".to_owned(),
+    };
+    view_card(f, lines, selected, &title, area);
 }
 
 fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1037,11 +1089,10 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ]));
         lines.push(Line::from(vec![
             "Responsibilities  ".fg(MUTED),
-            format!("{} items", preview.items.len()).fg(TEXT),
+            format!("{} items", preview.item_count).fg(TEXT),
             "   Will be unassigned  ".fg(MUTED),
             preview
-                .unassigned
-                .len()
+                .unassigned_count
                 .to_string()
                 .fg(if preview.unassigned.is_empty() {
                     TEXT
@@ -1477,6 +1528,11 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     }
     if let Some(error) = &state.history_policy_error {
         lines.push(Line::from(format!("Policy failed · {error}").fg(ROSE)));
+    }
+    if let Some(trim) = state.waiting_trim() {
+        lines.push(Line::from(
+            format!("Approve the trim, then press T: {}", trim.url).fg(GOLD),
+        ));
     }
     if state.history_is_stale() {
         lines.push(Line::from(
@@ -2020,7 +2076,12 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     view_card(f, lines, chosen, "W · WAKE", area);
 }
 
-fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
+fn draw_coord_form(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    form: &crate::tui::CoordForm,
+    area: Rect,
+) {
     let title = match &form.kind {
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
@@ -2048,6 +2109,36 @@ fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {
                 "Phrase  ".fg(MUTED),
                 phrase.clone().fg(MINT),
             ]));
+        }
+        crate::tui::CoordFormKind::TransferConfirm {
+            target_agent_id,
+            work_ids,
+            duty_ids,
+            include_coordinator,
+        } => {
+            let targets = state.transfer_targets();
+            let name = targets
+                .iter()
+                .find(|target| target.agent_id == *target_agent_id)
+                .map_or("unknown", |target| target.agent_name.as_str());
+            lines.push(Line::from(vec![
+                "To  ".fg(MUTED),
+                tag(format!("@{}", fit(name, 32)), MINT),
+                format!("  {target_agent_id}").fg(MUTED),
+            ]));
+            lines.push(Line::from(
+                format!(
+                    "{} questions · {} duties{}",
+                    work_ids.len(),
+                    duty_ids.len(),
+                    if *include_coordinator {
+                        " · the coordinator role"
+                    } else {
+                        ""
+                    }
+                )
+                .fg(TEXT),
+            ));
         }
         crate::tui::CoordFormKind::HistoryPolicy { .. } => {
             if let Some(phrase) = form.history_policy_phrase() {
@@ -2257,6 +2348,12 @@ fn live_detail(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let summary_height = rows
         .saturating_add(frame)
         .min(area.height.saturating_sub(6));
+    let clipped = rows.saturating_add(frame) > summary_height;
+    let block = if clipped {
+        block.title_bottom(" more with I ".fg(GOLD))
+    } else {
+        block
+    };
     let [summary_area, threads_area, messages_area] = Layout::vertical([
         Constraint::Length(summary_height),
         Constraint::Min(3),

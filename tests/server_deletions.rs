@@ -725,8 +725,12 @@ fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving()
             )
             .expect("revision")
     };
-    assert_eq!(
-        revision, 1,
-        "the restored server's revision follows the record"
-    );
+    // The replaced server may have announced more than the record holds, so the
+    // next deletion gets a number that it cannot have used.
+    let hour_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64
+        - 3_600;
+    assert!(revision > hour_ago, "{revision}");
 }

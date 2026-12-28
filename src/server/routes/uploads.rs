@@ -172,7 +172,7 @@ pub async fn upload_chunk(
         return AuthError::Internal.into_response();
     }
 
-    let _guard = state.upload_locks().lock(&upload_id).await;
+    let guard = state.upload_locks().lock(&upload_id).await;
 
     // Re-read under the lock: another request may have advanced the offset or
     // ended the upload since. Opening the stage of an ended upload would leave
@@ -258,17 +258,34 @@ pub async fn upload_chunk(
                 return writer_error_response(error);
             }
         };
-    match receiver.await {
-        Ok(Ok(end)) => axum::Json(json!({"upload_id": upload_id, "offset": end})).into_response(),
-        Ok(Err(error)) => {
-            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
-            error.into_response()
+    // The commit is queued and will happen, whether or not this request is still
+    // waited for. The lock is kept until then, or the next request would take
+    // the old offset for the current one and cut the file back to it.
+    settle(async move {
+        let _guard = guard;
+        match receiver.await {
+            Ok(Ok(end)) => {
+                axum::Json(json!({"upload_id": upload_id, "offset": end})).into_response()
+            }
+            Ok(Err(error)) => {
+                truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+                error.into_response()
+            }
+            Err(_) => {
+                truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
+                AuthError::Internal.into_response()
+            }
         }
-        Err(_) => {
-            truncate_stage(&data_dir, &status.channel_id, &upload_id, status.offset).await;
-            AuthError::Internal.into_response()
-        }
-    }
+    })
+    .await
+}
+
+/// Finish a step that must not stop halfway when its request times out or its
+/// caller goes away.
+async fn settle(step: impl std::future::Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(step)
+        .await
+        .unwrap_or_else(|_| AuthError::Internal.into_response())
 }
 
 /// Repair a lost chunk response: `GET /v1/uploads/{upload_id}`.
@@ -302,6 +319,10 @@ pub async fn complete_upload(
     Extension(context): Extension<AuthContext>,
     Path(upload_id): Path<String>,
 ) -> Response {
+    settle(complete(state, context, upload_id)).await
+}
+
+async fn complete(state: AppState, context: AuthContext, upload_id: String) -> Response {
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
@@ -910,7 +931,39 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::disposition;
+    use super::{disposition, settle};
+    use crate::server::uploads::UploadLocks;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_request_that_timed_out_keeps_its_upload_until_the_writer_answered() {
+        let locks = Arc::new(UploadLocks::new());
+        let guard = locks.lock("upload").await;
+        let (written, answer) = tokio::sync::oneshot::channel::<()>();
+        let step = settle(async move {
+            let _guard = guard;
+            let _ = answer.await;
+            axum::http::StatusCode::OK.into_response()
+        });
+        // The HTTP timeout drops the handler while its commit is still queued.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), step)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.lock("upload"))
+                .await
+                .is_err(),
+            "a retry must not read the old offset"
+        );
+        written.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), locks.lock("upload"))
+            .await
+            .expect("free once the commit is settled");
+    }
 
     #[test]
     fn a_file_name_cannot_change_the_header() {

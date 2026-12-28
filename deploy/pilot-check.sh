@@ -213,9 +213,10 @@ else
 fi
 record MANUAL websocket_reconnect "start a signed-in client, drop the link (or restart the proxy), and confirm the socket reconnects and catch-up reaches lag 0"
 
-# 8. Schema version from the server's readiness log.
-if journal="$(ssh_host 'journalctl -u postquay.service -n 200 --no-pager 2>/dev/null')"; then
-	if grep -q "schema_version=${EXPECTED_SCHEMA}" <<<"$journal"; then
+# 8. Schema version from the readiness log of the server that runs now. An
+# earlier one may have logged another version.
+if journal="$(ssh_host 'journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show --property=InvocationID --value postquay.service)" --no-pager 2>/dev/null')"; then
+	if grep -Eq "schema_version=${EXPECTED_SCHEMA}([^0-9]|\$)" <<<"$journal"; then
 		record PASS schema_version "server reports schema_version=${EXPECTED_SCHEMA}"
 	else
 		record FAIL schema_version "server did not report schema_version=${EXPECTED_SCHEMA}"

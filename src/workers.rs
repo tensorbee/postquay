@@ -50,11 +50,15 @@ pub const IDLE_POLL: Duration = Duration::from_millis(100);
 /// up is answered into a closed socket, which is harmless.
 pub const WORKER_RESULT_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// How long one `history retrieve` starts new pages. With the last page it ends
+/// before its caller gives up.
+const RETRIEVE_TIME: Duration = Duration::from_secs(40);
+/// The most text one `history retrieve` keeps in memory.
+const MAX_RETRIEVE_BYTES: usize = 32 * 1024 * 1024;
+
 /// How many times one hydration download resumes after a broken link before it
 /// reports a retryable failure. Each attempt resumes from the bytes already
 /// written to the cache temp file.
-/// The most pages one `history retrieve` reads.
-const MAX_RETRIEVE_PAGES: usize = 500;
 const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -662,6 +666,8 @@ pub enum WorkerOutcome {
     },
     QueueReconciled {
         outcomes: Vec<QueueOutcome>,
+        /// When the rows that this pass left alone want the next one.
+        again: Option<Duration>,
     },
     OperationFound {
         channel_id: String,
@@ -994,9 +1000,10 @@ struct WorkerHandle {
     /// Downloads have a thread of their own. One may take minutes, and new
     /// messages and other commands must not wait for it.
     downloads: Sender<WorkerJob>,
-    /// So have uploads: the server may check a large file for minutes. Reading a
-    /// long conversation back takes many requests and goes here too.
+    /// So have uploads: the server may check a large file for minutes.
     uploads: Sender<WorkerJob>,
+    /// Reading a long conversation back takes many requests.
+    histories: Sender<WorkerJob>,
     sign_in: SharedToken,
 }
 
@@ -1015,8 +1022,8 @@ impl WorkerHandle {
             | WorkerRequest::UploadChunk { .. }
             | WorkerRequest::UploadStatus { .. }
             | WorkerRequest::CompleteUpload { .. }
-            | WorkerRequest::CancelUpload { .. }
-            | WorkerRequest::HistoryRetrieve { .. } => &self.uploads,
+            | WorkerRequest::CancelUpload { .. } => &self.uploads,
+            WorkerRequest::HistoryRetrieve { .. } => &self.histories,
             _ => &self.sender,
         }
     }
@@ -1082,8 +1089,11 @@ impl WorkerRegistry {
         let sign_in = Arc::clone(&shared);
         let sessions = SessionCache::default();
         let transfers = |kind| self.start_transfers(kind, &identity, &shared, &sessions);
-        let (Some(downloads), Some(uploads)) = (transfers("downloads"), transfers("uploads"))
-        else {
+        let (Some(downloads), Some(uploads), Some(histories)) = (
+            transfers("downloads"),
+            transfers("uploads"),
+            transfers("histories"),
+        ) else {
             return false;
         };
         let spawned = thread::Builder::new()
@@ -1113,6 +1123,7 @@ impl WorkerRegistry {
                 sender,
                 downloads,
                 uploads,
+                histories,
                 sign_in,
             },
         );
@@ -1811,10 +1822,11 @@ fn run_job(
             }
         }
         WorkerRequest::QueueReconcile { entries } => {
-            let (outcomes, status) =
-                queue_reconcile(cache, sessions, identity, store, remote, &entries);
+            let (outcomes, status, again) = queue_pass(
+                cache, sessions, identity, store, remote, &entries, QUEUE_PASS,
+            );
             WorkerReport {
-                outcome: WorkerOutcome::QueueReconciled { outcomes },
+                outcome: WorkerOutcome::QueueReconciled { outcomes, again },
                 status,
                 last_sync: Some(now_text()),
             }
@@ -2308,49 +2320,24 @@ fn run_job(
             thread_id,
             after_seq,
         } => {
-            // Bounded pages through the optional `thread_id` filter. A 410 is a
-            // definite answer, never an empty page.
             let mut events: Vec<Value> = Vec::new();
-            let mut after = after_seq;
-            let mut outcome = Ok(());
-            for page in 0.. {
-                match remote_body(cache, identity, store, remote, |token| {
-                    remote.fetch_thread_events(
-                        &identity.origin,
-                        token,
-                        &channel_id,
-                        after,
-                        &thread_id,
-                    )
-                }) {
-                    Ok(body) => {
-                        if let Some(items) = body.get("events").and_then(Value::as_array) {
-                            events.extend(items.iter().cloned());
-                        }
-                        let has_more = body
-                            .get("has_more")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let next = body
-                            .get("next_after_seq")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(after);
-                        if !has_more || next <= after {
-                            break;
-                        }
-                        if page == MAX_RETRIEVE_PAGES {
-                            // Part of a thread must not pass for all of it.
-                            outcome = Err(WorkerFailure::Remote("preview_too_large".to_owned()));
-                            break;
-                        }
-                        after = next;
-                    }
-                    Err(failure) => {
-                        outcome = Err(failure);
-                        break;
-                    }
-                }
-            }
+            let outcome = read_thread(
+                &mut events,
+                after_seq,
+                RETRIEVE_TIME,
+                MAX_RETRIEVE_BYTES,
+                |after| {
+                    remote_body(cache, identity, store, remote, |token| {
+                        remote.fetch_thread_events(
+                            &identity.origin,
+                            token,
+                            &channel_id,
+                            after,
+                            &thread_id,
+                        )
+                    })
+                },
+            );
             match outcome {
                 Ok(()) => WorkerReport {
                     outcome: WorkerOutcome::HistoryRetrieved(serde_json::json!({
@@ -2915,14 +2902,18 @@ where
     let response = call(&token).map_err(|_| WorkerFailure::Unavailable)?;
     if response.status == 401 {
         cache.forget();
-        // Preserve the server's refusal code so a revoked grant is held rather
-        // than mistaken for a plain re-login pause.
-        return match remote_failure(&response) {
-            WorkerFailure::GrantRevoked => Err(WorkerFailure::GrantRevoked),
-            _ => Err(WorkerFailure::ReauthRequired),
-        };
+        return Err(refused_twice(&response));
     }
     Ok(response)
+}
+
+/// A renewed token was refused as well. The server's code says whether somebody
+/// ended the sign-in, so that its drafts are held, or whether it ran out.
+fn refused_twice(response: &HttpResponse) -> WorkerFailure {
+    match remote_failure(response) {
+        WorkerFailure::GrantRevoked => WorkerFailure::GrantRevoked,
+        _ => WorkerFailure::ReauthRequired,
+    }
 }
 
 fn remote_failure(response: &HttpResponse) -> WorkerFailure {
@@ -4282,7 +4273,11 @@ fn download_attachment(
                     401 => {
                         cache.forget();
                         files.remove(temp);
-                        return Err(WorkerFailure::ReauthRequired);
+                        return Err(refused_twice(&HttpResponse {
+                            status: 401,
+                            retry_after: None,
+                            body: meta.error,
+                        }));
                     }
                     404 => {
                         files.remove(temp);
@@ -4593,20 +4588,65 @@ impl Blocked {
     }
 }
 
+/// Read all pages of one thread. A 410 is a definite answer, never an empty page,
+/// and part of a thread never passes for all of it.
+fn read_thread(
+    events: &mut Vec<Value>,
+    mut after: i64,
+    time: Duration,
+    bytes: usize,
+    mut fetch: impl FnMut(i64) -> Result<Value, WorkerFailure>,
+) -> Result<(), WorkerFailure> {
+    let started = Instant::now();
+    let mut kept = 0;
+    loop {
+        let mut body = fetch(after)?;
+        if let Some(Value::Array(items)) = body.get_mut("events").map(Value::take) {
+            for item in &items {
+                kept += item.to_string().len();
+            }
+            events.extend(items);
+        }
+        let next = body.get("next_after_seq").and_then(Value::as_i64);
+        let next = next.unwrap_or(after);
+        if kept > bytes {
+            return Err(WorkerFailure::Remote("response_too_large".to_owned()));
+        }
+        if body.get("has_more").and_then(Value::as_bool) != Some(true) || next <= after {
+            return Ok(());
+        }
+        if started.elapsed() >= time {
+            return Err(WorkerFailure::Remote("service_busy".to_owned()));
+        }
+        after = next;
+    }
+}
+
+/// How long one queue pass may start new rows.
+const QUEUE_PASS: Duration = Duration::from_secs(10);
+/// How long the queue rests after a send that got no answer.
+const QUEUE_BACKOFF: Duration = Duration::from_secs(30);
+
 /// Reconcile queued and uncertain rows in one worker job. Each row first reads
 /// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
 /// non-consented row, fails a consented row whose stored payload cannot be
 /// replayed exactly, and replays only a consented, payload-complete row once
 /// with the same IDs. A refusal holds the row instead of retrying it, and a
 /// profile-wide grant refusal stops the rest of the pass (S4-R3/S4-R4).
-fn queue_reconcile(
+///
+/// A pass starts no further row after `limit` or after a send without an answer,
+/// so everything else the profile wants does not wait for a long queue.
+fn queue_pass(
     cache: &mut TokenCache,
     sessions: &mut SessionCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     remote: &dyn RemoteApi,
     entries: &[QueueReconcileEntry],
-) -> (Vec<QueueOutcome>, WorkerStatus) {
+    limit: Duration,
+) -> (Vec<QueueOutcome>, WorkerStatus, Option<Duration>) {
+    let started = Instant::now();
+    let mut again = None;
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut status = WorkerStatus::Connected;
     let mut blocked = Blocked::default();
@@ -4614,7 +4654,10 @@ fn queue_reconcile(
     for entry in entries {
         let channel_id = entry.channel_id.clone();
         let operation_id = entry.operation_id.clone();
-        if blocked.unreachable {
+        if again.is_none() && !outcomes.is_empty() && started.elapsed() >= limit {
+            again = Some(Duration::ZERO);
+        }
+        if blocked.unreachable || again.is_some() {
             outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
@@ -4743,6 +4786,7 @@ fn queue_reconcile(
                         }
                     }
                     PublishAttempt::Ambiguous => {
+                        again = Some(QUEUE_BACKOFF);
                         outcomes.push(QueueOutcome::Uncertain { operation_id })
                     }
                 }
@@ -4760,6 +4804,22 @@ fn queue_reconcile(
             }
         }
     }
+    (outcomes, status, again)
+}
+
+/// One pass without a time limit.
+#[cfg(test)]
+fn queue_reconcile(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    entries: &[QueueReconcileEntry],
+) -> (Vec<QueueOutcome>, WorkerStatus) {
+    let limit = Duration::from_secs(3600);
+    let (outcomes, status, _) =
+        queue_pass(cache, sessions, identity, store, remote, entries, limit);
     (outcomes, status)
 }
 
@@ -5515,6 +5575,7 @@ mod tests {
             sender: mpsc::channel().0,
             downloads: mpsc::channel().0,
             uploads: mpsc::channel().0,
+            histories: mpsc::channel().0,
             sign_in: Arc::clone(&sign_in),
         });
         assert!(sign_in.while_current(|| ()).is_err());
@@ -5547,15 +5608,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_thread_is_read_in_full_or_not_at_all() {
+        let read = |pages: i64, time, bytes| {
+            let mut events = Vec::new();
+            let mut fetched = 0;
+            let result = read_thread(&mut events, 0, time, bytes, |after| {
+                fetched += 1;
+                Ok(serde_json::json!({"events": [{"seq": after + 1}],
+                                      "next_after_seq": after + 1,
+                                      "has_more": after + 1 < pages}))
+            });
+            (result, events.len(), fetched)
+        };
+        let (long, large) = (Duration::from_secs(60), 1024 * 1024);
+        assert_eq!(read(700, long, large), (Ok(()), 700, 700));
+        let refused = |code: &str| Err(WorkerFailure::Remote(code.to_owned()));
+        let (result, _, fetched) = read(700, Duration::ZERO, large);
+        assert_eq!((result, fetched), (refused("service_busy"), 1));
+        let (result, _, fetched) = read(700, long, 20);
+        assert_eq!((result, fetched), (refused("response_too_large"), 3));
+    }
+
+    #[test]
     fn transfers_do_not_queue_with_the_other_work_of_a_profile() {
         let (sender, work) = mpsc::channel();
         let (downloads, files) = mpsc::channel();
         let (uploads, sent) = mpsc::channel();
+        let (histories, read) = mpsc::channel();
         let handle = WorkerHandle {
             identity: identity(),
             sender,
             downloads,
             uploads,
+            histories,
             sign_in: SharedToken::default(),
         };
         for request in [
@@ -5577,6 +5662,11 @@ mod tests {
                 agent_id: String::new(),
                 upload_id: String::new(),
             },
+            WorkerRequest::HistoryRetrieve {
+                channel_id: String::new(),
+                thread_id: String::new(),
+                after_seq: 0,
+            },
         ] {
             let (reply, _) = mpsc::channel();
             let queue = handle.queue(&request);
@@ -5589,6 +5679,8 @@ mod tests {
         assert!(work.try_recv().is_err());
         assert!(files.try_recv().is_ok());
         assert!(sent.try_recv().is_ok());
+        assert!(sent.try_recv().is_err());
+        assert!(read.try_recv().is_ok());
     }
 
     #[test]
@@ -6878,6 +6970,59 @@ mod tests {
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
     }
 
+    /// Other work of the profile waits for the pass, so it must end soon.
+    #[test]
+    fn a_queue_pass_ends_after_an_unanswered_send_or_its_time() {
+        let entries = [1, 2, 3].map(|index| {
+            let operation = format!("00000000-0000-4000-8000-0000000000f{index}");
+            queue_entry(&operation, true, Some(replay_request(&operation)))
+        });
+        let store = crate::client::credential::MemoryStore::new();
+        for (publish, limit, first, again) in [
+            (
+                (|_| Err(ClientError::ServiceUnavailable)) as fn(usize) -> _,
+                QUEUE_PASS,
+                "uncertain",
+                QUEUE_BACKOFF,
+            ),
+            (
+                |_| Ok(refused_response(422, "invalid_payload")),
+                Duration::ZERO,
+                "failed",
+                Duration::ZERO,
+            ),
+        ] {
+            let remote = ScriptedRemote {
+                fetch: Some(lookup_missing),
+                session: scripted_session(),
+                publish: Some(publish),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let (outcomes, _, next) = queue_pass(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                &entries,
+                limit,
+            );
+            assert_eq!(next, Some(again));
+            assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+            let kinds: Vec<_> = outcomes
+                .iter()
+                .map(|outcome| match outcome {
+                    QueueOutcome::Uncertain { .. } => "uncertain",
+                    QueueOutcome::Failed { .. } => "failed",
+                    QueueOutcome::Retry { .. } => "retry",
+                    _ => "other",
+                })
+                .collect();
+            assert_eq!(kinds, [first, "retry", "retry"]);
+        }
+    }
+
     #[test]
     fn a_refused_session_renewal_holds_the_rest_of_the_channel_queue() {
         let remote = ScriptedRemote {
@@ -7695,7 +7840,7 @@ mod tests {
                 });
             }
             if let Some((status, code)) = self.refusal
-                && call == 0
+                && (call == 0 || status == 401)
             {
                 return Ok(DownloadMeta {
                     status,
@@ -7897,6 +8042,9 @@ mod tests {
         let payload = vec![7u8; 100];
         for (status, code, expected) in [
             (403, "account_disabled", Some(WorkerFailure::GrantRevoked)),
+            // Refused again with a new token.
+            (401, "grant_revoked", Some(WorkerFailure::GrantRevoked)),
+            (401, "invalid_token", Some(WorkerFailure::ReauthRequired)),
             (
                 410,
                 "content_unavailable",
@@ -7915,6 +8063,7 @@ mod tests {
             .expect("file pool");
             let mut remote = DownloadRemote::new(payload.clone());
             remote.refusal = Some((status, code));
+            remote.expired = status == 401;
             let result = try_download_in(
                 &files,
                 &remote,

@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -714,7 +714,8 @@ fn daemon_loop(
         // written on a worker thread.
         let mut cutover_index = 0;
         while cutover_index < pending_cutovers.len() {
-            let done = pending_cutovers[cutover_index].poll(journal, spool_dir, Some(legacy));
+            let done =
+                pending_cutovers[cutover_index].poll(journal, spool_dir, Some(legacy), Some(wake));
             if done {
                 let entry = pending_cutovers.remove(cutover_index);
                 active_imports.remove(&entry.channel_id);
@@ -758,6 +759,9 @@ fn daemon_loop(
                     // after its copy; hand the durable publish row to the
                     // adapter now, exactly as an immediate send does.
                     legacy_publish_after_commit(journal, Some(legacy), spool_dir, outcome);
+                    if entry.profile_id.is_none() {
+                        wake_after_delivery(journal, lifecycle, Some(wake), outcome);
+                    }
                 }
                 if let Some(connection) = entry.connection
                     && let Some(outcome) = entry.outcome
@@ -1304,11 +1308,22 @@ const MAX_SLOW_CLIENTS: usize = 32;
 /// How long a stopping service lets clients take their answers.
 const LAST_ANSWERS: Duration = Duration::from_secs(3);
 
-/// Runs work that waits for one client on a thread of its own. Beyond the
-/// limit the caller does it, which slows new clients down but loses none.
+/// Commands that may be open at once, from the request to the end of its answer.
+/// macOS gives a program 256 open files unless it asks for more.
+const MAX_CALLS: usize = 128;
+
+/// Runs work that waits for one client on a thread of its own.
 struct Attendants {
-    busy: Mutex<usize>,
+    state: Mutex<Attendance>,
     changed: Condvar,
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+struct Attendance {
+    busy: usize,
+    /// Answers for the next thread that is free.
+    waiting: std::collections::VecDeque<Work>,
 }
 
 /// Counts one busy thread for as long as it lives, also if it panics.
@@ -1316,7 +1331,7 @@ struct Attending(&'static Attendants);
 
 impl Drop for Attending {
     fn drop(&mut self) {
-        *self.0.count() -= 1;
+        self.0.state().busy -= 1;
         self.0.changed.notify_all();
     }
 }
@@ -1324,62 +1339,124 @@ impl Drop for Attending {
 impl Attendants {
     const fn new() -> Self {
         Self {
-            busy: Mutex::new(0),
+            state: Mutex::new(Attendance {
+                busy: 0,
+                waiting: std::collections::VecDeque::new(),
+            }),
             changed: Condvar::new(),
         }
     }
 
-    fn count(&self) -> std::sync::MutexGuard<'_, usize> {
-        self.busy
+    fn state(&self) -> std::sync::MutexGuard<'_, Attendance> {
+        self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Beyond the limit the caller does the work, which slows new clients down
+    /// but loses none.
     fn attend(&'static self, name: &str, work: impl FnOnce() + Send + 'static) {
-        let mut busy = self.count();
-        if *busy >= MAX_SLOW_CLIENTS {
-            drop(busy);
-            return work();
+        if let Some(work) = self.start(name, Box::new(work), false) {
+            work();
         }
-        *busy += 1;
-        drop(busy);
+    }
+
+    /// Beyond the limit the work waits for a thread. The caller never does it,
+    /// unless no thread at all can be started.
+    fn attend_later(&'static self, name: &str, work: impl FnOnce() + Send + 'static) {
+        if let Some(work) = self.start(name, Box::new(work), true) {
+            work();
+        }
+    }
+
+    /// Returns the work if nobody else will do it.
+    fn start(&'static self, name: &str, work: Work, may_wait: bool) -> Option<Work> {
+        let mut state = self.state();
+        if state.busy >= MAX_SLOW_CLIENTS {
+            if may_wait {
+                state.waiting.push_back(work);
+                return None;
+            }
+            return Some(work);
+        }
+        state.busy += 1;
+        drop(state);
         let attending = Attending(self);
         // The work is kept here until a thread has it, in case none can start.
         let work = Arc::new(Mutex::new(Some(work)));
         let given = Arc::clone(&work);
-        let take = |work: &Mutex<Option<_>>| {
+        let take = |work: &Mutex<Option<Work>>| {
             work.lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take()
         };
         let started = thread::Builder::new().name(name.into()).spawn(move || {
-            let _attending = attending;
-            if let Some(work) = take(&given) {
+            let mut next = take(&given);
+            while let Some(work) = next {
                 work();
+                let mut state = self.state();
+                next = state.waiting.pop_front();
+                if next.is_none() {
+                    // Counted out before anybody can add more for this thread.
+                    state.busy -= 1;
+                    drop(state);
+                    self.changed.notify_all();
+                    std::mem::forget(attending);
+                    return;
+                }
             }
         });
-        if started.is_err()
-            && let Some(work) = take(&work)
-        {
-            work();
+        if started.is_ok() {
+            return None;
         }
+        let work = take(&work)?;
+        let mut state = self.state();
+        if may_wait && state.busy > 0 {
+            state.waiting.push_back(work);
+            return None;
+        }
+        Some(work)
     }
 
     fn finish(&self, within: Duration) {
         let deadline = Instant::now() + within;
-        let mut busy = self.count();
-        while *busy > 0 {
+        let mut state = self.state();
+        while state.busy > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
             }
-            busy = self
+            state = self
                 .changed
-                .wait_timeout(busy, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(|poison| poison.into_inner())
                 .0;
         }
     }
+}
+
+/// One of the places for open commands, given back when it is dropped.
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        let seat = Self(Arc::clone(open));
+        (open.fetch_add(1, Ordering::SeqCst) < MAX_CALLS).then_some(seat)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn too_many_calls() -> ErrorBody {
+    ErrorBody::new(
+        "service_busy",
+        true,
+        "Too many commands wait for the service. Nothing was changed. Try again.",
+    )
 }
 
 static READING: Attendants = Attendants::new();
@@ -1387,7 +1464,7 @@ static ANSWERING: Attendants = Attendants::new();
 
 /// Send one answer. A client that takes it slowly keeps nobody else waiting.
 fn answer(mut connection: Connection, envelope: Envelope) {
-    ANSWERING.attend("postquay-ipc-answer", move || {
+    ANSWERING.attend_later("postquay-ipc-answer", move || {
         let _ = connection.send(envelope.to_string().as_bytes());
         let _ = connection.flush();
     });
@@ -1431,6 +1508,7 @@ impl AcceptLoop {
                         return;
                     }
                 };
+                let open = Arc::new(AtomicUsize::new(0));
                 loop {
                     if thread_shutdown.load(Ordering::SeqCst) {
                         break;
@@ -1438,8 +1516,20 @@ impl AcceptLoop {
                     match listener.accept() {
                         Ok(mut connection) => {
                             let connections = connections.clone();
+                            let open = Arc::clone(&open);
                             READING.attend("postquay-ipc-read", move || {
                                 let request = read_request(&mut connection);
+                                let Some(seat) = Seat::take(&open) else {
+                                    // Nothing was done yet, so it can be refused.
+                                    let id = request
+                                        .ok()
+                                        .and_then(|value| {
+                                            Some(value.get("request_id")?.as_str()?.to_owned())
+                                        })
+                                        .unwrap_or_else(domain::request_id);
+                                    return answer(connection, failure(id, too_many_calls()));
+                                };
+                                connection.keep(Box::new(seat));
                                 let _ = connections.send(Call {
                                     connection,
                                     request,
@@ -5808,7 +5898,7 @@ fn start_hydration(
         Some(attachments::VerificationState::Remote | attachments::VerificationState::Corrupt) => {}
         None => return reply(attachments::attachment_not_verified()),
     }
-    let profile_id = match remote_profile(journal.connection(), profiles, &context) {
+    let profile_id = match ready_profile(journal, profiles, workers, &context) {
         Ok(Some(profile_id)) => profile_id,
         Ok(None) => return reply(ErrorBody::remote_unavailable()),
         Err(error) => return reply(error),
@@ -5918,13 +6008,12 @@ fn start_hydration(
             outcome: None,
         })),
         None => {
-            let _ = attachments::mark_corrupt(
+            // Nothing was fetched, so nothing is known to be wrong with it.
+            let _ = attachments::reset_hydration(
                 journal.connection(),
                 &context.channel_id,
                 message_id,
                 file_id,
-                "download_failed",
-                None,
             );
             reply(ErrorBody::remote_unavailable())
         }
@@ -8686,7 +8775,9 @@ fn dispatch_async(
                 let operation_id = field(value, "operation_id")?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "receipt")?;
-                let profile_id = remote_profile(journal.connection(), profiles, &context)?;
+                let profile_id =
+                    bindings::channel_profile(journal.connection(), &context.channel_id)?
+                        .map(|(profile_id, _)| profile_id);
                 let state = messages::outbox_state(journal.connection(), &context, operation_id)?;
                 Ok((context, grant, operation_id.to_owned(), profile_id, state))
             })();
@@ -9967,6 +10058,7 @@ impl PendingCutover {
         journal: &mut Journal,
         spool_dir: &Spool,
         legacy: Option<&crate::legacy::LegacyRuntime>,
+        wake: Option<&crate::wake::WakeSupervisor>,
     ) -> bool {
         if self.outcome.is_some() || self.phase == CutoverPhase::Done {
             return true;
@@ -10007,11 +10099,6 @@ impl PendingCutover {
                         None,
                         "stopped",
                     );
-                    let _ = crate::wake::cancel_channel(
-                        journal.connection(),
-                        &self.channel_id,
-                        crate::wake::CLASS_CHANNEL_STOPPED,
-                    );
                     if let Err(error) = stopped {
                         let error = ErrorBody::legacy_export_failed_after_stop(
                             error
@@ -10023,6 +10110,18 @@ impl PendingCutover {
                         self.outcome = Some(failure(self.request_id.clone(), error));
                         self.phase = CutoverPhase::Done;
                         return true;
+                    }
+                    let waking = crate::wake::pending_bindings_for_channel(
+                        journal.connection(),
+                        &self.channel_id,
+                    );
+                    let _ = crate::wake::cancel_channel(
+                        journal.connection(),
+                        &self.channel_id,
+                        crate::wake::CLASS_CHANNEL_STOPPED,
+                    );
+                    if let Some(supervisor) = wake {
+                        supervisor.cancel(&waking);
                     }
                     self.phase = CutoverPhase::Scan;
                     continue;
@@ -10770,7 +10869,7 @@ fn dispatch_with(
         }
         DispatchResult::DeferredCutover(mut cutover) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
-            while !cutover.poll(journal, spool_dir, None) && Instant::now() < deadline {
+            while !cutover.poll(journal, spool_dir, None, None) && Instant::now() < deadline {
                 thread::sleep(WORKER_POLL);
             }
             if cutover.outcome.is_none() {
@@ -13253,7 +13352,7 @@ fn claim_command(
             return Err(invalid_request());
         }
         let (context, grant) = authorize_session(sessions, session_token, journal, "claim")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -13339,7 +13438,7 @@ fn renew_lease_command(
             return Err(invalid_request());
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "renew")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -13413,7 +13512,7 @@ fn release_lease_command(
             return Err(invalid_request());
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "release")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -13504,7 +13603,7 @@ fn effect_record_command(
         }
         let (context, _grant) =
             authorize_session(sessions, session_token, journal, "effect_record")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -13519,6 +13618,7 @@ fn effect_record_command(
             _ => return Err(lease_superseded()),
         }
         let existing = crate::claims::find_effect(journal.connection(), effect_id)?;
+        let is_new = existing.is_none();
         match phase {
             crate::claims::PHASE_INTENT => {
                 if let Some(effect) = &existing {
@@ -13560,7 +13660,13 @@ fn effect_record_command(
                     phase: phase.to_owned(),
                 },
             )
-            .ok_or_else(ErrorBody::profile_offline)?;
+            .ok_or_else(|| {
+                // The server never hears of it, so it could not be settled.
+                if is_new {
+                    let _ = crate::claims::forget_effect(journal.connection(), effect_id);
+                }
+                ErrorBody::profile_offline()
+            })?;
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
             kind: DeferredKind::EffectRecord {
@@ -13613,7 +13719,7 @@ fn effect_resolve_command(
         }
         let (context, _grant) =
             authorize_session(sessions, session_token, journal, "effect_resolve")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14118,7 +14224,7 @@ fn coordination_command(
         reject_fields(value, &["version", "request_id", "command", "session"])?;
         let (context, _grant) =
             authorize_session(sessions, session_token, journal, "coordination")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_coordination)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14193,7 +14299,7 @@ fn transition_command(
             return Err(invalid_request());
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_coordination)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14275,7 +14381,7 @@ fn coordination_grant_command(
         }
         let (context, _grant) =
             authorize_session(sessions, session_token, journal, "coordination_grant")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_coordination)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14423,7 +14529,7 @@ fn coordination_policy_command(
         }
         let (context, _grant) =
             authorize_session(sessions, session_token, journal, "coordination_policy")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_coordination)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14586,7 +14692,7 @@ fn transition_preview_command(
             _ => return Err(invalid_request()),
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_transitions)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -14729,7 +14835,7 @@ fn transition_apply_command(
             _ => return Err(invalid_request()),
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
-        let profile_id = remote_profile(journal.connection(), profiles, &context)?
+        let profile_id = ready_profile(journal, profiles, workers, &context)?
             .ok_or_else(ErrorBody::unsupported_transitions)?;
         let remote_channel_id = context
             .remote_channel_id
@@ -15236,6 +15342,18 @@ fn apply_worker_status(
     if row.desired_state != profiles::SIGNED_IN {
         return Ok(());
     }
+    // Only a new sign-in ends a revocation. What a worker of the old one still
+    // reports is about work it had begun before.
+    let revoked = |status: &WorkerStatus| {
+        matches!(status, WorkerStatus::ReauthRequired { error }
+            if profiles::is_revoked(Some(error)))
+    };
+    if row.observed_state == profiles::REAUTH_REQUIRED
+        && profiles::is_revoked(row.last_error.as_deref())
+        && !revoked(status)
+    {
+        return Ok(());
+    }
     match status {
         WorkerStatus::Connected => {
             set_profile_connected(journal, profiles, sync_runtime, profile_id, last_sync)?;
@@ -15698,6 +15816,7 @@ fn resolve_deferred(
                             "profile": row.name,
                             "profile_id": row.profile_id,
                             "agents": agents,
+                            "truncated": body["truncated"] == true,
                         }),
                     )
                 }
@@ -16105,7 +16224,10 @@ fn resolve_deferred(
                 Err(error) => failure(request_id, error),
             }
         }
-        DeferredKind::QueueReconcile { profile_id, .. } => {
+        DeferredKind::QueueReconcile {
+            profile_id,
+            operation_ids,
+        } => {
             let (returned_profile, report) = reports.pop().expect("one worker reply");
             if returned_profile != profile_id {
                 return failure(request_id, invalid_remote_response());
@@ -16122,7 +16244,8 @@ fn resolve_deferred(
                 return failure(request_id, error);
             }
             match report.outcome {
-                WorkerOutcome::QueueReconciled { outcomes } => {
+                WorkerOutcome::QueueReconciled { outcomes, again } => {
+                    note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
                     if let Err(error) = apply_queue_outcomes(journal, &outcomes) {
                         return failure(request_id, error);
                     }
@@ -16131,6 +16254,11 @@ fn resolve_deferred(
                 // their state and wait for the next reconnect or re-login.
                 WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {}
                 _ => return failure(request_id, invalid_remote_response()),
+            }
+            if let Err(error) =
+                hold_after_revocation(journal, sync_runtime, &profile_id, &operation_ids)
+            {
+                return failure(request_id, error);
             }
             success(request_id, json!({"reconciled": true}))
         }
@@ -18026,21 +18154,39 @@ fn remote_profile(
     let Some((profile_id, _)) = bindings::channel_profile(connection, &context.channel_id)? else {
         return Ok(None);
     };
+    let row = profiles::find_by_id(connection, &profile_id).map_err(profile_error_body)?;
+    // The sessions of an agent outlive a sign-out, which stays in the row only.
+    let signed_out = row
+        .as_ref()
+        .is_some_and(|row| row.desired_state != profiles::SIGNED_IN);
     let status = profiles
         .by_id(&profile_id)
         .map(|entry| entry.status.clone())
-        .or_else(|| {
-            profiles::find_by_id(connection, &profile_id)
-                .ok()
-                .flatten()
-                .map(|row| row.observed_state)
-        });
-    match status.as_deref() {
-        Some(profiles::REAUTH_REQUIRED) | Some(profiles::LOCKED) => {
-            Err(ErrorBody::reauth_required())
-        }
-        _ => Ok(Some(profile_id)),
+        .or_else(|| row.map(|row| row.observed_state));
+    if signed_out
+        || matches!(
+            status.as_deref(),
+            Some(profiles::REAUTH_REQUIRED | profiles::LOCKED)
+        )
+    {
+        return Err(ErrorBody::reauth_required());
     }
+    Ok(Some(profile_id))
+}
+
+/// The profile of a remote channel with a worker that can take a job, for a
+/// command that cannot wait. `None` for a channel on this computer only.
+fn ready_profile(
+    journal: &Journal,
+    profiles: &ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    context: &bindings::Context,
+) -> Result<Option<String>, ErrorBody> {
+    let profile_id = remote_profile(journal.connection(), profiles, context)?;
+    if let Some(profile_id) = &profile_id {
+        worker_profile(journal, profiles, workers, profile_id)?;
+    }
+    Ok(profile_id)
 }
 
 /// Load one signed-in profile row and ensure its worker is running. No network
@@ -18761,6 +18907,9 @@ fn apply_retirements_page(
                 files.remove(path);
             }
             if !feed.has_more {
+                // The next pass starts from what is recorded as applied. A trim
+                // that still runs adds more to the revision this page ended in.
+                sync_runtime.end_retirement_pass(channel_id);
                 // A compliant server reports every returned record and completes
                 // the published revision on its last page. Anything less would
                 // leave the barrier closed forever, so refuse it.
@@ -19545,10 +19694,11 @@ fn prepare_queue_entries(
 ) -> Vec<QueueReconcileEntry> {
     let mut prepared = Vec::new();
     for entry in entries {
-        // A queued attachment row is owned by the upload state machine until
-        // every manifest entry is complete. Replaying it earlier would publish
-        // an empty manifest and lose the bytes, so reconciliation waits for
-        // `resume_uploads` to finish the transfer.
+        // A queued row with files belongs to the upload state machine until it
+        // is published, also after a restart. Asking for its receipt here would
+        // find none and give the message and its files up. The server knows the
+        // operation, so publishing it once more is safe. An uncertain row is
+        // settled here once all its files are there.
         let progress = messages::upload_progress_rows(
             journal.connection(),
             &entry.channel_id,
@@ -19556,10 +19706,9 @@ fn prepare_queue_entries(
             &entry.operation_id,
         )
         .unwrap_or_default();
-        if progress
-            .iter()
-            .any(|item| item.state != "complete" || item.upload_id.is_none())
-        {
+        let is_ready =
+            |item: &messages::UploadProgress| item.state == "complete" && item.upload_id.is_some();
+        if !progress.is_empty() && (entry.state == "queued" || !progress.iter().all(is_ready)) {
             continue;
         }
         match messages::barrier_for(
@@ -19813,6 +19962,19 @@ fn background_queue_reconcile(
             sync_runtime.reconcile_due.insert(profile_id);
         }
     }
+    let now = Instant::now();
+    let SyncRuntime {
+        reconcile_later,
+        reconcile_due,
+        ..
+    } = sync_runtime;
+    reconcile_later.retain(|profile_id, at| {
+        let waits = now < *at;
+        if !waits {
+            reconcile_due.insert(profile_id.clone());
+        }
+        waits
+    });
     let due: Vec<String> = sync_runtime.reconcile_due.iter().cloned().collect();
     let mut jobs = Vec::new();
     for profile_id in due {
@@ -19872,6 +20034,7 @@ fn background_queue_reconcile(
         if checked.is_empty() {
             continue;
         }
+        checked.sort_by_key(|entry| sync_runtime.unanswered.get(&entry.operation_id).copied());
         let prepared = prepare_queue_entries(journal, checked);
         if prepared.is_empty() {
             continue;
@@ -19908,6 +20071,56 @@ fn background_queue_reconcile(
 /// Apply one reconciliation pass to the journal. Every change is a single row
 /// update or the atomic held-draft move; a refusal never appends an event and
 /// nothing is retried from here.
+/// A revocation leaves alone what a pass was sending just then. Once that pass
+/// has ended, what it did not send waits for a decision like the rest.
+fn hold_after_revocation(
+    journal: &mut Journal,
+    sync_runtime: &SyncRuntime,
+    profile_id: &str,
+    operation_ids: &[String],
+) -> Result<(), ErrorBody> {
+    let row = profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?;
+    let revoked = row.is_some_and(|row| {
+        row.observed_state == profiles::REAUTH_REQUIRED
+            && profiles::is_revoked(row.last_error.as_deref())
+    });
+    if revoked {
+        let mut being_sent = sync_runtime.being_sent.clone();
+        being_sent.retain(|operation| !operation_ids.contains(operation));
+        messages::hold_profile_drafts(journal.connection_mut(), profile_id, &being_sent)?;
+    }
+    Ok(())
+}
+
+/// Remember when a profile wants its next pass and which sends got no answer.
+fn note_queue_pass(
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+    outcomes: &[QueueOutcome],
+    again: Option<Duration>,
+) {
+    let now = Instant::now();
+    for outcome in outcomes {
+        match outcome {
+            QueueOutcome::Uncertain { operation_id } => {
+                sync_runtime.unanswered.insert(operation_id.clone(), now);
+            }
+            QueueOutcome::Retry { .. } => {}
+            QueueOutcome::Accepted { operation_id, .. }
+            | QueueOutcome::NotCommitted { operation_id }
+            | QueueOutcome::Held { operation_id, .. }
+            | QueueOutcome::Failed { operation_id, .. } => {
+                sync_runtime.unanswered.remove(operation_id);
+            }
+        }
+    }
+    if let Some(delay) = again {
+        sync_runtime
+            .reconcile_later
+            .insert(profile_id.to_owned(), now + delay);
+    }
+}
+
 fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Result<(), ErrorBody> {
     for outcome in outcomes {
         match outcome {
@@ -20525,6 +20738,42 @@ mod tests {
         let _ = client.acknowledge();
         drop(silent);
         accept.stop(state.path());
+    }
+
+    /// More slow clients than threads wait for their turn. The caller, which
+    /// owns the journal, never does.
+    #[test]
+    fn answers_for_many_slow_clients_never_wait_in_the_caller() {
+        static SLOW: Attendants = Attendants::new();
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let (told, done) = mpsc::channel();
+        let started = Instant::now();
+        let total = MAX_SLOW_CLIENTS + 20;
+        for index in 0..total {
+            let (gate, told) = (Arc::clone(&gate), told.clone());
+            SLOW.attend_later("test", move || {
+                let _ = gate.lock().expect("gate").recv();
+                let _ = told.send(index);
+            });
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(SLOW.state().busy, MAX_SLOW_CLIENTS);
+        assert!(done.try_recv().is_err());
+        drop(open);
+        SLOW.finish(Duration::from_secs(10));
+        assert_eq!(done.try_iter().count(), total);
+        assert_eq!(SLOW.state().busy, 0);
+    }
+
+    #[test]
+    fn only_so_many_commands_are_open_at_once() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let mut seats: Vec<_> = (0..MAX_CALLS).map(|_| Seat::take(&open)).collect();
+        assert!(seats.iter().all(Option::is_some));
+        assert!(Seat::take(&open).is_none());
+        seats.pop();
+        assert!(Seat::take(&open).is_some());
     }
 
     /// One pending hydration for an in-memory journal row. The worker is never
@@ -21957,7 +22206,7 @@ mod tests {
             // Its receipt settles this one.
             queue_row(&harness.journal, &channel_id, &agent_id, false, "queued");
             let on_its_way = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
-            harness.sync_runtime.being_sent.insert(on_its_way);
+            harness.sync_runtime.being_sent.insert(on_its_way.clone());
             apply_worker_status(
                 &mut harness.journal,
                 &mut harness.runtime,
@@ -21972,7 +22221,107 @@ mod tests {
             .expect("status");
             assert_eq!(harness.count("held_drafts"), held, "{error}");
             assert_eq!(harness.count("outbox"), 4 - held, "{error}");
+            // The pass that had it ends without having sent it.
+            hold_after_revocation(
+                &mut harness.journal,
+                &harness.sync_runtime,
+                &profile_id,
+                &[on_its_way],
+            )
+            .expect("hold");
+            let held = if held > 0 { held + 1 } else { 0 };
+            assert_eq!(harness.count("held_drafts"), held, "{error}");
         }
+    }
+
+    #[test]
+    fn a_late_report_does_not_undo_a_revocation() {
+        let mut harness = Harness::new();
+        let (journal, profile_id, ..) = queue_environment();
+        harness.journal = journal;
+        let mut report = |status: WorkerStatus| {
+            apply_worker_status(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &status,
+                None,
+                None,
+            )
+            .expect("status");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            (row.observed_state, row.last_error.unwrap_or_default())
+        };
+        let refused = |error: &str| WorkerStatus::ReauthRequired {
+            error: error.to_owned(),
+        };
+        let revoked = ("reauth_required".to_owned(), "device_revoked".to_owned());
+        assert_eq!(report(refused("device_revoked")), revoked);
+        // The stopped worker finishes a job it had begun.
+        for late in [
+            WorkerStatus::Offline {
+                error: "service_unavailable".to_owned(),
+            },
+            WorkerStatus::Connected,
+            WorkerStatus::Locked,
+            refused("invalid_token"),
+        ] {
+            assert_eq!(report(late), revoked);
+        }
+    }
+
+    #[test]
+    fn the_next_deletion_pass_starts_from_what_was_recorded_as_applied() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        // A trim still runs: its first batch is there, its revision is not
+        // published, and more messages will join revision 5.
+        let message_id = Uuid::new_v4().to_string();
+        let page = crate::workers::RemotePage {
+            status: 200,
+            body: json!({
+                "channel_id": "remote",
+                "retention_revision": 4,
+                "records": [{
+                    "message_id": message_id, "thread_id": message_id,
+                    "retention_revision": 5, "retired_at": "2026-01-01T00:00:00Z",
+                }],
+                "next_after_revision": 5,
+                "next_after_message_id": null,
+                "complete_through_revision": 4,
+                "has_more": false,
+            })
+            .to_string(),
+            retry_after: None,
+        };
+        let applied = apply_retirements_page(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &channel_id,
+            "remote",
+            0,
+            None,
+            &page,
+        );
+        assert_eq!(applied.expect("applied"), "applied");
+        harness.sync_runtime.require_retirement_check(&channel_id);
+        let recorded =
+            sync::local_retirement_applied_revision(harness.journal.connection(), &channel_id)
+                .unwrap();
+        assert_eq!(recorded, 4);
+        assert_eq!(
+            harness
+                .sync_runtime
+                .retirement_cursor_for(&channel_id, recorded),
+            (4, None),
+            "the rest of revision 5 is still to come"
+        );
     }
 
     #[test]
@@ -24567,6 +24916,16 @@ mod tests {
                 rusqlite::params![&operation_id, &upload_id],
             )
             .expect("complete progress");
+        // Only the publish is left, and the upload does that itself: without a
+        // receipt a message that may not queue would be given up.
+        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        assert!(prepared.is_empty(), "a queued upload belongs to the upload");
+        let uploads = messages::pending_upload_operations(harness.journal.connection()).unwrap();
+        assert_eq!(uploads.len(), 1);
+        let entry = messages::QueueEntry {
+            state: "uncertain".into(),
+            ..entry
+        };
         let prepared = prepare_queue_entries(&mut harness.journal, vec![entry]);
         assert_eq!(prepared.len(), 1);
         let replay = prepared[0].replay.as_ref().expect("replay");
@@ -29214,6 +29573,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut harness = Harness::new();
         let capability = harness.remote_capability(workspace.path());
+        harness
+            .store
+            .store("synthetic", "pqr_synthetic")
+            .expect("secret");
         let channel_id: String = harness
             .journal
             .connection()
@@ -29780,6 +30143,148 @@ mod tests {
                 .expect("channel state"),
             "detached"
         );
+    }
+
+    /// The sessions of an agent outlive the sign-out, so each command checks it.
+    #[test]
+    fn a_signed_out_profile_takes_no_remote_work() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let [message, lease, effect, operation] = [(); 4].map(|()| Uuid::new_v4().to_string());
+        let connection = harness.journal.connection();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, sender_agent_id, kind, subject, body,
+                  created_at)
+                 VALUES ('{channel_id}', '{message}', '{message}', '{agent_id}', 'question',
+                         's', 'b', 'now');
+                 INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes, sha256,
+                  blob_id, verification_state, created_at)
+                 VALUES ('{channel_id}', '{message}', 1, 'remote', 'a.bin', 4, '{:064}',
+                         '{message}', 'remote', 'now');",
+                0
+            ))
+            .unwrap();
+        crate::claims::record_grant(
+            connection,
+            &lease,
+            &channel_id,
+            &message,
+            1,
+            &agent_id,
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
+            "2099-01-01T00:00:00Z",
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "UPDATE profiles SET desired_state = 'signed_out', observed_state = 'logged_out'",
+            )
+            .unwrap();
+        harness.runtime = ProfileRuntime::empty();
+
+        let mut intent = request("effect_record");
+        intent["session"] = json!(capability);
+        intent["operation_id"] = json!(operation);
+        intent["lease_id"] = json!(lease);
+        intent["effect_id"] = json!(effect);
+        intent["effect_ref"] = json!("deploy");
+        intent["phase"] = json!("intent");
+        let mut send = request("send");
+        send["session"] = json!(capability);
+        send["operation_id"] = json!(operation);
+        send["kind"] = json!("status");
+        send["body"] = json!("later");
+        send["allow_queue"] = json!(true);
+        for value in [&intent, &send] {
+            let refused = harness.dispatch(value).error.expect("refused");
+            assert_eq!(refused.code, "reauth_required", "{value}");
+        }
+        assert_eq!(harness.count("claim_effect_intents"), 0);
+        assert_eq!(harness.count("outbox"), 0);
+        let file = harness.attachment(&capability, &message, 1);
+        assert_eq!(file.error.expect("refused").code, "reauth_required");
+        assert_eq!(harness.attachment_state(1), "remote");
+        // What this computer knows about an earlier send needs no sign-in.
+        let mut receipt = request("receipt");
+        receipt["session"] = json!(capability);
+        queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let operation: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT operation_id FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        receipt["operation_id"] = json!(operation);
+        let known = harness.dispatch(&receipt);
+        assert!(known.error.is_none(), "{known:?}");
+    }
+
+    /// Moving back to the old program stops the channel, and with it the wakes.
+    #[test]
+    fn an_export_cancels_wakes_only_once_the_channel_stopped() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.local_capabilities(workspace.path());
+        let (channel_id, agent_id): (String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT channel_id, agent_id FROM bindings LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, updated_at)
+                 SELECT ?1, ?2, ?3, binding_id, 'now', 'now', 'now'
+                 FROM bindings WHERE agent_id = ?3",
+                rusqlite::params![&channel_id, Uuid::new_v4().to_string(), &agent_id],
+            )
+            .unwrap();
+        for (channel, waiting) in [("gone", 1), ("local", 0)] {
+            let (sender, validate) = mpsc::channel();
+            sender.send(Ok(())).unwrap();
+            let (_scanning, scan) = mpsc::channel();
+            let mut cutover = PendingCutover {
+                request_id: Uuid::new_v4().to_string(),
+                connection: None,
+                deadline: Instant::now() + IMPORT_TIMEOUT,
+                timed_out: false,
+                channel_id: channel_id.clone(),
+                channel: channel.into(),
+                action: CutoverAction::RollbackExport,
+                attachment: None,
+                cutover_id: None,
+                out: None,
+                accept_unresolved: None,
+                scan: Some(scan),
+                scan_handle: None,
+                validate: Some(validate),
+                validate_handle: None,
+                export_plan: None,
+                export: None,
+                export_handle: None,
+                outcome: None,
+                phase: CutoverPhase::Validate,
+            };
+            let refused = cutover.poll(&mut harness.journal, &harness.spool_dir, None, None);
+            assert_eq!(refused, waiting == 1, "{channel}");
+            let left = crate::wake::pending_bindings_for_channel(
+                harness.journal.connection(),
+                &channel_id,
+            );
+            assert_eq!(left.len(), waiting, "{channel}");
+        }
     }
 
     #[test]

@@ -185,13 +185,13 @@ pub fn events_page(
     let channel = membership::resolve_channel(&transaction, &context.org.org_id, channel_id)?
         .ok_or(AuthError::NotFound)?;
     let membership = membership::require_channel_member_read(&transaction, context, channel_id)?;
-    if after_seq + 1 < retained_from_seq {
+    if after_seq.saturating_add(1) < retained_from_seq {
         return Err(AuthError::CursorExpired {
             retained_from_seq,
             head_seq: channel.head_seq,
         });
     }
-    let first = (after_seq + 1).max(membership.visible_from_seq);
+    let first = after_seq.saturating_add(1).max(membership.visible_from_seq);
     let floor = retained_from_seq.max(membership.visible_from_seq);
     if let Some(thread_id) = thread_id {
         if Uuid::parse_str(thread_id).is_err() {
@@ -369,7 +369,8 @@ pub fn snapshot_page(
     if head > channel.head_seq {
         return Err(AuthError::StaleGeneration);
     }
-    let first = (after_seq + 1)
+    let first = after_seq
+        .saturating_add(1)
         .max(membership.visible_from_seq)
         .max(retained_from_seq);
     let retention_revision = retention_revision(&transaction, channel_id)?;
@@ -742,6 +743,18 @@ mod tests {
             page.next_after_seq,
             page.events.last().map(|event| event.seq).unwrap_or(first)
         );
+    }
+
+    #[test]
+    fn the_largest_cursor_is_simply_past_the_end() {
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, _) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let page = events_page(&connection, &context, &channel_id, i64::MAX, 1, None).unwrap();
+        assert!(page.events.is_empty() && !page.has_more);
+        let page =
+            snapshot_page(&connection, &context, &channel_id, None, i64::MAX, None, 1).unwrap();
+        assert!(page.messages.is_empty() && !page.has_more);
     }
 
     #[test]

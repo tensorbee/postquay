@@ -23,6 +23,8 @@ The downloads live on a `gh-pages` branch of this repository, served by GitHub P
 
 3. Create an environment named `release` in the repository settings. Limit it to tags that start with `v`, and add yourself as a required reviewer. Save the contents of the key file there as the secret `POSTQUAY_RELEASE_KEY`.
 
+If the publish job fails halfway, run it again. It goes on where it stopped, as long as the files are the same.
+
 To use your own domain, point it at the Pages site and set the variable `POSTQUAY_INSTALL_URL`. Choose before the first release, because each install remembers its address.
 
 ## Rehearse

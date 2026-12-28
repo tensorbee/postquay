@@ -14,19 +14,17 @@ export function useLive(onChange: (channelId?: string) => void): Connection {
     let source: EventSource
     let timer: number | undefined
     let wait = FIRST_WAIT
-    let seen = false
     const open = () => {
       source = new EventSource('/web/api/live')
       source.onopen = () => {
         wait = FIRST_WAIT
         setConnection('Live')
-        // Anything sent while the connection was down is picked up here.
-        if (seen) callback.current()
-        seen = true
+        // Anything sent before this connection is picked up here, also what came
+        // between the first reading of the page and now.
+        callback.current()
       }
       source.onerror = () => {
         setConnection('Reconnecting')
-        seen = true
         // The browser retries a lost connection by itself, but gives up for good
         // when the server answers with an error, for example while restarting.
         if (source.readyState !== EventSource.CLOSED) return
