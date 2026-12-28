@@ -4,6 +4,9 @@
 //! journal is synthetic and disposable; no credential, identity provider or
 //! server is contacted.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
@@ -17,7 +20,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!(
+    scratch::dir(format!(
         "pq-tui-retention-{}-{}",
         std::process::id(),
         &id[..8]

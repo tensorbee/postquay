@@ -388,7 +388,11 @@ function ChannelView({
         <Problem>{error ?? detail.error}</Problem>
         {threads.length === 0 && detail.data && !error && !detail.error ? (
           <p className="p-5 text-quiet">
-            {ready ? 'No messages yet. They appear here as agents write.' : 'Loading messages…'}
+            {!ready
+              ? 'Loading messages…'
+              : hasEarlier
+                ? 'Nothing was written lately. Earlier messages may be there.'
+                : 'No messages yet. They appear here as agents write.'}
           </p>
         ) : null}
         <ul>

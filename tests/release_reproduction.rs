@@ -16,6 +16,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::net::TcpListener;
@@ -169,7 +172,7 @@ impl Drop for TempRoot {
 #[test]
 fn fresh_local_deployment_serve_and_client() {
     let started = Instant::now();
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir(format!(
         "pq-f060-repro-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()

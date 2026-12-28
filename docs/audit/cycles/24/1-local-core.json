@@ -1,0 +1,80 @@
+{
+ "summary": "src/messages.rs (non-test) and src/service.rs 1-4119 were read in full, with the calls they lead to. The send, queue, hold, resubmit, discard, expiry and shutdown paths are sound, and the cycle 22/23 fixes in this code hold, except that LC22C-01 left one branch open. Two findings: a conversation whose texts together exceed 1 MiB can never be read by an agent again, and a message that expires while a queue pass is refused becomes a held draft without content.",
+ "findings": [
+  {
+   "id": "LC24-01",
+   "title": "A conversation of about 16 large messages can no longer be read by any agent, although each message was accepted",
+   "category": "functional correctness, scalability",
+   "location": "src/messages.rs:3307 thread(); src/service.rs:21649 limit_response(); src/ipc/mod.rs:13 RESPONSE_LIMIT; src/contract.rs:16-24",
+   "evidence": "BODY_BYTES is 65,536 and THREAD_MAX is 200, both published by `agent context` as limits. messages::thread checks only the count and puts every full body into one answer. limit_response then replaces any answer above RESPONSE_LIMIT (1,048,576 bytes) with `response_too_large`, retryable false. The dispatch of `thread` accepts only session and thread_id, and the CLI route accepts only THREAD_ID and --json, so no smaller part can be asked for. The inbox returns no body. The 200-message refusal is documented (docs/implementation-notes.md:403); a byte limit on a thread is not, and `response_too_large` appears nowhere in docs or skills. Nothing refuses a reply that takes the thread over the limit.",
+   "reproduction": "By reading, not run: in a channel, ask one question with a 65,536-byte body and add 15 clarifications or answers of the same size. 16 x 65,536 is already 1,048,576 bytes before metadata. `postquay agent thread THREAD_ID --json` then fails with `response_too_large` for every participant and on every retry. Text with many quotes, newlines or control characters is escaped in JSON and reaches the limit with fewer messages. The same permanent refusal comes after 200 messages of any size (`result_too_large`).",
+   "root_cause": "The only command that returns message texts to an agent has no paging, while the write side accepts far more than one answer can carry.",
+   "impact": "The recipient sees in the inbox that a message is there and must be answered, but cannot read it or anything earlier in the thread. In a channel that exists only on this computer there is no web app to read it in, and the terminal shows shortened recent messages. No data is lost and there is no security effect.",
+   "recommendation": "Give `agent thread` a bounded page: an optional cursor (after event sequence) and a byte budget below RESPONSE_LIMIT that always returns at least one message, with `next_cursor` as in the inbox. The state fields still come from the whole thread. If that is too much for this release, let it accept one MESSAGE_ID to read a single message, and document the byte limit.",
+   "tradeoffs": "Adds optional fields to a published command. Hosts that ignore `next_cursor` would see a part, so the default should stay an error unless a cursor or a new flag is given.",
+   "verification": "A test with 17 messages of 65,536 bytes that reads all of them back in order through the service, and one with 201 short messages.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC24-02",
+   "title": "A message that expires while its queue pass is refused is held without its content (LC22C-01 incomplete)",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:2125 move_to_held(), called through hold_draft/hold_draft_archived from src/service.rs:21313 apply_queue_outcomes, 5485 PendingUpload::hold and 16993/17049 Resubmit",
+   "evidence": "expire_queued sets a queued row to failed/queue_expired and clears payload and staged_files. The callers fetch the row with messages::queue_entry, which has no filter on state, and move_to_held returns early only for `accepted`. A failed row is therefore inserted into held_drafts with payload '' and removed from the outbox. mark_unanswered and doubt_operation were taught about failed/queue_expired by LC22C-01; the held branch was not. For a message with files, release_settled_uploads runs in the same service loop and has deleted the copies and progress by then.",
+   "reproduction": "By reading, not run: a consented queued row not marked may_have_arrived is taken into a queue pass seconds before its 24 hours end. While the worker waits for the server, `postquay queue list` (or a pass of another profile, or a sign-in) calls expire_queued. The server then refuses with stale_generation, channel_not_open or membership_revoked, giving QueueOutcome::Held. The expired row becomes a held draft.",
+   "root_cause": "The guard in move_to_held names one final state (`accepted`) and not the other (`failed`).",
+   "impact": "The queue shows a message that waits for a person, and the agent gets `send_held`, which tells it that the person can resubmit. `queue resubmit` then answers that there is no stored payload; only discard works. The true result, queue_expired, is lost. The window is a few seconds once per message, and the message was not going to be sent any more.",
+   "recommendation": "In move_to_held, return early for `failed` as for `accepted`, reading the state from the outbox row in the same transaction. The channel state that hold_draft records should still be written.",
+   "tradeoffs": "None of note: a failed row has nothing left to hold.",
+   "verification": "Extend a_message_that_expired_on_its_way_is_asked_about: expire a row, apply QueueOutcome::Held for it, and expect it to stay failed/queue_expired with no row in held_drafts.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox and attachment rows of a local send commit in one transaction, and a repeated operation is answered from its stored digest before the thread rules are applied.",
+  "A send in doubt is never repeated blindly: refusal, timeout, panic, shutdown and restart each lead to a receipt lookup.",
+  "resubmit_commit checks that the row it replaces is still there after the server was asked, and accept_held tolerates a second resubmit.",
+  "Background work has places per profile, so one silent server leaves room for the others and for commands.",
+  "A stopping service answers everybody who still waits and records sends whose result is unknown."
+ ],
+ "coverage": [
+  {"module": "src/messages.rs", "depth": "full", "note": "Lines 1-4248 read. The test module from 4249 was not read."},
+  {"module": "src/service.rs 1-4119", "depth": "full", "note": "All lines read."},
+  {"module": "src/service.rs after 4119", "depth": "partial", "note": "Read to follow calls: 4119-4470, 4560-5760, 6540-6645, 6895-6960, 8625-8850, 9153-9198, 13680-13725, 16640-17120, 19145-19275, 20785-20930, 21120-21360, 21502-21543, 21649-21690, and the tests at 23140-23260, 23930-24060 and 27114-27139. The rest was not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Only held_reason, archived_refusal and queue_pass up to the handling of a published answer."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Only validate_session_context and the start of membership_name."},
+  {"module": "src/file_io.rs, src/spool.rs, src/sync.rs, src/ipc/mod.rs, src/contract.rs, src/legacy/adapter.rs", "depth": "skimmed", "note": "Only the functions, limits and one test that the code above leads to."},
+  {"module": "src/journal.rs, src/domain.rs, src/retention.rs, src/ipc/unix.rs, src/ipc/windows.rs", "depth": "not_read", "note": "Left to the other parts of this pass."},
+  {"module": "LC23-01", "depth": "full", "note": "Fixed. background_queue_reconcile skips what is in being_sent, which the loop refreshes just before, and asks again after 30 s. The test asserts that the pass is empty while the operation is on its way, so by reading it fails without the check."},
+  {"module": "LC22C-01", "depth": "full", "note": "mark_unanswered and doubt_operation bring an expired row back to uncertain, and an expired entry is prepared without replay; the test covers both. The held outcome was missed: LC24-02."},
+  {"module": "LC22-01", "depth": "partial", "note": "move_to_held copies the mark into held_drafts and discard reports it, also for a quarantined row. How the mark reaches sync_quarantine was not read. LC22C-03, LC22D-01 and SC22-001 have the same cause."},
+  {"module": "LC22B-02", "depth": "partial", "note": "count_may_have_arrived covers outbox, held and quarantined rows and leaves out those without all files. The detach command that uses it was not read."},
+  {"module": "LC23D-03", "depth": "partial", "note": "The kind carries the operation ID and the test compares the whole error. The resolving code was not read."},
+  {"module": "LC23D-01", "depth": "skimmed", "note": "Only the tests were read; they separate what is refused here from what the server is asked. The command itself is outside this part. The same holds for LC23D-02."},
+  {"module": "LC23C-01", "depth": "skimmed", "note": "Only the test was read. It would notice a failed or published row being opened again."},
+  {"module": "LC12-01", "depth": "full", "note": "expire_queued makes a row that may have arrived uncertain; doubt_queued runs before it at the start of the service."},
+  {"module": "LC2-04", "depth": "full", "note": "keep_for_a_late_result records the send as uncertain before the caller is answered."},
+  {"module": "PQ-005", "depth": "full", "note": "complete_progress changes one file only, and publishing needs an upload ID for every file."},
+  {"module": "PQ-007", "depth": "full", "note": "validate_local_reply lets a known operation through to publish, which returns its receipt or a conflict."},
+  {"module": "LC-003", "depth": "partial", "note": "An upload ends without failing when the sign-in is lost and is resumed only for a profile that can send. The named test was not read."}
+ ],
+ "checks_run": [
+  "Reading and searching with sed, grep and awk in the exported checkout",
+  "Compared the commands that are answered later with the list in client_read_timeout: none that I found is missing",
+  "Parsed this report as JSON"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. Both findings come from tracing the code; neither was reproduced.",
+  "Whether the regression tests fail without their fixes was judged by reading only.",
+  "Earlier findings of the local core that concern code outside this part were not verified here."
+ ],
+ "release_blockers": []
+}

@@ -119,7 +119,12 @@ export function useData<T>(path: string) {
     setData(undefined)
     void reload()
   }, [reload])
-  return { data, error, refused, reload }
+  /** Show what an action answered, so that it does not depend on another request. */
+  const replace = useCallback((value: T) => {
+    setData(value)
+    setError(undefined)
+  }, [])
+  return { data, error, refused, reload, replace }
 }
 
 /** Run one action at a time and keep its error for the form that started it. */

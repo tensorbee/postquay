@@ -5,6 +5,9 @@
 
 #![allow(dead_code)] // Shared test support; each integration target uses a subset.
 
+#[path = "scratch.rs"]
+pub mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -16,7 +19,7 @@ use uuid::Uuid;
 
 pub fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-agent-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-agent-{}-{}", std::process::id(), &id[..8]))
 }
 
 pub fn command(home: &Path, args: &[&str]) -> Command {

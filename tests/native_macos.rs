@@ -1058,7 +1058,9 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
 
     let raw = pty.raw();
     assert!(
-        !raw.contains("\x1b[38;5;"),
+        !["38;2;", "48;2;", "38;5;", "48;5;"]
+            .iter()
+            .any(|colour| raw.contains(colour)),
         "NO_COLOR must suppress truecolor output"
     );
 

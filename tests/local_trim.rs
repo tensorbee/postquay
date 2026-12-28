@@ -7,6 +7,9 @@
 //! synthetic. No credential, identity provider, channel or live server is
 //! contacted. Native macOS and Windows acceptance is deferred to F-065.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,8 +28,7 @@ const RESOLUTION_ID: &str = "00000000-0000-4000-8000-0000000000e3";
 
 fn home_dir() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path =
-        std::env::temp_dir().join(format!("pq-local-trim-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-local-trim-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     #[cfg(unix)]
     {

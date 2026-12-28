@@ -62,8 +62,7 @@ export function Approve({ id, me, state }: { id: string; me: Me; state: ServerSt
               label="Your password"
               action="Approve"
               onSubmit={async (password) => {
-                await api('POST', `/approvals/${id}`, { password })
-                await approval.reload()
+                approval.replace(await api<Approval>('POST', `/approvals/${id}`, { password }))
               }}
             />
           ) : null}
@@ -78,8 +77,8 @@ export function Approve({ id, me, state }: { id: string; me: Me; state: ServerSt
                     'POST',
                     `/approvals/${id}/start`,
                   )
-                  await api('POST', `/approvals/${id}`, await signWithPasskey(options))
-                  await approval.reload()
+                  const proof = await signWithPasskey(options)
+                  approval.replace(await api<Approval>('POST', `/approvals/${id}`, proof))
                 })
               }
             >

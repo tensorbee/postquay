@@ -1,3 +1,6 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
@@ -10,7 +13,7 @@ use uuid::Uuid;
 mod terminal;
 
 fn postquay(args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
@@ -36,7 +39,7 @@ fn postquay_in(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn postquay_stdin(args: &[&str], input: &[u8]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
@@ -86,7 +89,7 @@ fn help_lists_supported_commands_and_requires_explicit_demo() {
     assert!(help.contains("--attach PATH"));
     assert!(help.contains("postquay agent inbox [--open] [--limit N] [--cursor C] --json"));
     assert!(help.contains("postquay agent wait [--timeout SECS] [--after-seq N] --json"));
-    assert!(help.contains("postquay agent thread ID --json"));
+    assert!(help.contains("postquay agent thread ID [--cursor C] --json"));
     assert!(help.contains("postquay agent receipt OPERATION_ID --json"));
     assert!(help.contains("postquay agent attachment MESSAGE_ID FILE_ID --json"));
     assert!(help.contains("postquay session launch --binding BINDING_UUID"));
@@ -169,7 +172,7 @@ fn backup_commands_fail_closed_without_a_configuration() {
     );
 
     // A missing configuration is reported without creating a set or sample data.
-    let output_dir = std::env::temp_dir().join(format!("pq-backup-{}", Uuid::new_v4()));
+    let output_dir = scratch::dir(format!("pq-backup-{}", Uuid::new_v4()));
     let missing_config = postquay(&[
         "backup",
         "create",
@@ -328,7 +331,7 @@ fn detach_refuses_keep_held_with_discard_pending_before_any_work() {
     // The two switches are exclusive choices. The route refuses the pair as
     // `invalid_request` (exit 2) before dispatch, so no journal or spool work
     // can run and no confirmation prompt is reached.
-    let home = std::env::temp_dir().join(format!("pq-cli-detach-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-detach-{}", Uuid::new_v4()));
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args([
             "channel",
@@ -662,7 +665,7 @@ fn serve_check_config_accepts_the_flag_in_either_order() {
 fn history_preview_requires_json_and_exactly_one_time_selector() {
     // The CLI validates the documented surface before any IPC request, so a
     // disposable home and no daemon are enough.
-    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-history-{}", Uuid::new_v4()));
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(args)
@@ -779,7 +782,7 @@ fn history_preview_requires_json_and_exactly_one_time_selector() {
 
 #[test]
 fn history_apply_and_retrieve_validate_their_exact_spellings() {
-    let home = std::env::temp_dir().join(format!("pq-cli-history-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-history-{}", Uuid::new_v4()));
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(args)
@@ -955,7 +958,7 @@ fn stdin_is_read_only_with_an_explicit_stdin_flag() {
     // must answer without reading the open pipe.
     for operation in ["claim", "renew", "release"] {
         let id = Uuid::new_v4().to_string();
-        let home = std::env::temp_dir().join(format!("pq-cli-{}", Uuid::new_v4()));
+        let home = scratch::dir(format!("pq-cli-{}", Uuid::new_v4()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["agent", operation, &id, "--json"])
             .env("POSTQUAY_HOME", &home)
@@ -1220,7 +1223,7 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
 
 #[test]
 fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let share = dir.join("share");
     std::fs::create_dir_all(&share).expect("share");
@@ -1300,7 +1303,7 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
 
 #[test]
 fn legacy_attach_detach_status_require_json_and_their_fields() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
     for (values, code) in [
@@ -1387,7 +1390,7 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
 
 #[test]
 fn legacy_import_requires_json_and_its_fields() {
-    let dir = std::env::temp_dir().join(format!("pq-cli-legacy-{}", Uuid::new_v4()));
+    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
     for (values, code) in [
@@ -1524,7 +1527,7 @@ fn legacy_import_requires_json_and_its_fields() {
 #[test]
 fn doctor_spellings_and_exit_codes_match_the_documented_surface() {
     // A fresh disposable home with no state directory is a valid fresh install.
-    let home = std::env::temp_dir().join(format!("pq-cli-doctor-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-doctor-{}", Uuid::new_v4()));
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["doctor", "--json"])
         .env("POSTQUAY_HOME", &home)

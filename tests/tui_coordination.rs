@@ -946,10 +946,15 @@ mod acceptance {
         expect(&view_b, "C · COORDINATOR", "B coordinator view");
         expect(&view_b, "Eligible members", "B coordinator read");
         expect(&view_b, "Self-request", "B policy read");
+        let shown = view_b.text();
+        let actions = shown
+            .rfind("Actions  ")
+            .map(|start| &shown[start..])
+            .and_then(|rest| rest.split("Eligible members").next())
+            .expect("the line with the actions");
         assert!(
-            !view_b.text().contains("grant ·"),
-            "a non-admin was offered a grant action:\n{}",
-            view_b.text()
+            !actions.contains("grant"),
+            "a non-admin was offered a grant action: {actions}"
         );
         view_b.send(b"\x1b");
 

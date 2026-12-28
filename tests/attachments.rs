@@ -7,6 +7,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
@@ -19,12 +22,12 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-att-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-att-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn workspace() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-ws-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-ws-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn private_home(home: &Path) {
@@ -422,7 +425,7 @@ fn escapes_duplicates_and_quota_are_refused_without_a_reference() {
     write_file(&workspace, "report.TXT", b"report");
     write_file(&workspace, "notes.txt", b"notes");
 
-    let outside = std::env::temp_dir().join(format!(
+    let outside = scratch::dir(format!(
         "pq-out-{}-{}",
         std::process::id(),
         &Uuid::new_v4().to_string()[..8]

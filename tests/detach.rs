@@ -10,6 +10,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -33,7 +34,7 @@ const TIMESTAMP: &str = "2026-01-01T00:00:00Z";
 
 fn home(name: &str) -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-detach-{name}-{}-{}",
         std::process::id(),
         &id[..8]
@@ -217,7 +218,7 @@ fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> 
         )
         .expect("membership");
     if remote {
-        let root = std::env::temp_dir().join(format!("pq-detach-workspace-{}", &channel_id[..8]));
+        let root = scratch::dir(format!("pq-detach-workspace-{}", &channel_id[..8]));
         fs::create_dir_all(&root).expect("workspace");
         let canonical = fs::canonicalize(&root).expect("canonical");
         connection

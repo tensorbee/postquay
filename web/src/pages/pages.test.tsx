@@ -315,6 +315,47 @@ test('a channel is called empty only when its messages were read', async () => {
   await screen.findByText(/No messages yet/)
 })
 
+test('a channel whose newest entries are no messages is not called empty', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 5000, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [],
+    next_after_seq: 5000,
+    visible_from_seq: 1,
+    head_seq: 5000,
+    retention_revision: 0,
+    has_more: false,
+  })
+  render(<Channels />)
+  await screen.findByText(/Nothing was written lately/)
+  await screen.findByRole('button', { name: 'Show earlier messages' })
+  expect(screen.queryByText(/No messages yet/)).toBeNull()
+})
+
+test('an approval that was given is shown without asking the server again', async () => {
+  const waiting = {
+    approval_id: 'p1',
+    person: 'Alex',
+    action: 'trim',
+    summary: {},
+    expires_at: '2099-01-01T00:00:00Z',
+    approved: false,
+    used: false,
+  }
+  answers['GET /approvals/p1'] = () => waiting
+  answers['POST /approvals/p1'] = () => {
+    // The connection is lost right after the answer.
+    answers['GET /approvals/p1'] = () => new Refusal(503, 'service_unavailable')
+    return { ...waiting, approved: true }
+  }
+  render(<Approve id="p1" me={me} state={state} />)
+  fireEvent.change(await screen.findByLabelText('Your password'), {
+    target: { value: 'synthetic password' },
+  })
+  press('Approve')
+  await screen.findByText('Approved.')
+})
+
 test('a page catches up when it connects, and once for a burst of hints', async () => {
   answers['GET /channels'] = () => ({ channels: [channel] })
   answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })

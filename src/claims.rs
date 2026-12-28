@@ -253,6 +253,19 @@ pub fn forget_effect(connection: &Connection, effect_id: &str) -> Result<(), Err
     Ok(())
 }
 
+/// Drop an action that is uncertain here only: the server has it settled and does
+/// not say how. It alone decides from then on whether the message is free.
+pub fn drop_uncertain_effect(connection: &Connection, effect_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "DELETE FROM claim_effect_intents
+             WHERE effect_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
+            params![effect_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 pub fn find_effect(
     connection: &Connection,
     effect_id: &str,

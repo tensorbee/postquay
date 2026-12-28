@@ -242,11 +242,20 @@ fn block_contents(html: &str, tag: &str) -> Vec<String> {
         let end = tag_end + end;
         if attributes.contains("class=\"cmd\"") || attributes.contains("class='cmd'") {
             let raw = &html[tag_end..end];
-            blocks.push(strip_tags(&decode_entities(raw)));
+            blocks.push(decode_entities(&strip_tags(raw)));
         }
         search = end + close.len();
     }
     blocks
+}
+
+#[test]
+fn a_redirect_does_not_hide_the_commands_after_it() {
+    let html = "<pre class=\"cmd\"><b>one</b> --json &lt; one.json\ntwo --json</pre>";
+    assert_eq!(
+        block_contents(html, "pre"),
+        ["one --json < one.json\ntwo --json"]
+    );
 }
 
 fn shell_tokens(line: &str) -> Vec<String> {

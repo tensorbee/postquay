@@ -3,6 +3,9 @@
 //! Live terminal integration tests. They use a real pseudo-terminal and the
 //! foreground daemon with disposable synthetic state.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -28,7 +31,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path = std::env::temp_dir().join(format!("pq-tui-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-tui-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }

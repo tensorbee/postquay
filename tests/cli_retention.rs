@@ -1,12 +1,15 @@
 //! F-048 `history policy` command surface. Synthetic temporary homes only; no
 //! service, profile, identity provider or server is contacted.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
 use uuid::Uuid;
 
 fn postquay(args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-cli-retention-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-cli-retention-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)

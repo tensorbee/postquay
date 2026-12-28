@@ -6,6 +6,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -32,8 +35,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-release-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-release-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }
@@ -61,6 +63,9 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(args)
         .env("POSTQUAY_HOME", home)
+        // Removing an install looks for its login unit there.
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -72,6 +77,9 @@ fn run_exe(exe: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(exe)
         .args(args)
         .env("POSTQUAY_HOME", home)
+        // Removing an install looks for its login unit there.
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -972,6 +980,8 @@ fn uninstall_purge_requires_confirmation() {
     let mut uninstall = Command::new(&binary)
         .args(["uninstall", "--purge-data", "--yes", "--json"])
         .env("POSTQUAY_HOME", &state)
+        .env("HOME", &state)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

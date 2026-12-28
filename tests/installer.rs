@@ -7,6 +7,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -31,8 +34,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-installer-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-installer-{}-{}", std::process::id(), &id[..8]));
         fs::create_dir_all(&path).expect("temp home");
         Self { path }
     }

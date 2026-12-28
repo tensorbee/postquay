@@ -10,6 +10,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -373,7 +374,7 @@ fn verify_bundle(bundle: &Path) {
 #[test]
 fn exit_s10_cutover_and_rollback_rehearsal() {
     let started = Instant::now();
-    let root = std::env::temp_dir().join(format!("pq-exit-s10-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-exit-s10-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     // The ruling's baseline is the untouched source share, before the first

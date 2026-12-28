@@ -1,0 +1,252 @@
+{
+  "summary": "Two P4 findings, both in the web app: the approval page can offer the approval again without a word after it was given, and a channel whose newest 200 events are not messages is called empty. The fixes of cycle 23 in this area (WT23-01 to WT23-03) hold in the code. Nothing here blocks a release. This was a reading of the code only; nothing was built, run or looked at in a browser.",
+  "findings": [
+    {
+      "id": "WT24-01",
+      "title": "After an approval was given, a failed reload shows the question again and says nothing",
+      "severity": "P4",
+      "category": "error handling",
+      "confidence": "high",
+      "status": "confirmed",
+      "location": "web/src/pages/approve.tsx:64-67 and 76-83; web/src/lib/api.ts:104-117",
+      "evidence": "Both ways to approve send POST /approvals/{id} and then await approval.reload(). reload catches every error itself and keeps the old data unless the server withdrew it. Approve shows approval.error only when there is no data (lines 13-24). So after a successful POST and a failed GET the page still holds the unapproved answer and draws the form again. The POST already answers with the approved request (src/server/web/api.rs:1456 and 1469), and the page throws that away.",
+      "reproduction": "1. Open an approval link and enter the password. 2. Let POST /web/api/approvals/{id} succeed and the GET after it fail, for example by a short loss of the connection. 3. The page still asks for the approval, with no error and no word that it was given. Derived from the code, not run.",
+      "root_cause": "The page learns the result of the change from a second request, and hides the failure of that request.",
+      "impact": "A person believes that a deletion was not approved, although the command can be repeated for 10 minutes. The page also says that nothing happens if it is closed. Approving again is accepted by the server and only renews those 10 minutes. It needs a connection loss between two requests, so it is rare.",
+      "recommendation": "Use the answer of the POST as the new state of the page, for example with a setter from useData. Failing that, show approval.error above the form when a reload fails.",
+      "tradeoffs": "None of weight. A setter in useData is a small addition.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "A web test in which the POST answers with approved true and every later GET fails: the page must say Approved. It fails with the code as it is."
+    },
+    {
+      "id": "WT24-02",
+      "title": "A channel is called empty when its newest 200 events hold no message",
+      "severity": "P4",
+      "category": "correctness",
+      "confidence": "high",
+      "status": "confirmed",
+      "location": "web/src/pages/channels.tsx:389-393 (text), 145 (first window), 197 (hasEarlier)",
+      "evidence": "The page starts at head_seq - WINDOW, which counts events of every kind, and keeps only messages. When none is among them, threads is empty and ready is true, so it says 'No messages yet. They appear here as agents write.' It does not look at hasEarlier, which is true then, so 'Show earlier messages' stands below that sentence. Events without a message are ordinary: src/server/sessions.rs appends session_started when an agent opens a session (379) and session_ended when one closes (504), and members, roles and transfers add more. WT14-02 fixed the same sentence for loading and failed channels only.",
+      "reproduction": "1. A channel has messages. 2. At least 200 events that are not messages follow, for example 100 ends and starts of agent sessions while nobody writes. 3. Open the channel in the web app: it says that there are no messages yet. 'Show earlier messages' brings them, if the last ones are within the next 200 events; otherwise the sentence stays. Derived from the code, not run.",
+      "root_cause": "No message in the window that was read is taken for no message in the channel.",
+      "impact": "A wrong statement about a quiet channel with history. Nothing is lost, and the button for earlier messages is there.",
+      "recommendation": "Say that there are no messages only when hasEarlier is false. Otherwise say that the newest entries hold none and point to the button, or go on reading earlier windows until a message or the floor is reached.",
+      "tradeoffs": "Changing the text is enough and costs nothing. Reading on by itself is kinder but can take several requests in a long quiet channel.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "A web test with head_seq 400, only session events from 201 to 400 and a message before them: the page must not say 'No messages yet'. The present test covers only a channel with head_seq 0."
+    }
+  ],
+  "strengths": [
+    "Requests of a page are tied to the identity it was drawn for, so another tab that signs in cannot act through it.",
+    "Changes need a strong session, a CSRF token and a matching origin, and the server checks a recent sign-in again inside the write transaction.",
+    "Messages are shown as plain text under a strict content security policy with a nonce.",
+    "The channels page reads through one queue and starts over when the retention revision changes, so deleted text does not stay.",
+    "Confirmations in the terminal name what they change, are tied to immutable IDs and are blocked while a view is stale or an outcome is uncertain."
+  ],
+  "coverage": [
+    {
+      "module": "WT23-01",
+      "depth": "full",
+      "note": "Holds. The conversation pane and the main frame are set to the top in layout effects on the conversation ID and the path. The test sets scrollTop to 500 and expects 0, so it can fail. The phone layout was only read."
+    },
+    {
+      "module": "WT23-02",
+      "depth": "full",
+      "note": "Holds in code: the buttons may grow and wrap. No unit test; the look was not checked."
+    },
+    {
+      "module": "WT23-03",
+      "depth": "full",
+      "note": "Holds. A failed refresh after sign-out clears the state. The test checks that the navigation is gone and can fail."
+    },
+    {
+      "module": "WT22-01",
+      "depth": "not_read",
+      "note": "Recorded as the same as 4SS22-001; not examined here."
+    },
+    {
+      "module": "WT22-02",
+      "depth": "full",
+      "note": "Holds: BackTab steps back in the longer forms and switches between the two fields of the short ones."
+    },
+    {
+      "module": "WT22-03",
+      "depth": "full",
+      "note": "Holds: overflow-wrap: anywhere on body, also present once in web/dist/app.css."
+    },
+    {
+      "module": "WT21-01",
+      "depth": "full",
+      "note": "Holds through the rule of WT22-03."
+    },
+    {
+      "module": "WT21-02",
+      "depth": "full",
+      "note": "Holds: the late answer keeps its person; its test can fail."
+    },
+    {
+      "module": "WT21-03",
+      "depth": "full",
+      "note": "Holds: the activity list says that a request was approved."
+    },
+    {
+      "module": "WT20-01",
+      "depth": "full",
+      "note": "Holds: views open at row 0."
+    },
+    {
+      "module": "WT19-01",
+      "depth": "full",
+      "note": "Holds: the updates view scrolls and counts the rows left."
+    },
+    {
+      "module": "WT18-01",
+      "depth": "full",
+      "note": "Holds: start, stop and bind name the profile or the local channel."
+    },
+    {
+      "module": "WT18-02",
+      "depth": "full",
+      "note": "Holds: long views show the rows left, and confirmations carry the warnings."
+    },
+    {
+      "module": "WT18-03",
+      "depth": "full",
+      "note": "Holds: an older release is named as older."
+    },
+    {
+      "module": "WT18-04",
+      "depth": "full",
+      "note": "Holds: the year is shown when it is not the current one."
+    },
+    {
+      "module": "WT17-01",
+      "depth": "full",
+      "note": "Holds: a channel with another own agent stays after a departure."
+    },
+    {
+      "module": "WT17-02",
+      "depth": "full",
+      "note": "Holds: the confirmation names the agent that leaves."
+    },
+    {
+      "module": "WT17-03",
+      "depth": "full",
+      "note": "Holds in the web app: direction characters are left out of the shown name."
+    },
+    {
+      "module": "WT16-01",
+      "depth": "full",
+      "note": "Holds in the web app: the name written with the message comes first, then the sender."
+    },
+    {
+      "module": "WT15-01",
+      "depth": "full",
+      "note": "Holds: the selection is cleared after a transfer was offered."
+    },
+    {
+      "module": "WT15-02",
+      "depth": "full",
+      "note": "Holds: focus returns to the dialog beneath."
+    },
+    {
+      "module": "WT14-02",
+      "depth": "full",
+      "note": "Holds for loading and failed channels; the same sentence is still wrong in the case of WT24-02."
+    },
+    {
+      "module": "WT-05",
+      "depth": "full",
+      "note": "Holds: conversations that began before the window are read from their start, and later readings take only new events."
+    },
+    {
+      "module": "Other WT findings of cycles 1 to 14",
+      "depth": "partial",
+      "note": "The code they concern was read in the fresh pass and showed no return of them, but they were not traced one by one."
+    },
+    {
+      "module": "web/src (production code)",
+      "depth": "full",
+      "note": "Entry, styles, all components, all of lib and all pages."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "partial",
+      "note": "About 230 lines read; otherwise only test names."
+    },
+    {
+      "module": "web/dist",
+      "depth": "skimmed",
+      "note": "Minified. Searched for four strings and one style rule of the current source, all present. Not compared with a new build."
+    },
+    {
+      "module": "src/server/web/mod.rs, api.rs",
+      "depth": "full",
+      "note": "Production code."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Lines 1-1080."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Lines 1-330."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "not_read",
+      "note": "Only its callers were read."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read to the end."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Lines 820-1300 and 2075-7328. Lines 1-820 (apart from about 75) and 1300-2075 were not seen; tests were only searched."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "partial",
+      "note": "Terminal screen, server setup, people, joining, private channels, web app and the start of the command list."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "skimmed",
+      "note": "Only lines that mention the web app, passkeys, browsers or the terminal screen."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Used for the documented limits."
+    },
+    {
+      "module": "src/server/approvals.rs, people.rs, sync.rs, sessions.rs, events.rs; src/threads.rs, terminal.rs, workers.rs",
+      "depth": "partial",
+      "note": "Only the parts needed to trace this area."
+    },
+    {
+      "module": "review-context",
+      "depth": "partial",
+      "note": "evidence.md in full, findings.md in parts. changes.diff, baseline.md and coverage.md were not read."
+    }
+  ],
+  "checks_run": [
+    "Read and searched files with cat, sed, grep, awk, wc, find and ls.",
+    "Measured the length of strings in the key bars of src/ui.rs with a read-only script.",
+    "Checked that this report parses and has the keys and values of the schema."
+  ],
+  "limitations": [
+    "Nothing was built or run: no tests, browser, terminal, server or network. Both findings come from tracing the code.",
+    "Results in review-context/evidence.md are those of the implementer and were not repeated.",
+    "Layout, focus, screen readers and passkeys were judged from code only.",
+    "Parts of the area were not read; see coverage, above all passkeys.rs, the rest of web/sessions.rs and parts of tui.rs."
+  ],
+  "release_blockers": []
+}

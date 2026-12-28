@@ -3,6 +3,9 @@
 //! test proves the checked-in schema-1 fixture upgrades in place to schema 20,
 //! stays at version 19 across restarts and creates no plaintext profile sidecar.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +26,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-journal-{}-{}", std::process::id(), &id[..8]));
         fs::create_dir_all(&path).expect("state dir");
         #[cfg(unix)]
         {

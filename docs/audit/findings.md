@@ -888,7 +888,7 @@ A review of `c27f66d` in all eight areas by Claude subagents. The reports are in
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
 | LC21-01 | P3 | A repeated send that an earlier run may have delivered was recorded as failed for good when the server could not be reached | local core | independently verified | it stays in doubt and its receipt decides; `a_send_the_last_run_may_have_made_is_not_given_up` |
-| LC21-02 | P4 | Discarding a message that may have arrived said only that it was discarded | local core | fixed pending review | `may_have_arrived` in the answer and a sentence for the person; the mark also follows a held and a queued-again message; `a_discard_says_that_the_message_may_have_arrived`. The sentence has no test of its own |
+| LC21-02 | P4 | Discarding a message that may have arrived said only that it was discarded | local core | independently verified | `may_have_arrived` in the answer and a sentence for the person; the mark also follows a held and a queued-again message; `a_discard_says_that_the_message_may_have_arrived`. The sentence has no test of its own |
 | LC21B-01 | P3 | After a channel moved to another old share, a local cleanup counted what only the first share had as a second copy | local core | independently verified | each message remembers its share; `an_attached_share_only_frees_messages_it_holds`, `two_roles_interoperate_over_one_share_with_attachments` |
 | LC21C-01 | P3 | An override or duty whose answer was lost was reported as not made | local core | independently verified | settled from its receipt or reported uncertain, and a rename, assignment or device label says that it may have happened; `a_dropped_override_or_duty_is_settled_from_its_receipt`, `a_change_that_timed_out_says_that_it_may_have_happened` |
 | LC21C-02 | P4 | A repeated release or effect resolution was refused instead of answered from its receipt | local core | independently verified | both reach the server; `an_agent_does_not_use_the_claim_of_another_agent`, `a_resolution_can_be_repeated_but_not_changed` |
@@ -897,10 +897,10 @@ A review of `c27f66d` in all eight areas by Claude subagents. The reports are in
 | C21-OPS-001 | P3 | After a failed update the service could stay paused for good | operations | independently verified | the pause ends before the service is started, and with every update that is given up; `a_failed_update_leaves_no_pause_when_the_service_does_not_start`. An update given up by a later one, and a rollback whose service does not stop, have no test of their own |
 | C21-OPS-002 | P4 | The deployment guide did not ask for a backup before a new binary | operations | independently verified | added; no test |
 | C21-OPS-003 | P4 | A restore that could not take its place left a readable copy | operations | independently verified | removed, with a message that names the cause; `a_restore_that_cannot_take_its_place_leaves_no_copy` |
-| CLI21-001 | P3 | `postquay connect` told scripts not to retry when the server was busy | CLI and agents | fixed pending review | busy and passing failures can be tried again; `a_busy_server_does_not_end_a_connect_for_good` |
+| CLI21-001 | P3 | `postquay connect` told scripts not to retry when the server was busy | CLI and agents | independently verified | busy and passing failures can be tried again; `a_busy_server_does_not_end_a_connect_for_good` |
 | CLI21-002 | P3 | Connecting to a server moved a folder off its channel without saying so | CLI and agents | independently verified | it names the channel and asks; `connecting_another_server_asks_before_it_moves_the_folder` |
 | CLI21-003 | P4 | The command help said that an agent reads only threads it takes part in | CLI and agents | independently verified | corrected; no test |
-| CLI21-004 | P4 | The list of fields of `resolve` left out `evidence` | CLI and agents | fixed pending review | added; no test |
+| CLI21-004 | P4 | The list of fields of `resolve` left out `evidence` | CLI and agents | independently verified | added; no test |
 | WT21-01 | P3 | A long link or path widened a conversation instead of wrapping | web and TUI | independently verified | such words wrap in texts and subjects; looked at in a browser at 375 px, no test |
 | WT21-02 | P4 | A late answer about a removed person asked about whatever name was in the form | web and TUI | independently verified | the answer keeps the person it is about; `a late answer about a removed person asks about that person` |
 | WT21-03 | P4 | The activity list called every approval a deletion | web and TUI | independently verified | it says that a request was approved; no test |
@@ -923,19 +923,19 @@ A review of `c38dea8` in all eight areas by Claude subagents. The reports are in
 | 3SM22-02 | P4 | A crowded view left out the receipt that was asked for by name | server messaging | independently verified | its place is kept; `a_crowded_view_still_fits_what_a_client_reads` |
 | 4SS22-001 | P4 | Removing a person was still done after that browser was signed out | server security | independently verified | checked again in the same transaction, like the others; `a_change_that_waited_behind_the_sign_out_is_not_made` |
 | C22-OPS-001 | P3 | A message that arrived just as an update ended could be lost by going back | operations | independently verified | the state is noted before messages flow again; `a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback`. The same order in a rollback has no test of its own |
-| CLI22-001 | P3 | `postquay connect` told scripts not to retry when a proxy answered for a server that restarts | CLI and agents | fixed pending review | such answers can be tried again; `a_busy_server_does_not_end_a_connect_for_good` |
+| CLI22-001 | P3 | `postquay connect` told scripts not to retry when a proxy answered for a server that restarts | CLI and agents | independently verified | such answers can be tried again; `a_busy_server_does_not_end_a_connect_for_good` |
 | CLI22-002 | P4 | The system description still said that only those who take part read a thread | CLI and agents | independently verified | corrected; no test |
 | WT22-01 | P4 | Same as 4SS22-001 | web and TUI | independently verified | fixed with it |
 | WT22-02 | P4 | Shift+Tab went forward in the forms of the terminal | web and TUI | independently verified | it goes to the field before; `a_policy_form_outlives_the_read_it_was_filled_from` |
-| WT22-03 | P4 | A long name without a break widened pages on a phone | web and TUI | fixed pending review | one rule for the whole web app; looked at in a browser at 320, 375 and 1280 px, where the build before failed 11 times |
+| WT22-03 | P4 | A long name without a break widened pages on a phone | web and TUI | independently verified | one rule for the whole web app; looked at in a browser at 320, 375 and 1280 px, where the build before failed 11 times |
 | TESTA22-01 | P4 | Four tests of a race let one side win before the other started | architecture | independently verified | both sides start together and either may win |
 | TESTA22-02 | P4 | A message sent twice by a page would have gone unnoticed | architecture | independently verified | the count is compared before repeats are taken out |
 | TESTA22-03 | P4 | A hint sent after access ended would have gone unnoticed | architecture | independently verified | any text before the close fails the test |
 | TESTA22-04 | P4 | The test for passwords in the log never read the log | architecture | independently verified | it does, after the server stopped |
 | TESTA22-05 | P4 | The test that another organisation reaches no file asked for a page that does not exist | architecture | independently verified | it asks for a real file and a real upload; `another_organisation_reaches_no_file` |
 | TESTB22-001 | P3 | Two tests for stored secrets did not read what the database wrote last | architecture | independently verified | both read its log as well, and look for the code alone |
-| TESTB22-002 | P3 | Where a tool was missing, the tests that sign in were left out and counted as passed | architecture | fixed pending review | CI requires them and fails without them, and the local check says that they did not run |
-| TESTB22-003 | P3 | Tests that work on macOS ran only on Linux | architecture | fixed pending review | nine suites, half of another and two more tests run on macOS too |
+| TESTB22-002 | P3 | Where a tool was missing, the tests that sign in were left out and counted as passed | architecture | independently verified | CI requires them and fails without them, and the local check says that they did not run |
+| TESTB22-003 | P3 | Tests that work on macOS ran only on Linux | architecture | independently verified | nine suites, half of another and two more tests run on macOS too |
 | TESTB22-004 | P4 | A test of what goes on during a long copy did not check that the copy was going on | architecture | independently verified | it does |
 | TESTB22-005 | P4 | A test could find a coding tool that is installed on the computer | architecture | independently verified | only the stand-ins are on its path |
 | TESTB22-006 | P4 | A session of one second could end before it was used | architecture | independently verified | five seconds |
@@ -946,26 +946,54 @@ A review of `730f7e4` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC23-01 | P4 | A message could be sent a second time while its first attempt was under way | local core | fixed pending review | it waits for that; `a_channel_that_is_ready_later_still_gets_its_queue_sent` |
-| LC23C-01 | P3 | A late failure to write to an old share opened a message again that a detach had closed | local core | fixed pending review | only an open one changes; `a_late_failure_does_not_open_a_closed_publication` |
+| LC23-01 | P4 | A message could be sent a second time while its first attempt was under way | local core | independently verified | it waits for that; `a_channel_that_is_ready_later_still_gets_its_queue_sent` |
+| LC23C-01 | P3 | A late failure to write to an old share opened a message again that a detach had closed | local core | independently verified | only an open one changes; `a_late_failure_does_not_open_a_closed_publication` |
 | LC23D-01 | P3 | After a claim ran out during an action, the agent could not report what became of it | local core | fixed pending review | the refusal ends the lease here too, and the server decides; `an_action_the_server_does_not_know_can_be_settled`, `the_server_is_asked_about_an_effect_this_computer_cannot_judge` |
 | LC23D-02 | P3 | A channel administrator could not settle an action of another computer | local core | fixed pending review | the server is asked; `the_server_is_asked_about_an_effect_this_computer_cannot_judge` |
 | LC23D-03 | P4 | A server policy change without an answer did not name its operation | local core | fixed pending review | it does; `a_policy_change_without_an_answer_names_its_operation` |
 | 4SS23-001 | P3 | A legal hold did not stop a deletion that was already requested | server security | fixed pending review | it stops until a start without the hold; `a_legal_hold_stops_a_purge_that_was_already_requested`, `a_restart_resumes_deleting_without_a_second_tombstone` |
-| 4SS23-002 | P4 | A period of thousands of years was accepted and counted as over | server security | fixed pending review | at most 100 years; `accepts_a_lifecycle_section_and_refuses_a_short_restore_window` |
+| 4SS23-002 | P4 | A period of thousands of years was accepted and counted as over | server security | independently verified | at most 100 years; `accepts_a_lifecycle_section_and_refuses_a_short_restore_window` |
 | C23-OPS-001 | P3 | An uninstall failed when a shell profile was not UTF-8 | operations | fixed pending review | the lines are removed on bytes; `the_lines_of_the_installer_are_removed_from_every_file` |
 | C23-OPS-002 | P3 | A copy into an existing folder closed that folder to others | operations | fixed pending review | only a new folder is closed; `a_folder_for_a_copy_keeps_its_permissions` |
-| C23-OPS-003 | P4 | The release record said that the installer compares schema and protocol | operations | fixed pending review | corrected: only the updater does; no test |
-| CLI23-001 | P3 | An error page of a proxy was reported as a broken answer and not as one to try again | CLI and agents | fixed pending review | its status counts, in every call but the download, which already did so; `the_error_page_of_a_proxy_keeps_its_status` |
+| C23-OPS-003 | P4 | The release record said that the installer compares schema and protocol | operations | independently verified | corrected: only the updater does; no test |
+| CLI23-001 | P3 | An error page of a proxy was reported as a broken answer and not as one to try again | CLI and agents | independently verified | its status counts, in every call but the download, which already did so; `the_error_page_of_a_proxy_keeps_its_status` |
 | CLI23-002 | P4 | The agent instructions did not name two fields of a reply, nor how to mark work as blocked | CLI and agents | fixed pending review | added; no test |
-| WT23-01 | P3 | Another conversation or page opened where the one before had been scrolled to | web and TUI | fixed pending review | each opens at its beginning; `each conversation and each page opens at its beginning`, and looked at in a browser at 375 and 1280 px |
+| WT23-01 | P3 | Another conversation or page opened where the one before had been scrolled to | web and TUI | independently verified | each opens at its beginning; `each conversation and each page opens at its beginning`, and looked at in a browser at 375 and 1280 px |
 | WT23-02 | P4 | A long organisation name ran out of its button at sign-in | web and TUI | fixed pending review | it wraps; looked at in a browser at 320, 375 and 1280 px |
-| WT23-03 | P4 | If the server did not answer after a sign-out, the page of the person stayed | web and TUI | fixed pending review | it is cleared; `nothing of a person is left after a sign-out when the server does not answer` |
+| WT23-03 | P4 | If the server did not answer after a sign-out, the page of the person stayed | web and TUI | independently verified | it is cleared; `nothing of a person is left after a sign-out when the server does not answer` |
 | ARCH23-001 | P3 | If the list of deletion jobs could not be read once, the jobs waited for the next restart | architecture | fixed pending review | it is read again; `a_list_that_cannot_be_read_is_read_again` |
 | TESTA23-01 | P4 | Four suites made the service ask the keychain of whoever ran them on macOS | architecture | fixed pending review | their synthetic profile is signed out, so no keychain is asked |
 | TESTB23-001 | P4 | The guide check accepted any made-up agent command | architecture | fixed pending review | it refuses them; `a_command_that_does_not_exist_is_noticed` |
-| TESTB23-002 | P4 | The wake view test could not tell verified from unverified | architecture | fixed pending review | it looks for the whole text |
+| TESTB23-002 | P4 | The wake view test could not tell verified from unverified | architecture | independently verified | it looks for the whole text |
 | TESTB23-003 | P4 | Two tests looked for message text that was never stored | architecture | fixed pending review | one stores a message first; the other has no content to leak and no longer claims it |
-| TESTB23-004 | P4 | A test did not show that the earlier session ever asked | architecture | fixed pending review | it waits for two answered calls |
+| TESTB23-004 | P4 | A test did not show that the earlier session ever asked | architecture | independently verified | it waits for two answered calls |
 | TESTB23-005 | P4 | Tests of a pending wait only slept | architecture | fixed pending review | they see the waiting program run first, and the first one names where it starts |
-| PQ-084 | P3 | On macOS a command in a session was told that the session did not answer, when the launcher had answered and closed before the command set its time limit. Found when a test failed once in the full run | local core | fixed pending review | what was sent is read; `an_answer_is_read_after_the_other_side_closed` |
+| PQ-084 | P3 | On macOS a command in a session was told that the session did not answer, when the launcher had answered and closed before the command set its time limit. Found when a test failed once in the full run | local core | independently verified | what was sent is read; `an_answer_is_read_after_the_other_side_closed` |
+
+## Cycle 24
+
+A review of `0e8287d` in all eight areas by Claude subagents. The reports are in [cycles/24](cycles/24).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC24-01 | P3 | A conversation of about 16 long messages, or of more than 200, could not be read any more | local core | fixed pending review | it is read in pages with `--cursor`; `a_thread_of_long_messages_is_read_in_pages` |
+| LC24-02 | P4 | A message that expired while the server was asked was held without its content | local core | fixed pending review | it stays expired; `expiry_fails_only_past_due_consented_rows` |
+| LC24B-01 | P4 | A download that took long was reported as a change that may have happened | local core | fixed pending review | the text says that it goes on; the preview of an override counts as a read too; `a_read_that_takes_long_is_not_reported_as_a_change` |
+| LC24C-01 | P3 | An old share that took more than 75 seconds to check could never be imported or moved | local core | fixed pending review | an hour, for the service and the command; `only_worker_answered_commands_use_the_longer_client_budget` |
+| LC24C-02 | P4 | An import that ran out of time could leave copied files that nothing named | local core | fixed pending review | it waits for its copies first; `an_import_out_of_time_waits_for_its_copies_before_it_releases_them` |
+| LC24C-03 | P4 | A server change that ran out of time did not name its operation (LC23D-03 was incomplete) | local core | fixed pending review | every kind with a receipt does, from one list without a default; `a_change_that_runs_out_of_time_names_its_operation` |
+| LC24D-01 | P3 | An action settled on the server kept its message locked on this computer | local core | fixed pending review | the uncertain entry is dropped here; `an_action_the_server_does_not_know_can_be_settled` |
+| LC24D-02 | P4 | The same gap as LC24C-03, found by another reviewer | local core | fixed pending review | fixed with it |
+| SC24-001 | P4 | Reading a conversation back counted messages that were not stored | sync client | fixed pending review | only stored ones count, and `content_unavailable` when there is none; `a_reply_that_cannot_be_kept_is_not_counted_as_brought_back` |
+| 4SS24-001 | P3 | The hourly sweep deleted the files of a deletion that a legal hold had stopped (4SS23-001 was incomplete) | server security | fixed pending review | it leaves a channel alone until its purge is complete; `a_file_without_a_record_is_reclaimed_after_the_grace_period_only`. A trim under a hold still removes the files of messages it had already deleted, and docs/retention.md says so |
+| CLI24-001 | P4 | The agent skill offered a subject for every reply, but most replies may not have one | CLI and agents | fixed pending review | corrected in the skill and docs/agents.md; no test |
+| CLI24-002 | P4 | The guide advised an option against `release_replay` that does not help | CLI and agents | fixed pending review | corrected; no test |
+| WT24-01 | P4 | After an approval a failed reload showed the question again | web and TUI | fixed pending review | the answer of the approval is shown; `an approval that was given is shown without asking the server again` |
+| WT24-02 | P4 | A channel was called empty when its newest entries were no messages | web and TUI | fixed pending review | it says that earlier messages may be there; `a channel whose newest entries are no messages is not called empty` |
+| TESTA24-01 | P4 | A drill counted measurements after the transfer had ended | architecture | fixed pending review | only those taken while it runs count, and there must be one |
+| TESTA24-02 | P4 | Tests left their folders in the temporary directory | architecture | fixed pending review | `tests/support/scratch.rs` removes them when a test ends, in all suites that made one |
+| TESTB24-001 | P3 | The guide check lost the commands after an input redirect | architecture | fixed pending review | it reads them; `a_redirect_does_not_hide_the_commands_after_it` |
+| TESTB24-002 | P3 | The check that a non-admin is not offered a grant could not fail | architecture | fixed pending review | it reads the line with the actions |
+| TESTB24-003 | P3 | Removal tests read the login unit of whoever ran them | architecture | fixed pending review | they have a home of their own |
+| TESTB24-004 | P4 | Two checks without colour looked for the wrong sequence or for none | architecture | fixed pending review | they look for every kind of colour |
+| TESTB24-005 | P4 | Two checks of private content looked at one answer only | architecture | fixed pending review | they look at every answer and claim no more than that |

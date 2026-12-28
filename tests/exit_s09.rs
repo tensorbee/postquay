@@ -22,6 +22,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -160,7 +161,7 @@ fn private_dir(path: &Path) {
 
 fn home(name: &str) -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-exit-s09-{name}-{}-{}",
         std::process::id(),
         &id[..8]

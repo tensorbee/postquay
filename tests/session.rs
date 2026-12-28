@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,7 +18,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-session-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-session-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {

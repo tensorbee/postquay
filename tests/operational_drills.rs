@@ -950,18 +950,22 @@ fn run_drill() {
             "healthy channels stopped serving under transfer load: {running}"
         );
         let tui_ms = measure_tui_snapshot(home.path());
+        // Only what was measured while the transfer still ran counts.
+        if server_message_count(&database, &beta_id) > 0 {
+            break;
+        }
         service_status = service_status.max(service_ms);
         channel_list = channel_list.max(list_ms);
         tui_snapshot = tui_snapshot.max(tui_ms);
         samples += 1;
-        if server_message_count(&database, &beta_id) > 0
-            || samples >= 5
-            || started.elapsed() >= Duration::from_secs(60)
-        {
+        if samples >= 5 || started.elapsed() >= Duration::from_secs(60) {
             break;
         }
     }
-    assert!(samples >= 1);
+    assert!(
+        samples >= 1,
+        "the transfer ended before anything was measured beside it"
+    );
     let within_target =
         service_status <= TARGET_MS && channel_list <= TARGET_MS && tui_snapshot <= TARGET_MS;
 

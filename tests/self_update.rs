@@ -9,6 +9,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -34,8 +37,7 @@ struct TempHome {
 impl TempHome {
     fn new(prefix: &str) -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("{prefix}-{}-{}", std::process::id(), &id[..8]));
         fs::create_dir_all(&path).expect("temp home");
         Self { path }
     }
@@ -259,6 +261,9 @@ fn run_installed(home: &Path, args: &[&str]) -> Output {
     Command::new(install_root(home).join("current/postquay"))
         .args(args)
         .env("POSTQUAY_HOME", state_dir(home))
+        // Removing an install looks for its login unit there.
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1184,6 +1189,7 @@ fn the_command_on_the_path_can_update_and_remove_its_install() {
         let output = Command::new(&command)
             .args(args)
             .env("HOME", &*directory)
+            .env_remove("XDG_CONFIG_HOME")
             .env("POSTQUAY_HOME", state_dir(&directory))
             .stdin(Stdio::null())
             .output()

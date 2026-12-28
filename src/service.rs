@@ -628,9 +628,11 @@ const UPLOAD_COOLDOWN: Duration = Duration::from_secs(60);
 /// spool rows while its file jobs run; the rest wait for a backed-off retry.
 const MAX_PENDING_LEGACY_INGESTS: usize = 32;
 
-/// The daemon budget for one bounded history import (F-055). The client uses
-/// the longer deferred read budget; the daemon answers slightly earlier.
-const IMPORT_TIMEOUT: Duration = Duration::from_secs(75);
+/// The daemon budget for one bounded history import (F-055) or cutover step. It
+/// covers a check of the whole share, which takes long on a slow network drive.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How long the client waits for that. The daemon answers slightly earlier.
+const IMPORT_READ_TIMEOUT: Duration = Duration::from_secs(60 * 60 + 5);
 
 /// The client chunk size: the server's 1 MiB PATCH limit (S5-R1).
 const CLIENT_CHUNK_BYTES: u64 = 1024 * 1024;
@@ -740,23 +742,11 @@ fn daemon_loop(
                 {
                     answer(connection, limit_response(outcome));
                 }
-            } else if !pending_imports[import_index].timed_out
+            } else if pending_imports[import_index].stopping.is_none()
                 && Instant::now() >= pending_imports[import_index].deadline
             {
-                pending_imports[import_index].timed_out = true;
-                pending_imports[import_index].fail(
-                    journal,
-                    files,
-                    spool_dir,
-                    ErrorBody::new(
-                        "service_busy",
-                        true,
-                        "The legacy import did not finish in time; re-run it; the next run resumes.",
-                    ),
-                );
-                if let Some(connection) = pending_imports[import_index].connection.take()
-                    && let Some(outcome) = pending_imports[import_index].outcome.take()
-                {
+                let outcome = pending_imports[import_index].time_is_up(journal, files, spool_dir);
+                if let Some(connection) = pending_imports[import_index].connection.take() {
                     answer(connection, limit_response(outcome));
                 }
             } else {
@@ -2667,12 +2657,12 @@ pub fn wait(
     request_at_with(&path, "wait", fields, false, budget)
 }
 
-pub fn thread(session: &str, thread_id: &str) -> Result<Value, ServiceError> {
-    request_with(
-        "thread",
-        json!({"session": session, "thread_id": thread_id}),
-        false,
-    )
+pub fn thread(session: &str, thread_id: &str, cursor: Option<&str>) -> Result<Value, ServiceError> {
+    let mut fields = json!({"session": session, "thread_id": thread_id});
+    if let Some(cursor) = cursor {
+        fields["cursor"] = json!(cursor);
+    }
+    request_with("thread", fields, false)
 }
 
 pub fn receipt(session: &str, operation_id: &str) -> Result<Value, ServiceError> {
@@ -3180,14 +3170,14 @@ fn client_read_timeout(command: &str) -> Duration {
         | "coordination_duty_create"
         | "coordination_override"
         | "coordination_override_preview"
-        | "queue_resubmit"
-        | "legacy_import"
+        | "queue_resubmit" => ipc::DEFERRED_READ_TIMEOUT,
+        "legacy_import"
         | "legacy_cutover_plan"
         | "legacy_cutover_activate"
         | "legacy_cutover_freeze"
         | "legacy_cutover_import_delta"
         | "legacy_cutover_parity"
-        | "legacy_cutover_rollback_export" => ipc::DEFERRED_READ_TIMEOUT,
+        | "legacy_cutover_rollback_export" => IMPORT_READ_TIMEOUT,
         _ => ipc::ANSWER_TIMEOUT,
     }
 }
@@ -3483,11 +3473,13 @@ enum DeferredKind {
     /// One external-effect checkpoint (F-033).
     EffectRecord {
         effect_id: String,
+        operation_id: String,
     },
     /// One uncertain-effect resolution (F-033).
     EffectResolve {
         effect_id: String,
         resolution: String,
+        operation_id: String,
     },
     /// One bounded coordination read (F-034).
     Coordination {
@@ -6451,7 +6443,7 @@ fn handle_request(
 
 /// Commands that may wait for something slow get the longer client read budget.
 fn may_be_deferred(command: &str) -> bool {
-    client_read_timeout(command) == ipc::DEFERRED_READ_TIMEOUT
+    client_read_timeout(command) >= ipc::DEFERRED_READ_TIMEOUT
 }
 
 /// Whether a command needs a free slot for remote work. Work on a channel that
@@ -7451,7 +7443,7 @@ fn dispatch_async(
                     request_id: request_id.clone(),
                     connection: None,
                     deadline: Instant::now() + IMPORT_TIMEOUT,
-                    timed_out: false,
+                    stopping: None,
                     channel_id: resolved.channel_id,
                     channel: resolved.name,
                     role_map,
@@ -7691,7 +7683,7 @@ fn dispatch_async(
                     request_id: request_id.clone(),
                     connection: None,
                     deadline: Instant::now() + IMPORT_TIMEOUT,
-                    timed_out: false,
+                    stopping: None,
                     channel_id: resolved.channel_id,
                     channel: resolved.name,
                     role_map: row.role_map,
@@ -9154,12 +9146,23 @@ fn dispatch_async(
             let result = (|| {
                 reject_fields(
                     value,
-                    &["version", "request_id", "command", "session", "thread_id"],
+                    &[
+                        "version",
+                        "request_id",
+                        "command",
+                        "session",
+                        "thread_id",
+                        "cursor",
+                    ],
                 )?;
                 let thread_id = field(value, "thread_id")?;
+                let cursor = value
+                    .get("cursor")
+                    .map(|cursor| cursor.as_str().ok_or_else(invalid_request))
+                    .transpose()?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "thread")?;
-                let data = messages::thread(journal.connection(), &context, thread_id)?;
+                let data = messages::thread(journal.connection(), &context, thread_id, cursor)?;
                 Ok((context_with_session(&context, &grant, journal), data))
             })();
             context_command(request_id, result)
@@ -9925,7 +9928,8 @@ struct PendingImport {
     request_id: String,
     connection: Option<Connection>,
     deadline: Instant,
-    timed_out: bool,
+    /// Its time is up. It only waits for the copies that still run.
+    stopping: Option<ErrorBody>,
     channel_id: String,
     channel: String,
     role_map: crate::legacy::adapter::RoleMap,
@@ -10110,9 +10114,10 @@ impl PendingImport {
                     mut results,
                 } => {
                     let mut complete = true;
+                    let mut running = false;
                     // The pool takes only so many at a time. The others follow
                     // when it has room.
-                    let mut room = true;
+                    let mut room = self.stopping.is_none();
                     for (index, slot) in receivers.iter_mut().enumerate() {
                         if results[index].is_some() {
                             continue;
@@ -10134,6 +10139,7 @@ impl PendingImport {
                                     .ok();
                                 room = slot.is_some();
                             }
+                            running |= slot.is_some();
                             continue;
                         };
                         match receiver.try_recv() {
@@ -10141,12 +10147,21 @@ impl PendingImport {
                                 results[index] = Some(result);
                                 *slot = None;
                             }
-                            Err(TryRecvError::Empty) => complete = false,
+                            Err(TryRecvError::Empty) => {
+                                complete = false;
+                                running = true;
+                            }
                             Err(TryRecvError::Disconnected) => {
                                 results[index] = Some(Err(FileFailure::Io));
                                 *slot = None;
                             }
                         }
+                    }
+                    if let Some(error) = self.stopping.clone()
+                        && !running
+                    {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
                     }
                     if !complete {
                         self.phase = ImportPhase::Copy { receivers, results };
@@ -10314,6 +10329,27 @@ impl PendingImport {
                 ImportPhase::Done => return true,
             }
         }
+    }
+
+    /// The time for the whole import is over. A copy that still runs would leave
+    /// its file behind after its row is gone, so the chunk is released when the
+    /// last one has answered. Returns what the caller is told now.
+    fn time_is_up(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+    ) -> Envelope {
+        let error = ErrorBody::new(
+            "service_busy",
+            true,
+            "The legacy import did not finish in time. What was imported stays, and the next run goes on after it.",
+        );
+        self.stopping = Some(error.clone());
+        if !matches!(self.phase, ImportPhase::Copy { .. }) {
+            self.fail(journal, files, spool_dir, error.clone());
+        }
+        failure(self.request_id.clone(), error)
     }
 
     /// Release every reserved row and file of the current chunk and abandon the
@@ -14227,6 +14263,7 @@ fn effect_record_command(
             request_id: request_id.to_owned(),
             kind: DeferredKind::EffectRecord {
                 effect_id: effect_id.to_owned(),
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -14326,6 +14363,7 @@ fn effect_resolve_command(
             kind: DeferredKind::EffectResolve {
                 effect_id: effect_id.to_owned(),
                 resolution: resolution.to_owned(),
+                operation_id: operation_id.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -17308,7 +17346,7 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::EffectRecord { effect_id } => {
+        DeferredKind::EffectRecord { effect_id, .. } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -17368,6 +17406,7 @@ fn resolve_deferred(
         DeferredKind::EffectResolve {
             effect_id,
             resolution: wanted,
+            ..
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -17423,10 +17462,24 @@ fn resolve_deferred(
                         }),
                     )
                 }
-                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => failure(
-                    request_id,
-                    remote_failure_body(&WorkerFailure::Remote(code), RemoteFailureClass::Command),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
+                    // It is settled there already, by somebody else or because
+                    // it was completed. Keeping it uncertain here would hold the
+                    // message for good.
+                    if code == "invalid_effect_state"
+                        && let Err(error) =
+                            crate::claims::drop_uncertain_effect(journal.connection(), &effect_id)
+                    {
+                        return failure(request_id, error);
+                    }
+                    failure(
+                        request_id,
+                        remote_failure_body(
+                            &WorkerFailure::Remote(code),
+                            RemoteFailureClass::Command,
+                        ),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -18653,7 +18706,67 @@ fn resolve_deferred(
     }
 }
 
+/// The operation of a change on the server, by which its receipt is found. It may
+/// have been made up here, so whoever is not told the result needs it.
+fn operation_of(kind: &DeferredKind) -> Option<&str> {
+    match kind {
+        DeferredKind::Publish { operation_id, .. }
+        | DeferredKind::Claim { operation_id, .. }
+        | DeferredKind::RenewLease { operation_id, .. }
+        | DeferredKind::ReleaseLease { operation_id, .. }
+        | DeferredKind::EffectRecord { operation_id, .. }
+        | DeferredKind::EffectResolve { operation_id, .. }
+        | DeferredKind::CoordinatorTransition { operation_id, .. }
+        | DeferredKind::TransitionApply { operation_id, .. }
+        | DeferredKind::AccountLeave { operation_id, .. }
+        | DeferredKind::HistoryTrim { operation_id, .. }
+        | DeferredKind::HistoryCancel { operation_id, .. }
+        | DeferredKind::HistoryPolicy { operation_id, .. }
+        | DeferredKind::LifecycleAction { operation_id, .. }
+        | DeferredKind::PurgeApprove { operation_id, .. }
+        | DeferredKind::DutyCreate { operation_id, .. }
+        | DeferredKind::CoordinatorOverride { operation_id, .. } => Some(operation_id),
+        DeferredKind::Resubmit { source } => Some(&source.operation_id),
+        // These have no receipt.
+        DeferredKind::Create { .. }
+        | DeferredKind::Join { .. }
+        | DeferredKind::Logout { .. }
+        | DeferredKind::Rename
+        | DeferredKind::Assign
+        | DeferredKind::DeviceLabel { .. }
+        | DeferredKind::QueueReconcile { .. }
+        // These change nothing.
+        | DeferredKind::JoinPreview
+        | DeferredKind::ChannelList
+        | DeferredKind::WebLink
+        | DeferredKind::Roster { .. }
+        | DeferredKind::Receipt { .. }
+        | DeferredKind::Coordination { .. }
+        | DeferredKind::ReceiptRead { .. }
+        | DeferredKind::TransitionPreview { .. }
+        | DeferredKind::LifecyclePreview { .. }
+        | DeferredKind::HistoryPreview { .. }
+        | DeferredKind::HistoryRetrieve { .. }
+        | DeferredKind::HistoryPolicyStatus { .. }
+        | DeferredKind::LifecycleStatus { .. }
+        | DeferredKind::JobStatus { .. }
+        | DeferredKind::Tombstone { .. }
+        | DeferredKind::Retirements { .. }
+        | DeferredKind::Session { .. }
+        | DeferredKind::Sync { .. }
+        | DeferredKind::ReconcileBackground => None,
+    }
+}
+
 fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
+    let error = remote_timeout_body(kind);
+    match operation_of(kind) {
+        Some(operation_id) => error.with_operation_id(operation_id),
+        None => error,
+    }
+}
+
+fn remote_timeout_body(kind: &DeferredKind) -> ErrorBody {
     let description = match kind {
         DeferredKind::Logout { .. } => {
             "The remote operation did not finish in time. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
@@ -19731,6 +19844,7 @@ fn background_effect_reports(
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
             continue;
         }
+        let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             &profile_id,
             WorkerRequest::RecordEffect {
@@ -19738,7 +19852,7 @@ fn background_effect_reports(
                 lease_id: lease.lease_id.clone(),
                 session_id: lease.session_id.clone(),
                 fencing: lease.fencing,
-                operation_id: domain::request_id(),
+                operation_id: operation_id.clone(),
                 effect_id: effect.effect_id.clone(),
                 effect_ref: effect.effect_ref.clone(),
                 phase: crate::claims::PHASE_UNCERTAIN.to_owned(),
@@ -19751,6 +19865,7 @@ fn background_effect_reports(
             request_id: domain::request_id(),
             kind: DeferredKind::EffectRecord {
                 effect_id: effect.effect_id,
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -24028,6 +24143,102 @@ mod tests {
         );
     }
 
+    /// The ID is made here, so nobody else could name it.
+    #[test]
+    fn a_change_that_runs_out_of_time_names_its_operation() {
+        let operation_id = Uuid::new_v4().to_string();
+        let leave = DeferredKind::AccountLeave {
+            profile: "ops".into(),
+            profile_id: "nobody".into(),
+            channel_id: Uuid::new_v4().to_string(),
+            channel: "pilot".into(),
+            operation_id: operation_id.clone(),
+        };
+        let error = remote_timeout(&leave);
+        assert_eq!(error.operation_id, Some(operation_id));
+        assert_eq!(error.details.expect("details")["may_have_happened"], true);
+        assert_eq!(
+            remote_timeout(&DeferredKind::ChannelList).operation_id,
+            None
+        );
+    }
+
+    /// A copy that ends after its row is gone would leave a file that nobody
+    /// knows of.
+    #[test]
+    fn an_import_out_of_time_waits_for_its_copies_before_it_releases_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.local_capabilities(workspace.path());
+        let channel_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        let names = ["one.txt", "two.txt"].map(|name| spool::Candidate {
+            name: name.into(),
+            size_bytes: 1,
+        });
+        let ids = spool::reserve(harness.journal.connection_mut(), &channel_id, None, &names)
+            .expect("rows");
+        let role_map =
+            crate::legacy::adapter::RoleMap::parse_cli("OWNER=owner,INFRA=infra").expect("roles");
+        let (copied, running) = mpsc::channel();
+        let mut import = PendingImport {
+            request_id: Uuid::new_v4().to_string(),
+            connection: None,
+            deadline: Instant::now(),
+            stopping: None,
+            channel_id: channel_id.clone(),
+            channel: "local".into(),
+            role_map: role_map.clone(),
+            dry_run: false,
+            cutover_id: None,
+            scan: None,
+            scan_handle: None,
+            batch_id: None,
+            plan: Some(crate::legacy::import::ImportPlan {
+                channel_id,
+                channel: "local".into(),
+                legacy_channel_id: Uuid::new_v4().to_string(),
+                share_root: workspace.path().to_owned(),
+                role_map,
+                new_messages: Vec::new(),
+                skipped: 0,
+                honoured_retirements: 0,
+                unresolved: Vec::new(),
+                states: Vec::new(),
+                problems: Vec::new(),
+                has_more: false,
+                ordered_digest: String::new(),
+                counts: Default::default(),
+            }),
+            next_index: 0,
+            // One copy runs; the other has not begun and must not begin now.
+            phase: ImportPhase::Copy {
+                receivers: vec![Some(running), None],
+                results: vec![None, None],
+            },
+            chunk: Vec::new(),
+            chunk_end: 0,
+            spool_ids: vec![ids],
+            attachment_refs: vec![(0, 0), (0, 1)],
+            inserted: 0,
+            attachments: 0,
+            bytes: 0,
+            skipped_extra: 0,
+            honoured_extra: 0,
+            outcome: None,
+        };
+        let told = import.time_is_up(&mut harness.journal, &harness.files, &harness.spool_dir);
+        assert_eq!(told.error.expect("told").code, "service_busy");
+        assert!(!import.poll(&mut harness.journal, &harness.files, &harness.spool_dir));
+        assert_eq!(harness.spool_rows().len(), 2);
+        copied.send(Err(FileFailure::Io)).expect("copy");
+        assert!(import.poll(&mut harness.journal, &harness.files, &harness.spool_dir));
+        assert_eq!(harness.spool_rows().len(), 0);
+    }
+
     /// Whoever left on another computer cannot read that here. The refusals are
     /// the only sign, and they start the question that settles it.
     #[test]
@@ -25199,6 +25410,66 @@ mod tests {
             messages[1]["attachments"][0]["name"].as_str(),
             Some("Answer.txt")
         );
+    }
+
+    /// Sixteen of the longest messages are more than one answer may hold.
+    #[test]
+    fn a_thread_of_long_messages_is_read_in_pages() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        let long = "\"".repeat(crate::contract::BODY_BYTES);
+        let asked = harness.send(&capability, &Uuid::new_v4().to_string(), &[]);
+        let asked = asked.data.expect("question");
+        let thread_id = asked["thread_id"].as_str().expect("thread").to_owned();
+        for _ in 0..16 {
+            let reply = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "reply",
+                "session": recipient,
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": asked["message_id"],
+                "kind": "status",
+                "subject": "",
+                "body": long,
+            }));
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+        }
+        let mut seen = Vec::new();
+        let mut cursor = Value::Null;
+        let mut pages = 0;
+        loop {
+            let mut request = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "thread",
+                "session": recipient,
+                "thread_id": thread_id,
+            });
+            if !cursor.is_null() {
+                request["cursor"] = cursor;
+            }
+            let page = harness.dispatch(&request);
+            let data = limit_response(page).data.expect("a page that fits");
+            assert_eq!(
+                data["count"],
+                data["messages"].as_array().expect("list").len()
+            );
+            for message in data["messages"].as_array().expect("list") {
+                seen.push(message["message_id"].as_str().expect("id").to_owned());
+            }
+            pages += 1;
+            cursor = data["next_cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+            assert!(pages < 17, "it never ends");
+        }
+        assert!(pages > 1);
+        assert_eq!(seen.len(), 17);
+        assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 17);
+        assert_eq!(asked["message_id"], json!(seen[0]));
     }
 
     /// A synthetic server for the upload state machine: one reservation, 1 MiB
@@ -29753,6 +30024,16 @@ mod tests {
                 "coordination_duty_create",
                 "coordination_override",
                 "coordination_override_preview",
+            ] {
+                let budget = client_read_timeout(command);
+                assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
+                assert!(
+                    budget > WORKER_RESULT_TIMEOUT,
+                    "{command}: {budget:?} must exceed {WORKER_RESULT_TIMEOUT:?}"
+                );
+            }
+            // These read a whole old share first, which may be large and slow.
+            for command in [
                 "legacy_import",
                 "legacy_cutover_plan",
                 "legacy_cutover_freeze",
@@ -29762,11 +30043,9 @@ mod tests {
                 "legacy_cutover_rollback_export",
             ] {
                 let budget = client_read_timeout(command);
-                assert_eq!(budget, ipc::DEFERRED_READ_TIMEOUT, "{command}");
-                assert!(
-                    budget > WORKER_RESULT_TIMEOUT,
-                    "{command}: {budget:?} must exceed {WORKER_RESULT_TIMEOUT:?}"
-                );
+                assert!(budget > IMPORT_TIMEOUT, "{command}: {budget:?}");
+                assert!(budget >= Duration::from_secs(60 * 60), "{command}");
+                assert!(may_be_deferred(command), "{command}");
             }
         }
 
@@ -30992,6 +31271,7 @@ mod tests {
             harness.finish(
                 DeferredKind::EffectRecord {
                     effect_id: effect_id.clone(),
+                    operation_id: Uuid::new_v4().to_string(),
                 },
                 "nobody",
                 WorkerReport {
@@ -31008,6 +31288,7 @@ mod tests {
                 DeferredKind::EffectResolve {
                     effect_id: effect_id.clone(),
                     resolution: "completed".into(),
+                    operation_id: Uuid::new_v4().to_string(),
                 },
                 "nobody",
                 WorkerReport {
@@ -31020,6 +31301,32 @@ mod tests {
             assert_eq!(answer.error.is_none(), settled, "{code}");
             assert_eq!(blocks(&harness), !settled, "{code}");
         }
+        // Somebody settled it on the server, which does not say how. It says
+        // whether the message is free, so nothing here may hold it any longer.
+        harness
+            .journal
+            .connection()
+            .execute("UPDATE claim_effect_intents SET resolution = NULL", [])
+            .unwrap();
+        assert!(blocks(&harness));
+        let answer = harness.finish(
+            DeferredKind::EffectResolve {
+                effect_id: effect_id.clone(),
+                resolution: "completed".into(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            "nobody",
+            WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                    "invalid_effect_state".into(),
+                )),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        assert_eq!(answer.error.expect("refused").code, "invalid_effect_state");
+        assert!(!blocks(&harness));
     }
 
     /// The last run may have sent it. An outage now says nothing about that.
@@ -31123,6 +31430,7 @@ mod tests {
         let details = |kind| remote_timeout(&kind).details;
         let change = details(DeferredKind::EffectRecord {
             effect_id: String::new(),
+            operation_id: Uuid::new_v4().to_string(),
         });
         assert_eq!(change, Some(json!({"may_have_happened": true})));
         assert!(changes_the_server(&DeferredKind::Rename));

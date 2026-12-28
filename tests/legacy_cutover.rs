@@ -10,6 +10,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -775,7 +776,7 @@ fn verify_bundle_manifests(bundle: &Path) {
 
 #[test]
 fn state_machine_parity_rollback_and_read_only_share() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -959,7 +960,7 @@ fn state_machine_parity_rollback_and_read_only_share() {
 
 #[test]
 fn parity_mismatch_crash_resume_detach_and_export_refusals() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1109,7 +1110,7 @@ fn parity_mismatch_crash_resume_detach_and_export_refusals() {
 
 #[test]
 fn activate_rechecks_the_share_and_the_peer_lock() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let node = Node::new();
@@ -1225,7 +1226,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
 
 #[test]
 fn a_refused_export_target_leaves_a_running_channel_running() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let node = Node::new();
@@ -1269,7 +1270,7 @@ fn a_refused_export_target_leaves_a_running_channel_running() {
 
 #[test]
 fn a_write_failure_after_validation_reports_the_stopped_channel() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1329,7 +1330,7 @@ fn a_write_failure_after_validation_reports_the_stopped_channel() {
 /// evidence, and activation must then succeed.
 #[test]
 fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1482,7 +1483,7 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
 /// The delta may bring new messages and such a reply together.
 #[test]
 fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let node = Node::new();
@@ -1525,7 +1526,7 @@ fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
 /// replies are quarantined and appear in a later rollback bundle.
 #[test]
 fn an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     write_peer_message(
@@ -1673,7 +1674,7 @@ fn an_unresolved_reply_needs_explicit_acceptance_and_is_quarantined() {
 /// held publication, and a cutover-frozen attachment refuses `channel start`.
 #[test]
 fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start() {
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let mut node = Node::new();
@@ -1781,7 +1782,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
 #[test]
 fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
     use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     base_share(&share);
     let invalid_name = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);
@@ -1874,7 +1875,7 @@ fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
 #[test]
 fn the_adapter_reports_a_non_utf8_peer_entry() {
     use std::os::unix::ffi::OsStringExt;
-    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f056-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share);
     let invalid_name = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'x']);

@@ -2,6 +2,9 @@
 //! disposable synthetic state. No credential, identity provider, server or real
 //! host is contacted. Every journal row is synthetic and disposable.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -33,8 +36,7 @@ struct TempHome {
 impl TempHome {
     fn new() -> Self {
         let id = Uuid::new_v4().to_string();
-        let path =
-            std::env::temp_dir().join(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]));
+        let path = scratch::dir(format!("pq-doctor-{}-{}", std::process::id(), &id[..8]));
         Self { path }
     }
 }

@@ -11,6 +11,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::Value;
 use std::fs;
@@ -100,7 +101,7 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
 
 fn home(name: &str) -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!(
+    let path = scratch::dir(format!(
         "pq-cli-lifecycle-{name}-{}-{}",
         std::process::id(),
         &id[..8]

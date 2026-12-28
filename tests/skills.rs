@@ -4,6 +4,9 @@
 //! repository or a user-global host directory (S9-R4). No credential, journal
 //! or message is read, and the only content is the bundled skill text.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -35,7 +38,7 @@ fn target(project: &Path, root: &str, skill: &str, file: &str) -> PathBuf {
 /// Run `postquay skills ...` with an explicit `--project` and a disposable
 /// `POSTQUAY_HOME` outside the project.
 fn run(project: &Path, args: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .arg("skills")
@@ -522,7 +525,7 @@ fn missing_escaped_or_non_directory_projects_are_refused() {
         vec!["plan", "--project", "..", "--json"],
         vec!["plan", "--project", "", "--json"],
     ] {
-        let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+        let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
         let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .arg("skills")
             .args(&args)
@@ -871,7 +874,7 @@ fn manifest_and_skill_files_are_owner_only_on_unix() {
 #[test]
 fn concurrent_installs_keep_both_roots() {
     let project = TempDir::new().expect("temp project");
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let spawn = |host: &str| {
         Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["skills", "install", "--host", host, "--json"])
@@ -956,7 +959,7 @@ fn skills_are_refused_inside_an_approved_session() {
     assert!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } >= 0);
     let raw = handle.as_raw_fd();
 
-    let home = std::env::temp_dir().join(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-skills-home-{}", uuid::Uuid::new_v4()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .args(["skills", "install", "--host", "codex", "--json"])

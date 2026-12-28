@@ -1381,7 +1381,11 @@ pub fn sweep_plan(
         let mut statement = transaction
             .prepare(
                 "SELECT channel_id, upload_id FROM uploads
-                 WHERE state IN ('expired','cancelled','failed')",
+                 WHERE state IN ('expired','cancelled','failed')
+                   -- A purge removes them itself, unless a legal hold stops it.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM purge_jobs j
+                       WHERE j.channel_id = uploads.channel_id AND j.phase <> 'completed')",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
@@ -1570,6 +1574,8 @@ fn stage_is_over(database: &Path, upload_id: &str) -> bool {
 /// Remove files that no database row names. A crash after a finished upload was
 /// moved into place and before it was recorded leaves one behind. Only files
 /// past the grace period go, and only when the database says it has no record.
+/// A purge deletes the records before the files, and a legal hold may stop it in
+/// between, so its files are left to it.
 fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> usize {
     let cutoff = crate::server::sessions::parse_rfc3339_seconds(ran_at)
         .and_then(|seconds| u64::try_from(seconds).ok())
@@ -1586,9 +1592,19 @@ fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> us
     let mut removed = 0;
     let channels = std::fs::read_dir(data_dir.join(FILES_DIR));
     for channel in channels.into_iter().flatten().flatten() {
-        if is_id(&channel.file_name()).is_none()
-            || !channel.file_type().is_ok_and(|kind| kind.is_dir())
-        {
+        let Some(channel_id) = is_id(&channel.file_name()) else {
+            continue;
+        };
+        if !channel.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let purging = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM purge_jobs
+             WHERE channel_id = ?1 AND phase <> 'completed')",
+            params![channel_id],
+            |row| row.get::<_, bool>(0),
+        );
+        if !matches!(purging, Ok(false)) {
             continue;
         }
         for file in std::fs::read_dir(channel.path())
@@ -3748,5 +3764,39 @@ mod tests {
         assert_eq!(report.reclaimed_blobs, 1);
         assert!(!orphan.exists());
         assert!(known.exists() && fresh.exists() && foreign.exists());
+
+        // A purge deletes the records first. A legal hold may stop it before the
+        // files, and then nothing else may delete them.
+        let orphan = file(&Uuid::new_v4().to_string(), old);
+        let mut input = reservation(1, "stopped.txt", 4);
+        let upload = reserve_for(&mut fixture, &mut input).upload_id;
+        let stage = stage_path(data_dir, &fixture.channel_id, &upload);
+        std::fs::write(&stage, b"abcd").unwrap();
+        fixture
+            .connection
+            .execute("UPDATE uploads SET state = 'cancelled'", [])
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  created_at, updated_at)
+                 SELECT ?1, c.channel_id, c.org_id,
+                        (SELECT account_id FROM accounts LIMIT 1), 1, 'deleting',
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                 FROM channels c WHERE c.channel_id = ?2",
+                params![Uuid::new_v4().to_string(), fixture.channel_id],
+            )
+            .unwrap();
+        for (phase, kept) in [("deleting", true), ("failed", true), ("completed", false)] {
+            fixture
+                .connection
+                .execute("UPDATE purge_jobs SET phase = ?1", [phase])
+                .unwrap();
+            sweep(&mut fixture.connection, data_dir, now).expect("sweep");
+            assert_eq!(orphan.exists(), kept, "{phase}");
+            assert_eq!(stage.exists(), kept, "{phase}");
+        }
     }
 }

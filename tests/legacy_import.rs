@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -494,7 +495,7 @@ fn message_ids(connection: &rusqlite::Connection, channel_id: &str) -> Vec<Strin
 
 #[test]
 fn double_import_is_idempotent_and_preserves_legacy_provenance() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -815,7 +816,7 @@ fn double_import_is_idempotent_and_preserves_legacy_provenance() {
 
 #[test]
 fn a_dry_run_writes_nothing_and_reports_the_same_plan() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -875,7 +876,7 @@ fn a_dry_run_writes_nothing_and_reports_the_same_plan() {
 
 #[test]
 fn a_tampered_share_is_refused_before_any_write() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     // Change a body without updating the manifest.
@@ -910,7 +911,7 @@ fn a_tampered_share_is_refused_before_any_write() {
 
 #[test]
 fn a_retirement_record_is_honoured_and_a_changed_message_is_a_conflict() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -1031,7 +1032,7 @@ fn a_retirement_record_is_honoured_and_a_changed_message_is_a_conflict() {
 
 #[test]
 fn isolation_role_map_and_frozen_publish_rules() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     let node = node();
@@ -1259,7 +1260,7 @@ fn isolation_role_map_and_frozen_publish_rules() {
 
 #[test]
 fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     write_peer_message(
@@ -1358,7 +1359,7 @@ fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
 /// The file workers take fewer jobs at a time than one step can have files.
 #[test]
 fn an_import_with_many_small_files_finishes() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let names: Vec<String> = (0..8).map(|index| format!("note-{index}.txt")).collect();
@@ -1395,7 +1396,7 @@ fn an_import_with_many_small_files_finishes() {
 
 #[test]
 fn a_bounded_import_commits_parent_first_and_resumes_on_the_next_run() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let timestamp =
@@ -1585,7 +1586,7 @@ fn write_large_share(share: &Path, attachment: &str, len: u64) -> String {
 
 #[test]
 fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     standard_share(&share);
     // Same size, different bytes: only the SHA-256 can detect the corruption.
@@ -1626,7 +1627,7 @@ fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
 
 #[test]
 fn a_slow_preflight_keeps_the_daemon_answering() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     write_large_share(&share, "large.bin", 64 * 1024 * 1024);
     let node = node();
@@ -1693,7 +1694,7 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
 
 #[test]
 fn channel_mutations_are_refused_while_an_import_is_running() {
-    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f055-{}", Uuid::new_v4()));
     let share = root.join("share");
     write_large_share(&share, "large.bin", 64 * 1024 * 1024);
     let node = node();

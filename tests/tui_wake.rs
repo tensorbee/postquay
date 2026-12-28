@@ -4,6 +4,9 @@
 //! journal is synthetic and disposable; no credential, identity provider,
 //! launcher or server is contacted.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
@@ -17,7 +20,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-tui-wake-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-tui-wake-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -574,8 +577,12 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
         "the NO_COLOR wake view did not open: {:?}",
         tui.text()
     );
+    let raw = String::from_utf8_lossy(&tui.output.lock().expect("pty output")).into_owned();
+    for colour in ["38;2;", "48;2;", "38;5;", "48;5;"] {
+        assert!(!raw.contains(colour), "NO_COLOR still sent {colour}");
+    }
     tui.send(b"q");
-    let _ = tui.wait_exit(Duration::from_secs(30));
+    assert!(tui.wait_exit(Duration::from_secs(30)).success());
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);

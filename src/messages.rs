@@ -20,6 +20,9 @@ const MAX_BODY: usize = crate::contract::BODY_BYTES;
 const MAX_SUBJECT: usize = crate::contract::SUBJECT_BYTES;
 const MAX_INBOX: usize = crate::contract::INBOX_MAX;
 const MAX_THREAD: usize = crate::contract::THREAD_MAX;
+/// What the messages of one page of a thread may take, so that its answer stays
+/// below the limit for one answer. The longest message fits several times.
+const THREAD_BYTES: usize = crate::ipc::RESPONSE_LIMIT / 4 * 3;
 
 const SEND_FIELDS: &[&str] = &[
     "operation_id",
@@ -2134,20 +2137,27 @@ fn move_to_held(
     let payload = entry.payload.clone().unwrap_or_default();
     // Read the stored manifest from the outbox row, so a caller that built a
     // QueueEntry without the staged files still keeps the spool references.
-    let stored: Option<(String, bool)> = transaction
+    let stored: Option<(String, bool, bool)> = transaction
         .query_row(
-            "SELECT staged_files, may_have_arrived OR state = 'uncertain' FROM outbox
+            "SELECT staged_files, may_have_arrived OR state = 'uncertain', state = 'failed'
+             FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![
                 &entry.channel_id,
                 &entry.sender_agent_id,
                 &entry.operation_id
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
-    let (staged_files, may_have_arrived) = stored.unzip();
+    // Its time ran out while the server was asked. Its content is gone, so
+    // nobody could send it again.
+    if matches!(stored, Some((_, _, true))) {
+        return Ok(());
+    }
+    let (staged_files, may_have_arrived) =
+        stored.map(|(files, arrived, _)| (files, arrived)).unzip();
     let payload = match staged_files {
         Some(staged_files) => spool::merge_manifest_into_payload(&payload, &staged_files),
         None => payload,
@@ -3304,11 +3314,18 @@ const READABLE: &str = "(?4 OR CASE
                 WHERE root.channel_id = m.channel_id AND root.thread_id = m.thread_id
                   AND root.parent_id IS NULL AND root.recipient_agent_id IS NULL) END)";
 
+/// One page of a thread, oldest first. `cursor` continues after the last message
+/// of the page before.
 pub fn thread(
     connection: &Connection,
     context: &Context,
     thread_id: &str,
+    cursor: Option<&str>,
 ) -> Result<Value, ErrorBody> {
+    let after_seq = match cursor {
+        Some(cursor) => cursor_sequence(cursor, context)?,
+        None => 0,
+    };
     let thread_id = Uuid::parse_str(thread_id)
         .map(|uuid| uuid.to_string())
         .map_err(|_| invalid_payload())?;
@@ -3344,9 +3361,6 @@ pub fn thread(
     if count == 0 {
         return Err(unknown_thread());
     }
-    if count > MAX_THREAD as i64 {
-        return Err(result_too_large());
-    }
 
     let mut statement = connection
         .prepare(&format!(
@@ -3356,52 +3370,64 @@ pub fn thread(
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id,
                     CASE WHEN m.evicted_at IS NOT NULL
-                         THEN COALESCE(m.eviction_reason, 'local_trim') END
+                         THEN COALESCE(m.eviction_reason, 'local_trim') END,
+                    m.event_sequence
              FROM messages m
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
              WHERE m.channel_id = ?1 AND m.thread_id = ?2
-               AND m.event_sequence IS NOT NULL AND {READABLE}
-             ORDER BY m.event_sequence"
+               AND m.event_sequence > ?5 AND {READABLE}
+             ORDER BY m.event_sequence LIMIT ?6"
         ))
         .map_err(|_| journal_error())?;
     let arguments = params![
         &context.channel_id,
         &thread_id,
         &context.agent_id,
-        participant
+        participant,
+        after_seq,
+        MAX_THREAD as i64 + 1
     ];
     let rows = statement
         .query_map(arguments, |row| {
-            Ok(json!({
-                "message_id": row.get::<_, String>(0)?,
-                "thread_id": row.get::<_, String>(1)?,
-                "parent_id": row.get::<_, Option<String>>(2)?,
-                "sender": row.get::<_, String>(3)?,
-                "recipient": row.get::<_, Option<String>>(4)?,
-                "kind": row.get::<_, String>(5)?,
-                "subject": row.get::<_, String>(6)?,
-                "body": row.get::<_, String>(7)?,
-                "requires_response": row.get::<_, i64>(8)? != 0,
-                "created_at": row.get::<_, String>(9)?,
-                "attribution": {
-                    "agent": row.get::<_, String>(10)?,
-                    "account_id": row.get::<_, String>(11)?,
-                    "username": row.get::<_, String>(12)?,
-                    "device_id": row.get::<_, String>(13)?,
-                    "hostname": row.get::<_, String>(14)?,
-                    "session_id": row.get::<_, String>(15)?,
-                },
-                "removed": row.get::<_, Option<String>>(16)?,
-            }))
+            let sequence: i64 = row.get(17)?;
+            Ok((
+                sequence,
+                json!({
+                    "message_id": row.get::<_, String>(0)?,
+                    "thread_id": row.get::<_, String>(1)?,
+                    "parent_id": row.get::<_, Option<String>>(2)?,
+                    "sender": row.get::<_, String>(3)?,
+                    "recipient": row.get::<_, Option<String>>(4)?,
+                    "kind": row.get::<_, String>(5)?,
+                    "subject": row.get::<_, String>(6)?,
+                    "body": row.get::<_, String>(7)?,
+                    "requires_response": row.get::<_, i64>(8)? != 0,
+                    "created_at": row.get::<_, String>(9)?,
+                    "attribution": {
+                        "agent": row.get::<_, String>(10)?,
+                        "account_id": row.get::<_, String>(11)?,
+                        "username": row.get::<_, String>(12)?,
+                        "device_id": row.get::<_, String>(13)?,
+                        "hostname": row.get::<_, String>(14)?,
+                        "session_id": row.get::<_, String>(15)?,
+                    },
+                    "removed": row.get::<_, Option<String>>(16)?,
+                }),
+            ))
         })
         .map_err(|_| journal_error())?;
 
+    let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
+    let fields = thread_fields(&summary);
     let mut messages = Vec::new();
+    let mut bytes = 0;
+    let mut last_included = after_seq;
+    let mut more = false;
     for row in rows {
-        let mut value = row.map_err(|_| journal_error())?;
+        let (sequence, mut value) = row.map_err(|_| journal_error())?;
         if let Some(message_id) = value["message_id"].as_str().map(str::to_owned)
             && let Some(target) = value.as_object_mut()
         {
@@ -3410,24 +3436,29 @@ pub fn thread(
                 message_attachments(connection, &context.channel_id, &message_id)?,
             );
         }
-        messages.push(value);
-    }
-    let summary = thread_summary(connection, &context.channel_id, &thread_id)?;
-    if let Some(fields) = thread_fields(&summary).as_object() {
-        for message in &mut messages {
-            if let Some(target) = message.as_object_mut() {
-                for (key, field) in fields {
-                    target.insert(key.clone(), field.clone());
-                }
+        if let (Some(target), Some(fields)) = (value.as_object_mut(), fields.as_object()) {
+            for (key, field) in fields {
+                target.insert(key.clone(), field.clone());
             }
         }
+        bytes += value.to_string().len();
+        // One message always fits, so every page goes on.
+        if messages.len() == MAX_THREAD || (!messages.is_empty() && bytes > THREAD_BYTES) {
+            more = true;
+            break;
+        }
+        last_included = sequence;
+        messages.push(value);
     }
+    let next_cursor =
+        more.then(|| encode_cursor(&context.channel_id, &context.agent_id, last_included));
     Ok(json!({
         "thread_id": thread_id,
         "state": summary.state.map(threads::ThreadState::as_str),
         "resolved_by": summary.resolved_by,
         "messages": messages,
         "count": messages.len(),
+        "next_cursor": next_cursor,
     }))
 }
 
@@ -4491,7 +4522,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let read = |context: &Context| thread(connection, context, &thread_id);
+        let read = |context: &Context| thread(connection, context, &thread_id, None);
         // The first was sent before the successor may read.
         assert_eq!(read(&context).unwrap()["count"], 1);
         connection
@@ -4635,7 +4666,7 @@ mod tests {
         assert_eq!(inbox["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(inbox["messages"][1]["message_id"].as_str(), Some(second));
 
-        let thread = thread(journal.connection(), &context, question).unwrap();
+        let thread = thread(journal.connection(), &context, question, None).unwrap();
         assert_eq!(thread["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(thread["messages"][1]["message_id"].as_str(), Some(answer));
     }
@@ -4783,7 +4814,7 @@ mod tests {
         assert_eq!(read(true)["count"].as_u64(), Some(1));
         let all = read(false);
         assert_eq!(all["messages"][0]["removed"], "server_retirement");
-        let thread = thread(journal.connection(), &owner, &roots[0]).unwrap();
+        let thread = thread(journal.connection(), &owner, &roots[0], None).unwrap();
         assert_eq!(thread["messages"][0]["removed"], "server_retirement");
     }
 
@@ -5026,7 +5057,7 @@ mod tests {
             inbox["messages"][0]["requester"]["agent"].as_str(),
             Some("infra")
         );
-        let thread_json = thread(journal.connection(), &owner, &root_id).unwrap();
+        let thread_json = thread(journal.connection(), &owner, &root_id, None).unwrap();
         assert_eq!(thread_json["state"].as_str(), Some("resolved"));
         assert_eq!(thread_json["resolved_by"].as_str(), Some("infra"));
         assert_eq!(
@@ -5149,7 +5180,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status["kind"].as_str(), Some("status"));
-        let thread_json = thread(journal.connection(), &infra, &root_id).unwrap();
+        let thread_json = thread(journal.connection(), &infra, &root_id, None).unwrap();
         assert_eq!(thread_json["state"].as_str(), Some("blocked"));
         assert_eq!(
             reply(
@@ -5198,7 +5229,7 @@ mod tests {
         )
         .unwrap();
         let standalone_id = standalone["message_id"].as_str().unwrap().to_owned();
-        let thread_json = thread(journal.connection(), &infra, &standalone_id).unwrap();
+        let thread_json = thread(journal.connection(), &infra, &standalone_id, None).unwrap();
         assert_eq!(thread_json["state"].as_str(), Some("open"));
         assert!(thread_json["requester"].is_null());
     }
@@ -6146,6 +6177,13 @@ mod tests {
                 .code,
             "queue_expired"
         );
+
+        // The server was being asked meanwhile, and its refusal comes now.
+        let late = queue_entry(journal.connection(), &due).unwrap().unwrap();
+        hold_draft(journal.connection_mut(), &late, "stale_generation").unwrap();
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        assert_eq!(listed["held"].as_array().unwrap().len(), 0);
+        assert_eq!(listed["expired"].as_array().unwrap().len(), 1);
     }
 
     #[test]

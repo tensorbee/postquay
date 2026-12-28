@@ -770,7 +770,7 @@ postquay self rollback --yes</pre>
 
 <p><code>self update status</code> is local-only: it reports the current and previous release, the pending phase, queued and held counts and the persisted trust rotation sequence without contacting a release host.</p>
 
-<p>A pinned older release needs an explicit <code>--allow-downgrade</code>; without it the updater refuses <code>downgrade_refused</code> (exit 2). A replay of an equal or lower <code>release_seq</code> is <code>release_replay</code> (exit 6). A tampered archive is <code>release_unverified</code> (exit 8), expired metadata is <code>release_expired</code> (exit 8), and a package-managed install is <code>package_managed</code> (exit 2) with the package manager's upgrade command. This release does not build a deb or rpm.</p>
+<p>A pinned older release needs an explicit <code>--allow-downgrade</code>; without it the updater refuses <code>downgrade_refused</code> (exit 2). A different release under the <code>release_seq</code> that is installed is <code>release_replay</code> (exit 6), with or without that option. A tampered archive is <code>release_unverified</code> (exit 8), expired metadata is <code>release_expired</code> (exit 8), and a package-managed install is <code>package_managed</code> (exit 2) with the package manager's upgrade command. This release does not build a deb or rpm.</p>
 
 <p>The base URL comes from <code>install.json</code> and accepts only <code>https://</code> and <code>file://</code>. The installer default is <code>https://tensorbee.github.io/postquay</code>. For an offline exercise, install from a <code>file://</code> mirror built with <code>scripts/release.py</code>.</p>
 
@@ -904,7 +904,7 @@ postquay agent receipt OPERATION_ID --json</pre>
     <tr><td><code>rollback_would_lose_writes</code></td><td>The journal fingerprint shows newer writes.</td><td>Keep the current release, or follow the printed recovery steps.</td></tr>
     <tr><td><code>release_unverified</code></td><td>A signature, size or SHA-256 check failed.</td><td>Discard the download; install from a verified mirror.</td></tr>
     <tr><td><code>release_expired</code></td><td>The signed metadata is expired.</td><td>Fetch a current release manifest.</td></tr>
-    <tr><td><code>release_replay</code></td><td>The release sequence is not newer.</td><td>Use the current release, or an explicit <code>--allow-downgrade</code>.</td></tr>
+    <tr><td><code>release_replay</code></td><td>The mirror offers another release under a number that was used already.</td><td>Keep the installed release and get a correct one. <code>--allow-downgrade</code> helps only with <code>self verify</code>.</td></tr>
     <tr><td><code>package_managed</code></td><td>The install is owned by a package manager.</td><td>Use the package manager's upgrade command.</td></tr>
     <tr><td><code>unsupported_platform</code></td><td>The operation is not implemented on this platform.</td><td>Use a supported Linux or macOS target.</td></tr>
     <tr><td><code>tui_required</code></td><td>The live view cannot enter raw mode.</td><td>Run in an interactive terminal; use <code>--no-alt-screen</code> for SSH.</td></tr>

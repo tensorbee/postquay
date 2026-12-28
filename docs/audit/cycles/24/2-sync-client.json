@@ -1,0 +1,528 @@
+{
+ "summary": "One small finding (P4): the counts after reading a conversation back include messages that were not stored. No earlier fix that was checked in this area was found wrong or incomplete, and no rejection or deferral is challenged. Everything rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "SC24-001",
+   "title": "Reading a conversation back counts messages as inserted that were not stored",
+   "category": "functional correctness",
+   "location": "src/sync.rs:2549-2562 (rehydrate_thread), with insert_message at 2235-2267",
+   "evidence": "insert_message returns Ok(false) and stores nothing when the parent or the root of a reply is not on this computer and the reply is not addressed to one of its agents (sync.rs:2256-2263). rehydrate_thread drops that answer: after the call it always adds the attachments, adds 1 to inserted and sets already_present to false. service.rs:17805 passes the numbers on as counts. history_retrieve_command goes on for a thread it does not know (service.rs, `known && !evicted`), and the server serves the thread as soon as one of its events is visible to the member (server/sync.rs:226-243).",
+   "reproduction": "By reading, not run. 1. A question and a first reply are written in a channel. 2. A person joins; the default visibility starts after both. 3. Another agent replies in that conversation, not addressed to an agent of this person. Catching up keeps the event only, because the root is missing. 4. Read that conversation back by its ID. The server sends the visible reply, insert_message returns false, and the answer is a success with already_present false and inserted 1. The conversation is still not there, and each repeat says the same.",
+   "root_cause": "The Boolean result of insert_message is ignored in the branch for a message that is not there yet.",
+   "impact": "A person or script is told that messages were brought back although nothing can be read. No data is lost or changed wrongly.",
+   "recommendation": "Count a message and its attachments, and clear already_present, only when insert_message returns true. When nothing could be stored because the start of the conversation is not readable, say so, for example with the existing content_unavailable answer.",
+   "tradeoffs": "With only the count corrected, such a call would answer already_present true with no messages, which is also misleading; hence the second part.",
+   "verification": "Unit test: call rehydrate_thread with one reply whose root and parent are not stored and which has no recipient here. Expect inserted 0, attachments 0 and no row in messages. Then add the root to the page and expect the count to equal the stored rows.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread writes the journal, and publishing and catching up of a profile run in order on one worker thread, so a hold cannot overtake the answer of a send.",
+  "A send whose outcome is unknown is settled only by its receipt, also with files, after a restart and after its time ran out.",
+  "A replay is rebuilt from the stored payload and compared with the recorded digest before it is sent.",
+  "Changes of state and the rows that depend on them are written in one transaction, and files are deleted only after it."
+ ],
+ "coverage": [
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "All non-test code read (to 2993). Tests: only the ones about retrieval and unreadable messages read."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Non-test code read from 760 on; the request and outcome types before it only in part. Tests listed, few bodies read."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "full",
+   "note": "Non-test code read, with the test of the proxy error page."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "partial",
+   "note": "Non-test code read."
+  },
+  {
+   "module": "src/client/credential.rs",
+   "depth": "partial",
+   "note": "Read to about line 170 (interface and states); the stores of each system were not."
+  },
+  {
+   "module": "src/client/mod.rs",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "All non-test code read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Read: staging, upload progress, queue states, replay, expiry, holds, discard, resubmit. Not read: inbox, thread and the local publish."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Read: detach, session targets, start of the purge and of taking over a remote channel. Rest not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start-up, service loop, uploads, hydration, checksums, send, reply, resolve, detach, sign-in, retrieve, resubmit, queue and sync jobs. Not read: the lifecycle, invitation and coordination commands and most tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "Only the query for unreferenced copies and the manifest helpers."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Only the event page, for the behaviour the client relies on."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Only the receipt and the evidence check."
+  },
+  {
+   "module": "SYNC-001",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "Uploads check barrier, running channel and the removal checks before each step; downloads renew the token and count failures only without progress."
+  },
+  {
+   "module": "SYNC-003",
+   "depth": "partial",
+   "note": "Both session target queries require origin remote_self."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "A closed session is renewed once in the publish, queue and reservation paths."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "A closed session is renewed once in the publish, queue and reservation paths."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "partial",
+   "note": "A closed session is renewed once in the publish, queue and reservation paths."
+  },
+  {
+   "module": "SYNC-005",
+   "depth": "partial",
+   "note": "A change waits one longer period, and an unanswered send is recorded as uncertain."
+  },
+  {
+   "module": "SC2-004",
+   "depth": "partial",
+   "note": "A change waits one longer period, and an unanswered send is recorded as uncertain."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "Downloads, uploads and histories have their own threads; publishing stays on the main one, in order with catching up."
+  },
+  {
+   "module": "SYNC-008",
+   "depth": "partial",
+   "note": "Checksums run on the file pool with a deadline, and the answer carries the request ID of the call."
+  },
+  {
+   "module": "SC2-005",
+   "depth": "partial",
+   "note": "Checksums run on the file pool with a deadline, and the answer carries the request ID of the call."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "partial",
+   "note": "Progress is matched by the local channel ID."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "Everything that can refuse comes before the row says hydrating; an unsettled result is written later, and asking again shows progress."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "Everything that can refuse comes before the row says hydrating; an unsettled result is written later, and asking again shows progress."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "Quarantine takes staged_files out of a held payload, and the sweep of unreferenced copies looks at quarantined rows."
+  },
+  {
+   "module": "SYNC-012",
+   "depth": "partial",
+   "note": "Column order in the roster query agrees with the types that are read; the final JSON was not read."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "A thread is read in full or refused, and a message the server removed stays a placeholder."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "A thread is read in full or refused, and a message the server removed stays a placeholder."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "A failed tombstone or retirement read is tried again after 30 s."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "held_reason comes before the final refusals, and fail() keeps the files of a row that left the queue."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Late work of an ended sign-in is guarded by while_current."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "Late work of an ended sign-in is guarded by while_current."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "The reason of a revocation is stored, survives a restart and a late report, and holds the queue also at the next sign-in."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "partial",
+   "note": "The reason of a revocation is stored, survives a restart and a late report, and holds the queue also at the next sign-in."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "The reason of a revocation is stored, survives a restart and a late report, and holds the queue also at the next sign-in."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "The reason of a revocation is stored, survives a restart and a late report, and holds the queue also at the next sign-in."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "The thread parks when nothing runs or waits; each submit, cancel and stop unparks it."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "partial",
+   "note": "An uncertain send with complete files ends the upload and is left to its receipt; an unanswered publish is marked uncertain."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "partial",
+   "note": "An uncertain send with complete files ends the upload and is left to its receipt; an unanswered publish is marked uncertain."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "An uncertain send with complete files ends the upload and is left to its receipt; an unanswered publish is marked uncertain."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs; tests not read."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs; tests not read."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs; tests not read."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs; tests not read."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "stop_closed cancels what runs for a channel that is no longer open."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "quarantine_regression sets both removal revisions back to 0."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "end_retirement_pass seen in place."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "not_read",
+   "note": "The fix is in the server's restore, outside what was read."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "Queue entries are prepared against current barriers; a pass ends after 10 s and rests 30 s after a send without an answer."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Queue entries are prepared against current barriers; a pass ends after 10 s and rests 30 s after a send without an answer."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "Queue entries are prepared against current barriers; a pass ends after 10 s and rests 30 s after a send without an answer."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "The process group is watched after its launcher ended and stopped at the same limit."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Failed fetches keep their own wait time per channel."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "partial",
+   "note": "Failed fetches keep their own wait time per channel."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "is_passing separates answers for the moment from refusals."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "is_passing separates answers for the moment from refusals."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "Brackets of an IPv6 host are trimmed."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "record_arrival leaves retired messages out."
+  },
+  {
+   "module": "SC18-002",
+   "depth": "partial",
+   "note": "record_arrival leaves retired messages out."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "Without a sign-in a consented row stays queued."
+  },
+  {
+   "module": "SC8-001",
+   "depth": "not_read",
+   "note": "The server side of the renewal was not read."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "A locked store pauses the profile, and StoreCheck opens it again."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "A locked store pauses the profile, and StoreCheck opens it again."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "Seen in place in workers.rs and service.rs."
+  },
+  {
+   "module": "SC11-001",
+   "depth": "partial",
+   "note": "clear_membership_revoked read; the join command itself was not."
+  },
+  {
+   "module": "SC13-001",
+   "depth": "partial",
+   "note": "clear_membership_revoked read; the join command itself was not."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "partial",
+   "note": "A refusal bars one agent, and a removed thread only its own row."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "partial",
+   "note": "A refusal bars one agent, and a removed thread only its own row."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "Departure, assignment and rename events are followed."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "Departure, assignment and rename events are followed."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "partial",
+   "note": "first_visible is the one source of the first readable sequence."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "partial",
+   "note": "Rosters are capped and each list is shortened in turn until the answer fits."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "partial",
+   "note": "has_newer seen in place."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "partial",
+   "note": "The snapshot says why a text is gone; the views were not read."
+  },
+  {
+   "module": "SC18-003",
+   "depth": "partial",
+   "note": "mark_refused and the upload retry leave a send in doubt to its receipt."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "A not_found for a running channel starts the question that settles it."
+  },
+  {
+   "module": "SC22-001",
+   "depth": "partial",
+   "note": "All three quarantine inserts carry the mark; the test covers queued, uncertain and held rows, with and without doubt, and fails if it is lost."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "partial",
+   "note": "The receipt query compares the account recorded with the event, so a handover no longer hides it. Test not read."
+  },
+  {
+   "module": "LC23-01",
+   "depth": "partial",
+   "note": "Rows under way are left out of a queue pass, and the profile is asked again. The test asserts both and fails without the check."
+  },
+  {
+   "module": "CLI23-001",
+   "depth": "partial",
+   "note": "The shared refusal keeps 408, 429, 500 and 502 to 504 without a JSON body. The test uses a real socket and also asserts that a 404 page is not accepted."
+  },
+  {
+   "module": "ARCH17-001",
+   "depth": "partial",
+   "note": "Background work is limited in all and per profile; lease renewals are spread over the loop."
+  },
+  {
+   "module": "ARCH19-001",
+   "depth": "partial",
+   "note": "Background work is limited in all and per profile; lease renewals are spread over the loop."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported tree with cat, sed, grep, ls and wc.",
+  "Read the bodies of a few regression tests, mainly of cycles 22 and 23, to see whether they can fail.",
+  "Parsed this report as JSON and compared its fields with schema.json."
+ ],
+ "limitations": [
+  "Nothing was built, and no test, service, server, network, git, docker or process command was run, as the brief asks. The finding is confirmed by reading only.",
+  "Most regression tests of earlier cycles were matched by name only. Whether they can fail was checked for SC22-001, LC23-01 and CLI23-001.",
+  "review-context: findings.md was read in full for cycles 15 to 23 (long lines cut) and by search for older ones; baseline.md, coverage.md and the content of changes.diff were not read.",
+  "Depth 'partial' on an earlier finding means that the changed code was seen, not that the case was run."
+ ],
+ "release_blockers": []
+}

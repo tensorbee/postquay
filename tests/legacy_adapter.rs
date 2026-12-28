@@ -6,6 +6,7 @@
 //! interoperability half runs on Unix, where an approved agent session exists.
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -284,7 +285,7 @@ fn channel_id(node: &Node, channel: &str) -> String {
 
 #[test]
 fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -422,7 +423,7 @@ fn entry_set(root: &Path) -> Vec<(String, u64)> {
 /// started adapter owns every write.
 #[test]
 fn attach_is_read_only_and_never_creates_a_lock() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -449,7 +450,7 @@ fn attach_is_read_only_and_never_creates_a_lock() {
 
 #[test]
 fn attach_refuses_remote_running_pending_and_invalid_shares() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -524,7 +525,7 @@ fn attach_refuses_remote_running_pending_and_invalid_shares() {
 
 #[test]
 fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let first = node();
@@ -592,7 +593,7 @@ fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
 
 #[test]
 fn unsupported_operator_commands_answer_unsupported_legacy() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -809,7 +810,7 @@ fn unsupported_operator_commands_answer_unsupported_legacy() {
 
 #[test]
 fn a_peer_manifest_over_the_documented_file_count_is_reported_and_skipped() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -862,7 +863,7 @@ fn a_peer_manifest_over_the_documented_file_count_is_reported_and_skipped() {
 
 #[test]
 fn a_peer_manifest_over_the_per_file_bound_is_reported_and_copies_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -943,7 +944,7 @@ fn a_peer_manifest_over_the_per_file_bound_is_reported_and_copies_nothing() {
 
 #[test]
 fn a_reply_waiting_for_its_parent_leaves_no_spool_copies_and_is_ingested_once() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -1015,7 +1016,7 @@ fn a_reply_waiting_for_its_parent_leaves_no_spool_copies_and_is_ingested_once() 
 
 #[test]
 fn a_peer_message_id_colliding_with_a_local_message_is_reported_and_not_ingested() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -1082,7 +1083,7 @@ fn a_peer_message_id_colliding_with_a_local_message_is_reported_and_not_ingested
 
 #[test]
 fn a_peer_message_over_the_spool_scope_quota_is_reported_and_copies_nothing() {
-    let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
     let share = root.join("share");
     make_share(&share, CHANNEL);
     let node = node();
@@ -1241,7 +1242,7 @@ mod two_daemons {
 
     #[test]
     fn two_roles_interoperate_over_one_share_with_attachments() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         make_share(&share, CHANNEL);
         let owner = node();
@@ -1531,7 +1532,7 @@ mod two_daemons {
 
     #[test]
     fn a_missing_mount_freezes_writes_and_resumes_publication() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         let parked = root.join("parked");
         make_share(&share, CHANNEL);
@@ -1650,7 +1651,7 @@ mod two_daemons {
 
     #[test]
     fn a_manifest_mismatch_is_reported_and_skipped() {
-        let root = std::env::temp_dir().join(format!("pq-f054-{}", Uuid::new_v4()));
+        let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
         let share = root.join("share");
         make_share(&share, CHANNEL);
         // A peer message with a deliberately wrong digest.

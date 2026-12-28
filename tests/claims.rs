@@ -7,6 +7,7 @@
 //! channel. macOS and Windows native acceptance is deferred to F-065.
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-claims-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-claims-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     #[cfg(unix)]
     {

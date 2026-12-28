@@ -1,0 +1,86 @@
+{
+ "summary": "The test files in this area hold up: real servers, strong assertions, disposable data and no real credentials. Every earlier fix listed in the coverage was found in the current code and its test can fail. Two small matters remain, both P4: one drill does not show that the load it measures under was there, and four exit suites leave their client directories behind. Everything was judged by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "TESTA24-01",
+   "title": "The drill measures control latency under a large transfer without checking that the transfer is still running",
+   "category": "tests",
+   "location": "tests/operational_drills.rs:931-966",
+   "evidence": "The comment says 'Measure the three control paths while the second large transfer runs', and the assertion in the loop says 'healthy channels stopped serving under transfer load'. The state 'uploading' is asserted once, before 'channel stop alpha-01' runs. The loop then takes a sample first and only afterwards asks whether the beta message was published (server_message_count > 0), and in that case it just leaves the loop. The only later condition is samples >= 1. No sample is tied to an unfinished upload.",
+   "reproduction": "By reading: let the beta upload of 150 MiB finish while 'channel stop alpha-01' or the first sample runs. The loop takes one sample, sees the published message, breaks, and the test passes. The record then states latencies and healthy channels under load although there was none for some or all of the sample. Not run.",
+   "root_cause": "The check for the published message ends the loop but does not decide whether the sample counts.",
+   "impact": "The drill can pass, and record figures for the acceptance drill in docs/delivery.md, without having tested control paths under load. It is the same class as TESTB22-004. Missing the 250 ms target is deliberately only recorded and is not part of this finding.",
+   "recommendation": "After each sample, count it only if the beta message is still not published, and assert that at least one sample counted. Take the maxima from counted samples only.",
+   "tradeoffs": "On a very fast machine the test could fail for lack of a counted sample; a larger transfer or an earlier first sample would answer that.",
+   "verification": "Temporarily make the beta file very small: the drill must then fail for lack of a sample under load. With the normal size it must pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA24-02",
+   "title": "Four exit suites leave their client directories in the temporary directory after every run",
+   "category": "tests",
+   "location": "tests/exit_s07.rs:108,447,518; tests/exit_s08.rs:112,704,833; tests/exit_s09.rs:161,735,772; tests/exit_s10.rs:179,382,526",
+   "evidence": "home() in exit_s07, exit_s08 and exit_s09 creates std::env::temp_dir()/pq-exit-s0N-... as a plain PathBuf. None of the three files contains remove_dir_all or a Drop that removes it; the only Drop is ServiceGuard, for the process. The disposable session sets HOME and the XDG variables but not TMPDIR, so these directories are not inside the TempDir that is removed. exit_s10 uses agent::home() (pq-agent-...) for its node and removes only its separate root at line 526, although agent::cleanup exists and other suites call it. exit_s11 and sync do remove theirs.",
+   "reproduction": "By reading: run exit_s07, exit_s08 and exit_s09 on Linux and exit_s10 on Linux or macOS, successfully. Two directories remain per run for each of the first three and one for exit_s10. Not run.",
+   "root_cause": "The helpers return a bare path and leave removal to the caller, which does not do it.",
+   "impact": "Journals, logs and message text of the tests pile up on a developer's computer. The data is synthetic; the sign-in secrets of the first three are in the disposable keyring, not here. CLAUDE.md asks for synthetic test data to be disposable.",
+   "recommendation": "Return an owner that removes the directory on drop, as TempHome in tests/exit_s11.rs does, or call the removal at the end of each test after the service stopped.",
+   "tradeoffs": "Removal on drop also takes away the directory of a failed run. The owner can keep it while panicking if it is wanted for diagnosis.",
+   "verification": "Run the four suites with TMPDIR set to an empty directory and check that no pq-exit-* or pq-agent-* entry is left.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The tests drive the real program over HTTP, WebSocket and its command line, and check the database as well as the answer.",
+  "Refusals are checked by status and code, and most also check that nothing was written.",
+  "Races start both sides together where the order matters and accept either winner while requiring exactly one.",
+  "Lost answers are tested with a proxy that drops them after the commit, and the receipt and replay are compared.",
+  "Sign-in suites use a disposable Secret Service, and CI on Linux fails if it is missing."
+ ],
+ "coverage": [
+  {"module": "TESTA22-01", "depth": "full", "note": "restore_and_purge_cannot_both_win starts both sides at a barrier, requires exactly one winner and checks the state for either. The races in server_leave, server_claims and server_coordination do the same."},
+  {"module": "TESTA22-02", "depth": "full", "note": "server_sync compares the number read with the number left after repeats are removed, for events and snapshot."},
+  {"module": "TESTA22-03", "depth": "full", "note": "The close helpers in server_stream fail on any text before the close."},
+  {"module": "TESTA22-04", "depth": "full", "note": "The password test reads the log after the server stopped, requires it not to be empty and scans the stored files."},
+  {"module": "TESTA22-05", "depth": "full", "note": "A real committed file and a real open upload are used; the other organisation gets 404 and the owner still 200."},
+  {"module": "TESTB22-001", "depth": "partial", "note": "The helper in tests/support/leak.rs reads the database and its write-ahead log. Callers outside this area were not checked."},
+  {"module": "TESTB22-002", "depth": "full", "note": "tests/support/skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set, preview.yml sets it on Linux, and exit_s09 fails without the tools in any case."},
+  {"module": "TESTA23-01", "depth": "partial", "note": "tests/sync.rs uses a signed-out profile. The other three suites are outside this area."},
+  {"module": "4SS23-001", "depth": "full", "note": "The restart test in server_purge checks that a requested purge waits for a legal hold and proceeds after its removal."},
+  {"module": "4SS21-001", "depth": "full", "note": "a_change_that_waited_behind_the_sign_out_is_not_made covers six routes; 401 and 404 tell the outcomes apart. It relies on a 700 ms pause, see limitations."},
+  {"module": "4SS22-001", "depth": "full", "note": "Covered by the same test, including DELETE of a person."},
+  {"module": "3SM21-01", "depth": "full", "note": "The hint for a rename is checked in a_channel_joined_while_connected_gets_hints_at_once."},
+  {"module": "WT23-01", "depth": "full", "note": "The scroll test sets a position and expects 0 for pane and page."},
+  {"module": "WT23-03", "depth": "full", "note": "The test that nothing of a person is left after a sign-out is present and can fail."},
+  {"module": "WT21-02", "depth": "full", "note": "The test of a late answer about a removed person is present and can fail."},
+  {"module": "PQ-001", "depth": "full", "note": "Forty signals right after the ready line are tested in server.rs."},
+  {"module": "tests/support/", "depth": "full", "note": "All eight files read."},
+  {"module": "web/src/**/*.test.*", "depth": "full", "note": "Six files read."},
+  {"module": "tests/web.rs, server_stream.rs, server_sync.rs, server_retention.rs, server_deletions.rs, server_tenancy.rs, exit_s11.rs, operational_drills.rs", "depth": "full", "note": "Read in full."},
+  {"module": "tests/server.rs", "depth": "partial", "note": "All but about the last 30 lines."},
+  {"module": "tests/server_messages.rs, server_purge.rs, server_trim.rs, server_uploads.rs, server_lifecycle.rs, server_membership.rs", "depth": "partial", "note": "Most test bodies read; opening helpers and some sections only searched."},
+  {"module": "tests/sync.rs, backup.rs", "depth": "partial", "note": "Lines 1-300 and 860-1447 of sync.rs; from line 100 of backup.rs except a few short stretches."},
+  {"module": "tests/server_transfers.rs, server_transitions.rs, server_leave.rs, server_claims.rs, server_coordination.rs, server_account_leave.rs", "depth": "partial", "note": "The test bodies were read; the opening helpers were only listed or searched."},
+  {"module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s10.rs", "depth": "partial", "note": "The scenarios were read, except part of the closing sweep of exit_s09.rs; helpers only in part."}
+ ],
+ "checks_run": [
+  "Read-only shell reading and searching of the exported checkout",
+  "Searches for sleeps, skips, ignored tests, loose assertions, temporary directories and their removal",
+  "The report was parsed as JSON"
+ ],
+ "limitations": [
+  "No test, build, network, git or docker was run, as the brief requires. The findings are confirmed by reading only.",
+  "The files marked partial were not read line by line.",
+  "Two tests in tests/web.rs hold a write lock and pause 700 ms for the request to arrive. A request slower than that would be refused by the first check, and the second check would go untested in that run. No case of it was shown, so it is noted here and not reported as a finding.",
+  "review-context/changes.diff was not opened."
+ ],
+ "release_blockers": []
+}

@@ -2475,6 +2475,8 @@ pub fn rehydrate_thread(
         already_present: true,
         ..RehydrateResult::default()
     };
+    let mut unreadable = false;
+    let mut present = false;
     for event in events {
         let Some(message) = event.get("message") else {
             continue;
@@ -2536,6 +2538,7 @@ pub fn rehydrate_thread(
                 result.already_present = false;
             }
             Some((None, _)) => {
+                present = true;
                 if let Some(seq) = seq {
                     transaction
                         .execute(
@@ -2547,7 +2550,7 @@ pub fn rehydrate_thread(
                 }
             }
             None => {
-                insert_message(
+                let stored = insert_message(
                     &transaction,
                     channel_id,
                     &own,
@@ -2556,11 +2559,20 @@ pub fn rehydrate_thread(
                     seq,
                     generation,
                 )?;
-                result.attachments += parsed.attachments.len() as i64;
-                result.inserted += 1;
-                result.already_present = false;
+                if stored {
+                    result.attachments += parsed.attachments.len() as i64;
+                    result.inserted += 1;
+                    result.already_present = false;
+                } else {
+                    unreadable = true;
+                }
             }
         }
+    }
+    // A reply is not kept without the start of its conversation, which this
+    // person may not read. Saying that it is here would be wrong.
+    if unreadable && !present && result.already_present {
+        return Err(ErrorBody::content_unavailable());
     }
     transaction.commit().map_err(|_| journal_error())?;
     Ok(result)
@@ -5239,6 +5251,53 @@ mod tests {
         assert!(again.already_present);
         assert_eq!(again.updated, 0);
         assert_eq!(again.inserted, 0);
+    }
+
+    /// The person joined after the conversation began and may not read its start.
+    #[test]
+    fn a_reply_that_cannot_be_kept_is_not_counted_as_brought_back() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let connection = journal.connection_mut();
+        let channel_id = remote_channel(connection, 1);
+        let thread_id = "00000000-0000-4000-8000-0000000000e2";
+        let event = |message_id: &str, parent: Value| {
+            json!({
+                "seq": 7,
+                "message": {
+                    "seq": 7,
+                    "message_id": message_id,
+                    "thread_id": thread_id,
+                    "parent_id": parent,
+                    "sender_agent_id": "00000000-0000-4000-8000-0000000000a1",
+                    "recipient_agent_id": null,
+                    "sender": "infra",
+                    "recipient": null,
+                    "kind": "status",
+                    "requires_response": false,
+                    "subject": "synthetic",
+                    "body": "synthetic",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "attribution": {
+                        "account_id": "account", "device_id": "device",
+                        "agent_id": "00000000-0000-4000-8000-0000000000a1",
+                        "agent": "infra", "username": "user", "hostname": "host",
+                        "session_id": "session"
+                    },
+                    "attachments": []
+                }
+            })
+        };
+        let reply = event("00000000-0000-4000-8000-0000000000e3", json!(thread_id));
+        let refused = rehydrate_thread(
+            connection,
+            &channel_id,
+            thread_id,
+            std::slice::from_ref(&reply),
+        );
+        assert_eq!(refused.unwrap_err().code, "content_unavailable");
+        let whole = [event(thread_id, Value::Null), reply];
+        let result = rehydrate_thread(connection, &channel_id, thread_id, &whole).unwrap();
+        assert_eq!((result.inserted, result.already_present), (2, false));
     }
 
     #[test]

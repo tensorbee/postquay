@@ -1,0 +1,204 @@
+{
+  "summary": "No finding that still needs a change. The four fixes of cycle 23 checked here (C23-OPS-001 to 003, LC23C-01) remove their causes; three have tests that would fail on the old code and one is a text correction. The non-test code of backup, update, doctor, server check and the legacy adapter, import and cutover was read, with packaging, deployment, workflows and release tools. This was reading only: nothing was built or run, and most older regression tests were not read.",
+  "findings": [],
+  "strengths": [
+    "Update and rollback decide by the service lock and a journal fingerprint, and treat an unknown state as newer data.",
+    "Backups hold a lock and a bounded lease; restores and exports are staged and verified before they take their place.",
+    "Releases use a pinned trust store with rotation, revocation, expiry and replay protection, and check size and hash as well as the signature.",
+    "Cutover steps are compare-and-set transitions; one step at a time runs per channel, and a channel frozen for a cutover refuses to start.",
+    "Workflow actions, images and tools are pinned, and publishing can be repeated."
+  ],
+  "coverage": [
+    {
+      "module": "C23-OPS-001",
+      "depth": "full",
+      "note": "Cause gone: remove_path_block works on bytes. The test the_lines_of_the_installer_are_removed_from_every_file has a non-UTF-8 first line and a CRLF last line and compares the exact bytes left, so it fails with a text-only read. Links to profiles still kept."
+    },
+    {
+      "module": "C23-OPS-002",
+      "depth": "full",
+      "note": "Cause gone: prepare_chosen_directory leaves the mode of an existing folder alone and gives only a new one 0700. a_folder_for_a_copy_keeps_its_permissions checks 0755 kept, 0700 for new, and refusal of a file; it fails if the mode is always set."
+    },
+    {
+      "module": "C23-OPS-003",
+      "depth": "full",
+      "note": "The text of RELEASE_CANDIDATE.md agrees with install.sh (no schema or protocol comparison) and release.rs (comparison in verify_with_store). No test, as recorded."
+    },
+    {
+      "module": "LC23C-01",
+      "depth": "full",
+      "note": "Cause gone: publish_failed changes only pending and held rows. a_late_failure_does_not_open_a_closed_publication covers failed and published rows and fails with an unconditional update."
+    },
+    {
+      "module": "C22-OPS-001",
+      "depth": "partial",
+      "note": "The journal state is noted before the service resumes, both after an update and in a rollback. Code read; test not read."
+    },
+    {
+      "module": "C21-OPS-001, C21-OPS-002, C21-OPS-003",
+      "depth": "partial",
+      "note": "The pause ends before the restart; the guide asks for a backup; a restore that cannot take its place removes its copy. Code and text read; tests not read."
+    },
+    {
+      "module": "C20-OPS-001, C20-OPS-002",
+      "depth": "partial",
+      "note": "One background start in its own process group; rollback.md says that computers reconnect. Tests not read."
+    },
+    {
+      "module": "C19-OPS-001, C19-OPS-002",
+      "depth": "partial",
+      "note": "Limits of the old release are recorded first; provision.sh keeps the configuration without --replace-config. Tests not read."
+    },
+    {
+      "module": "C18-OPS-001",
+      "depth": "partial",
+      "note": "The journal is restored before the old program. Test not read."
+    },
+    {
+      "module": "C17-OPS-001, C17-OPS-002, C17-OPS-003",
+      "depth": "partial",
+      "note": "The limits of the right release are used; compare() treats trimmed published messages separately; the peer lock error names the file and when to delete it, as does the runbook. Tests not read."
+    },
+    {
+      "module": "C15-OPS-002, C14-OPS-001, C13-OPS-001, C13-OPS-002, C11-OPS-002",
+      "depth": "partial",
+      "note": "Seen in current code: key comparison without comment, needless rotation passed over, reserved file names quarantined, rotate command, retired attachment queues nothing. Tests not read."
+    },
+    {
+      "module": "C9-OPS-001, C7-OPS-002, C7-OPS-006, C6-OPS-002, C6-OPS-009, C5-OPS-005, C5-OPS-007, C5-OPS-009",
+      "depth": "partial",
+      "note": "Fixes seen in place in the code, workflow or guides. Tests not read."
+    },
+    {
+      "module": "OPS-08, OPS-09, OPS-10, OPS2-05, OPS2-08, OPS4-02",
+      "depth": "partial",
+      "note": "Lease renewal and busy limit, schema 18, pinned actions and tools, export order parent first and evidence-based skip seen in place. Tests not read."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "partial",
+      "note": "Partial rejection accepted: the lock file holds only crates.io sources, each with a checksum. cargo tree could not be run, so the duplicate and libdbus-sys statements were not checked."
+    },
+    {
+      "module": "Other earlier operations findings",
+      "depth": "not_read",
+      "note": "Older ids not named above were seen in findings.md but not verified one by one."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "All non-test code read; tests not read."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "All non-test code and the two cycle 23 tests read; other tests not."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "partial",
+      "note": "Lines 1 to about 800 read: parsing, rotation, verification, replay rules."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "All non-test code read."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "partial",
+      "note": "All non-test code read."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read, including its Linux tests."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Only foreground run, start, pause, legacy events, import and cutover steps."
+    },
+    {
+      "module": "src/legacy/adapter.rs, writer.rs, share.rs",
+      "depth": "partial",
+      "note": "Non-test code read, plus the test of LC23C-01."
+    },
+    {
+      "module": "src/legacy/cutover.rs, import.rs, inventory.rs, protocol.rs, mod.rs",
+      "depth": "partial",
+      "note": "Non-test code read; tests not."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "All files read."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "release.yml and preview.yml read."
+    },
+    {
+      "module": "build.rs, Cargo.toml, deny.toml",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "Cargo.lock",
+      "depth": "skimmed",
+      "note": "Sources and checksums only: 376 registry crates, 376 checksums, one local package."
+    },
+    {
+      "module": "web/package-lock.json",
+      "depth": "skimmed",
+      "note": "Every separately fetched package comes from registry.npmjs.org with an integrity value; the six without are nested under the Tailwind wasm package. Only the optional fsevents has an install script."
+    },
+    {
+      "module": "scripts/release.py, scripts/verify.py, scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Read."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "partial",
+      "note": "Most read; development aid only."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py and scripts/test_*.py",
+      "depth": "not_read",
+      "note": "Not read."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/",
+      "depth": "full",
+      "note": "Read against the code."
+    },
+    {
+      "module": "tests/",
+      "depth": "not_read",
+      "note": "No integration test file was read in full."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the checkout with sed, cat, grep, find, wc and ls.",
+    "Compared schema constants: journal 20 with release.py, server 18 with pilot-check.sh.",
+    "Parsed web/package-lock.json and counted sources and checksums in both lock files.",
+    "Traced cutover freeze, timeout, start and late adapter events for a way to resume writing during a cutover; found none.",
+    "Traced a backup run as root: an existing maintenance folder of another owner is refused before the lock file is opened, the server creates that folder at start, and the guides use runuser."
+  ],
+  "limitations": [
+    "No build, test, linter, installer, workflow, container, network or product run: the brief forbids them. Whether the tests pass was not seen.",
+    "Whether a test can fail was judged by reading, and only for the three cycle 23 tests.",
+    "No advisory lookup for dependencies, and no cargo tree.",
+    "changes.diff, baseline.md, docs/hld/17-keys-and-web-app.md and docs/system.md were not read, so limits documented only there were not compared.",
+    "Windows was not reviewed.",
+    "Deviation from the brief: while writing this report the reviewer created one empty scratch file, /tmp/.unused, and deleted it at once. Nothing in the checkout was changed."
+  ],
+  "release_blockers": []
+}

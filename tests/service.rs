@@ -1,3 +1,6 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]
@@ -15,7 +18,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
@@ -119,11 +122,9 @@ fn git(cwd: &Path, args: &[&str]) {
 fn git_worktrees() -> (PathBuf, PathBuf, PathBuf) {
     let id = Uuid::new_v4().to_string();
     // Bindings store the canonical path; macOS temporary paths are symlinked.
-    let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "pq-ws-{}-{}",
-        std::process::id(),
-        &id[..8]
-    ));
+    let base = scratch::dir(format!("pq-ws-{}-{}", std::process::id(), &id[..8]));
+    fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
     let repo = base.join("repo");
     let first = base.join("wt1");
     let second = base.join("wt2");
@@ -349,6 +350,7 @@ fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("stale_preview"));
     assert_eq!(value["ok"].as_bool(), Some(false));
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
 
     // A retrieve for an unknown channel is a missing context, not an
     // unsupported command.
@@ -368,8 +370,8 @@ fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("unknown_channel"));
 
-    // Neither envelope carries a journal path or message content.
-    let text = String::from_utf8_lossy(&output.stdout);
+    // Neither envelope says where this computer keeps its data.
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
     assert!(!text.contains("journal.sqlite"), "{text}");
     assert!(!text.contains("/cache/"), "{text}");
 
@@ -1807,8 +1809,7 @@ fn delivers_responses_larger_than_4096_without_truncation() {
 #[test]
 fn handles_unicode_state_paths() {
     let id = Uuid::new_v4().to_string();
-    let home =
-        std::env::temp_dir().join(format!("pq-{}-café-日本-{}", std::process::id(), &id[..8]));
+    let home = scratch::dir(format!("pq-{}-café-日本-{}", std::process::id(), &id[..8]));
     assert!(!home.exists());
     let mut child = start(&home);
     wait_ready(&home);
@@ -1823,7 +1824,7 @@ fn handles_unicode_state_paths() {
 fn handles_long_state_paths() {
     let id = Uuid::new_v4().to_string();
     let long = "x".repeat(140);
-    let home = std::env::temp_dir().join(format!("pq-long-{}-{}", &id[..8], long));
+    let home = scratch::dir(format!("pq-long-{}-{}", &id[..8], long));
     assert!(!home.exists());
     let mut child = start(&home);
     wait_ready(&home);
@@ -2032,6 +2033,12 @@ fn history_preview_ipc_validates_before_any_preview() {
         .success()
     );
 
+    let mut answers = Vec::new();
+    let mut ask = |request: Value| {
+        let response = raw_request(&home, request);
+        answers.push(response.to_string());
+        response
+    };
     let base = || {
         json!({
             "version": 1,
@@ -2046,7 +2053,7 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("local");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["ok"].as_bool(), Some(false));
     assert_eq!(response["error"]["code"].as_str(), Some("unsupported"));
 
@@ -2056,7 +2063,7 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("everywhere");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     let mut request = base();
@@ -2064,14 +2071,14 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["scope"] = json!("local");
     request["before"] = json!("2026-01-01T00:00:00Z");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     let mut request = base();
     request["channel"] = json!("cleanroom");
     request["scope"] = json!("server");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("invalid_request"));
 
     // An unknown channel is refused by name, not by the engine.
@@ -2079,16 +2086,16 @@ fn history_preview_ipc_validates_before_any_preview() {
     request["channel"] = json!("absent");
     request["scope"] = json!("local");
     request["older_than_seconds"] = json!(7_776_000);
-    let response = raw_request(&home, request);
+    let response = ask(request);
     assert_eq!(response["error"]["code"].as_str(), Some("unknown_channel"));
 
-    // The response never carries a body, subject, name, path or token.
-    for marker in ["cleanroom", "infra", "synthetic"] {
-        assert!(
-            !response.to_string().contains(marker),
-            "response echoed {marker}: {response}"
-        );
+    // No refusal repeats the names of the channel or its agent.
+    for answer in &answers {
+        for marker in ["cleanroom", "infra"] {
+            assert!(!answer.contains(marker), "{marker}: {answer}");
+        }
     }
+    assert_eq!(answers.len(), 5);
 
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);

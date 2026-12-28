@@ -9,6 +9,9 @@
 //! share at read-only mode on Unix, and checks the report never contains a
 //! body, subject, attachment name or absolute path.
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -31,7 +34,7 @@ const SUBJECT_MARKER: &str = "SYNTHETIC_SUBJECT_MARKER_5f053";
 const ATTACHMENT_NAME: &str = "synthetic-attachment-5f053.bin";
 
 fn run(share: &Path, extra: &[&str]) -> Output {
-    let home = std::env::temp_dir().join(format!("pq-legacy-home-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-legacy-home-{}", Uuid::new_v4()));
     Command::new(env!("CARGO_BIN_EXE_postquay"))
         .arg("legacy")
         .arg("inventory")
@@ -727,7 +730,7 @@ fn requires_json_and_a_share_argument() {
     let share = temp.path().join("share");
     fs::create_dir_all(&share).expect("share");
     minimal_share(&share);
-    let home = std::env::temp_dir().join(format!("pq-legacy-home-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-legacy-home-{}", Uuid::new_v4()));
     let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
         .args(["legacy", "inventory", "--share"])
         .arg(&share)
@@ -761,7 +764,7 @@ fn an_approved_session_is_refused_before_reading_the_share() {
     assert!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } >= 0);
     let raw = handle.as_raw_fd();
 
-    let home = std::env::temp_dir().join(format!("pq-legacy-home-{}", Uuid::new_v4()));
+    let home = scratch::dir(format!("pq-legacy-home-{}", Uuid::new_v4()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
     command
         .args([

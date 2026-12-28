@@ -6,6 +6,7 @@
 //! the cursor/repair state is read from the journal.
 
 mod support;
+use support::agent::scratch;
 
 use serde_json::Value;
 use std::fs;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 fn home() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    let path = std::env::temp_dir().join(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
+    let path = scratch::dir(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
     #[cfg(unix)]
     {

@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -12,7 +15,7 @@ use uuid::Uuid;
 
 fn base() -> PathBuf {
     let id = Uuid::new_v4().to_string();
-    std::env::temp_dir().join(format!("pq-life-{}-{}", std::process::id(), &id[..8]))
+    scratch::dir(format!("pq-life-{}-{}", std::process::id(), &id[..8]))
 }
 
 fn home(base: &Path) -> PathBuf {

@@ -943,6 +943,7 @@ impl ErrorBody {
             | "channel_status"
             | "context"
             | "coordination"
+            | "coordination_override_preview"
             | "folder_binding"
             | "history_policy_status"
             | "history_preview"
@@ -968,6 +969,11 @@ impl ErrorBody {
             | "web_link" => {
                 read = true;
                 "The local service did not answer in time. Nothing was changed; retry in a moment."
+            }
+            // Asking again starts no second download.
+            "attachment" => {
+                read = true;
+                "The download is not finished and goes on. Run the same command again to see how far it is."
             }
             "send" | "reply" | "resolve" | "claim" | "renew" | "release" | "effect_record"
             | "effect_resolve" => {
@@ -1153,6 +1159,16 @@ impl ErrorBody {
             "server_regression",
             false,
             "The server is behind this device after a restore; pending work is quarantined and the channel rebuilds from a snapshot.",
+        )
+    }
+
+    /// The start of the conversation is not readable for this person, so none of
+    /// it can be kept here.
+    pub fn content_unavailable() -> Self {
+        Self::new(
+            "content_unavailable",
+            false,
+            "This conversation began before you may read the channel, so it cannot be kept here.",
         )
     }
 
@@ -1916,6 +1932,20 @@ mod tests {
             assert_eq!(body.exit_code(), 4);
         }
         assert_eq!(ErrorBody::invite_error("new_code").code, "remote_error");
+    }
+
+    /// Told that a change may have happened, an agent would not ask again.
+    #[test]
+    fn a_read_that_takes_long_is_not_reported_as_a_change() {
+        for (command, change) in [
+            ("attachment", false),
+            ("coordination_override_preview", false),
+            ("coordination_override", true),
+        ] {
+            let body = ErrorBody::remote_pending(command);
+            assert_eq!(body.details.is_some(), change, "{command}");
+            assert!(body.retryable, "{command}");
+        }
     }
 
     #[test]

@@ -332,7 +332,10 @@ enum Route {
         timeout_seconds: u64,
         after_seq: Option<i64>,
     },
-    AgentThread(String),
+    AgentThread {
+        thread_id: String,
+        cursor: Option<String>,
+    },
     AgentReceipt(String),
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
@@ -512,7 +515,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
             timeout_seconds,
             after_seq,
         } => agent_wait(session.as_deref(), timeout_seconds, after_seq),
-        Route::AgentThread(thread_id) => agent_thread(session.as_deref(), &thread_id),
+        Route::AgentThread { thread_id, cursor } => {
+            agent_thread(session.as_deref(), &thread_id, cursor.as_deref())
+        }
         Route::AgentReceipt(operation_id) => agent_receipt(session.as_deref(), &operation_id),
         Route::AgentAttachment(message_id, file_id) => {
             agent_attachment(session.as_deref(), &message_id, file_id)
@@ -3520,7 +3525,24 @@ fn route_agent(args: &[String]) -> Route {
             Err(error) => Route::Failure(error),
         },
         "thread" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
-            Route::AgentThread(args[1].clone())
+            Route::AgentThread {
+                thread_id: args[1].clone(),
+                cursor: None,
+            }
+        }
+        "thread"
+            if args.len() == 5
+                && !args[1].starts_with("--")
+                && args[2] == "--cursor"
+                && args[4] == "--json" =>
+        {
+            match cursor_argument(&args[3]) {
+                Ok(cursor) => Route::AgentThread {
+                    thread_id: args[1].clone(),
+                    cursor: Some(cursor),
+                },
+                Err(error) => Route::Failure(error),
+            }
         }
         "receipt" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
             Route::AgentReceipt(args[1].clone())
@@ -3644,6 +3666,17 @@ fn route_agent(args: &[String]) -> Route {
 /// Parse `inbox` arguments: `--open`, `--limit N`, `--cursor C` and `--json`.
 /// Without `--limit` the request carries no limit and the daemon applies the
 /// pre-F-049 bound of 100; an explicit limit stays within 1..=100 (F-049).
+fn cursor_argument(value: &str) -> Result<String, ErrorBody> {
+    if value.is_empty()
+        || value.len() > crate::contract::CURSOR_BYTES
+        || value.chars().any(char::is_control)
+        || value.starts_with("--")
+    {
+        return Err(ErrorBody::invalid_payload());
+    }
+    Ok(value.to_owned())
+}
+
 fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<String>), ErrorBody> {
     if !flags_are_clear(args) {
         return Err(ErrorBody::invalid_payload());
@@ -3674,14 +3707,7 @@ fn parse_inbox_args(args: &[String]) -> Result<(bool, Option<usize>, Option<Stri
                 let Some(value) = args.get(index + 1) else {
                     return Err(ErrorBody::invalid_payload());
                 };
-                if value.is_empty()
-                    || value.len() > crate::contract::CURSOR_BYTES
-                    || value.chars().any(char::is_control)
-                    || value.starts_with("--")
-                {
-                    return Err(ErrorBody::invalid_payload());
-                }
-                cursor = Some(value.clone());
+                cursor = Some(cursor_argument(value)?);
                 index += 1;
             }
             _ => return Err(ErrorBody::unsupported_argument()),
@@ -5171,11 +5197,11 @@ fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64
     service_result(service::wait(session, timeout_seconds, after_seq))
 }
 
-fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
+fn agent_thread(session: Option<&str>, thread_id: &str, cursor: Option<&str>) -> ExitCode {
     let Some(session) = session else {
         return failure(no_session());
     };
-    service_result(service::thread(session, thread_id))
+    service_result(service::thread(session, thread_id, cursor))
 }
 
 fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
@@ -6421,8 +6447,10 @@ All commands:
                                 answer is reason new_item or timeout with IDs
                                 only; a stop, revoke or expiry returns its
                                 documented error.
-  postquay agent thread ID --json
-                                Read a thread of this channel. In a channel that is
+  postquay agent thread ID [--cursor C] --json
+                                Read a thread of this channel, oldest first. A long
+                                one comes in pages: pass `next_cursor` as
+                                `--cursor` until it is null. In a channel that is
                                 only on this computer: one this agent takes part in,
                                 or one without a recipient.
   postquay agent receipt OPERATION_ID --json
