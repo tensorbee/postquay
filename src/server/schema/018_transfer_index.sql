@@ -24,8 +24,9 @@ WHERE state = 'expired' AND EXISTS(
 -- A computer that returns asks for the receipt of every message it still holds.
 CREATE INDEX message_receipts_by_operation ON message_receipts(operation_id);
 
--- Every renewal of a sign-in leaves a used secret and an access token behind.
--- They are removed some time after they ran out.
+-- Every renewal of a sign-in leaves a used secret and an access token behind,
+-- and every use of a script key a new secret. They are removed some time after
+-- they ran out.
 CREATE INDEX access_tokens_by_expiry ON access_tokens(expires_at);
 CREATE INDEX refresh_used_by_expiry
-    ON refresh_credentials(expires_at) WHERE consumed_at IS NOT NULL;
+    ON refresh_credentials(expires_at) WHERE consumed_at IS NOT NULL OR key_id IS NOT NULL;

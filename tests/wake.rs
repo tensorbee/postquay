@@ -1010,6 +1010,73 @@ fn a_session_launched_by_the_fixed_launcher_verifies_the_wake() {
     assert_eq!(status["awaiting_session"].as_bool(), Some(false));
 }
 
+/// The agent has read its inbox and works on. Another one beside it would
+/// change the same files, and a stop has to reach it.
+#[test]
+fn an_agent_at_work_is_neither_doubled_nor_forgotten() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = Harness::new();
+    let log = harness.launcher_dir.join("agents");
+    let agent = harness.launcher_dir.join("agent.sh");
+    let launcher = harness.launcher_dir.join("at-work.sh");
+    let pq = env!("CARGO_BIN_EXE_postquay");
+    for (path, text) in [
+        (
+            &agent,
+            format!(
+                "#!/bin/sh\n'{pq}' agent inbox --json > /dev/null\necho $$ >> '{}'\nsleep 300\n",
+                log.display()
+            ),
+        ),
+        (
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{pq}' session launch --binding '{}' -- '{}'\n",
+                harness.owner_binding,
+                agent.display()
+            ),
+        ),
+    ] {
+        fs::write(path, text).expect("script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("script mode");
+    }
+    let configured = harness.configure(&[
+        "--enable",
+        "--host",
+        "codex",
+        "--launcher",
+        launcher.to_str().expect("launcher"),
+        "--max-runtime",
+        "3600",
+        "--yes",
+    ]);
+    assert!(configured.status.success(), "{configured:?}");
+    let agents = || -> Vec<i32> {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        text.lines().filter_map(|line| line.parse().ok()).collect()
+    };
+    harness.send("Synthetic first", "Synthetic body.");
+    harness.wait_for("the agent to read its inbox", || agents().len() == 1);
+    let second = harness.send("Synthetic second", "Synthetic body.");
+    let second = second["message_id"]
+        .as_str()
+        .expect("message id")
+        .to_owned();
+    harness.wait_for("the second request", || {
+        harness.record(&second).requested.is_some()
+    });
+    sleep(Duration::from_secs(1));
+    let running = agents();
+    assert_eq!(running.len(), 1, "the second waits for the first");
+    assert!(process_running(running[0]));
+    let stopped = agent::run(&harness.home, &["channel", "stop", "cleanroom"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    wait_processes_gone(running[0], running[0]);
+    sleep(Duration::from_millis(250));
+    assert_eq!(agents().len(), 1, "and is cancelled with it");
+}
+
 /// The remote acceptance demonstration: a real claim report writes `claimed`
 /// and verifies the binding, a reply writes `handled`, and a pending wake is
 /// cancelled by a channel stop. It runs only in a disposable Secret Service.

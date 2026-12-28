@@ -1,0 +1,578 @@
+{
+ "summary": "The earlier fixes of this area are in the code, and the cause of each is gone, with one exception: C10-OPS-001 closed the case of a service that does not stop, but the update it leaves open can later be undone over new messages (C11-OPS-001, P2). Three smaller points are new: a channel after a finished legacy cutover still follows the old role map, journal copies made by updates are never removed, and a second run of the setup script overwrites the kept previous files. Everything rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C11-OPS-001",
+   "title": "An update that was left open is later undone by restoring the old journal over messages accepted since",
+   "category": "data loss / recovery",
+   "location": "src/self_update.rs: put_previous_back (about 2345-2365), finish_replacement (2378 ff.), recover_pending_locked (1852 ff.); compare rollback() 2618-2735",
+   "evidence": "C10-OPS-001 is only half closed. When the new service does not stop, put_previous_back now returns service_still_running and leaves the update open, with the new release and its migrated journal in place. That part is right. But the next pass through the same function has no guard: as soon as the service can be stopped, `if schema_now > readable_schema && let Some(snapshot_id) = pending.snapshot_id` calls restore_snapshot without asking whether the journal was written to since the copy was made. rollback() does ask: it compares journal_fingerprint before and again under the lock, and refuses with rollback_would_lose_writes. docs/installation.md states the rule for updates too: 'After new writes, refuse rollback if it would lose data.' PendingUpdate holds no fingerprint, so this path cannot tell. restore_snapshot removes the WAL files and renames the old copy over the journal; the replaced journal is not kept. The test a_failed_update_changes_nothing_under_a_service_that_still_runs covers the not-stopped branch only; its second half calls the function with readable_schema = i64::MAX, which skips the restore.",
+   "reproduction": "By reading, not run. 1. Update to a release with a newer journal schema while the service runs. The updater pauses, copies the journal, replaces the program, starts the new service (phase service_started). 2. The check fails and the service does not stop in 30 s, so the command ends with service_still_running; or the updater is killed or its terminal closed at this point. The update stays open at service_started. 3. The new service runs. The person runs `postquay service resume` and works for hours; nothing in the running service settles the open update. 4. Any later `self update`, `self rollback` or `service start` calls recover_pending_locked, which calls finish_replacement again. 5. One failed check there (doctor over its 15 s limit, a doctor `fail` for an unrelated reason, the service not ready within 30 s) stops the service and calls put_previous_back, which restores the copy from step 1.",
+   "root_cause": "The restore assumes that nothing was written between the copy and the failed check. Since an update may stay open over a running service, that is no longer true.",
+   "impact": "Messages, replies, receipts, drafts, claims and sign-ins stored since the update disappear without a question or a message about it. For local channels this is the only copy. It needs a release that changes the schema, an update left open, and a later failed check, so it is not frequent; hence P2.",
+   "recommendation": "Record journal_fingerprint in pending.json once the new service is ready (after its migration), or at the latest when the update is left open. In put_previous_back, with the lock held, compare before restore_snapshot. If it differs or cannot be known, keep the new release and its journal, say so, and leave the update open or end it as committed with a warning. As a second line, move the replaced journal into snapshots/ instead of deleting it.",
+   "tradeoffs": "A release that fails its check then stays active when there are new writes. That is recoverable; lost messages are not. Rows the service writes by itself at start change the fingerprint, so it must be taken after readiness.",
+   "verification": "A test with an open update at service_started, a snapshot of the older schema and a journal of the newer one: add a message, make the check fail with the lock available, and assert that the message is still there and the new release is active. The same without the added message must still restore the copy.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C11-OPS-002",
+   "title": "After a finished legacy cutover the channel still refuses messages of agents outside the old role map",
+   "category": "correctness / migration",
+   "location": "src/legacy/adapter.rs: enqueue_publication (1433-1476), attachment_on (1478), is_attached (1311); src/messages.rs about 3363; src/service.rs 11944-11951",
+   "evidence": "Activation sets legacy_attachments.state to 'retired' and keeps the row. docs/legacy-protocol.md, docs/experience.md and the CLI help call the result 'a plain local channel'; start, stop and feature_value check STATE_RETIRED. enqueue_publication does not: attachment_on reads the row whatever its state, recipient_role_for requires sender and recipient to be mapped to OWNER or INFRA, and otherwise the whole send is rolled back with legacy_role_map_conflict. For mapped agents each new message gets a legacy_publish row in state 'pending' that no adapter will publish. has_pending_publication then refuses every `history apply --scope local` on this channel with pending_publication, also for old threads whose original is on the share.",
+   "reproduction": "By reading, not run. 1. Attach, import, plan, freeze, import-delta, parity, activate; `channel start`. 2. `postquay bind DIR --channel NAME --agent third`: bindings.rs creates the membership, since a local channel accepts new agents. 3. A message from `third`, or addressed to it, fails with legacy_role_map_conflict (exit 2). 4. Send one message between the two mapped agents, then preview and apply a local trim of old threads: legacy_conflict, reason pending_publication, permanently.",
+   "root_cause": "'Attached' is decided by the existence of the row, and the retired state was added later in only some of the callers.",
+   "impact": "A channel that was moved over cannot take a third agent, and old history on it cannot be freed. The error speaks of a role map that the person was told is gone. `legacy detach` removes the row and ends both, but nothing says so, and it closes the cutover as rolled_back, which gives up the rollback export.",
+   "recommendation": "In enqueue_publication return early for a retired attachment. If those messages should be published again after rollback-export, create the rows there, for the messages the bundle can represent, instead of at every send. Let has_pending_publication ignore rows of a retired attachment, or check only the messages that would be trimmed.",
+   "tradeoffs": "Decide what a rollback does with messages written after the cutover: today their pending rows are published by the old writer once the channel starts, beside the exported bundle.",
+   "verification": "Extend tests/legacy_cutover.rs: after activate and start, bind a third agent, send to and from it, and trim an old thread. Then rollback-export must still behave as today.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "C11-OPS-003",
+   "title": "Copies of the whole local journal made by updates are never removed or mentioned",
+   "category": "privacy / disk use",
+   "location": "src/self_update.rs: snapshot (about 485-560), call at 2274; docs/installation.md, docs/retention.md, docs/removal.md",
+   "evidence": "Before a release that may change the schema, the updater writes a full copy of journal.sqlite, with message text, to <state>/snapshots/. A search of src for SNAPSHOT_DIR and 'snapshots' finds only code that writes, finds and restores them. No code deletes a copy after a later update commits, after a trim or after a channel is removed; only an uninstall with its data does. Only the copy named in update.json can still be used by a rollback. The documentation of snapshots says where they are written, but not that they stay, and neither retention.md nor removal.md names them among what is left on the device.",
+   "reproduction": "By reading, not run. Update across a schema change, then free local history or remove a channel's local data. The text is gone from journal.sqlite but remains readable in snapshots/journal-*.sqlite.",
+   "root_cause": "The copy was designed for one rollback; its end of life was not.",
+   "impact": "A person who deletes local content believes it is gone while an owner-only file still holds it. Each such update also keeps another full copy on the disk. The files have mode 0600, so this is no exposure to other users.",
+   "recommendation": "After an update commits, delete the copies the updater itself made that no record names any more, and the last one when a rollback is no longer possible. Leave copies made with `self snapshot` alone. Name the remaining copy in retention.md and removal.md, or let doctor report number and size.",
+   "tradeoffs": "Fewer old copies to fall back on by hand. Copies made by the updater must be marked as such in index.json, to keep a person's own ones.",
+   "verification": "A test with two updates that each change the schema: only the copy of the last one remains, a rollback still works, and a manual snapshot is untouched.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C11-OPS-004",
+   "title": "Running the setup script a second time overwrites the kept previous program and configuration",
+   "category": "deployment / recovery",
+   "location": "deploy/provision.sh 213-226",
+   "evidence": "Each run copies the installed files to postquay.previous, server.toml.previous and Caddyfile.previous without comparing them with the new ones. When the script is repeated with the same program, for example because `systemctl restart` at the end failed, the installed file is already the new one and replaces the only kept old one.",
+   "reproduction": "By reading, not run. Provision release A, then B; the restart fails; correct the cause and run the script with B again. /usr/local/bin/postquay.previous is now B.",
+   "root_cause": "The copy depends on a file being there, not on it being different.",
+   "impact": "The quick way back is lost just when a deployment had trouble. deploy/rollback.md separately tells the operator to keep the previous program, and the program can be downloaded again, so the effect is small.",
+   "recommendation": "Copy to .previous only when the new file differs, for example `cmp -s \"$candidate\" \"$installed\" || cp -p ...`, and the same for both configuration files.",
+   "tradeoffs": "None of note.",
+   "verification": "In tests/deploy.rs check that the three copies are guarded by a comparison, or run that part of the script twice against a temporary folder.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates and rollbacks hold the service lock while programs and journal change.",
+  "Releases are verified by signature, end date, size and checksum, again from disk after an interruption.",
+  "A restore requires the separate deletion log, or an explicit choice to go without it, and ends sessions, claims and leases before the server can start.",
+  "The legacy import checks every file and digest before it writes, and never writes to the share.",
+  "The release workflow pins its actions, images and compiler."
+ ],
+ "coverage": [
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "All product code read. Of the tests in the file only the group on interrupted and failed updates was read; the others by name."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "All product code read; tests in the file not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only start and stop, pause checks, legacy commands and history guards. The rest is outside this pass."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Product code read; of the tests only the feature report and status ones."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Product code read; tests in part."
+  },
+  {
+   "module": "src/legacy/inventory.rs, protocol.rs, share.rs, writer.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not read. mod.rs read."
+  },
+  {
+   "module": "tests/legacy_cutover.rs",
+   "depth": "partial",
+   "note": "About a third read: activation, refused export, trim guard."
+  },
+  {
+   "module": "tests/self_update.rs, tests/installer.rs, tests/deploy.rs, tests/doctor.rs, tests/backup.rs",
+   "depth": "skimmed",
+   "note": "Listed by function name; only the new part of tests/backup.rs was read."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files read."
+  },
+  {
+   "module": ".github/workflows/release.yml, preview.yml",
+   "depth": "full",
+   "note": "Read. Not run."
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "scripts/host_pilot.py",
+   "depth": "partial",
+   "note": "Lines 100-475 read; nothing to report."
+  },
+  {
+   "module": "scripts/sprint_workflow.py, scripts/sync_agent_skills.py and the test scripts",
+   "depth": "not_read",
+   "note": "Development helpers, not part of the product."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "Cargo.lock",
+   "depth": "skimmed",
+   "note": "Searched: 376 packages from crates.io, all with a checksum; one version each of rustls, ring, tungstenite. Not compared with an advisory database."
+  },
+  {
+   "module": "web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Searched: every address is registry.npmjs.org; 243 integrity entries; one package with an install script. Not compared with an advisory database."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "evidence.md read; findings.md for this area and all of cycle 10; coverage.md mostly; changes.diff and baseline.md not opened."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "partial",
+   "note": "doctor reads the records from the managed install root."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "partial",
+   "note": "doctor_check_bounds reads the fields under data and refuses an incomplete report."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "partial",
+   "note": "The manifest is verified, with its end date, before an update answers 'current'."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "partial",
+   "note": "login_executable follows current/."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "partial",
+   "note": "The peer role comes from the real role map."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "partial",
+   "note": "The installer limits the address to URL characters and keeps the replay floor and path_edit."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "partial",
+   "note": "The install record is read again after recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "partial",
+   "note": "A locked database ends the backup after 30 seconds; the lease is renewed about once a minute."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "check.rs uses the schema constant; pilot-check.sh expects 18."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "partial",
+   "note": "Actions and images are pinned by digest, rustup by checksum; the default address is the project's pages."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "events_work_transferred is in the list in server/migrate.rs, and schema 018 creates it."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "Cargo.lock holds one tungstenite (0.29.0). The reason for leaving the other duplicates was not checked with cargo tree."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "PQ-078",
+   "depth": "partial",
+   "note": "A release that was rolled back from may be installed again."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "PQ-081",
+   "depth": "partial",
+   "note": "doctor treats a folder that holds only update notes as new."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "partial",
+   "note": "rollback() compares the fingerprint again under the lock. The failed-update path has no such check: see C11-OPS-001."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "The candidate is checked before it is installed and the old program is kept; a second run overwrites the kept one: see C11-OPS-004."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "partial",
+   "note": "end_pending keeps the staged files until the journal is written. Both named tests read; they would fail without the fix."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "safe.directory is set in the workflow. Only a run on GitHub can prove it."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "partial",
+   "note": "cannot_resume compares the active release. The named test was read and would fail without it. The missing lock in the install script is reasonable."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "partial",
+   "note": "The path lines are removed from every profile file; the test was read."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-004",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "partial",
+   "note": "A profile that is a link is followed; the test was read."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C8-OPS-004",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C8-OPS-005",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C9-OPS-002",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C9-OPS-003",
+   "depth": "partial",
+   "note": "provision.sh validates the Caddy configuration as the user of Caddy."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C9-OPS-006",
+   "depth": "partial",
+   "note": "Read in the current code: the described cause is gone. The named test was not read, only found by name."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "partial",
+   "note": "The described case is fixed: nothing is changed while the service may run, and the test would fail without it. The update left open can still lose data later: C11-OPS-001."
+  },
+  {
+   "module": "C10-OPS-002",
+   "depth": "partial",
+   "note": "Both runbooks now say that removed access comes back and must be removed again."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "partial",
+   "note": "A bare file name uses the current folder. The test runs the command that way and checks success and the file."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files only (sed, grep, awk). No build, test, script, network, git or docker command was run.",
+  "The report was parsed and its fields compared with schema.json."
+ ],
+ "limitations": [
+  "No finding was reproduced by running the product; the steps come from the code.",
+  "Most regression tests were found by name and not read, so whether they can fail was judged only where the note says so.",
+  "The dependency files were searched, not checked against advisories.",
+  "The release workflow has not run on this branch, according to evidence.md.",
+  "Behaviour of systemd, launchd, Caddy and nftables was judged from the files only."
+ ],
+ "release_blockers": []
+}

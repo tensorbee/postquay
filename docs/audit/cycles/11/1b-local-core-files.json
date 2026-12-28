@@ -1,0 +1,232 @@
+{
+  "summary": "The storage, local socket, spool, retention and binding code is sound in what was read, and no earlier fix in the area was found wrong. Two smaller faults remain: a relative export folder is resolved in the wrong process, and the cleanup at start skips recent unfinished attachments. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "LC11B-01",
+      "title": "A relative --export folder is resolved in the service's working directory, not the caller's",
+      "category": "functional correctness / durability",
+      "location": "src/cli.rs:4029 and 4828 (channel_detach), src/service.rs:7957, src/bindings.rs:537-558 (export_pending); same pattern in src/cli.rs:3098-3103 and src/service.rs legacy_cutover_rollback_export with src/legacy/cutover.rs:1999 (canonical_target)",
+      "evidence": "channel_detach passes the text of --export unchanged to service::channel_detach, and the service turns it into a PathBuf. export_pending calls create_dir_all and set_permissions on it in the service process. No step makes it absolute or refuses a relative path. The guard exists for the neighbouring command: bind_command uses absolute_path() (src/cli.rs:4909) and bindings::canonical_dir refuses a relative path (src/bindings.rs:1301). The answer reports only a count in `exported`, not the folder. The systemd unit and launchd job written by src/supervisor.rs set no working directory. canonical_target likewise accepts a relative path and even falls back to `.`.",
+      "reproduction": "By reading, not run: with a queued send in a remote channel, from ~/work run `postquay channel detach --profile P --channel C --discard-pending --export out --yes` while the service was started elsewhere (for example `service run` in another folder, or by the supervisor). The JSON files go to `out` below the service's working directory; ~/work/out does not appear. The command answers success with exported: 1 and the originals are deleted. Where that directory is not writable the command fails with export_failed although ~/work is writable. With `--export .` the service's own working directory is changed to mode 0700.",
+      "root_cause": "A path typed by the caller crosses the process boundary without being resolved against the caller's working directory.",
+      "impact": "With --discard-pending the only copy of unsent messages lands in a place the operator was not told about, and the permissions of an unrelated existing folder can be changed. The files are not destroyed, and an absolute path works correctly.",
+      "recommendation": "Resolve --export with absolute_path() in the CLI, as bind does, and refuse a relative path in the service. Do the same for `legacy cutover rollback-export --out`; `channel reattach --root` could use the same helper, though there a relative path is safely refused. Return the folder used in the answer.",
+      "tradeoffs": "A direct IPC caller that sends a relative path would be refused; that is safer than guessing.",
+      "verification": "A CLI test that starts the service in one folder, runs detach with a relative --export from another and finds the file below the caller's folder; a service test that a relative export is refused before anything is written or discarded.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC11B-02",
+      "title": "After a crash and quick restart, copies of an unfinished attachment stay on disk and count against the quota until a later restart",
+      "category": "reliability and recovery / resource lifecycle",
+      "location": "src/spool.rs:25 and 301-316 (DEFAULT_SWEEP_GRACE, expired_pending), src/spool.rs:351 (sweep), src/service.rs:302 and 335-344",
+      "evidence": "sweep releases only `pending` rows at least 300 s old. Younger rows stay, and since their ids are then `known`, the orphan pass keeps their finished files too. The only production caller of sweep is service start (src/service.rs:338); reclaim, used while running, covers unreferenced staged rows only. reserve counts pending and staged rows against MAX_SCOPE_BYTES. The comment at the call says that the sweep removes the pending row before any request is served. At that point the service holds the state lock and has not accepted a request, so no live copy can own the row and the grace protects nothing.",
+      "reproduction": "By reading, not run: send a message with several large files; kill the service with SIGKILL after some copies were renamed into place but before the message is committed; let the supervisor restart it at once (the systemd unit has RestartSec=2). The pending rows and finished copies remain, and stay until the service starts again more than five minutes after the rows were made.",
+      "root_cause": "An age limit meant for a sweep that runs beside live work is applied to one that runs only at start.",
+      "impact": "Up to 512 MiB of private file copies per interrupted message stay on disk and reduce the 4 GiB quota for an unbounded time. No message is lost, and a later restart cleans up.",
+      "recommendation": "Use no grace for the sweep at start, so every pending row is released.",
+      "tradeoffs": "If a sweep is ever run while the service works, that call needs its own age limit; the parameter can stay for it.",
+      "verification": "A service-level test with default settings: a fresh pending row and its file exist before start, and both are gone after it. The existing a_fresh_pending_row_survives_a_grace_period tests only the parameter.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Each migration runs in its own transaction, and the schema is validated before and after.",
+    "Retention keeps any thread with unconfirmed time, recent activity or pending work.",
+    "Database rows are removed before files, so a referenced copy is not lost when the journal cannot be written.",
+    "Both ends of the local socket check who the other side is, and check the folder's owner and mode."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Non-test code and the test module read."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "partial",
+      "note": "All non-test code and schema 1 to 20 read; of the tests, the first part, the newest migration tests and the names of the rest."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Including tests."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Non-test code read; tests read except for a few fixture lines."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Including tests, except for a few fixture lines."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "All non-test code read; tests by name only."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Including tests."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read completely."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Including tests."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read only as code; Windows is not supported in this release."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Only the calls that lead into or out of the files above: start, accept loop, attach, download, upload, detach, reattach, history, local policy, reconcile."
+    },
+    {
+      "module": "src/attachments.rs, src/sync.rs, src/sync_quarantine.rs, src/messages.rs, src/session.rs, src/threads.rs, src/workers.rs, src/cli.rs, src/supervisor.rs, src/legacy/adapter.rs, src/legacy/cutover.rs",
+      "depth": "partial",
+      "note": "Followed calls only."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Fixed: cache files are collected only when the cache is cleared. No test of its own."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Fixed: column order matches the tuple; only_this_computers_agent_stands_for_a_remote_channel checks both fields and can fail. Same for SYNC-012 and CLI-002."
+    },
+    {
+      "module": "LC-008",
+      "depth": "partial",
+      "note": "bindings.rs counts by local channel id. The caller in service.rs was not traced."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Fixed: quarantined sends are counted, exported and discarded; the named test can fail. Covers the bindings and spool part of SYNC-011."
+    },
+    {
+      "module": "LC-011",
+      "depth": "full",
+      "note": "Fixed: a second private folder, tried in the same order by both sides; the named test can fail."
+    },
+    {
+      "module": "PQ-014",
+      "depth": "full",
+      "note": "Fixed: only messages on the share are freed; an_attached_share_only_frees_messages_it_holds can fail."
+    },
+    {
+      "module": "PQ-016",
+      "depth": "full",
+      "note": "Fixed: reads are sliced under a whole-request deadline; test present."
+    },
+    {
+      "module": "PQ-065",
+      "depth": "partial",
+      "note": "queue_discard calls spool::reclaim. The test was not read."
+    },
+    {
+      "module": "PQ-066",
+      "depth": "full",
+      "note": "Fixed: reads reply_to, and the test queues a reply under that name."
+    },
+    {
+      "module": "PQ-075",
+      "depth": "partial",
+      "note": "Schema 20 column, triggers and validation present, with an upgrade test. Query times were not measured. Includes the schema part of LC-013."
+    },
+    {
+      "module": "LC2-06",
+      "depth": "partial",
+      "note": "Release of settled uploads is present in the code followed; the test was not read."
+    },
+    {
+      "module": "LC2-07",
+      "depth": "full",
+      "note": "Fixed: the server's state is kept; test present."
+    },
+    {
+      "module": "LC3-04",
+      "depth": "partial",
+      "note": "Detach refuses while an entry is being sent; the test was not read."
+    },
+    {
+      "module": "LC3-05",
+      "depth": "full",
+      "note": "Fixed: the stored state is returned; test present."
+    },
+    {
+      "module": "LC4-04",
+      "depth": "partial",
+      "note": "Wakes are cancelled only after a successful detach; the test was not read."
+    },
+    {
+      "module": "LC6-03",
+      "depth": "full",
+      "note": "Fixed: only effects without a resolution protect a thread."
+    },
+    {
+      "module": "LC7-03",
+      "depth": "partial",
+      "note": "The name goes to the channel that has it on the server, and one failure does not stop the others. Read in bindings.rs and the calls."
+    },
+    {
+      "module": "LC8-01",
+      "depth": "partial",
+      "note": "Archived channels are included in the check for resting channels."
+    },
+    {
+      "module": "LC8-03",
+      "depth": "full",
+      "note": "Fixed: gone or short is told from unreadable, and the upload resumes after the latter."
+    },
+    {
+      "module": "LC8-04",
+      "depth": "full",
+      "note": "Fixed in bindings.rs: ownership follows the assignment; bindings test present."
+    },
+    {
+      "module": "LC9-03",
+      "depth": "partial",
+      "note": "Channels that are only stopped are included."
+    },
+    {
+      "module": "LC10-04",
+      "depth": "full",
+      "note": "Fixed: each file and the folder are flushed before the delete transaction. No test, as stated."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the source, schema files, relevant documents and the list of earlier findings.",
+    "Compared error codes with the exit-code table by an in-memory script.",
+    "Parsed this report and checked its field names and required fields against the schema."
+  ],
+  "limitations": [
+    "No build, test, database, network, git or process was run, as the brief requires. Reproductions and the ability of tests to fail were judged by reading.",
+    "The working directory that systemd and launchd give the service was not observed; the finding needs only that it differs from the caller's.",
+    "Windows code was only read.",
+    "Some retryable codes (too_many_attempts, channel_exists) end with an exit code other than 4. docs/agents.md does not clearly promise otherwise, so this is not reported as a finding.",
+    "spool::unreferenced_staged searches message_attachments by spool_id without an index; the cost was not measured, so it is not a finding."
+  ],
+  "release_blockers": []
+}

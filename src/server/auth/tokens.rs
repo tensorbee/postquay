@@ -780,7 +780,8 @@ const KEEP_EXPIRED: Duration = Duration::from_secs(24 * 60 * 60);
 const REMOVE_AT_ONCE: usize = 100;
 
 /// Remove access tokens and used secrets that ran out long ago. The last secret
-/// of each computer stays: it still says why a sign-in ended.
+/// of each computer stays: it still says why a sign-in ended. A script gets a
+/// new one with each use of its key, and the key itself says that.
 fn remove_expired(
     transaction: &rusqlite::Transaction<'_>,
     now: SystemTime,
@@ -791,7 +792,10 @@ fn remove_expired(
     );
     for (table, which) in [
         ("access_tokens", ""),
-        ("refresh_credentials", "consumed_at IS NOT NULL AND "),
+        (
+            "refresh_credentials",
+            "(consumed_at IS NOT NULL OR key_id IS NOT NULL) AND ",
+        ),
     ] {
         transaction
             .execute(
@@ -1305,7 +1309,10 @@ mod tests {
         );
         for (table, which) in [
             ("access_tokens", ""),
-            ("refresh_credentials", "consumed_at IS NOT NULL AND "),
+            (
+                "refresh_credentials",
+                "(consumed_at IS NOT NULL OR key_id IS NOT NULL) AND ",
+            ),
         ] {
             let plan: String = connection
                 .query_row(

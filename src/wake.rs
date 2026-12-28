@@ -20,12 +20,12 @@
 use crate::domain::ErrorBody;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ pub const MAX_FAILURES: usize = 10;
 pub const LAUNCH_QUEUE: usize = 4;
 /// How often the supervisor polls running children.
 const SUPERVISOR_POLL: Duration = Duration::from_millis(50);
+/// For a launcher that was told to end, before it is killed.
+const TIME_TO_END: Duration = Duration::from_secs(2);
 
 pub const OUTCOME_LAUNCHED: &str = "launched";
 pub const OUTCOME_FAILED: &str = "failed";
@@ -602,40 +604,35 @@ pub fn cancel_profile(
         .map_err(|_| journal_error())
 }
 
-/// The bindings whose pending wakes a channel cancellation covers. The caller
-/// reads this before cancelling, then hands the IDs to the supervisor so an
-/// in-flight launcher is killed promptly (finding 1).
-pub fn pending_bindings_for_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
-    let mut statement = match connection.prepare(
-        "SELECT DISTINCT binding_id FROM wake_records
-         WHERE channel_id = ?1 AND wake_requested_at IS NOT NULL
-           AND session_started_at IS NULL
-           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))",
-    ) {
-        Ok(statement) => statement,
-        Err(_) => return Vec::new(),
-    };
-    statement
-        .query_map(params![channel_id], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .unwrap_or_default()
+/// The bindings of a channel, whose launchers a cancellation stops, also those
+/// whose agent has already begun. Read them before a detach or purge deletes
+/// them.
+pub fn bindings_of_channel(connection: &Connection, channel_id: &str) -> Vec<String> {
+    binding_ids(
+        connection,
+        "SELECT binding_id FROM bindings WHERE channel_id = ?1",
+        channel_id,
+    )
 }
 
-/// The bindings whose pending wakes a profile cancellation covers.
-pub fn pending_bindings_for_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
-    let mut statement = match connection.prepare(
-        "SELECT DISTINCT binding_id FROM wake_records
-         WHERE wake_requested_at IS NOT NULL
-           AND session_started_at IS NULL
-           AND (wake_outcome IS NULL OR wake_outcome IN ('launched', 'timeout'))
-           AND channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
-    ) {
-        Ok(statement) => statement,
-        Err(_) => return Vec::new(),
-    };
-    statement
-        .query_map(params![profile_id], |row| row.get::<_, String>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+/// The bindings of every channel of a profile.
+pub fn bindings_of_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
+    binding_ids(
+        connection,
+        "SELECT binding_id FROM bindings
+         WHERE channel_id IN (SELECT channel_id FROM channels WHERE profile_id = ?1)",
+        profile_id,
+    )
+}
+
+fn binding_ids(connection: &Connection, query: &str, id: &str) -> Vec<String> {
+    connection
+        .prepare(query)
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        })
         .unwrap_or_default()
 }
 
@@ -912,8 +909,22 @@ pub struct WakeSupervisor {
     cancellations: Option<mpsc::Sender<(u64, Vec<String>)>>,
     reports: Receiver<WakeReport>,
     sequence: AtomicU64,
+    waiting: Waiting,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// How many launches of each binding were handed over and have not started.
+type Waiting = Arc<Mutex<HashMap<String, usize>>>;
+
+fn no_longer_waits(waiting: &Waiting, binding_id: &str) {
+    let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(count) = waiting.get_mut(binding_id) {
+        *count -= 1;
+        if *count == 0 {
+            waiting.remove(binding_id);
+        }
+    }
 }
 
 impl WakeSupervisor {
@@ -923,12 +934,15 @@ impl WakeSupervisor {
         let (reports_tx, reports) = mpsc::channel::<WakeReport>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, flag));
+        let waiting = Waiting::default();
+        let shared = Arc::clone(&waiting);
+        let handle = thread::spawn(move || supervise(incoming, controls, reports_tx, shared, flag));
         Self {
             requests: Some(requests),
             cancellations: Some(cancellations),
             reports,
             sequence: AtomicU64::new(0),
+            waiting,
             shutdown,
             handle: Some(handle),
         }
@@ -941,13 +955,32 @@ impl WakeSupervisor {
             return false;
         };
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let binding_id = request.binding_id.clone();
+        *self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(binding_id.clone())
+            .or_default() += 1;
         match sender.try_send((sequence, request)) {
             Ok(()) => {
                 self.wake_thread();
                 true
             }
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                no_longer_waits(&self.waiting, &binding_id);
+                false
+            }
         }
+    }
+
+    /// Whether a launch of this binding has still to start. What it starts
+    /// reads every message that is there by then.
+    fn waits(&self, binding_id: &str) -> bool {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(binding_id)
     }
 
     /// Kill every running child of these bindings and discard launches that were
@@ -1005,12 +1038,25 @@ struct RunningChild {
     /// The launcher ended and was reported, but it left programs behind. They
     /// are stopped at the same limit and by the same events as the launcher.
     ended: bool,
+    /// Since when it has been told to end.
+    stopping: Option<Instant>,
+}
+
+impl RunningChild {
+    /// Ask first: `session launch` then closes the session it opened.
+    fn end(&mut self) {
+        if self.stopping.is_none() {
+            ask_to_end(&mut self.child);
+            self.stopping = Some(Instant::now());
+        }
+    }
 }
 
 fn supervise(
     incoming: Receiver<(u64, LaunchRequest)>,
     controls: Receiver<(u64, Vec<String>)>,
     reports: mpsc::Sender<WakeReport>,
+    waiting: Waiting,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut running: Vec<RunningChild> = Vec::new();
@@ -1033,23 +1079,30 @@ fn supervise(
         // dropped, and a later legitimate wake is still spawned.
         for (sequence, binding_ids) in cancellations {
             let cancelled: HashSet<&str> = binding_ids.iter().map(String::as_str).collect();
-            let mut index = 0;
-            while index < running.len() {
-                if running[index].sequence < sequence
-                    && cancelled.contains(running[index].binding_id.as_str())
-                {
-                    let mut entry = running.remove(index);
-                    kill_tree(&mut entry.child);
-                    let _ = entry.child.wait();
-                } else {
-                    index += 1;
+            for entry in &mut running {
+                if entry.sequence < sequence && cancelled.contains(entry.binding_id.as_str()) {
+                    entry.end();
                 }
             }
             pending.retain(|(submitted, request)| {
-                !(*submitted < sequence && cancelled.contains(request.binding_id.as_str()))
+                let dropped =
+                    *submitted < sequence && cancelled.contains(request.binding_id.as_str());
+                if dropped {
+                    no_longer_waits(&waiting, &request.binding_id);
+                }
+                !dropped
             });
         }
-        for (sequence, request) in pending.drain(..) {
+        for (sequence, request) in std::mem::take(&mut pending) {
+            // Two agents must not work in one folder at the same time.
+            if running
+                .iter()
+                .any(|entry| entry.binding_id == request.binding_id)
+            {
+                pending.push((sequence, request));
+                continue;
+            }
+            no_longer_waits(&waiting, &request.binding_id);
             match spawn(&request) {
                 Ok(child) => {
                     let _ = reports.send(WakeReport::Started {
@@ -1066,6 +1119,7 @@ fn supervise(
                         started: Instant::now(),
                         max_runtime: request.max_runtime,
                         ended: false,
+                        stopping: None,
                     });
                 }
                 Err(_) => {
@@ -1081,6 +1135,19 @@ fn supervise(
         let mut index = 0;
         while index < running.len() {
             let entry = &mut running[index];
+            if let Some(since) = entry.stopping {
+                let ended = !matches!(entry.child.try_wait(), Ok(None));
+                if ended && !group_exists(&entry.child) {
+                    running.remove(index);
+                } else if since.elapsed() >= TIME_TO_END {
+                    kill_tree(&mut entry.child);
+                    let _ = entry.child.wait();
+                    running.remove(index);
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
             if entry.ended {
                 if !group_exists(&entry.child) {
                     running.remove(index);
@@ -1108,18 +1175,15 @@ fn supervise(
                 }
                 Ok(None) => {
                     if entry.started.elapsed() >= entry.max_runtime {
-                        kill_tree(&mut entry.child);
-                        let _ = entry.child.wait();
+                        entry.end();
                         let _ = reports.send(WakeReport::Finished {
                             binding_id: entry.binding_id.clone(),
                             channel_id: entry.channel_id.clone(),
                             message_id: entry.message_id.clone(),
                             outcome: OUTCOME_TIMEOUT,
                         });
-                        running.remove(index);
-                    } else {
-                        index += 1;
                     }
+                    index += 1;
                 }
                 Err(_) => {
                     kill_tree(&mut entry.child);
@@ -1137,7 +1201,7 @@ fn supervise(
         // Children can only be polled. Without any, sleep until the next launch,
         // cancellation or stop: each of them unparks this thread, and one that
         // came after the queues were read makes `park` return at once.
-        if running.is_empty() {
+        if running.is_empty() && pending.is_empty() {
             thread::park();
         } else {
             thread::park_timeout(SUPERVISOR_POLL);
@@ -1178,6 +1242,18 @@ fn group_exists(child: &Child) -> bool {
 #[cfg(windows)]
 fn group_exists(_: &Child) -> bool {
     false
+}
+
+#[cfg(unix)]
+fn ask_to_end(child: &mut Child) {
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+    }
+}
+
+#[cfg(windows)]
+fn ask_to_end(child: &mut Child) {
+    kill_tree(child);
 }
 
 #[cfg(unix)]
@@ -1388,21 +1464,28 @@ fn request_one(
         return Ok(());
     }
 
-    if let Some(pending) = pending_wake(connection, binding_id)
-        && within_coalesce(
-            connection,
-            &pending.wake_requested_at,
-            settings.coalesce_seconds,
-        )
+    // An agent that has yet to read its inbox finds this message there. One that
+    // has read it may not look again, so another launch follows it.
+    let pending = pending_wake(connection, binding_id);
+    if supervisor.waits(binding_id)
+        || pending.as_ref().is_some_and(|pending| {
+            within_coalesce(
+                connection,
+                &pending.wake_requested_at,
+                settings.coalesce_seconds,
+            )
+        })
     {
-        let _ = connection.execute(
-            &format!(
-                "UPDATE wake_records SET coalesced = coalesced + 1, updated_at = {}
-                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
-                now_sql()
-            ),
-            params![pending.channel_id, pending.message_id, binding_id],
-        );
+        if let Some(pending) = pending {
+            let _ = connection.execute(
+                &format!(
+                    "UPDATE wake_records SET coalesced = coalesced + 1, updated_at = {}
+                     WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                    now_sql()
+                ),
+                params![pending.channel_id, pending.message_id, binding_id],
+            );
+        }
         return Ok(());
     }
 
@@ -1918,7 +2001,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            pending_bindings_for_profile(connection, profile_id),
+            bindings_of_profile(connection, profile_id),
             vec![BINDING.to_owned()]
         );
         assert_eq!(
@@ -1943,7 +2026,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(started, 1, "a started session is not pending");
-        assert!(pending_bindings_for_profile(connection, profile_id).is_empty());
     }
 
     #[test]
@@ -2357,5 +2439,94 @@ mod tests {
             assert!(gone(pid), "{name}");
         }
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Two agents at once would overwrite each other's work.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_waits_for_the_one_before_it() {
+        let directory = tempfile::tempdir().expect("folder");
+        let log = directory.path().join("log");
+        let mut supervisor = WakeSupervisor::start();
+        let launch = |script: &str| LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                log.display().to_string(),
+            ],
+            cwd: directory.path().to_path_buf(),
+            max_runtime: Duration::from_secs(30),
+        };
+        let started = |supervisor: &WakeSupervisor| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "not started");
+                match supervisor.try_report() {
+                    Some(WakeReport::Started { .. }) => return,
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        assert!(supervisor.submit(launch("sleep 0.5; echo first >> \"$1\"")));
+        started(&supervisor);
+        assert!(!supervisor.waits(BINDING));
+        assert!(supervisor.submit(launch("echo second >> \"$1\"; sleep 30")));
+        assert!(supervisor.waits(BINDING), "the first one still runs");
+        started(&supervisor);
+        assert!(!supervisor.waits(BINDING));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        while !read().contains("second") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(read(), "first\nsecond\n");
+        // A cancelled one waits no longer.
+        assert!(supervisor.submit(launch("echo third >> \"$1\"")));
+        supervisor.cancel(&[BINDING.to_owned()]);
+        while supervisor.waits(BINDING) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!supervisor.waits(BINDING));
+        supervisor.stop();
+        assert!(!read().contains("third"));
+    }
+
+    /// `session launch` closes its session when it is asked to end.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_is_asked_to_end_before_it_is_killed() {
+        let directory = tempfile::tempdir().expect("folder");
+        let ready = directory.path().join("ready");
+        let ended = directory.path().join("ended");
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "trap 'echo ended > ended; exit' TERM; echo > ready; while :; do sleep 0.05; done"
+                    .into(),
+            ],
+            cwd: directory.path().to_path_buf(),
+            max_runtime: Duration::from_secs(60),
+        }));
+        let wait = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !path.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            path.exists()
+        };
+        assert!(wait(&ready));
+        supervisor.cancel(&[BINDING.to_owned()]);
+        assert!(wait(&ended), "it had time to end");
+        supervisor.stop();
     }
 }

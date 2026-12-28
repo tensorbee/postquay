@@ -4259,6 +4259,22 @@ fn cancel_upload(
     }
 }
 
+/// Lets something through at once and then at most once a second.
+#[derive(Default)]
+struct OncePerSecond(Option<Instant>);
+
+impl OncePerSecond {
+    fn is_due(&mut self, now: Instant) -> bool {
+        let due = self
+            .0
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1));
+        if due {
+            self.0 = Some(now);
+        }
+        due
+    }
+}
+
 /// Stream one attachment into the private cache. The worker reads the network
 /// in bounded chunks and hands each one to the file pool, which writes the temp
 /// file and verifies the size and SHA-256 before renaming it (S5-R3). A broken
@@ -4288,6 +4304,7 @@ fn download_attachment(
     let mut written = offset;
     let mut attempts = 0;
     let mut restarts = 0;
+    let mut progress = OncePerSecond::default();
     loop {
         let range = (written > 0).then(|| format!("bytes={written}-"));
         let mut file_error = false;
@@ -4315,13 +4332,16 @@ fn download_attachment(
                     Ok(Ok(())) => {
                         next = next.saturating_add(chunk.len() as u64);
                         // Progress is best-effort and content-free. A dropped
-                        // event never fails the download.
-                        let _ = events.send(WorkerEvent::DownloadProgress {
-                            channel_id: channel_id.to_owned(),
-                            message_id: message_id.to_owned(),
-                            attachment_index,
-                            offset: next,
-                        });
+                        // event never fails the download. The service writes
+                        // each one to its journal, while others wait for it.
+                        if progress.is_due(Instant::now()) {
+                            let _ = events.send(WorkerEvent::DownloadProgress {
+                                channel_id: channel_id.to_owned(),
+                                message_id: message_id.to_owned(),
+                                attachment_index,
+                                offset: next,
+                            });
+                        }
                         Ok(())
                     }
                     _ => {
@@ -4662,6 +4682,8 @@ struct Blocked {
     /// wait as long as this one did, and everything else of the profile with it.
     unreachable: bool,
     all: Option<&'static str>,
+    /// By channel and agent. Other agents of this person may still be members.
+    agents: HashMap<(String, String), &'static str>,
     channels: HashMap<String, &'static str>,
     /// Channels the server answered `channel_not_open` for (F-040). The service
     /// records the archive phase so the rest of the queue is held locally.
@@ -4670,8 +4692,9 @@ struct Blocked {
 
 impl Blocked {
     /// Why a send in this channel is barred, and whether the channel is archived.
-    fn reason(&self, channel_id: &str) -> Option<(&'static str, bool)> {
-        if let Some(reason) = self.all {
+    fn reason(&self, channel_id: &str, agent_id: &str) -> Option<(&'static str, bool)> {
+        let agent = (channel_id.to_owned(), agent_id.to_owned());
+        if let Some(reason) = self.all.or_else(|| self.agents.get(&agent).copied()) {
             return Some((reason, false));
         }
         let reason = self.channels.get(channel_id)?;
@@ -4684,6 +4707,7 @@ impl Blocked {
         &mut self,
         operation_id: String,
         channel_id: String,
+        agent_id: &str,
         failure: &WorkerFailure,
     ) -> QueueOutcome {
         let Some((reason, wide)) = held_reason(failure) else {
@@ -4694,6 +4718,9 @@ impl Blocked {
         let archived = archived_refusal(failure);
         if wide {
             self.all = Some(reason);
+        } else if reason == "membership_revoked" {
+            self.agents
+                .insert((channel_id.clone(), agent_id.to_owned()), reason);
         } else {
             self.channels.insert(channel_id.clone(), reason);
             if archived {
@@ -4784,7 +4811,7 @@ fn queue_pass(
             outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
-        if let Some((reason, archived)) = blocked.reason(&channel_id) {
+        if let Some((reason, archived)) = blocked.reason(&channel_id, &entry.agent_id) {
             outcomes.push(if entry.allow_queue {
                 QueueOutcome::Held {
                     operation_id,
@@ -4842,7 +4869,12 @@ fn queue_pass(
                     Err(failure) => {
                         passing |= is_passing(&failure);
                         merge_status(&mut status, &failure);
-                        outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
+                        outcomes.push(blocked.refuse(
+                            operation_id,
+                            channel_id,
+                            &entry.agent_id,
+                            &failure,
+                        ));
                         continue;
                     }
                 };
@@ -4880,7 +4912,12 @@ fn queue_pass(
                         Err(failure) => {
                             passing |= is_passing(&failure);
                             merge_status(&mut status, &failure);
-                            outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
+                            outcomes.push(blocked.refuse(
+                                operation_id,
+                                channel_id,
+                                &entry.agent_id,
+                                &failure,
+                            ));
                             continue;
                         }
                     };
@@ -4914,7 +4951,12 @@ fn queue_pass(
                                     code: code.clone(),
                                 })
                             }
-                            _ => outcomes.push(blocked.refuse(operation_id, channel_id, &failure)),
+                            _ => outcomes.push(blocked.refuse(
+                                operation_id,
+                                channel_id,
+                                &entry.agent_id,
+                                &failure,
+                            )),
                         }
                     }
                     PublishAttempt::Ambiguous => {
@@ -4928,7 +4970,8 @@ fn queue_pass(
                 // Without consent nothing but its receipt can settle it.
                 passing |= is_passing(&failure);
                 merge_status(&mut status, &failure);
-                let refused = blocked.refuse(operation_id.clone(), channel_id, &failure);
+                let refused =
+                    blocked.refuse(operation_id.clone(), channel_id, &entry.agent_id, &failure);
                 outcomes.push(if entry.allow_queue {
                     refused
                 } else {
@@ -7914,6 +7957,22 @@ mod tests {
         }
     }
 
+    /// One person may have two agents in a channel.
+    #[test]
+    fn a_refused_agent_does_not_bar_another_one() {
+        let mut blocked = Blocked::default();
+        let mut refuse = |agent: &str, code: &str| {
+            let failure = WorkerFailure::Remote(code.to_owned());
+            blocked.refuse("operation".into(), "channel".into(), agent, &failure);
+            ["one", "two"].map(|agent| blocked.reason("channel", agent))
+        };
+        let gone = Some(("membership_revoked", false));
+        assert_eq!(refuse("one", "not_found"), [gone, None]);
+        let archived = Some(("stale_generation", true));
+        assert_eq!(refuse("two", "channel_not_open"), [gone, archived]);
+        assert_eq!(blocked.reason("other", "one"), None);
+    }
+
     #[test]
     fn a_channel_not_open_refusal_holds_the_channel_queue_as_stale_generation() {
         // An offline device reconnects after the channel was archived. The
@@ -8403,6 +8462,17 @@ mod tests {
     }
 
     /// A large file outlives several tokens and several breaks of a slow link.
+    /// Each one is a write on the thread that answers every local command.
+    #[test]
+    fn progress_is_told_at_most_once_a_second() {
+        let start = Instant::now();
+        let mut progress = OncePerSecond::default();
+        let told = (0..=2500)
+            .filter(|step| progress.is_due(start + Duration::from_millis(*step)))
+            .collect::<Vec<_>>();
+        assert_eq!(told, [0, 1000, 2000]);
+    }
+
     #[test]
     fn a_download_that_gets_further_goes_on() {
         let payload: Vec<u8> = (0..12u8).collect();

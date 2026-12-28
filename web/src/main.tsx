@@ -54,6 +54,8 @@ export function App() {
       if (asking) return
       asking = true
       if (await refresh()) setVisit((before) => before + 1)
+      // Better no page than one that names a person it no longer acts for.
+      else setState(undefined)
       asking = false
     }
     const look = () => {
@@ -76,6 +78,7 @@ export function App() {
     return error ? (
       <Welcome title="The server did not answer">
         <Problem>{error}</Problem>
+        <Button onClick={() => void refresh()}>Try again</Button>
       </Welcome>
     ) : null
   }

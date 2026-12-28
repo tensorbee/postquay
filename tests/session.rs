@@ -234,6 +234,11 @@ fn a_session_reaches_commands_of_programs_that_close_the_handle() {
     };
     let own = launch("exec 3>&-; sh -c '\"PQ\" agent context --json; :'");
     assert!(own.contains("\"agent\":\"infra\""), "{own}");
+    // On a busy computer the launcher may take seconds.
+    let slow = launch(
+        "exec 3>&-; kill -STOP $PPID; (sleep 3; kill -CONT $PPID) & \"PQ\" agent context --json",
+    );
+    assert!(slow.contains("\"agent\":\"infra\""), "{slow}");
     let operator = launch("exec 3>&-; \"PQ\" channel list");
     assert!(operator.contains("operator_forbidden"), "{operator}");
     let without = launch("exec 3>&-; unset POSTQUAY_SESSION_PID; \"PQ\" agent context --json");

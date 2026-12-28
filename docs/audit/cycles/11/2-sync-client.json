@@ -1,0 +1,251 @@
+{
+ "summary": "The fixes of earlier cycles in this area that were checked hold in the code. Two defects remain, both about how a lost membership is recorded on this computer: joining again does not lift the mark, and the loss of one agent marks the channel for all agents of the person. Neither loses messages.",
+ "findings": [
+  {
+   "id": "SC11-001",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Joining a channel again after leaving or being removed does not lift the local membership_revoked mark",
+   "category": "functional correctness / recovery",
+   "location": "src/bindings.rs:1636-1717 (adopt_remote_channel); src/service.rs:18570 (complete_join), 15758 (apply_reconcile), 19434 (apply_tombstone 'present'); src/bindings.rs:213-243 (set_resolved_state), 681-695 (reattach); src/messages.rs:1685 (barrier_for)",
+   "evidence": "Leaving (service.rs:17828, 17215) and a 404 from the tombstone probe (19452) write observed_state and last_error = 'membership_revoked' (messages.rs:2023-2041). When the channel already has a local row, adopt_remote_channel only adds agents and memberships and never touches the channels row. Every other writer of channels.last_error was listed: a start changes observed_state but not last_error; a 200 probe only marks the check as done; event and snapshot pages clear it only for an archive or restore; reattach refuses while it is set. Only resume_profile_channels at a new sign-in clears it, and it skips channels whose observed_state is still membership_revoked or detached. barrier_for treats last_error alone as the barrier. The server supports joining again (membership.rs:1081, PQ-034).",
+   "reproduction": "1. On a signed-in profile run channel leave (or let an administrator remove the person, so that the probe answers 404). 2. Get a new invitation and run channel join on the same computer; it succeeds. 3. Bind the new agent and run channel start. 4. Send with a file, or with allow_queue while offline: prepare_queue_entries or PendingUpload finds the barrier and moves the message to held_drafts as membership_revoked; queue resubmit and history commands are refused with membership_revoked. Variant: channel detach between steps 1 and 2. Then channel start answers channel_detached and channel reattach answers membership_revoked, whatever the server says.",
+   "root_cause": "The mark is written from what the server said, but the later proof of an active membership (a successful join, or a listing with an own agent) is not applied to it.",
+   "impact": "A person who is a member again cannot send files or queued messages in that channel and cannot use its history commands. Signing in again after a start is an unannounced way out; for a channel that was detached there is none in the code read. Held messages are kept, not lost. Plain online sends still work, which makes the state confusing.",
+   "recommendation": "In the transaction of adopt_remote_channel, when an existing row gets an active own agent from a join or a listing, clear last_error where it is membership_revoked and set observed_state to stopped if it is membership_revoked, or keep detached so that reattach works. Leave purged and archived alone, and keep older held drafts held for the person to decide. The early return for a known channel without new agents must not be taken as proof.",
+   "tradeoffs": "A listing fetched before a leave and applied after it could clear a fresh mark; restrict the change to an agent that was not an own agent before, or to the join answer. The next probe sets the mark again if it was wrong.",
+   "verification": "A test that adopts a channel, calls hold_channel_drafts with membership_revoked, adopts a second agent, starts the channel and expects barrier_for to be None; the same with a detach in between and a successful reattach. Read in code only; not run."
+  },
+  {
+   "id": "SC11-002",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium",
+   "title": "One agent that left or was given away blocks the other agents of the same person in the channel",
+   "category": "messaging integrity / recovery",
+   "location": "src/workers.rs:4581-4611 (held_reason), 4683-4709 (Blocked::refuse); src/messages.rs:1699-1716 (hold_draft), 1758-1773 (hold_channel_drafts); src/service.rs:17823-17834; src/sync.rs:1357 (follow_assignment)",
+   "evidence": "One account may have several agents in a channel; complete_join adds a second one to the same local row and the server supports it (3SM3-03). Creating a session or publishing for an agent that is no longer the account's answers 404 not_found (server/sessions.rs:222-231, server/messages.rs:303-318). held_reason turns this into membership_revoked for the whole channel: Blocked bars the rest of the channel in that pass, and hold_draft calls mark_membership_revoked on the channel row. follow_assignment changes only memberships.origin and leaves the queued rows of the agent in the queue. In the same way a successful channel leave of one agent holds the rows of all agents and marks the channel.",
+   "reproduction": "Assignment: 1. A person has agents X and Y in one channel. 2. The computer is offline and X sends with allow_queue. 3. An administrator assigns X to somebody else. 4. The computer connects. The probe answers 200 because Y is a member, the queue pass sends X's row, gets 404 and marks the channel. 5. Queued messages and messages with files of Y are now held as membership_revoked, although Y is an active member. Leave: with X and Y as above, run channel leave (it takes the oldest agent); the queued rows of Y are held as well.",
+   "root_cause": "The loss of one agent's membership is recorded per channel instead of per agent.",
+   "impact": "The remaining agent cannot queue messages or send files, and history commands are refused, until the channel is started and the person signs in again. Nothing is lost, but the reason shown is wrong.",
+   "recommendation": "Hold only the rows of the agent concerned when another own agent (origin remote_self) remains, and mark the channel only when none does or when the channel probe itself answers 404. Key Blocked by channel and agent for not_found. When follow_assignment or follow_owners takes an agent away, hold its queued rows in the same transaction, and mark an agent that left as no longer an own agent.",
+   "tradeoffs": "A person removed from the channel altogether then costs one refused request per agent until the probe answers.",
+   "verification": "A queue_reconcile test with two agents in one channel where the session of the first is refused with 404 and the message of the second must be published; a service test that the channel row stays unmarked while another own agent remains. Read in code only; not run."
+  }
+ ],
+ "strengths": [
+  "Every uncertain send is settled by its receipt before it can be sent again, and the server looks up the receipt before any lifecycle check.",
+  "Pages, cursor and inbox rows commit in one transaction, and the cursor never passes a gap.",
+  "Replay waits for the deletion probe and the retirement feed of its channel.",
+  "A stopped worker cannot use or overwrite the secret of a newer sign-in."
+ ],
+ "coverage": [
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Only the refusal of a token this thread renewed itself ends the sign-in, in calls, stream and download. The loop ends because forget() records the refused token."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Attempts and token_renewed start again when bytes arrive; restarts stay bounded."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. An overdue background job is answered Unavailable. The test waits for that answer and fails without it. Worker faults are looked at again after a restart."
+  },
+  {
+   "module": "LC10-01",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Same code as SC10-003."
+  },
+  {
+   "module": "LC10-03",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. A failed read of the queue row before the upload publish is repeated. No test, as the record says."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. StoreCheck asks again after 60 s, doubling to 15 min, sooner on a command; reopen_profile replaces the worker and starts the queue and probes again. Its test drives the locked and the open state."
+  },
+  {
+   "module": "ARCH10-001",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. A late Connected on a locked profile only makes the store check run sooner."
+  },
+  {
+   "module": "ARCH10-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. profile_access and remote_profile both ask for the store check."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. A channel whose roster cannot be read is skipped until the next listing; remote_ids asks again for channels without an own agent."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. follow_owners applies the caller's agents from the snapshot. It does not deal with rows already queued, see SC11-002."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. is_undone compares the archived generation with that of the page."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Upload attempts start again only on progress or completion."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. A locked store found by the stream becomes Locked, not a lost sign-in."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. rehydrate_thread keeps server_retirement placeholders."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Only a new sign-in ends a recorded revocation; rows being sent are held afterwards."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. prepare_queue_entries skips rows with incomplete or unknown progress, and queue_request needs every file before it builds a replay. The test covers missing rows."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. The revocation is stored, restored at start and used by barrier_for."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. An upload without an answer becomes uncertain and keeps its files."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Blocked::refuse is the one place that decides, also for a refused session renewal; the test counts one lookup for two rows. Its scope is too wide for not_found, see SC11-002."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Secrets are written under a check that the worker is still current; the sign-in counter guards a late logout."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. The wake supervisor parks when it has no child, and each submit, cancel and stop unparks it."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. What a launcher leaves behind is watched as a process group and killed at the limit, on cancel and on stop."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. Thread retrieval is bounded and fails instead of cutting off silently."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. A failed probe or retirement read is tried again after 30 seconds."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "partial",
+   "note": "Earlier fix, read in the current code. An error exit before a session started is launch_failed and counts towards the limit. The call sites of CLI10-001 were not traced."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "full",
+   "note": "Production code read; tests by name only."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Token, stream, transfer, session, publish and queue code read. Lines 700-795 and 1690-2740 (dispatch) and most of 3260-3610 skimmed or not read."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "ws.rs, mod.rs, much of http.rs and the first 200 lines of credential.rs read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Lines 100-583 read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Production code read, apart from a few lines at the start and around 520-546."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "Production code read; tests not."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Production code from line 60 read; tests not."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 1-330 read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "The daemon loop, hydration, uploads, sign-in, sync, probes, queue passes and settlement of remote jobs read. history_retrieve and most of background_heartbeats not read; unrelated commands not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Staging in part, queue, holds, expiry and resubmission read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "State changes, reattach, adoption and session targets read."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Copy, chunk read, cache append and finalize read; pool internals not."
+  },
+  {
+   "module": "src/server/messages.rs, sessions.rs, agents.rs, membership.rs",
+   "depth": "partial",
+   "note": "Only publish, receipt, session creation, assignment and joining, to check what the client is told."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the exported tree with sed, grep, cat and wc",
+  "Listing every statement that writes channels.last_error, for SC11-001",
+  "Validation of this report against the required keys and enums of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run; all results come from reading. Whether the regression tests fail without their fix was judged only for those whose text was read, as noted in coverage.",
+  "The list of earlier ids in coverage is not complete for the area; ids that are not listed were not verified in this pass.",
+  "Examined but not proven, so not reported: a StreamAuth event of an old worker that is read just after a new sign-in; an events page fetched before a local archive or restore and applied after it; a queued upload that reaches its 24 hour expiry while its publish is under way and gets no answer.",
+  "Contrary to the brief, one empty scratch file (rev/write_c11.py) was created next to the report folder and removed at once. Nothing else was written."
+ ],
+ "release_blockers": []
+}

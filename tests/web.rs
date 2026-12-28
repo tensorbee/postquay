@@ -543,7 +543,9 @@ fn a_link_or_key_needs_a_recent_sign_in() {
     assert_eq!(state(&browser, json!({"state": "active"})), asked);
     assert_eq!(state(&browser, json!({"role": "admin"})), asked);
     let confirmed = browser.post("/web/api/password/confirm", json!({"password": password}));
+    let replaced = browser;
     let browser = password_browser(&server, &confirmed);
+    assert_eq!(replaced.get("/web/api/people").status, 401, "it ended");
     for (path, body) in &asks {
         let made = browser.post(path, body.clone());
         assert_eq!(made.status, 200, "{path} {}", made.body);
@@ -597,16 +599,16 @@ fn a_person_signs_in_with_a_name_and_password_alone() {
     );
     let other = password_browser(&server, &enter("Maya", first));
 
-    let change = |body: Value| browser.post("/web/api/password", body);
-    let refused = change(json!({"password": second}));
+    let refused = browser.post("/web/api/password", json!({"password": second}));
     assert_eq!(code_of(&refused), Some("wrong_password"));
-    let confirm = |password: &str| {
-        browser
-            .post("/web/api/password/confirm", json!({"password": password}))
-            .status
-    };
-    assert_eq!((confirm(second), confirm(first)), (401, 204));
-    let changed = change(json!({"current": first, "password": second}));
+    let confirm =
+        |password: &str| browser.post("/web/api/password/confirm", json!({"password": password}));
+    assert_eq!(confirm(second).status, 401);
+    let browser = password_browser(&server, &confirm(first));
+    let changed = browser.post(
+        "/web/api/password",
+        json!({"current": first, "password": second}),
+    );
     assert_eq!(changed.status, 204, "{}", changed.body);
     assert_eq!(browser.get("/web/api/people").status, 200);
     assert_eq!(other.get("/web/api/people").status, 401);

@@ -278,6 +278,11 @@ second one is `legacy_conflict {reason:"cutover_exists"}` (exit 6).
 | `postquay legacy cutover rollback-export --channel NAME --out DIR --json` | Validates `DIR` off the service thread before stopping anything, then stops the channel, selects every post-cutover message not present in `legacy_import_messages`, writes a legacy-layout bundle to `DIR` and CASes to `rolled_back`, then sets the attachment `idle` and returns `held` publications to `pending`. The channel stays stopped. A refused target leaves a running channel running; a write failure after validation leaves it stopped and the error says so. |
 | `postquay legacy cutover status --channel NAME --json` | Content-free read of the persisted state, watermarks, parity report, quarantine counts, export directory and whether the peer role's `.lock` exists. It may show the operator's own `share_root` and export directory (S10-R7a); no content or name bytes. |
 
+A channel that was moved over takes any agent and publishes nothing to the
+share. A rollback export queues the messages written since the activation for
+the share, except those that the old roles cannot represent, before the old
+program is used again.
+
 The rollback bundle is a separate operator-named directory, never the source
 share: `channel.json` with the original `channel_id`, `protocol_version:1`,
 `roles` and `poll_interval_ms`; one role directory per mapped role with

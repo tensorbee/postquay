@@ -287,11 +287,10 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
 
 /// Process-local daemon tuning. Production uses the documented intervals and
 /// the real filesystem; tests inject a smaller poll scale, a fault filesystem or
-/// a shorter sweep grace instead of an environment variable (ruling R1).
+/// another file system instead of an environment variable (ruling R1).
 #[derive(Clone)]
 struct DaemonTuning {
     poll_scale: f64,
-    sweep_grace: Duration,
     files: Arc<dyn FileOps>,
 }
 
@@ -299,7 +298,6 @@ impl Default for DaemonTuning {
     fn default() -> Self {
         Self {
             poll_scale: 1.0,
-            sweep_grace: spool::DEFAULT_SWEEP_GRACE,
             files: Arc::new(RealFs),
         }
     }
@@ -335,13 +333,7 @@ fn run_daemon(
     // A crash mid-copy leaves a temp file and a pending row; a crash after the
     // rename but before the commit leaves a staged row with no reference. The
     // sweep removes both before any request is served.
-    let _ = spool::sweep(
-        journal.connection(),
-        &files,
-        tuning.files.as_ref(),
-        &spool,
-        tuning.sweep_grace,
-    );
+    let _ = spool::sweep(journal.connection(), &files, tuning.files.as_ref(), &spool);
     // An interrupted hydration never claims `verified`: every `hydrating` row
     // returns to `remote` before any request is served, and unreferenced cache
     // temp files are removed. A retry starts a fresh temp file.
@@ -3376,6 +3368,7 @@ enum DeferredKind {
         profile_id: String,
         channel_id: String,
         channel: String,
+        agent_id: String,
         action: String,
         operation_id: String,
     },
@@ -3823,15 +3816,20 @@ impl PendingAttach {
                             let copied: Vec<&str> =
                                 staged.iter().map(|entry| entry.spool_id.as_str()).collect();
                             if stored != copied {
-                                let ids = self.spool_ids.clone();
-                                spool::release(journal.connection(), files, spool_dir, &ids);
-                                self.spool_ids.clear();
+                                spool::release(
+                                    journal.connection(),
+                                    files,
+                                    spool_dir,
+                                    &self.spool_ids,
+                                );
                             }
+                            // The others belong to the stored send now, whatever
+                            // happens below.
+                            self.spool_ids.clear();
                             // A repeated operation that already settled, or
                             // whose receipt decides its outcome, returns
                             // its receipt; it must not report `uploading` or
-                            // publish an empty manifest. The fresh copies made by
-                            // this replay were never referenced, so release them.
+                            // publish an empty manifest.
                             let settled: Option<String> = journal
                                 .connection()
                                 .query_row(
@@ -3855,8 +3853,6 @@ impl PendingAttach {
                                 &self.context.agent_id,
                                 &staged_remote.operation_id,
                             ) {
-                                let ids = self.spool_ids.clone();
-                                spool::release(journal.connection(), files, spool_dir, &ids);
                                 self.outcome = Some(Envelope::success(
                                     self.request_id.clone(),
                                     context_with_session(&self.context, &self.grant, journal),
@@ -7897,10 +7893,8 @@ fn dispatch_async(
                         // F-051: a stop cancels every pending wake of this
                         // channel in the same short transaction as the stop and
                         // kills an in-flight launcher (finding 1).
-                        let bindings = crate::wake::pending_bindings_for_channel(
-                            journal.connection(),
-                            channel_id,
-                        );
+                        let bindings =
+                            crate::wake::bindings_of_channel(journal.connection(), channel_id);
                         let _ = crate::wake::cancel_channel(
                             journal.connection(),
                             channel_id,
@@ -7954,7 +7948,11 @@ fn dispatch_async(
                 let options = bindings::DetachOptions {
                     keep_held: optional_switch(value, "keep_held")?,
                     discard_pending: optional_switch(value, "discard_pending")?,
-                    export: optional_text(value, "export", 4096)?.map(PathBuf::from),
+                    // Relative to what? This process has a folder of its own.
+                    export: match optional_text(value, "export", 4096)?.map(PathBuf::from) {
+                        Some(path) if !path.is_absolute() => return Err(invalid_request()),
+                        export => export,
+                    },
                     remove_cache: optional_switch(value, "remove_cache")?,
                 };
                 // `--keep-held` and `--discard-pending` are exclusive choices.
@@ -7980,10 +7978,7 @@ fn dispatch_async(
                 // The detach deletes the wake rows with the bindings, so read
                 // which launchers to stop first. A refused detach stops none.
                 let waking = resolved.as_ref().map(|resolved| {
-                    crate::wake::pending_bindings_for_channel(
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )
+                    crate::wake::bindings_of_channel(journal.connection(), &resolved.channel_id)
                 });
                 let target = resolved.as_ref().and_then(|resolved| {
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
@@ -10310,10 +10305,8 @@ impl PendingCutover {
                         self.phase = CutoverPhase::Done;
                         return true;
                     }
-                    let waking = crate::wake::pending_bindings_for_channel(
-                        journal.connection(),
-                        &self.channel_id,
-                    );
+                    let waking =
+                        crate::wake::bindings_of_channel(journal.connection(), &self.channel_id);
                     let _ = crate::wake::cancel_channel(
                         journal.connection(),
                         &self.channel_id,
@@ -11547,7 +11540,7 @@ fn channel_leave_command(
                 &row.profile_id,
                 WorkerRequest::TransitionApply {
                     channel_id: remote_channel_id,
-                    agent_id,
+                    agent_id: agent_id.clone(),
                     body,
                     operation_id: operation_id.clone(),
                 },
@@ -11560,6 +11553,7 @@ fn channel_leave_command(
                 profile_id: row.profile_id.clone(),
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
+                agent_id,
                 action: "leave".to_owned(),
                 operation_id,
             },
@@ -14344,7 +14338,7 @@ fn transition_operator_command(
                 &row.profile_id,
                 WorkerRequest::TransitionApply {
                     channel_id: remote_channel_id,
-                    agent_id,
+                    agent_id: agent_id.clone(),
                     body,
                     operation_id: operation_id.clone(),
                 },
@@ -14357,6 +14351,7 @@ fn transition_operator_command(
                 profile_id: row.profile_id.clone(),
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
+                agent_id,
                 action: action.to_owned(),
                 operation_id,
             },
@@ -15103,6 +15098,7 @@ fn transition_apply_command(
                 profile_id: profile_id.clone(),
                 channel_id: context.channel_id,
                 channel: context.channel,
+                agent_id: context.agent_id,
                 action: action.to_owned(),
                 operation_id,
             },
@@ -16220,10 +16216,8 @@ fn resolve_deferred(
                     }
                     // F-051: logout cancels the profile's pending wakes with a
                     // content-free class and stops their launchers (finding 6).
-                    let bindings = crate::wake::pending_bindings_for_profile(
-                        journal.connection(),
-                        &row.profile_id,
-                    );
+                    let bindings =
+                        crate::wake::bindings_of_profile(journal.connection(), &row.profile_id);
                     let _ = crate::wake::cancel_profile(
                         journal.connection(),
                         &row.profile_id,
@@ -16505,6 +16499,21 @@ fn resolve_deferred(
             match report.outcome {
                 WorkerOutcome::QueueReconciled { outcomes, again } => {
                     note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
+                    // One agent was refused. Whether the person is still a
+                    // member is asked separately.
+                    for outcome in &outcomes {
+                        if let QueueOutcome::Held {
+                            operation_id,
+                            reason,
+                            ..
+                        } = outcome
+                            && reason == "membership_revoked"
+                            && let Ok(Some(entry)) =
+                                messages::queue_entry(journal.connection(), operation_id)
+                        {
+                            sync_runtime.require_purge_check(&entry.channel_id);
+                        }
+                    }
                     if let Err(error) = apply_queue_outcomes(journal, &outcomes) {
                         sync_runtime.reconcile_due.insert(profile_id);
                         return failure(request_id, error);
@@ -17794,6 +17803,7 @@ fn resolve_deferred(
             profile_id: deferred_profile_id,
             channel_id,
             channel,
+            agent_id,
             action,
             operation_id,
         } => {
@@ -17825,10 +17835,10 @@ fn resolve_deferred(
                         // uncertain rows become held drafts in one journal
                         // transaction; held drafts, their staged manifest,
                         // upload progress and spool copies survive.
-                        if let Err(error) = messages::hold_channel_drafts(
+                        if let Err(error) = messages::hold_agent_drafts(
                             journal.connection_mut(),
                             &channel_id,
-                            "membership_revoked",
+                            &agent_id,
                         ) {
                             return failure(request_id, error);
                         }
@@ -18427,7 +18437,7 @@ fn mark_profile_reauth(
     if profiles::is_revoked(Some(error)) {
         // F-051: a revoked device grant observed on reconnect cancels pending
         // wakes for that profile's channels and stops their launchers.
-        let bindings = crate::wake::pending_bindings_for_profile(journal.connection(), profile_id);
+        let bindings = crate::wake::bindings_of_profile(journal.connection(), profile_id);
         let _ = crate::wake::cancel_profile(
             journal.connection(),
             profile_id,
@@ -19431,8 +19441,7 @@ fn apply_tombstone(
             }
             // The purge deletes the bindings and their wake records, so what
             // they are starting is stopped first.
-            let waking =
-                crate::wake::pending_bindings_for_channel(journal.connection(), channel_id);
+            let waking = crate::wake::bindings_of_channel(journal.connection(), channel_id);
             bindings::apply_purged(journal.connection_mut(), channel_id, generation)?;
             if let Some(supervisor) = wake {
                 supervisor.cancel(&waking);
@@ -19454,8 +19463,7 @@ fn apply_tombstone(
                 channel_id,
                 "membership_revoked",
             )?;
-            let bindings =
-                crate::wake::pending_bindings_for_channel(journal.connection(), channel_id);
+            let bindings = crate::wake::bindings_of_channel(journal.connection(), channel_id);
             let _ = crate::wake::cancel_channel(
                 journal.connection(),
                 channel_id,
@@ -20198,8 +20206,9 @@ fn queue_request(
 fn prepare_queue_entries(
     journal: &mut Journal,
     entries: Vec<messages::QueueEntry>,
-) -> Vec<QueueReconcileEntry> {
+) -> (Vec<QueueReconcileEntry>, bool) {
     let mut prepared = Vec::new();
+    let mut again = false;
     for entry in entries {
         // A queued row with files belongs to the upload state machine until it
         // is published, also after a restart. Asking for its receipt here would
@@ -20213,6 +20222,7 @@ fn prepare_queue_entries(
             &entry.sender_agent_id,
             &entry.operation_id,
         ) else {
+            again = true;
             continue;
         };
         let is_ready =
@@ -20230,10 +20240,9 @@ fn prepare_queue_entries(
                 if entry.allow_queue {
                     // Hold before submission: a barred consented row must never
                     // reach a replay, even though its receipt is unknown.
-                    if messages::hold_draft(journal.connection_mut(), &entry, reason).is_err() {
-                        // Leave it queued; the next pass retries the hold.
-                        continue;
-                    }
+                    // When that fails it stays queued for the next pass.
+                    again |=
+                        messages::hold_draft(journal.connection_mut(), &entry, reason).is_err();
                     continue;
                 }
                 // A barred row without consent is reconciled by receipt only.
@@ -20249,10 +20258,10 @@ fn prepare_queue_entries(
                 }
                 prepared.push(queue_request(entry, progress));
             }
-            Err(_) => continue,
+            Err(_) => again = true,
         }
     }
-    prepared
+    (prepared, again)
 }
 
 /// Mark every running channel and every channel with pending rows as owing a
@@ -20491,8 +20500,13 @@ fn background_queue_reconcile(
             break;
         }
         sync_runtime.reconcile_due.remove(&profile_id);
-        let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
-            continue;
+        let row = match profiles::find_by_id(journal.connection(), &profile_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(_) => {
+                sync_runtime.reconcile_soon(&profile_id);
+                continue;
+            }
         };
         if row.desired_state != profiles::SIGNED_IN {
             continue;
@@ -20509,6 +20523,7 @@ fn background_queue_reconcile(
         let _ = messages::expire_queued(journal.connection());
         let Ok(entries) = messages::reconciliation_entries(journal.connection(), &profile_id)
         else {
+            sync_runtime.reconcile_soon(&profile_id);
             continue;
         };
         if entries.is_empty() {
@@ -20544,11 +20559,15 @@ fn background_queue_reconcile(
             continue;
         }
         checked.sort_by_key(|entry| sync_runtime.unanswered.get(&entry.operation_id).copied());
-        let prepared = prepare_queue_entries(journal, checked);
+        let (prepared, again) = prepare_queue_entries(journal, checked);
+        if again {
+            sync_runtime.reconcile_soon(&profile_id);
+        }
         if prepared.is_empty() {
             continue;
         }
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
+            sync_runtime.reconcile_soon(&profile_id);
             continue;
         }
         let operation_ids = prepared
@@ -20559,6 +20578,7 @@ fn background_queue_reconcile(
             &profile_id,
             WorkerRequest::QueueReconcile { entries: prepared },
         ) else {
+            sync_runtime.reconcile_soon(&profile_id);
             continue;
         };
         jobs.push(DeferredRemote {
@@ -25533,7 +25553,7 @@ mod tests {
         let entry = messages::queue_entry(harness.journal.connection(), &operation_id)
             .expect("queue lookup")
             .expect("queued row");
-        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
         assert!(
             prepared.is_empty(),
             "a queued upload must not be replayed before its entries complete"
@@ -25551,7 +25571,7 @@ mod tests {
             .expect("complete progress");
         // Only the publish is left, and the upload does that itself: without a
         // receipt a message that may not queue would be given up.
-        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
         assert!(prepared.is_empty(), "a queued upload belongs to the upload");
         let uploads = messages::pending_upload_operations(harness.journal.connection()).unwrap();
         assert_eq!(uploads.len(), 1);
@@ -25559,7 +25579,7 @@ mod tests {
             state: "uncertain".into(),
             ..entry
         };
-        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
         assert_eq!(prepared.len(), 1);
         let replay = prepared[0].replay.as_ref().expect("replay");
         assert_eq!(replay.attachments.len(), 1);
@@ -25578,13 +25598,88 @@ mod tests {
         connection
             .execute("DELETE FROM upload_progress", [])
             .expect("no rows");
-        let prepared = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
         assert!(prepared.iter().all(|entry| entry.replay.is_none()));
         let connection = harness.journal.connection();
         connection
             .execute("ALTER TABLE upload_progress RENAME TO unreadable", [])
             .expect("unreadable");
-        assert!(prepare_queue_entries(&mut harness.journal, vec![entry]).is_empty());
+        let (prepared, again) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        assert!(prepared.is_empty() && again, "it is looked at again");
+    }
+
+    /// The message is stored. Only the answer to its sender could not be made.
+    #[test]
+    fn an_error_after_the_send_leaves_its_files_alone() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        write_file(workspace.path(), "Report.txt", b"synthetic");
+        harness
+            .journal
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER damaged AFTER INSERT ON upload_progress BEGIN
+                     UPDATE upload_progress SET expires_at = CAST(x'ff' AS TEXT);
+                 END;",
+            )
+            .expect("fault");
+        let operation_id = Uuid::new_v4().to_string();
+        let response = harness.send(&capability, &operation_id, &["Report.txt"]);
+        assert!(response.error.is_some(), "{response:?}");
+        let (spool_id, ..) = harness.spool_rows()[0].clone();
+        thread::sleep(Duration::from_millis(50));
+        assert!(harness.spool_dir.file_path(&spool_id).exists());
+        let uploads = messages::pending_upload_operations(harness.journal.connection()).unwrap();
+        assert_eq!(uploads.len(), 1, "it is sent later");
+    }
+
+    /// Nobody else asks for the next pass while the connection holds.
+    #[test]
+    fn a_queue_that_could_not_be_read_is_looked_at_again() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        queue_row(&harness.journal, &channel_id, &agent_id, true, "uncertain");
+        let connection = harness.journal.connection();
+        let profile_id: String = connection
+            .query_row("SELECT profile_id FROM profiles", [], |row| row.get(0))
+            .expect("profile");
+        connection
+            .execute(
+                "UPDATE profiles SET desired_state = 'signed_in', observed_state = 'connected'",
+                [],
+            )
+            .expect("signed in");
+        for table in ["upload_progress", "outbox"] {
+            let rename = |harness: &Harness, from: &str, to: &str| {
+                let sql =
+                    format!("PRAGMA legacy_alter_table = ON; ALTER TABLE {from} RENAME TO {to};");
+                harness
+                    .journal
+                    .connection()
+                    .execute_batch(&sql)
+                    .expect("rename");
+            };
+            rename(&harness, table, "unreadable");
+            let runtime = &mut harness.sync_runtime;
+            runtime.reconcile_later.clear();
+            runtime.require_purge_check(&channel_id);
+            runtime.mark_purge_checked(&channel_id);
+            runtime.mark_retirement_applied(&channel_id);
+            runtime.reconcile_due.insert(profile_id.clone());
+            let jobs = background_queue_reconcile(
+                &mut harness.journal,
+                &ProfileRuntime::default(),
+                &mut harness.workers,
+                runtime,
+                8,
+            );
+            assert!(jobs.is_empty(), "{table}");
+            assert!(runtime.reconcile_later.contains_key(&profile_id), "{table}");
+            rename(&harness, "unreadable", table);
+        }
     }
 
     #[test]
@@ -31216,7 +31311,10 @@ mod tests {
         run(&mut check, &mut harness);
         assert_eq!(observed(&harness).0, "locked");
         harness.store.unlock();
-        check.next = Some(Instant::now());
+        assert!(check.next.is_some_and(|at| at > Instant::now()));
+        run(&mut check, &mut harness);
+        assert_eq!(observed(&harness).0, "locked", "neither asked nor due");
+        harness.runtime.look_for_open_store();
         run(&mut check, &mut harness);
         assert_eq!(observed(&harness), ("offline".into(), "running".into()));
         assert!(!harness.sync_runtime.stream_paused(&profile_id));
@@ -31259,6 +31357,8 @@ mod tests {
             assert_eq!(observed, expected, "{error}");
         }
     }
+
+    const WAITING_WAKES: &str = "wake_records WHERE wake_outcome IS NULL";
 
     /// Moving back to the old program stops the channel, and with it the wakes.
     #[test]
@@ -31315,11 +31415,7 @@ mod tests {
             };
             let refused = cutover.poll(&mut harness.journal, &harness.spool_dir, None, None);
             assert_eq!(refused, waiting == 1, "{channel}");
-            let left = crate::wake::pending_bindings_for_channel(
-                harness.journal.connection(),
-                &channel_id,
-            );
-            assert_eq!(left.len(), waiting, "{channel}");
+            assert_eq!(harness.count(WAITING_WAKES), waiting, "{channel}");
         }
     }
 
@@ -31346,9 +31442,7 @@ mod tests {
         value["profile"] = json!("engineering");
         let refused = harness.dispatch(&value);
         assert_eq!(refused.error.expect("refused").code, "pending_work");
-        let waiting =
-            crate::wake::pending_bindings_for_channel(harness.journal.connection(), &channel_id);
-        assert_eq!(waiting.len(), 1);
+        assert_eq!(harness.count(WAITING_WAKES), 1);
         value["discard_pending"] = json!(true);
         let detached = harness.dispatch(&value);
         assert!(detached.error.is_none(), "{detached:?}");

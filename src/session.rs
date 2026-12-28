@@ -368,6 +368,8 @@ const LAUNCHER: &str = "POSTQUAY_SESSION_PID";
 pub struct Inherited {
     /// Missing when a session is open, but not for this process.
     pub capability: Option<String>,
+    /// The launcher did not say. It may do so when it is asked again.
+    pub unanswered: bool,
 }
 
 /// Look for the session of an operator-approved launch: on the inherited
@@ -379,6 +381,7 @@ pub fn inherited() -> Option<&'static Inherited> {
         .get_or_init(|| match read_handle() {
             Some(capability) => Some(Inherited {
                 capability: Some(capability),
+                unanswered: false,
             }),
             None => ask_launcher(),
         })
@@ -394,15 +397,28 @@ fn ask_launcher() -> Option<Inherited> {
         // Nobody answers at this place any more: the session is over.
         Err(crate::ipc::Error::Unavailable) => return None,
         // A launcher that cannot be reached is still there.
-        Err(_) => return Some(Inherited { capability: None }),
+        Err(_) => {
+            return Some(Inherited {
+                capability: None,
+                unanswered: true,
+            });
+        }
     };
-    let answer = connection.recv(128).unwrap_or_default();
+    // On a busy computer the launcher can take as long as the service.
+    let answer = connection
+        .set_read_timeout(crate::ipc::ANSWER_TIMEOUT)
+        .and_then(|()| connection.recv(128));
+    let unanswered = answer.is_err();
+    let answer = answer.unwrap_or_default();
     let capability = std::str::from_utf8(&answer)
         .ok()
         .and_then(|text| text.trim().strip_prefix(HANDLE_PREFIX))
         .filter(|capability| valid_capability(capability))
         .map(str::to_owned);
-    Some(Inherited { capability })
+    Some(Inherited {
+        capability,
+        unanswered,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

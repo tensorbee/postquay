@@ -982,8 +982,11 @@ pub fn list_people(connection: &Connection, org_id: &str) -> Result<Vec<Person>,
 pub fn list_keys(connection: &Connection, org_id: &str) -> Result<Vec<ScriptKey>, AuthError> {
     let mut statement = internal(connection.prepare(
         "SELECT k.key_id, k.account_id, COALESCE(a.username, a.subject), k.label, k.created_at,
-                k.expires_at, k.last_used_at, k.revoked_at
+                k.expires_at, k.last_used_at,
+                COALESCE(k.revoked_at, d.revoked_at, g.revoked_at)
          FROM script_keys k JOIN accounts a ON a.account_id = k.account_id
+         JOIN devices d ON d.device_id = k.device_id
+         LEFT JOIN device_org_grants g ON g.device_id = k.device_id AND g.org_id = k.org_id
          WHERE k.org_id = ?1 ORDER BY k.created_at DESC, k.key_id",
     ))?;
     let rows = internal(statement.query_map(params![org_id], |row| {
@@ -1271,6 +1274,44 @@ mod tests {
         let issued = redeem_invite(&mut connection, &outcome.code, &device, LIFETIMES, at(0))
             .expect("connect");
         assert_ne!(issued.device_id, script.device_id);
+    }
+
+    /// One for each run of a script, for years.
+    #[test]
+    fn a_script_leaves_no_expired_secrets_and_a_dead_key_is_shown_as_ended() {
+        let mut connection = migrated_connection();
+        let outcome = set_up(&mut connection);
+        let (_, secret) = write(&mut connection, |transaction| {
+            let (org, person) = (&outcome.org_id, &outcome.account_id);
+            create_key(transaction, org, person, "nightly", DAY * 300, None, at(0))
+        })
+        .expect("key");
+        let lifetimes = Lifetimes {
+            refresh: DAY,
+            ..LIFETIMES
+        };
+        for day in 0..20 {
+            exchange_key(&mut connection, &secret, lifetimes, at(day)).expect("exchange");
+        }
+        let left: i64 = connection
+            .query_row("SELECT count(*) FROM refresh_credentials", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert!(left <= 3, "{left}");
+        let ended = |connection: &Connection| {
+            let keys = list_keys(connection, &outcome.org_id).expect("keys");
+            keys[0].revoked_at.is_some()
+        };
+        assert!(!ended(&connection));
+        // What a secret that is used twice does.
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'revoked', revoked_at = ?1",
+                params![rfc3339_utc(at(20))],
+            )
+            .expect("reuse");
+        assert!(ended(&connection));
     }
 
     #[test]

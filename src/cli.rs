@@ -3099,7 +3099,13 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
                 let Some(out) = out else {
                     return failure(ErrorBody::invalid_request());
                 };
-                service_result(service::legacy_cutover_rollback_export(&channel, &out))
+                // The service runs in another folder.
+                match absolute_path(&out) {
+                    Ok(out) => {
+                        service_result(service::legacy_cutover_rollback_export(&channel, &out))
+                    }
+                    Err(error) => failure(error),
+                }
             }
             "status" => service_result(service::legacy_cutover_status(&channel)),
             _ => failure(ErrorBody::unsupported()),
@@ -4801,6 +4807,11 @@ fn channel_detach(
     remove_cache: bool,
     yes: bool,
 ) -> ExitCode {
+    // The service runs in another folder.
+    let export = match export.map(absolute_path).transpose() {
+        Ok(export) => export,
+        Err(error) => return failure(error),
+    };
     eprintln!("Detach {channel} locally on profile {profile}; the server membership is kept.");
     if keep_held {
         eprintln!("Keep queued and held work in the local held queue and keep its spool files.");
@@ -4808,7 +4819,7 @@ fn channel_detach(
     if discard_pending {
         eprintln!("Discard queued and held work and its spool files after any export copy.");
     }
-    if let Some(directory) = export {
+    if let Some(directory) = &export {
         eprintln!(
             "Export the send fields and staged manifest only to {directory}; attachment bytes are never exported."
         );
@@ -4824,7 +4835,7 @@ fn channel_detach(
         channel,
         keep_held,
         discard_pending,
-        export,
+        export.as_deref(),
         remove_cache,
     ))
 }
@@ -4842,7 +4853,15 @@ fn channel_reattach(
     if !yes && typed_confirmation("Type REATTACH to confirm: ", "REATTACH").is_none() {
         return failure(ClientError::ConfirmationRequired.to_error_body());
     }
-    service_result(service::channel_reattach(profile, channel, root, agent))
+    match root.map(absolute_path).transpose() {
+        Ok(root) => service_result(service::channel_reattach(
+            profile,
+            channel,
+            root.as_deref(),
+            agent,
+        )),
+        Err(error) => failure(error),
+    }
 }
 
 /// Read one typed confirmation from a terminal. A non-terminal run refuses; the
@@ -4924,9 +4943,23 @@ fn sync_repair_command(channel: &str, profile: Option<String>) -> ExitCode {
     service_result(service::sync_repair(channel, profile.as_deref()))
 }
 
+/// Why there is no session: none is open for this program, or the one that is
+/// open did not answer in time.
+fn no_session() -> ErrorBody {
+    if session::inherited().is_some_and(|inherited| inherited.unanswered) {
+        ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The session did not answer in time. Try again.",
+        )
+    } else {
+        ErrorBody::session_required()
+    }
+}
+
 fn agent_context(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::context(session))
 }
@@ -4965,7 +4998,7 @@ fn agent_message(session: Option<&str>, command: &str, attachments: &[String]) -
         return failure(ErrorBody::invalid_attachment_name());
     }
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     if !merged.is_empty() {
         fields.insert("attachments".into(), serde_json::json!(merged));
@@ -4987,35 +5020,35 @@ fn agent_inbox(
     cursor: Option<&str>,
 ) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::inbox(session, open, limit, cursor))
 }
 
 fn agent_wait(session: Option<&str>, timeout_seconds: u64, after_seq: Option<i64>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::wait(session, timeout_seconds, after_seq))
 }
 
 fn agent_thread(session: Option<&str>, thread_id: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::thread(session, thread_id))
 }
 
 fn agent_receipt(session: Option<&str>, operation_id: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::receipt(session, operation_id))
 }
 
 fn agent_attachment(session: Option<&str>, message_id: &str, file_id: i64) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::attachment(session, message_id, file_id))
 }
@@ -5026,7 +5059,7 @@ fn agent_claim(session: Option<&str>, message_id: &str, stdin: bool) -> ExitCode
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("message_id".into(), serde_json::json!(message_id));
     service_result(service::claim(session, serde_json::Value::Object(fields)))
@@ -5038,7 +5071,7 @@ fn agent_renew(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode {
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::renew(session, serde_json::Value::Object(fields)))
@@ -5050,7 +5083,7 @@ fn agent_release(session: Option<&str>, lease_id: &str, stdin: bool) -> ExitCode
         Err(error) => return failure(error),
     };
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     fields.insert("lease_id".into(), serde_json::json!(lease_id));
     service_result(service::release(session, serde_json::Value::Object(fields)))
@@ -5081,7 +5114,7 @@ fn agent_lease_fields(
 
 fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -5101,35 +5134,35 @@ fn agent_effect(session: Option<&str>, command: &str) -> ExitCode {
 
 fn agent_coordination(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination(session))
 }
 
 fn agent_coordination_grant(session: Option<&str>, target_agent_id: &str) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination_grant(session, target_agent_id))
 }
 
 fn agent_coordination_policy(session: Option<&str>, self_request: bool) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::coordination_policy(session, self_request))
 }
 
 fn agent_transition(session: Option<&str>, action: &str, event_id: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     service_result(service::transition(session, action, event_id))
 }
 
 fn agent_transition_preview(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -5145,7 +5178,7 @@ fn agent_transition_preview(session: Option<&str>) -> ExitCode {
 
 fn agent_transition_apply(session: Option<&str>) -> ExitCode {
     let Some(session) = session else {
-        return failure(ErrorBody::session_required());
+        return failure(no_session());
     };
     let payload = match stdin_payload() {
         Ok(payload) => payload,
@@ -5891,8 +5924,9 @@ All commands:
                                 scope. Local scope answers within 10 s
                                 and reads the local journal; server scope is
                                 deferred to the worker and needs a profile, a
-                                human channel or organisation administrator, a
-                                approval and --confirm with the exact phrase
+                                human channel or organisation administrator, an
+                                approval (none to turn a policy off) and
+                                --confirm with the exact phrase
                                 `POLICY NAME ID DAYS`, or `POLICY NAME ID REVOKE`
                                 with --disable. NAME is the channel, ID the first
                                 8 characters of its number on the server and

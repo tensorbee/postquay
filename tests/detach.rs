@@ -766,6 +766,17 @@ fn export_writes_owner_only_files_and_alone_still_refuses() {
             &payload,
         );
     }
+    // The service has a working folder of its own.
+    let relative = raw_request(
+        &home,
+        "channel_detach",
+        json!({"channel": "pilot", "profile": "ops", "export": "export"}),
+    );
+    assert_eq!(
+        relative["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "{relative}"
+    );
     let export = home.join("export");
     let refused = raw_request(
         &home,

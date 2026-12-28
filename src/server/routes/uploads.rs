@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 async fn prepare_channel_dirs(data_dir: &FsPath, channel_id: &str) -> std::io::Result<()> {
@@ -691,7 +691,7 @@ fn download_stream(
     clock: Arc<dyn Clock>,
     guard: crate::server::DownloadGuard,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
-    let state = DownloadState {
+    let mut state = DownloadState {
         file,
         remaining: length,
         read: 0,
@@ -705,19 +705,81 @@ fn download_stream(
         clock,
         _guard: guard,
     };
-    stream::unfold(state, |mut state| async move {
-        if state.remaining == 0 {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(piece) = state.next().await {
+            if hand_over(&sender, piece, uploads::RECHECK_INTERVAL, || {
+                state.recheck()
+            })
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+    });
+    stream::unfold((receiver, length), |(mut receiver, left)| async move {
+        if left == 0 {
             return None;
         }
-        if state.read >= state.next_check || state.last_check.elapsed() >= uploads::RECHECK_INTERVAL
-        {
-            let readers = state.readers.clone();
-            let context = state.context.clone();
-            let web_session = state.web_session;
-            let channel_id = state.channel_id.clone();
-            let agent_id = state.agent_id.clone();
-            let now = state.clock.now();
-            let checked = tokio::task::spawn_blocking(move || {
+        match receiver.recv().await {
+            Some(Ok(piece)) => {
+                let left = left.saturating_sub(piece.len() as u64);
+                Some((Ok(piece), (receiver, left)))
+            }
+            // Without an error the reader could take a part for the whole.
+            Some(Err(error)) => Some((Err(error), (receiver, 0))),
+            None => Some((
+                Err(std::io::Error::other("the download was ended")),
+                (receiver, 0),
+            )),
+        }
+    })
+}
+
+type Piece = Result<Bytes, std::io::Error>;
+
+/// How often a reader that takes nothing is waited for, each time as long as an
+/// access check stays good.
+const PATIENCE: usize = 4;
+
+/// Give one piece to the connection. A reader that stands still loses the
+/// download when it loses access, and after a while in any case: the file stays
+/// open meanwhile and a purge of the channel waits for it.
+async fn hand_over<F, C>(
+    sender: &tokio::sync::mpsc::Sender<Piece>,
+    piece: Piece,
+    interval: Duration,
+    mut recheck: F,
+) -> Result<(), ()>
+where
+    F: FnMut() -> C,
+    C: Future<Output = Result<(), std::io::Error>>,
+{
+    for _ in 0..PATIENCE {
+        match tokio::time::timeout(interval, sender.reserve()).await {
+            Ok(Ok(place)) => {
+                place.send(piece);
+                return Ok(());
+            }
+            Ok(Err(_)) => return Err(()),
+            Err(_) => recheck().await.map_err(|_| ())?,
+        }
+    }
+    Err(())
+}
+
+impl DownloadState {
+    /// Whether the caller may still read this channel.
+    fn recheck(&self) -> impl Future<Output = Result<(), std::io::Error>> + use<> {
+        let readers = self.readers.clone();
+        let context = self.context.clone();
+        let web_session = self.web_session;
+        let channel_id = self.channel_id.clone();
+        let agent_id = self.agent_id.clone();
+        let now = self.clock.now();
+        async move {
+            tokio::task::spawn_blocking(move || {
                 let connection = readers
                     .get()
                     .map_err(|_| std::io::Error::other("download recheck reader"))?;
@@ -731,37 +793,39 @@ fn download_stream(
                 )
                 .map_err(|_| std::io::Error::other("authorisation recheck failed"))
             })
-            .await;
-            match checked {
-                Ok(Ok(())) => {
-                    state.next_check = state.read + uploads::RECHECK_BYTES;
-                    state.last_check = Instant::now();
-                }
-                _ => {
-                    state.remaining = 0;
-                    return Some((
-                        Err(std::io::Error::other("download authorisation revoked")),
-                        state,
-                    ));
-                }
-            }
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("authorisation recheck failed")))
         }
-        let want = state.remaining.min(uploads::DOWNLOAD_CHUNK_BYTES as u64) as usize;
+    }
+
+    async fn next(&mut self) -> Option<Piece> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.read >= self.next_check || self.last_check.elapsed() >= uploads::RECHECK_INTERVAL {
+            if self.recheck().await.is_err() {
+                self.remaining = 0;
+                return Some(Err(std::io::Error::other("download authorisation revoked")));
+            }
+            self.next_check = self.read + uploads::RECHECK_BYTES;
+            self.last_check = Instant::now();
+        }
+        let want = self.remaining.min(uploads::DOWNLOAD_CHUNK_BYTES as u64) as usize;
         let mut buffer = vec![0u8; want];
-        match state.file.read(&mut buffer).await {
+        match self.file.read(&mut buffer).await {
             Ok(0) => None,
             Ok(read) => {
-                state.remaining = state.remaining.saturating_sub(read as u64);
-                state.read = state.read.saturating_add(read as u64);
+                self.remaining = self.remaining.saturating_sub(read as u64);
+                self.read = self.read.saturating_add(read as u64);
                 buffer.truncate(read);
-                Some((Ok(Bytes::from(buffer)), state))
+                Some(Ok(Bytes::from(buffer)))
             }
             Err(error) => {
-                state.remaining = 0;
-                Some((Err(error), state))
+                self.remaining = 0;
+                Some(Err(error))
             }
         }
-    })
+    }
 }
 
 enum VerifyFailure {
@@ -938,7 +1002,7 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{disposition, finish_writes, settle};
+    use super::{Bytes, PATIENCE, disposition, finish_writes, hand_over, settle};
     use crate::server::uploads::UploadLocks;
     use axum::response::IntoResponse;
     use std::sync::Arc;
@@ -982,6 +1046,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), locks.lock("upload"))
             .await
             .expect("free once the commit is settled");
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stands_still_does_not_keep_its_download() {
+        let interval = Duration::from_millis(20);
+        let piece = || Ok(Bytes::from_static(b"synthetic"));
+        let checks = std::cell::Cell::new(0);
+        let check = |allowed: bool| {
+            checks.set(checks.get() + 1);
+            async move { allowed.then_some(()).ok_or(std::io::Error::other("gone")) }
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_ok()
+        );
+        assert_eq!(checks.get(), 0);
+        // Nobody takes the first piece: access is lost, or time runs out.
+        assert!(
+            hand_over(&sender, piece(), interval, || check(false))
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.replace(0), 1);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_err()
+        );
+        assert_eq!(checks.replace(0), PATIENCE);
+        // One that is only slow gets it all.
+        let slow = async {
+            tokio::time::sleep(interval * 2).await;
+            assert!(receiver.recv().await.is_some());
+        };
+        let (given, ()) = tokio::join!(hand_over(&sender, piece(), interval, || check(true)), slow);
+        assert!(given.is_ok());
+        drop(receiver);
+        assert!(
+            hand_over(&sender, piece(), interval, || check(true))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

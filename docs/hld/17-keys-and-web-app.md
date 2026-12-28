@@ -101,7 +101,7 @@ The approval covers exactly the action shown: another action, another person or 
 - Every change from a browser needs a matching `Origin`, a CSRF token and a strict same-site cookie.
 - Messages are shown as plain text under a content security policy that blocks inline and outside scripts.
 - After ten wrong codes or passwords in a minute from one address, that address is refused for a while.
-- Being an administrator does not reveal the messages in a private channel.
+- Being an administrator does not by itself reveal the messages in a private channel. An administrator of the organisation who knows the channel can invite people to it, themselves included. Its members see the invitation and who joined.
 - An agent in a session cannot run `connect`, `here`, `web` or any `server` command.
 - Passkeys need HTTPS and a domain name, or `localhost`. Passwords also work on an HTTPS address that is only a number. The page warns when the connection is not encrypted.
 

@@ -585,3 +585,83 @@ test('making an administrator after an old sign-in asks who is there', async () 
   fireEvent.click(await screen.findByRole('menuitem', { name: /administrator/ }))
   await screen.findByText('Confirm it is you')
 })
+
+test('two actions that need the same proof both go on after it', async () => {
+  answers['GET /people'] = () => ({
+    people: ['ravi', 'maya'].map((handle) => ({
+      account_id: handle,
+      handle,
+      name: handle,
+      role: 'member',
+      state: 'active',
+      has_computer: true,
+      can_sign_in: true,
+      workload: false,
+    })),
+  })
+  let recent = false
+  const change = () => (recent ? undefined : new Refusal(403, 'passkey_required'))
+  answers['PATCH /people/ravi'] = change
+  answers['PATCH /people/maya'] = change
+  answers['POST /password/confirm'] = () => {
+    recent = true
+  }
+  render(<People me={{ ...me, admin: true }} onChanged={async () => {}} />)
+  // The second is chosen before the first is refused.
+  let refuse = () => {}
+  answers['PATCH /people/ravi'] = async () => {
+    if (recent) return undefined
+    await new Promise<void>((go) => (refuse = go))
+    return new Refusal(403, 'passkey_required')
+  }
+  for (const name of ['ravi', 'maya']) {
+    const menu = await screen.findByRole('button', { name: `Change ${name}` })
+    fireEvent.keyDown(menu, { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /administrator/ }))
+  }
+  await screen.findByText('Confirm it is you')
+  refuse()
+  await waitFor(() => expect(asked).toContain('PATCH /people/maya'))
+  await new Promise((later) => setTimeout(later, 20))
+  asked.length = 0
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic password' } })
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await waitFor(() => {
+    expect(asked).toContain('PATCH /people/ravi')
+    expect(asked).toContain('PATCH /people/maya')
+  })
+})
+
+test('a proof that comes late leaves the next question open', async () => {
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['POST /computers'] = () => new Refusal(403, 'passkey_required')
+  let prove = () => {}
+  answers['POST /password/confirm'] = () => new Promise<void>((go) => (prove = go))
+  render(<Computers me={me} />)
+  press('Connect a computer')
+  fireEvent.change(await screen.findByLabelText('Password'), { target: { value: 'synthetic one' } })
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await waitFor(() => expect(asked).toContain('POST /password/confirm'))
+  fireEvent.keyDown(screen.getByLabelText('Password'), { key: 'Escape' })
+  await screen.findByText(/Nothing was changed/)
+  press('Connect a computer')
+  await screen.findByText('Confirm it is you')
+  prove()
+  await new Promise((later) => setTimeout(later, 20))
+  expect(screen.queryByText('Confirm it is you')).not.toBeNull()
+})
+
+test('a page that cannot learn whom it acts for stops showing the last person', async () => {
+  answers['GET /state'] = () => state
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['GET /channels'] = () => ({ channels: [] })
+  render(<App />)
+  await screen.findByRole('navigation')
+  answers['GET /state'] = () => new Refusal(500, 'internal')
+  act(() => void window.dispatchEvent(new Event('postquay:identity-changed')))
+  await screen.findByText('The server did not answer')
+  expect(screen.queryByRole('navigation')).toBeNull()
+  answers['GET /state'] = () => state
+  press('Try again')
+  await screen.findByRole('navigation')
+})

@@ -1438,6 +1438,11 @@ pub fn enqueue_publication(
     let Some(row) = attachment_on(transaction, channel_id)? else {
         return Ok(());
     };
+    // After the cutover this is a plain local channel. Going back brings the
+    // messages of that time into the queue.
+    if row.state == STATE_RETIRED {
+        return Ok(());
+    }
     let (kind, parent_id, sender_agent_id, recipient_agent_id): (
         String,
         Option<String>,
@@ -1466,9 +1471,9 @@ pub fn enqueue_publication(
         .execute(
             "INSERT OR IGNORE INTO legacy_publish
              (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
-             VALUES (?1, ?2, 'pending', 0, NULL,
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+             SELECT channel_id, message_id, 'pending', 0, NULL, created_at,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             FROM messages WHERE channel_id = ?1 AND message_id = ?2",
             params![channel_id, message_id],
         )
         .map_err(|_| crate::bindings::journal_error())?;
@@ -2415,8 +2420,10 @@ pub fn has_pending_publication(
 ) -> Result<bool, ErrorBody> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM legacy_publish
-             WHERE channel_id = ?1 AND state IN ('pending','held'))",
+            "SELECT EXISTS(SELECT 1 FROM legacy_publish p
+             JOIN legacy_attachments a ON a.channel_id = p.channel_id
+             WHERE p.channel_id = ?1 AND p.state IN ('pending','held')
+               AND a.state <> 'retired')",
             params![channel_id],
             |row| row.get(0),
         )
@@ -2909,6 +2916,65 @@ mod tests {
             .query_row("SELECT count(*) FROM legacy_publish", [], |row| row.get(0))
             .expect("count");
         assert_eq!(count, 0, "a refused enqueue writes no publish row");
+    }
+
+    /// After the cutover the old roles bind nobody, and nothing waits for a
+    /// share that is no longer written.
+    #[test]
+    fn a_retired_attachment_takes_any_agent_and_queues_nothing() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("queued");
+        transaction.commit().expect("commit");
+        assert!(has_pending_publication(journal.connection(), CHANNEL).expect("pending"));
+        journal
+            .connection()
+            .execute("UPDATE legacy_attachments SET state = 'retired'", [])
+            .expect("retired");
+        assert!(!has_pending_publication(journal.connection(), CHANNEL).expect("none"));
+        journal
+            .connection()
+            .execute_batch(
+                "DELETE FROM legacy_publish;
+                 INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES ('55555555-5555-4555-8555-555555555555', 'third', '2026');
+                 INSERT INTO memberships (channel_id, agent_id, display_name, joined_at, origin)
+                 SELECT channel_id, '55555555-5555-4555-8555-555555555555', 'third', '2026',
+                        'local' FROM channels;
+                 UPDATE messages SET sender_agent_id = '55555555-5555-4555-8555-555555555555';",
+            )
+            .expect("another agent");
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("a plain local message");
+        transaction.commit().expect("commit");
+        let count: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM legacy_publish", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+
+        // Going back: what the share can hold is published after all.
+        for (sender, since, expected) in [
+            ("55555555-5555-4555-8555-555555555555", "2000", 0),
+            (OWNER_AGENT, "2099-01-01T00:00:00.000Z", 0),
+            (OWNER_AGENT, "2000-01-01T00:00:00.000Z", 1),
+        ] {
+            let transaction = journal.connection_mut().transaction().expect("tx");
+            transaction
+                .execute("UPDATE legacy_attachments SET state = 'idle'", [])
+                .expect("idle");
+            transaction
+                .execute("UPDATE messages SET sender_agent_id = ?1", [sender])
+                .expect("sender");
+            crate::legacy::cutover::queue_messages_since(&transaction, CHANNEL, since)
+                .expect("queued");
+            let count: i64 = transaction
+                .query_row("SELECT count(*) FROM legacy_publish", [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(count, expected, "{sender} {since}");
+        }
     }
 
     #[test]

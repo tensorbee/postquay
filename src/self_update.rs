@@ -485,6 +485,15 @@ fn write_failed() -> ErrorBody {
 /// Take one consistent SQLite online backup of the local journal. It never
 /// migrates or writes a journal row; the source is opened read-only.
 pub fn snapshot(out: Option<&Path>) -> Result<SnapshotReport, ErrorBody> {
+    take_snapshot(out, false)
+}
+
+/// The same for an update, which removes it again when it is of no more use.
+fn copy_for_update() -> Result<SnapshotReport, ErrorBody> {
+    take_snapshot(None, true)
+}
+
+fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport, ErrorBody> {
     let state = service::state_dir().map_err(|_| invalid_record())?;
     let journal_path = state.join(crate::ipc::JOURNAL_FILE);
     if !journal_path.is_file() {
@@ -533,13 +542,16 @@ pub fn snapshot(out: Option<&Path>) -> Result<SnapshotReport, ErrorBody> {
         let sha256 = release::sha256_file(&temp_path)?;
         let size_bytes = fs::metadata(&temp_path).map_err(|_| write_failed())?.len();
         fs::rename(&temp_path, &final_path).map_err(|_| write_failed())?;
-        let entry = json!({
+        let mut entry = json!({
             "snapshot_id": snapshot_id,
             "schema_version": schema_version,
             "size_bytes": size_bytes,
             "sha256": sha256,
             "created_at": created_at,
         });
+        if for_update {
+            entry["for_update"] = json!(true);
+        }
         let _index_lock = acquire_index_lock(&directory)?;
         append_index(&directory, &entry)?;
         Ok(SnapshotReport {
@@ -1393,6 +1405,9 @@ struct PendingUpdate {
     /// update. It is persisted so a resumed update can commit the applied value
     /// instead of the pre-update state (S11-R12).
     trust_rotation_seq: Option<u64>,
+    /// The journal as the new release found or made it. Later messages show in
+    /// comparison: from then on the copy from before is too old to go back to.
+    new_journal: Option<String>,
     started_at: String,
     updated_at: String,
 }
@@ -1427,6 +1442,7 @@ impl PendingUpdate {
             "prior_channel_states": channels,
             "staging": self.staging,
             "trust_rotation_seq": self.trust_rotation_seq,
+            "new_journal": self.new_journal,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
         })
@@ -1527,6 +1543,10 @@ impl PendingUpdate {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
             trust_rotation_seq: object.get("trust_rotation_seq").and_then(Value::as_u64),
+            new_journal: object
+                .get("new_journal")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             started_at: string("started_at")?,
             updated_at: string("updated_at")?,
         })
@@ -1785,6 +1805,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
         prior_channel_states: channel_switches(&state_dir)?,
         staging: Some(staging_name.clone()),
         trust_rotation_seq: None,
+        new_journal: None,
         started_at: now.clone(),
         updated_at: now,
     };
@@ -1947,6 +1968,7 @@ fn recover_pending_locked(
                 &staging,
                 &mut pending,
                 spawn_service,
+                true,
             );
             match result {
                 Ok(report) => Ok(Some(format!(
@@ -2271,7 +2293,7 @@ fn run_update(
     // old one cannot read the result. Copy it now that nothing writes to it.
     let copied = (|| {
         if may_migrate(state_dir, manifest)? {
-            pending.snapshot_id = Some(snapshot(None)?.snapshot_id);
+            pending.snapshot_id = Some(copy_for_update()?.snapshot_id);
             pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
             pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
             write_pending(root, pending)?;
@@ -2310,6 +2332,7 @@ fn run_update(
         staging,
         pending,
         spawn_service && (prior == "running" || prior == "paused"),
+        false,
     )
     .map(|mut report| {
         report.paused = prior == "paused";
@@ -2341,18 +2364,27 @@ fn rotation_from_staging(staging: &Path) -> Result<RotationFiles, ErrorBody> {
 /// After a failed check, return to the release and the journal before. While
 /// the new service may still run nothing is touched: it would go on writing to a
 /// journal that is no longer there. The update stays open then, and the next
-/// start of the service or the next update finishes it.
+/// start of the service or the next update finishes it. Then the new release may
+/// have been at work for days (`resumed`). When it has written anything that the
+/// previous one cannot read, it stays, and the answer is `false`.
 fn put_previous_back(
     root: &Path,
     state_dir: &Path,
     readable_schema: i64,
     pending: &mut PendingUpdate,
     stopped: Result<Option<fs::File>, ErrorBody>,
-) -> Result<(), ErrorBody> {
+    resumed: bool,
+) -> Result<bool, ErrorBody> {
     let held = stopped.map_err(|_| still_running(&pending.to_version))?;
-    let _ = restore_current(root, &pending.from_version);
     // The previous program must be able to read the journal it gets back.
     let schema_now = journal_schema(state_dir).unwrap_or(journal::SCHEMA_VERSION);
+    if schema_now > readable_schema && resumed {
+        let journal = journal_fingerprint(state_dir).ok();
+        if journal.is_none() || journal != pending.new_journal {
+            return Ok(false);
+        }
+    }
+    let _ = restore_current(root, &pending.from_version);
     if schema_now > readable_schema
         && let Some(snapshot_id) = pending.snapshot_id.as_deref()
         && let Err(restore_error) = restore_snapshot(state_dir, snapshot_id)
@@ -2361,7 +2393,7 @@ fn put_previous_back(
         return Err(restore_error);
     }
     drop(held);
-    Ok(())
+    Ok(true)
 }
 
 fn still_running(version: &str) -> ErrorBody {
@@ -2386,6 +2418,7 @@ fn finish_replacement(
     staging: &Path,
     pending: &mut PendingUpdate,
     spawn_service: bool,
+    resumed: bool,
 ) -> Result<UpdateReport, ErrorBody> {
     let binary = root.join("current").join(BIN_NAME);
     let prior = pending.prior_service_state.clone();
@@ -2399,11 +2432,17 @@ fn finish_replacement(
             pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
             write_pending(root, pending)?;
             wait_service_running()?;
+            // It is paused, so nothing has been sent or received yet.
+            if !resumed {
+                pending.new_journal = journal_fingerprint(state_dir).ok();
+                write_pending(root, pending)?;
+            }
         }
         doctor_check(&binary, manifest)?;
         Ok(())
     })();
 
+    let mut kept = None;
     if let Err(error) = health {
         // In `service start` recovery no daemon is running, and the state lock
         // is already held by this process, so never send a stop request there.
@@ -2412,23 +2451,38 @@ fn finish_replacement(
         } else {
             Ok(None)
         };
-        put_previous_back(root, state_dir, state.current_schema_max, pending, stopped)?;
+        let went_back = put_previous_back(
+            root,
+            state_dir,
+            state.current_schema_max,
+            pending,
+            stopped,
+            resumed,
+        )?;
         let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         let mut failed = error.clone();
-        failed.description = format!(
-            "{} The previous release {} remains active. Recovery steps: run `postquay self update` again after fixing the release, or `postquay self rollback` if the previous release is still active.",
-            error.description, pending.from_version
-        );
-        let _ = write_health(state_dir, manifest, "failed", Some(&error));
-        // The install record does not know it, so an uninstall would leave it.
-        let failed_release = format!("releases/{}/{}", manifest.version, BIN_NAME);
-        if owned_digest(record, &failed_release).is_none()
-            && active_release(root).as_ref() != Some(&manifest.version)
-        {
-            remove_unrecorded_release(&root.join("releases").join(&manifest.version));
+        if went_back {
+            failed.description = format!(
+                "{} The previous release {} remains active. Recovery steps: run `postquay self update` again after fixing the release, or `postquay self rollback` if the previous release is still active.",
+                error.description, pending.from_version
+            );
+            let _ = write_health(state_dir, manifest, "failed", Some(&error));
+            // The install record does not know it, so an uninstall would leave it.
+            let failed_release = format!("releases/{}/{}", manifest.version, BIN_NAME);
+            if owned_digest(record, &failed_release).is_none()
+                && active_release(root).as_ref() != Some(&manifest.version)
+            {
+                remove_unrecorded_release(&root.join("releases").join(&manifest.version));
+            }
+            end_pending(root, pending);
+            let _ = remove_old_copies(state_dir, state.snapshot_id.as_deref());
+            return Err(failed);
         }
-        end_pending(root, pending);
-        return Err(failed);
+        failed.description = format!(
+            "{} Release {} did not pass its check, but it has written messages since the update that release {} cannot read. So it stays in use. Look with `postquay doctor`.",
+            error.description, pending.to_version, pending.from_version
+        );
+        kept = Some(failed);
     }
 
     // Messages flow again also when the rest cannot be written down.
@@ -2438,7 +2492,8 @@ fn finish_replacement(
     pending.phase = PHASE_HEALTH_CHECKED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(root, pending)?;
-    let _ = write_health(state_dir, manifest, "ok", None);
+    let health = if kept.is_none() { "ok" } else { "failed" };
+    let _ = write_health(state_dir, manifest, health, kept.as_ref());
 
     // The new keys are kept only with the release that brought them. Written
     // earlier, a release that fails its checks would leave them behind without
@@ -2450,7 +2505,13 @@ fn finish_replacement(
     )?);
     write_pending(root, pending)?;
 
-    let fingerprint = journal_fingerprint(state_dir).unwrap_or_default();
+    // A rollback compares with this. What was written while the update was open
+    // counts as well.
+    let fingerprint = if resumed && pending.snapshot_id.is_some() {
+        pending.new_journal.clone().unwrap_or_default()
+    } else {
+        journal_fingerprint(state_dir).unwrap_or_default()
+    };
     let compiled =
         run_version_output(&binary).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let mut next = UpdateState {
@@ -2504,6 +2565,10 @@ fn finish_replacement(
     write_pending(root, pending)?;
     let _ = cleanup_staging(root);
     let _ = fs::remove_dir(staging);
+    let _ = remove_old_copies(state_dir, pending.snapshot_id.as_deref());
+    if let Some(failed) = kept {
+        return Err(failed);
+    }
     let (queued, held) = journal_counts(state_dir)?;
     Ok(UpdateReport {
         outcome: "updated".to_owned(),
@@ -2712,6 +2777,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         prior_channel_states: Vec::new(),
         staging: None,
         trust_rotation_seq: Some(state.trust_rotation_seq),
+        new_journal: None,
         started_at: now.clone(),
         updated_at: now,
     };
@@ -3775,6 +3841,40 @@ fn apply_rotation(
     Ok(store.rotation_seq)
 }
 
+/// Remove the copies that updates made, except the one a rollback may still
+/// need. They hold every message there was, also those deleted since.
+fn remove_old_copies(state_dir: &Path, keep: Option<&str>) -> Result<(), ErrorBody> {
+    let directory = state_dir.join(SNAPSHOT_DIR);
+    let path = directory.join(SNAPSHOT_INDEX);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let _index_lock = acquire_index_lock(&directory)?;
+    let bytes = fs::read(&path).map_err(|_| write_failed())?;
+    let mut index: Value = serde_json::from_slice(&bytes).map_err(|_| write_failed())?;
+    let entries = index
+        .get_mut("snapshots")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(write_failed)?;
+    let before = entries.len();
+    entries.retain(|entry| {
+        let id = entry.get("snapshot_id").and_then(Value::as_str);
+        if entry.get("for_update") != Some(&json!(true)) || id == keep {
+            return true;
+        }
+        // One that cannot be removed now stays known, for the next time.
+        id.and_then(|id| find_snapshot(state_dir, id).ok())
+            .is_some_and(|(file, _)| {
+                fs::remove_file(file).is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+            })
+    });
+    if entries.len() == before {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&index).map_err(|_| write_failed())?;
+    write_atomic(&path, &bytes, 0o600)
+}
+
 /// Where a snapshot is and the SHA-256 it had when it was made.
 fn find_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(PathBuf, String), ErrorBody> {
     let index = state_dir.join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX);
@@ -3921,6 +4021,7 @@ mod update_tests {
             prior_channel_states: Vec::new(),
             staging: Some("staging-test".to_owned()),
             trust_rotation_seq: Some(4),
+            new_journal: None,
             started_at: "2026-01-01T00:00:00Z".to_owned(),
             updated_at: "2026-01-01T00:00:00Z".to_owned(),
         }
@@ -4213,6 +4314,7 @@ mod tests {
             prior_channel_states: Vec::new(),
             staging: Some("staging-synthetic".to_owned()),
             trust_rotation_seq: None,
+            new_journal: None,
             started_at: "2026-01-01T00:00:00Z".to_owned(),
             updated_at: "2026-01-01T00:00:00Z".to_owned(),
         };
@@ -4227,14 +4329,77 @@ mod tests {
         let journal = state.path().join(crate::ipc::JOURNAL_FILE);
         fs::write(&journal, "in use").expect("journal");
         let hangs = Err(still_running("2"));
-        let refused = put_previous_back(root.path(), state.path(), 1, &mut pending, hangs);
+        let refused = put_previous_back(root.path(), state.path(), 1, &mut pending, hangs, false);
         assert_eq!(refused.unwrap_err().code, "service_still_running");
         assert_eq!(active_release(root.path()).as_deref(), Some("2"));
         assert_eq!(pending.phase, PHASE_SERVICE_STARTED);
         assert_eq!(fs::read(&journal).expect("journal"), b"in use");
 
-        let _ = put_previous_back(root.path(), state.path(), i64::MAX, &mut pending, Ok(None));
+        let back = put_previous_back(
+            root.path(),
+            state.path(),
+            i64::MAX,
+            &mut pending,
+            Ok(None),
+            false,
+        );
+        assert!(back.expect("back"));
         assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    /// The update was left open, and the new release worked on.
+    #[test]
+    fn messages_written_since_an_update_are_not_given_up() {
+        let (root, mut pending) = stopped(PHASE_SERVICE_STARTED, "2", true);
+        let state = tempfile::tempdir().expect("state");
+        let journal = Connection::open(state.path().join(crate::ipc::JOURNAL_FILE)).expect("open");
+        journal
+            .execute_batch("PRAGMA user_version = 21; CREATE TABLE messages (body TEXT);")
+            .expect("journal");
+        let back = |pending: &mut PendingUpdate, resumed| {
+            put_previous_back(root.path(), state.path(), 20, pending, Ok(None), resumed)
+                .expect("answer")
+        };
+        assert!(!back(&mut pending, true), "nobody knows what was written");
+        pending.new_journal = journal_fingerprint(state.path()).ok();
+        journal
+            .execute("INSERT INTO messages VALUES ('synthetic')", [])
+            .expect("message");
+        assert!(!back(&mut pending, true));
+        assert_eq!(active_release(root.path()).as_deref(), Some("2"));
+        journal
+            .execute("DELETE FROM messages", [])
+            .expect("as before");
+        assert!(back(&mut pending, true));
+        assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn copies_made_for_updates_do_not_pile_up() {
+        let state = tempfile::tempdir().expect("state");
+        let directory = state.path().join(SNAPSHOT_DIR);
+        fs::create_dir(&directory).expect("folder");
+        let created = "2026-01-01T00:00:00Z";
+        for (id, for_update) in [("old", true), ("mine", false), ("last", true)] {
+            let mut entry = json!({"snapshot_id": id, "schema_version": 1, "sha256": "",
+                                   "created_at": created});
+            if for_update {
+                entry["for_update"] = json!(true);
+            }
+            append_index(&directory, &entry).expect("entry");
+            let (file, _) = find_snapshot(state.path(), id).expect("place");
+            fs::write(file, "synthetic").expect("copy");
+        }
+        let left = |keep: Option<&str>| {
+            remove_old_copies(state.path(), keep).expect("removed");
+            ["old", "mine", "last"]
+                .map(|id| find_snapshot(state.path(), id).is_ok_and(|(file, _)| file.exists()))
+        };
+        assert_eq!(left(Some("last")), [false, true, true]);
+        assert_eq!(left(None), [false, true, false]);
+        let files = fs::read_dir(&directory).expect("folder").flatten();
+        let copies = files.filter(|file| file.path().extension() == Some("sqlite".as_ref()));
+        assert_eq!(copies.count(), 1);
     }
 
     /// The service starts with the release that is there, whatever an

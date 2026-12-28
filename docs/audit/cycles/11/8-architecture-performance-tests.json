@@ -1,0 +1,299 @@
+{
+ "summary": "Four findings, none blocks a release. The main one: progress of a download is written with one synced commit per network read on the thread that serves every local command, so a large download on a fast link can hold up all agents on a computer. The other three are a time limit that turns a slow launcher into an authorisation error, a missing retry after a failed journal read, and a test that does not prove what it is named for. The fixes of cycles 9 and 10 in this area are otherwise right in the code.",
+ "findings": [
+  {
+   "id": "ARCH11-001",
+   "title": "Every network read of a download is a synced database commit on the thread that serves all local commands",
+   "category": "performance",
+   "location": "src/service.rs:19904-19923 (drain_worker_events, DownloadProgress); src/workers.rs:4316-4324; src/client/http.rs:969-985; src/journal.rs:884-890",
+   "evidence": "bearer_download_with calls the sink after each read of at most 64 KiB. The sink in download_attachment sends one WorkerEvent::DownloadProgress for it. drain_worker_events runs on the service thread, loops `while let Ok(event) = events.try_recv()` without a limit, and runs one autocommit `UPDATE message_attachments SET download_offset` per event. journal.rs::configure sets WAL but not `synchronous`, so SQLite's default FULL applies and each commit syncs the WAL. The channel between them is unbounded, and the download waits only for an unsynced file append, not for these commits. A 256 MiB file therefore causes at least 4,096 synced commits, more when reads return less than 64 KiB (as with TLS records). Before SYNC-009 was fixed the UPDATE matched no row, so it wrote nothing; that fix made the cost real. The value is only shown as `offset` while a file is hydrating, and a restart sets it back to 0 (attachments::reconcile_hydrations).",
+   "reproduction": "Connect two computers to a server on a fast network, send a 256 MiB file, and run `agent attachment` on the receiver. While it downloads, time `agent inbox` or `service status` for another agent there, on a disk where a sync takes a few milliseconds. When reads arrive faster than commits finish, the loop does not return until the download ends and the backlog is written. By calculation, not measurement: 4,096 commits at 5 ms are about 20 s, and local commands give up after 10 s (ipc::ANSWER_TIMEOUT).",
+   "root_cause": "Progress that is only for display is stored durably for each read, without merging, on the one thread that owns the journal, behind an unbounded queue that is drained to its end.",
+   "impact": "During a large download on a fast link, all agents and channels on the computer can wait for seconds or get a timeout. Waits, uploads and heartbeats pause too, and the disk does thousands of needless syncs.",
+   "recommendation": "Merge the events: in each round keep only the newest offset per attachment and write it at most about once a second, or keep the offset in memory in PendingHydration and answer `offset` from there. Also limit how many events one round handles.",
+   "tradeoffs": "The shown progress may be up to a second old. Nothing depends on the exact stored value, because every new download starts at offset 0.",
+   "verification": "A unit test that sends several thousand DownloadProgress events for one hydrating row, drains them once, and checks with Connection::total_changes that only a few rows were written and that the newest offset is shown. Add to bench.py the latency of a local command during a 256 MiB download with the state folder on a real disk; it measures neither downloads nor, in tmpfs, the cost of a sync.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH11-002",
+   "title": "A launcher that answers after two seconds is taken for a refusal, and the command says session_required",
+   "category": "reliability",
+   "location": "src/session.rs:389-407 (ask_launcher); src/ipc/unix.rs:225-251 (connect_to); src/ipc/mod.rs:16",
+   "evidence": "ask_launcher reads with `connection.recv(128).unwrap_or_default()`. The connection has the read budget IO_TIMEOUT (2 s). A timeout becomes an empty answer, just like a refusal of a process that is not a descendant, so the capability is None and agent commands fail with session_required. Commands to the service had the same problem and got ANSWER_TIMEOUT (10 s), whose comment says that a busy computer can need several seconds. review-context/evidence.md reports that a_session_reaches_commands_of_programs_that_close_the_handle failed once with session_required while several builds were running, cause not found. In that test the launcher is alive and the caller is its descendant, so a read that ran out of time is one path that fits; that it was the cause is not proven.",
+   "reproduction": "Start `postquay session launch` or `run`, keep the launcher from running for more than two seconds (SIGSTOP on the launcher process), and run `exec 3>&-; postquay agent context --json` inside the session. The command answers session_required although the session is open.",
+   "root_cause": "A failed read and an answered refusal are the same value, and this path kept the shorter time limit.",
+   "impact": "Under load, agents in tools that close inherited handles (Node.js, Python) now and then get a final authorisation error (exit 5) and may stop or ask for a new launch. It fails closed, so no right is gained.",
+   "recommendation": "Use ANSWER_TIMEOUT for this connection, and keep a read error apart from an empty answer: report it as a retryable error (exit 4), still without treating the caller as the operator.",
+   "tradeoffs": "A stopped launcher holds a command for up to ten seconds instead of two.",
+   "verification": "A test with a listener at the run socket that answers after three seconds: the command must succeed. One that never answers must give a retryable error, and operator commands must stay forbidden. Then repeat the test that failed once under load.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH11-003",
+   "title": "ARCH9-001 is incomplete: after a failed journal read the queue pass that should follow is not scheduled",
+   "category": "reliability",
+   "location": "src/service.rs:20487-20550 (background_queue_reconcile); src/service.rs:20210-20217 (prepare_queue_entries)",
+   "evidence": "The fix skips an entry whose upload rows cannot be read, \"so it waits for the next pass\". But background_queue_reconcile removes the profile from reconcile_due before it reads anything. If reconciliation_entries fails, or prepare_queue_entries returns nothing because its reads failed, it goes on with `continue` and sets neither reconcile_due nor reconcile_later. If only some entries were skipped, the pass that runs says nothing about them. reconcile_later is set only from the result of a pass that a worker made (SC6-004), so there is no periodic pass. The test reconciliation_waits_until_every_attachment_entry_is_complete checks only that the entry is skipped, not that it is looked at again.",
+   "reproduction": "With a connected profile and an uncertain message in the queue, let one read in reconciliation_entries or upload_progress_rows fail (in a test: rename upload_progress, call background_queue_reconcile, rename it back). reconcile_due and reconcile_later are then both empty, and the message stays uncertain until a reconnect, a restart, another event that starts a pass, or a manual `agent receipt`.",
+   "root_cause": "The due mark is cleared before the work is known to have started, and local read errors are treated like \"nothing to do\".",
+   "impact": "After a short local fault a queued or uncertain message can stay unsent or unsettled for as long as the connection holds. Nothing is lost, and such faults are rare.",
+   "recommendation": "On a read error, put the profile into reconcile_later with QUEUE_BACKOFF. Let prepare_queue_entries say whether it skipped an entry because of an error, and do the same then.",
+   "tradeoffs": "One more pass every 30 seconds while the journal cannot be read.",
+   "verification": "Extend the named test: after the failed read, reconcile_later must contain the profile, and a later pass with readable tables must prepare the entry.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH11-004",
+   "title": "The test for ARCH10-002 passes even if a command does not make the service look at the keychain again",
+   "category": "testing",
+   "location": "src/service.rs:31204-31221 (everything_goes_on_once_the_credential_store_opens); src/service.rs:18340-18357 (StoreCheck::run)",
+   "evidence": "The test checks that the flag is set by a command and by a late report. For the effect of the flag it calls look_for_open_store and run while the store is still locked and asserts only that the profile is still locked, which is also true when run does nothing. Before the store is unlocked and the profile reopens, it sets check.next to now, so the scheduled path does the work. Replacing `if !asked && now < next` by `if now < next` would leave every assertion true. No other test uses the flag.",
+   "reproduction": "Read the assertions with that change in mind: the second run returns at once with answer None, the state is still \"locked\", and the last run passes because next was set to now.",
+   "root_cause": "The asked path and the scheduled path are not told apart by any assertion.",
+   "impact": "The promise in the error text (\"at once when a command needs it\") could break unnoticed; people would then wait up to 15 minutes after they unlock the keychain.",
+   "recommendation": "Unlock the store, leave check.next in the future, call look_for_open_store, run, and assert that the profile is reopened. Keep the scheduled case as a second step.",
+   "tradeoffs": "None.",
+   "verification": "Take `!asked &&` out in a scratch copy: the changed test must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Slow local clients, file work and transfers are kept off the thread that owns the journal.",
+  "Queues of remote work, open commands, slow answers, server writes and live connections have limits, and overload is answered instead of dropped.",
+  "The server reads off the async threads, reuses its readers, and stops workers, sockets, readers and writer in a safe order.",
+  "Several performance fixes are guarded by tests that count database steps, not time.",
+  "Actions, images and compilers are pinned, and a release waits for every check."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start, main loop, client threads, accept loop, waits, scheduling of sync, queue and heartbeats, keychain check, status reports, event draining. Not read in full: most command handlers, legacy import and cutover."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read: registry, worker loop, stream handling, token renewal, downloads, queue pass, and the tests of recent fixes. Not read: most of the individual requests."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Kept connections, limits, download loop."
+  },
+  {
+   "module": "src/session.rs, src/ipc",
+   "depth": "partial",
+   "note": "Launcher socket, peer checks, time limits, endpoint paths on Unix. Windows not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Supervisor thread and its lifecycle."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "skimmed",
+   "note": "Background workers and their queues only."
+  },
+  {
+   "module": "src/journal.rs, src/messages.rs, src/sync.rs, src/file_io.rs",
+   "depth": "partial",
+   "note": "Settings, indexes, the queries made in every round, file queue and cache writes."
+  },
+  {
+   "module": "src/server/mod.rs, db.rs, stream.rs, web/api.rs, routes/uploads.rs, http.rs",
+   "depth": "partial",
+   "note": "Start and stop, writer queue, reader pool, live feeds, upload and download paths, body draining. Other routes only searched for blocking work."
+  },
+  {
+   "module": "src/server purge, retention, membership, transitions, coordination, claims",
+   "depth": "not_read",
+   "note": "Only searched for blocking calls on async threads; other passes cover them."
+  },
+  {
+   "module": "docs/audit/bench.py, scripts/verify.py, .github/workflows",
+   "depth": "full",
+   "note": "Read in full. The end of release.yml was read as far as the public install check."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Searched for waits and ignored tests; read tests/session.rs around the test that failed once."
+  },
+  {
+   "module": "web/src",
+   "depth": "skimmed",
+   "note": "live.ts and the loading part of channels.tsx."
+  },
+  {
+   "module": "ARCH10-001",
+   "depth": "full",
+   "note": "Fixed: a Connected report no longer ends a lock, and it asks for a check instead. The test would fail without it."
+  },
+  {
+   "module": "ARCH10-002",
+   "depth": "full",
+   "note": "Code is right: both paths ask again. The test does not prove the effect, see ARCH11-004."
+  },
+  {
+   "module": "ARCH9-001",
+   "depth": "full",
+   "note": "A message is no longer sent without its files, and the test can fail. The later pass is missing, see ARCH11-003."
+  },
+  {
+   "module": "ARCH9-002",
+   "depth": "partial",
+   "note": "The query plan test names the index column and refuses a scan. Plan not run."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "full",
+   "note": "Only a token that this thread renewed ends the sign-in; the test covers both orders."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "full",
+   "note": "Both counts start again after progress; restarts from zero stay limited."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "full",
+   "note": "An overdue read is answered as unavailable; the test can fail."
+  },
+  {
+   "module": "LC10-01",
+   "depth": "full",
+   "note": "Same as SC10-003."
+  },
+  {
+   "module": "LC10-02",
+   "depth": "full",
+   "note": "Same as ARCH10-002."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "full",
+   "note": "StoreCheck asks on its own thread, waits longer each time and reopens the profile."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "full",
+   "note": "The progress now reaches the row, which made each read a synced commit: ARCH11-001."
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "partial",
+   "note": "Socket, descendant check and removal read. The time limit is ARCH11-002."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "flush before sync_all is there; the test uses a file that refuses the write."
+  },
+  {
+   "module": "ARCH2-001",
+   "depth": "full",
+   "note": "Requests and answers have their own threads; tests read."
+  },
+  {
+   "module": "ARCH2-002",
+   "depth": "full",
+   "note": "Downloads, uploads and histories have their own queues."
+  },
+  {
+   "module": "ARCH2-006",
+   "depth": "full",
+   "note": "A page wakes for a change, a stop or the check of its sign-in."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "full",
+   "note": "Sockets borrow a reader for each check."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "full",
+   "note": "Answers wait in a queue; open commands are limited to 128."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "full",
+   "note": "bench.py looks for its own message and counts late ones apart."
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "full",
+   "note": "Faults of one client and a lack of files do not end the listener."
+  },
+  {
+   "module": "ARCH7-001",
+   "depth": "full",
+   "note": "give_up frees the channel."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "full",
+   "note": "A paused upload counts as resting."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "Overdue background reads are dropped with an answer."
+  },
+  {
+   "module": "PERF-02",
+   "depth": "full",
+   "note": "One agent is kept for 15 seconds; the test covers a clock set back."
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "The per-round upload queries use cached statements; not measured."
+  },
+  {
+   "module": "WT-06",
+   "depth": "full",
+   "note": "Up to eight idle readers are kept; closed at stop."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Deferral accepted: true, but a story of its own."
+  },
+  {
+   "module": "BUILD-01, TEST-01",
+   "depth": "full",
+   "note": "The release waits for all checks; actions and compiler are pinned; verify.py runs the web checks when Node is set up."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, workflows and review-context with shell commands.",
+  "Checked that this report parses and that its fields match the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief demands. The time in ARCH11-001 is calculated; ARCH11-002 is suspected.",
+  "The regression tests were judged by reading; no fix was taken out to see a test fail.",
+  "The largest files were read in part, see coverage.",
+  "No performance numbers exist for this commit; the latest are from after cycle 7.",
+  "CI has not run on this branch, and Windows was not reviewed.",
+  "Three early command outputs were saved by the tool in a home directory. Those copies were not opened; findings.md was read in excerpts from the checkout, not in full."
+ ],
+ "release_blockers": []
+}

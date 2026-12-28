@@ -496,7 +496,7 @@ pub fn activate(
 /// CAS any active state to `rolled_back`, record the bundle and re-enable the
 /// legacy writer. Held publications return to `pending` only here.
 pub fn rollback(
-    connection: &Connection,
+    transaction: &rusqlite::Transaction<'_>,
     cutover_id: &str,
     export_dir: &str,
     report: &Value,
@@ -506,7 +506,7 @@ pub fn rollback(
     if report_json.len() > MAX_REPORT_JSON {
         return Err(journal_error());
     }
-    let changed = connection
+    let changed = transaction
         .execute(
             "UPDATE legacy_cutovers
              SET state = 'rolled_back',
@@ -520,13 +520,13 @@ pub fn rollback(
         )
         .map_err(|_| journal_error())?;
     if changed == 0 {
-        let row = load_cutover(connection, cutover_id)?;
+        let row = load_cutover(transaction, cutover_id)?;
         return Err(state_conflict(&row.state));
     }
-    let row = load_cutover(connection, cutover_id)?;
+    let row = load_cutover(transaction, cutover_id)?;
     let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
     for item in quarantine {
-        connection
+        transaction
             .execute(
                 "INSERT OR IGNORE INTO legacy_quarantine
                  (cutover_id, item_id, item_kind, reason, detail_json, recorded_at)
@@ -535,7 +535,7 @@ pub fn rollback(
             )
             .map_err(|_| journal_error())?;
     }
-    connection
+    transaction
         .execute(
             "UPDATE legacy_attachments
              SET state = 'idle', freeze_reason = NULL, last_error = NULL,
@@ -544,7 +544,7 @@ pub fn rollback(
             params![row.channel_id],
         )
         .map_err(|_| journal_error())?;
-    connection
+    transaction
         .execute(
             "UPDATE legacy_publish
              SET state = 'pending', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -552,6 +552,39 @@ pub fn rollback(
             params![row.channel_id],
         )
         .map_err(|_| journal_error())?;
+    if let Some(activated_at) = &row.activated_at {
+        queue_messages_since(transaction, &row.channel_id, activated_at)?;
+    }
+    Ok(())
+}
+
+/// Messages written as in a plain local channel go to the share after all. Those
+/// it cannot hold are in the report of the bundle.
+pub(super) fn queue_messages_since(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    since: &str,
+) -> Result<(), ErrorBody> {
+    let messages = transaction
+        .prepare(
+            "SELECT message_id FROM messages
+             WHERE channel_id = ?1 AND evicted_at IS NULL AND datetime(created_at) >= datetime(?2)
+               AND NOT EXISTS(SELECT 1 FROM legacy_import_messages i
+                              WHERE i.channel_id = ?1 AND i.message_id = messages.message_id)
+             ORDER BY created_at, message_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, since], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| journal_error())?;
+    for message_id in messages {
+        match super::adapter::enqueue_publication(transaction, channel_id, &message_id) {
+            Err(error) if error.code != "legacy_role_map_conflict" => return Err(error),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -1997,7 +2030,7 @@ fn prepare_target(share_root: &Path, out: &Path) -> Result<(), ErrorBody> {
 }
 
 fn canonical_target(out: &Path) -> Result<PathBuf, ErrorBody> {
-    if out.as_os_str().is_empty()
+    if !out.is_absolute()
         || out
             .components()
             .any(|component| matches!(component, Component::ParentDir))

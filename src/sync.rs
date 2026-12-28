@@ -440,6 +440,14 @@ pub const MAX_CONSECUTIVE_REFUSALS: u32 = 3;
 pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl SyncRuntime {
+    /// Nothing else brings back a pass that failed on this side.
+    pub fn reconcile_soon(&mut self, profile_id: &str) {
+        self.reconcile_later.insert(
+            profile_id.to_owned(),
+            std::time::Instant::now() + crate::workers::QUEUE_BACKOFF,
+        );
+    }
+
     pub fn sign_in(&self, profile_id: &str) -> u64 {
         self.sign_ins.get(profile_id).copied().unwrap_or(0)
     }

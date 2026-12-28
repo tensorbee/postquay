@@ -539,6 +539,12 @@ fn export_pending(
     channel_id: &str,
     directory: &Path,
 ) -> Result<usize, ErrorBody> {
+    // A new folder is itself an entry of the one above it.
+    let above: Vec<&Path> = directory
+        .ancestors()
+        .take_while(|folder| !folder.exists())
+        .filter_map(Path::parent)
+        .collect();
     std::fs::create_dir_all(directory).map_err(|_| ErrorBody::export_failed())?;
     #[cfg(unix)]
     {
@@ -655,7 +661,9 @@ fn export_pending(
             .and_then(|()| file.sync_all())
             .map_err(|_| ErrorBody::export_failed())?;
     }
-    crate::backup::sync_dir(directory).map_err(|_| ErrorBody::export_failed())?;
+    for folder in std::iter::once(directory).chain(above) {
+        crate::backup::sync_dir(folder).map_err(|_| ErrorBody::export_failed())?;
+    }
     Ok(rows.len())
 }
 
@@ -1027,6 +1035,7 @@ pub fn bind_resolved(
     }))
 }
 
+#[derive(Clone)]
 pub struct Context {
     pub channel_id: String,
     pub channel: String,
@@ -1608,12 +1617,15 @@ pub fn channel_by_remote(
 }
 
 /// The remote channels of one profile that are recorded here with an agent of
-/// this person. Reconciliation reads the roster of all others.
+/// this person. Reconciliation reads the roster of all others, and of those that
+/// the person had left: they may have joined again on another computer.
 pub fn remote_ids(connection: &Connection, profile_id: &str) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
             "SELECT remote_channel_id FROM channels
              WHERE profile_id = ?1 AND remote_channel_id IS NOT NULL
+               AND observed_state <> 'membership_revoked'
+               AND COALESCE(last_error, '') <> 'membership_revoked'
                AND EXISTS(SELECT 1 FROM memberships m
                           WHERE m.channel_id = channels.channel_id
                             AND m.origin = 'remote_self')
@@ -1711,6 +1723,9 @@ pub fn adopt_remote_channel(
                 params![&channel_id, agent_id, agent_name, visible_from_seq],
             )
             .map_err(|_| journal_error())?;
+    }
+    if !agents.is_empty() {
+        crate::messages::clear_membership_revoked(&transaction, &channel_id)?;
     }
     transaction.commit().map_err(|_| journal_error())?;
     Ok(channel_id)
@@ -2159,6 +2174,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!((origin.as_str(), visible), ("remote_self", 4));
+    }
+
+    /// Leaving, or being removed, is not for ever.
+    #[test]
+    fn joining_again_lifts_what_leaving_left_behind() {
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no profile is needed");
+        let own = [(Uuid::new_v4().to_string(), "infra".to_owned())];
+        let channel_id =
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, &own).expect("joined");
+        for (observed, detached, after) in [
+            ("membership_revoked", None, "stopped"),
+            // A start in between, and a detach.
+            ("running", None, "running"),
+            ("detached", Some("2026-01-01T00:00:00Z"), "detached"),
+            (
+                "membership_revoked",
+                Some("2026-01-01T00:00:00Z"),
+                "detached",
+            ),
+        ] {
+            connection
+                .execute(
+                    "UPDATE channels SET observed_state = ?1, detached_at = ?2,
+                         last_error = 'membership_revoked'",
+                    params![observed, detached],
+                )
+                .expect("left");
+            assert!(remote_ids(connection, "p1").expect("ids").is_empty(), "ask");
+            // The roster names no agent of this person: still not a member.
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, &[]).expect("listed");
+            assert!(remote_ids(connection, "p1").expect("ids").is_empty());
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, &own).expect("again");
+            let state: (String, Option<String>) = connection
+                .query_row(
+                    "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                    [&channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("state");
+            assert_eq!(state, (after.to_owned(), None), "{observed}");
+        }
     }
 
     /// The server gave the name of a deleted channel to a new one while this

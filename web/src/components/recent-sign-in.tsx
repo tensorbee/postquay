@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { PasswordForm } from '@/components/password'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
@@ -49,6 +49,7 @@ function PasskeyInstead({ me, onDone }: { me: Me; onDone: () => void }) {
 }
 
 interface Question {
+  answer: Promise<void>
   answered: () => void
   refused: (cause: Error) => void
 }
@@ -63,6 +64,27 @@ export function useRecentSignIn(me: Me): {
   question: ReactNode
 } {
   const [asked, setAsked] = useState<Question>()
+  const open = useRef<Question>(undefined)
+  /** Two actions that need an answer at the same time wait for the same one. */
+  const ask = () => {
+    if (!open.current) {
+      let answered = () => {}
+      let refused: Question['refused'] = () => {}
+      const answer = new Promise<void>((yes, no) => {
+        answered = yes
+        refused = no
+      })
+      open.current = { answer, answered, refused }
+      setAsked(open.current)
+    }
+    return open.current.answer
+  }
+  /** An answer that comes late closes only the question it belongs to. */
+  const close = (question?: Question) => {
+    if (open.current !== question) return
+    open.current = undefined
+    setAsked(undefined)
+  }
   const recently = async <T,>(work: () => Promise<T>): Promise<T> => {
     try {
       return await work()
@@ -70,7 +92,7 @@ export function useRecentSignIn(me: Me): {
       if (!(cause instanceof ApiError) || cause.code !== 'passkey_required') throw cause
     }
     if (me.has_password) {
-      await new Promise<void>((answered, refused) => setAsked({ answered, refused }))
+      await ask()
     } else {
       await usePasskey(me)
     }
@@ -81,7 +103,7 @@ export function useRecentSignIn(me: Me): {
       open={asked !== undefined}
       onClose={() => {
         asked?.refused(new Error('Nothing was changed. Confirm that it is you to go on.'))
-        setAsked(undefined)
+        close(asked)
       }}
       title="Confirm it is you"
       description="You signed in a while ago. Confirm that it is you to go on."
@@ -92,7 +114,7 @@ export function useRecentSignIn(me: Me): {
         action="Continue"
         onSubmit={async (password) => {
           await api('POST', '/password/confirm', { password })
-          setAsked(undefined)
+          close(asked)
           asked?.answered()
         }}
       />
@@ -100,7 +122,7 @@ export function useRecentSignIn(me: Me): {
         <PasskeyInstead
           me={me}
           onDone={() => {
-            setAsked(undefined)
+            close(asked)
             asked?.answered()
           }}
         />

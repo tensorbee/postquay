@@ -150,6 +150,8 @@ async fn site(state: &AppState) -> Result<Site, AuthError> {
 /// Count a wrong code, passkey or password against its source and refuse a noisy one.
 struct Guard {
     source: std::net::IpAddr,
+    /// What a new session replaces. The browser forgets it, so it ends.
+    replaces: Option<[u8; 32]>,
 }
 
 impl Guard {
@@ -162,7 +164,10 @@ impl Guard {
         if state.limiter().is_blocked(&source) {
             return Err(AuthError::TooManyAttempts);
         }
-        Ok(Self { source })
+        Ok(Self {
+            source,
+            replaces: super::current_session(headers),
+        })
     }
 
     fn note(&self, state: &AppState, error: &AuthError) {
@@ -186,9 +191,20 @@ async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
 ) -> Reply {
     let runtime = runtime(state)?;
     let secure = address(state, &runtime).await.starts_with("https://");
-    Ok(match runtime.writer.run(work).await {
+    let replaces = guard.replaces;
+    let begun = runtime
+        .writer
+        .run(move |connection, now| {
+            let session: Option<NewSession> = work(connection, now)?.into();
+            if let (Some(_), Some(replaced)) = (&session, replaces) {
+                sessions::sign_out(connection, &replaced, now)?;
+            }
+            Ok(session)
+        })
+        .await;
+    Ok(match begun {
         Ok(Ok(session)) => {
-            let Some(session) = session.into() else {
+            let Some(session) = session else {
                 // Whoever was signed in stays so. The page can tell this apart.
                 return Ok(json_reply(json!({ "signed_in": false })));
             };

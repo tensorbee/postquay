@@ -468,3 +468,27 @@ fn the_rendered_template_refuses_a_blank_organisation_name() {
         Some("invalid_config")
     );
 }
+
+/// A setup that stopped half-way is run again. What it replaced has to survive.
+#[cfg(unix)]
+#[test]
+fn a_repeated_setup_keeps_the_version_before() {
+    let from = PROVISION.find("keep_previous() {").expect("function");
+    let function = &PROVISION[from..];
+    let function = &function[..function.find("\n}\n").expect("end") + 3];
+    let directory = private_tempdir();
+    let script = format!(
+        "{function}
+         printf old > installed; printf new > candidate
+         keep_previous candidate installed; cp candidate installed
+         keep_previous candidate installed
+         cat installed.previous"
+    );
+    let output = Command::new("bash")
+        .args(["-ec", &script])
+        .current_dir(directory.path())
+        .output()
+        .expect("bash");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"old");
+}

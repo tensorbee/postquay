@@ -1708,10 +1708,78 @@ pub fn hold_draft(
 ) -> Result<(), ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, reason)?;
-    if reason == "membership_revoked" {
+    // Only this agent was refused. Another one of the same person may still be
+    // there.
+    if reason == "membership_revoked"
+        && !has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?
+    {
         mark_membership_revoked(&transaction, &entry.channel_id)?;
     }
     transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+fn has_another_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE channel_id = ?1 AND agent_id <> ?2 AND origin = 'remote_self')",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// One agent of this person left the channel. What it had not sent is held.
+/// Without another agent the person left with it.
+pub fn hold_agent_drafts(
+    connection: &mut Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(), ErrorBody> {
+    if !has_another_agent(connection, channel_id, agent_id)? {
+        return hold_channel_drafts(connection, channel_id, "membership_revoked").map(|_| ());
+    }
+    let entries = channel_queue_entries(connection, channel_id)?;
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    for entry in &entries {
+        if entry.sender_agent_id == agent_id {
+            move_to_held(&transaction, entry, "membership_revoked")?;
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE memberships SET origin = 'remote_peer'
+             WHERE channel_id = ?1 AND agent_id = ?2 AND origin = 'remote_self'",
+            params![channel_id, agent_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())
+}
+
+/// This person is a member again. What was held stays held for them to decide.
+pub fn clear_membership_revoked(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), ErrorBody> {
+    transaction
+        .execute(
+            "UPDATE channels
+             SET last_error = NULL,
+                 observed_state = CASE
+                     WHEN observed_state <> 'membership_revoked' THEN observed_state
+                     WHEN detached_at IS NOT NULL THEN 'detached'
+                     ELSE desired_state END,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND observed_state <> 'purged'
+               AND (observed_state = 'membership_revoked' OR last_error = 'membership_revoked')",
+            params![channel_id],
+        )
+        .map_err(|_| journal_error())?;
     Ok(())
 }
 
@@ -5534,6 +5602,57 @@ mod tests {
                     Uuid::new_v4().to_string()
                 ],
             )
+            .unwrap();
+
+        // Another agent of the same person was refused. That says nothing about
+        // this one.
+        let other = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute_batch(&format!(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES ('{other}', 'other', '2026');
+                 INSERT INTO memberships (channel_id, agent_id, display_name, joined_at, origin)
+                 VALUES ('{channel}', '{other}', 'other', '2026', 'remote_self');",
+                channel = context.channel_id
+            ))
+            .unwrap();
+        let others = Context {
+            agent_id: other.clone(),
+            agent: "other".into(),
+            ..context.clone()
+        };
+        let barred = |journal: &crate::journal::Journal| {
+            let profile = context.profile_id.as_deref().unwrap();
+            barrier_for(journal.connection(), profile, &context.channel_id, 1).unwrap()
+        };
+        for left in [false, true] {
+            let refused = Uuid::new_v4().to_string();
+            let fields = send_fields(&refused, true, "refused body");
+            send_remote(journal.connection_mut(), &others, &fields).unwrap();
+            if left {
+                hold_agent_drafts(journal.connection_mut(), &context.channel_id, &other).unwrap();
+            } else {
+                let entry = queue_entry(journal.connection(), &refused)
+                    .unwrap()
+                    .unwrap();
+                hold_draft(journal.connection_mut(), &entry, "membership_revoked").unwrap();
+            }
+            assert_eq!(barred(&journal), None);
+            assert!(
+                queue_entry(journal.connection(), &refused)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                queue_entry(journal.connection(), &queued)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        journal
+            .connection()
+            .execute("DELETE FROM held_drafts", [])
             .unwrap();
 
         // A draft held earlier by another barrier survives untouched.

@@ -13,7 +13,6 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use uuid::Uuid;
 
 pub const SPOOL_DIR: &str = "spool";
@@ -22,7 +21,6 @@ pub const MAX_FILE_BYTES: u64 = crate::contract::ATTACHMENT_BYTES;
 pub const MAX_MESSAGE_BYTES: u64 = crate::contract::MESSAGE_BYTES;
 pub const MAX_MESSAGE_FILES: usize = crate::contract::ATTACHMENTS_MAX;
 pub const MAX_SCOPE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const DEFAULT_SWEEP_GRACE: Duration = Duration::from_secs(300);
 
 /// One inspected source ready for quota reservation. Inspection is stat-only,
 /// so the digest is only known after the copy; a reservation carries the size.
@@ -297,21 +295,16 @@ pub fn unreferenced_staged(connection: &Connection) -> Result<Vec<String>, Error
         .map_err(|_| journal_error())
 }
 
-/// Pending rows older than the startup grace: a crash mid-copy or mid-reserve.
-pub fn expired_pending(connection: &Connection, grace: Duration) -> Result<Vec<String>, ErrorBody> {
-    let mut statement = connection
-        .prepare(
-            "SELECT spool_id FROM spool_files
-             WHERE state = 'pending'
-               AND created_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
-             ORDER BY spool_id",
-        )
-        .map_err(|_| journal_error())?;
-    let offset = format!("-{} seconds", grace.as_secs());
-    let rows = statement
-        .query_map(params![offset], |row| row.get::<_, String>(0))
-        .map_err(|_| journal_error())?;
-    rows.collect::<Result<Vec<_>, _>>()
+/// Copies that were not finished. Only at the start does no copy of this service
+/// own one.
+fn interrupted(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
+    connection
+        .prepare("SELECT spool_id FROM spool_files WHERE state = 'pending' ORDER BY spool_id")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
         .map_err(|_| journal_error())
 }
 
@@ -340,20 +333,19 @@ pub fn reclaim(connection: &Connection, pool: &FilePool, spool: &Spool) -> Vec<S
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
     pub temp_files: usize,
-    pub expired_pending: usize,
+    pub interrupted: usize,
     pub unreferenced_staged: usize,
     pub orphan_files: usize,
 }
 
 /// Remove interrupted staging on service start. Temp files are always
-/// discarded, pending rows older than `grace` are removed with their files, and
+/// discarded, pending rows are removed with their files, and
 /// staged rows with no live reference are removed with their files.
 pub fn sweep(
     connection: &Connection,
     pool: &FilePool,
     ops: &dyn FileOps,
     spool: &Spool,
-    grace: Duration,
 ) -> Result<SweepReport, ErrorBody> {
     let mut report = SweepReport::default();
 
@@ -364,9 +356,9 @@ pub fn sweep(
         }
     }
 
-    let expired = expired_pending(connection, grace)?;
+    let expired = interrupted(connection)?;
     if !expired.is_empty() {
-        report.expired_pending = expired.len();
+        report.interrupted = expired.len();
         release(connection, pool, spool, &expired);
     }
 
@@ -497,6 +489,7 @@ mod tests {
     use crate::file_io::{FileFailure, RealFs};
     use rusqlite::params;
     use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     const TIMESTAMP: &str = "2026-12-20T00:00:00Z";
@@ -776,7 +769,7 @@ mod tests {
             .unwrap();
         std::fs::write(spool.file_path(&ids[0]), b"abc").unwrap();
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 0);
         assert!(spool.file_path(&ids[0]).exists());
         let count: i64 = connection
@@ -844,7 +837,7 @@ mod tests {
             std::fs::write(spool.file_path(id), b"x").unwrap();
         }
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 0);
         for id in queued_ids.iter().chain(held_ids.iter()) {
             assert!(spool.file_path(id).exists(), "{id} must survive");
@@ -888,7 +881,7 @@ mod tests {
             .unwrap();
         std::fs::write(spool.file_path(&ids[0]), b"x").unwrap();
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(
             report.unreferenced_staged, 0,
             "a durable upload_progress reference keeps the spool copy"
@@ -901,7 +894,7 @@ mod tests {
                 params![operation_id],
             )
             .unwrap();
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.unreferenced_staged, 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while spool.file_path(&ids[0]).exists() && std::time::Instant::now() < deadline {
@@ -928,9 +921,9 @@ mod tests {
             std::fs::write(spool.temp_path(id), b"x").unwrap();
         }
         let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(&connection, &pool, &RealFs, &spool, Duration::ZERO).unwrap();
+        let report = sweep(&connection, &pool, &RealFs, &spool).unwrap();
         assert_eq!(report.temp_files, 2);
-        assert_eq!(report.expired_pending, 1);
+        assert_eq!(report.interrupted, 1);
         assert_eq!(report.unreferenced_staged, 1);
         let count: i64 = connection
             .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
@@ -945,37 +938,6 @@ mod tests {
         assert!(!spool.file_path(&staged[0]).exists());
         assert!(!spool.file_path(&pending[0]).exists());
         assert!(!spool.temp_path(&pending[0]).exists());
-    }
-
-    #[test]
-    fn a_fresh_pending_row_survives_a_grace_period() {
-        let (directory, mut connection, channel, _) = fixture();
-        let spool = Spool::open(directory.path()).expect("spool");
-        let ids = reserve(
-            &mut connection,
-            &channel,
-            None,
-            &[candidate("fresh.txt", 1)],
-        )
-        .unwrap();
-        let pool = FilePool::start(2, 4, Arc::new(RealFs)).expect("pool");
-        let report = sweep(
-            &connection,
-            &pool,
-            &RealFs,
-            &spool,
-            Duration::from_secs(3600),
-        )
-        .unwrap();
-        assert_eq!(report.expired_pending, 0);
-        let count: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM spool_files WHERE spool_id = ?1",
-                params![&ids[0]],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
     }
 
     #[test]

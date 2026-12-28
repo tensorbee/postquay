@@ -380,6 +380,14 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value)
 }
 
+/// The session this browser has now, whoever's it is.
+fn current_session(headers: &HeaderMap) -> Option<[u8; 32]> {
+    [true, false]
+        .into_iter()
+        .find_map(|secure| cookie(headers, session_cookie(secure)))
+        .map(crate::server::auth::tokens::hash_secret)
+}
+
 /// Set or clear both cookies. The page can read only the second one.
 fn set_cookies(response: &mut Response, session: &str, csrf: &str, seconds: u64, secure: bool) {
     let flag = if secure { "; Secure" } else { "" };

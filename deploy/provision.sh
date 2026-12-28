@@ -210,20 +210,22 @@ if ! runuser -u postquay -- "$candidate" serve --config "$tmp_config" --check-co
 	die "serve --check-config failed; the service and Caddy were not enabled"
 fi
 
+# Keep the version that a new one replaces. The same one again replaces none:
+# the script may have to run twice.
+keep_previous() {
+	if [ -f "$2" ] && ! cmp -s "$1" "$2"; then
+		cp -p "$2" "$2.previous"
+	fi
+}
+
 # Install the validated files, keeping the previous versions.
 if [ "$candidate" != "$installed" ]; then
-	if [ -f "$installed" ]; then
-		cp -p "$installed" "$installed.previous"
-	fi
+	keep_previous "$candidate" "$installed"
 	mv -f "$candidate" "$installed"
 fi
-if [ -f /etc/postquay/server.toml ]; then
-	cp -p /etc/postquay/server.toml /etc/postquay/server.toml.previous
-fi
+keep_previous "$tmp_config" /etc/postquay/server.toml
 install -m 0640 -o root -g postquay "$tmp_config" /etc/postquay/server.toml
-if [ -f /etc/caddy/Caddyfile ]; then
-	cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.previous
-fi
+keep_previous "$tmp_caddy" /etc/caddy/Caddyfile
 install -m 0644 -o root -g root "$tmp_caddy" /etc/caddy/Caddyfile
 
 # Render the firewall policy but do not apply it: the operator reviews it and
