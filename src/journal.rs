@@ -517,6 +517,7 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
 const V20_OUTBOX_COLUMNS: &[&str] = &["may_have_arrived"];
+const V20_SHARE_COLUMNS: &[&str] = &["share_channel_id"];
 const V20_INDEXES: &[&str] = &[
     "events_by_message",
     "messages_by_sender",
@@ -811,6 +812,14 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             &["event_sequence"],
         )?);
         missing.extend(missing_columns(connection, "outbox", V20_OUTBOX_COLUMNS)?);
+        missing.extend(missing_columns(
+            connection,
+            "held_drafts",
+            V20_OUTBOX_COLUMNS,
+        )?);
+        for table in ["legacy_ingest", "legacy_publish"] {
+            missing.extend(missing_columns(connection, table, V20_SHARE_COLUMNS)?);
+        }
         for index in V20_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
@@ -1941,7 +1950,17 @@ mod tests {
                      INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
                                            kind, created_at, evicted_at)
                      VALUES ('gone', '55555555-5555-4555-8555-555555555555',
-                             '55555555-5555-4555-8555-555555555555', 'a', 'status', 'now', 'now');",
+                             '55555555-5555-4555-8555-555555555555', 'a', 'status', 'now', 'now');
+                     INSERT INTO legacy_attachments (channel_id, share_root, role, role_map_json,
+                         legacy_channel_id, protocol_version, state, attached_at, updated_at)
+                     VALUES ('c', '/synthetic', 'OWNER', '{}',
+                             '66666666-6666-4666-8666-666666666666', 1, 'idle', '2026-02', 'now');
+                     INSERT INTO legacy_ingest (channel_id, legacy_message_id, message_id,
+                                                sender_role, ingested_at)
+                     VALUES ('c', '77777777-7777-4777-8777-777777777777',
+                             '77777777-7777-4777-8777-777777777777', 'OWNER', '2026-01'),
+                            ('c', '88888888-8888-4888-8888-888888888888',
+                             '88888888-8888-4888-8888-888888888888', 'OWNER', '2026-03');",
                 )
                 .unwrap();
             for (channel, message, state) in [
@@ -1964,6 +1983,15 @@ mod tests {
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), 20);
         let connection = journal.connection();
+        let from_now: String = connection
+            .query_row(
+                "SELECT group_concat(substr(message_id, 1, 1)) FROM legacy_ingest
+                 WHERE share_channel_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(from_now, "8", "the other came before this share");
         let named: String = connection
             .query_row(
                 "SELECT group_concat(state) FROM

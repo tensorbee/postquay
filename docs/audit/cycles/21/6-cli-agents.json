@@ -1,0 +1,206 @@
+{
+  "summary": "The fixes of cycle 20 in this area hold in the code; one of them left the built-in help behind (CLI21-003). The fresh review found two P3 defects, both in `postquay connect`: a busy server is reported as a permanent invalid response, and connecting from a folder that is already set up moves the folder without saying so. A second P4 is a field missing from a document. No P0, P1 or P2 and no release blocker found. Everything rests on reading; nothing was built or run.",
+  "findings": [
+    {
+      "id": "CLI21-001",
+      "title": "`postquay connect` reports a busy or failing server as an invalid response and tells scripts not to retry",
+      "category": "error handling",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "src/cli.rs:5397-5460 (auth_server_error), called from src/cli/onboard.rs:216 and :292",
+      "evidence": "auth_server_error has no case for queue_full, shutdown_timeout or internal_error. They reach the last arm: code invalid_response, retryable false, 'The service returned an invalid response.', exit 2. The server sends these codes for the exchange: writer_error_response (src/server/http.rs) answers 503 with WriterError::code() (src/server/db.rs) and marks queue_full and internal_error retryable. The other client path maps the busy codes on purpose: ErrorBody::invite_error (src/domain.rs) turns queue_full and shutdown_timeout into retryable service_busy, exit 4, with a unit test. No later step corrects the connect path: both callers pass the result straight to failure().",
+      "reproduction": "By reading, not run: let the server's writer queue be full (or its writer be down) and run `postquay connect --key-stdin --origin URL --yes --json`. The server answers 503 queue_full, retryable true. The command prints invalid_response, retryable false, and exits 2.",
+      "root_cause": "connect has its own list of server codes, and the busy codes that were added to ErrorBody::invite_error were not added there.",
+      "impact": "A script that follows the documented exit codes treats a passing overload as invalid input and gives up. A person is told that the server is broken instead of to try again.",
+      "recommendation": "Map queue_full to service_busy and internal_error to a retryable unavailable error. For shutdown_timeout during the exchange of a link, also say that the link may have been used already. Consider the same for a 502, 503 or 504 whose body is not JSON, which client/http.rs reports as InvalidResponse.",
+      "tradeoffs": "A few more cases in one match. Sharing invite_error entirely would lose the texts written for links and keys.",
+      "verification": "Unit test: auth_server_error for the three codes is retryable with exit 4. It fails today."
+    },
+    {
+      "id": "CLI21-002",
+      "title": "Connecting to a server from a folder that is already set up moves the folder off its channel without saying so",
+      "category": "user experience",
+      "severity": "P3",
+      "confidence": "medium",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "src/cli/onboard.rs:354-363 (end of run_connect) and run_here from :659, question at :774",
+      "evidence": "After an interactive connect, run_connect calls here() with profile: Some(..). In run_here that sets changes = true, so every branch that names the current state is skipped: 'This folder is already set up: agent .. in channel ..' and the question 'That channel is only on this computer. Use your server instead?'. The person sees only 'Setting up PATH', 'Channel to use?' and 'Name for the agent here?', with the present names suggested. Accepting them opens a channel of the same name on the new server, and set_folder binds with replace, which disables the folder's other bindings. The final text names agent and channel, which are unchanged, and not the server or the binding that was switched off.",
+      "reproduction": "By reading, not run: in a project folder run `postquay here --local --channel notes --yes`. In the same folder, on a terminal, run `postquay connect LINK` and press Enter at both questions. The folder now belongs to channel notes on the server; the local channel notes gets no more traffic from this folder. The same happens to a folder bound to another server.",
+      "root_cause": "A profile that connect passes on by itself is treated like a --profile that the person typed as a wish to move the folder.",
+      "impact": "The agent of that folder silently leaves its channel: open questions there are no longer seen, and new messages go to a server where colleagues can read them. The old binding can be restored with `postquay here --channel NAME --local`. Same kind as CLI18-003, by another way in.",
+      "recommendation": "When connect continues into the folder setup and the folder already has a binding, say which agent, channel and server it has, and ask before moving it. Keep it on 'no'.",
+      "tradeoffs": "One more question, only for folders that are already set up.",
+      "verification": "Terminal test: a folder with a local channel, then an interactive connect answered with Enter, keeps the local binding or shows the question. No test of the interactive connect was found in tests/onboard.rs."
+    },
+    {
+      "id": "CLI21-003",
+      "title": "CLI20-001 is incomplete: the command help still says that an agent reads only threads it takes part in",
+      "category": "documentation",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "src/cli.rs:6392-6393",
+      "evidence": "The help says 'postquay agent thread ID --json / Read a thread this agent participates in.' Since the fix of CLI20-001 the code (READABLE, src/messages.rs:3229) lets a member of a shared channel read every thread visible to it, and docs/agents.md and docs/guide/operator-reference.html say so.",
+      "reproduction": "Read the `postquay agent` section of the help text at the lines above and compare it with the thread paragraph in docs/agents.md.",
+      "root_cause": "The fix changed the code and the documents but not the built-in help. tests/cli.rs:89 checks only that the command is listed.",
+      "impact": "An agent that takes over work and consults the help may not try to read the thread or the handover message, which is what CLI20-001 was about.",
+      "recommendation": "Say: 'Read a thread of this channel; in a channel of this computer only, one this agent takes part in or one without a recipient.'",
+      "tradeoffs": "None.",
+      "verification": "Assert the new sentence in the help test."
+    },
+    {
+      "id": "CLI21-004",
+      "title": "docs/agents.md leaves `evidence` out of the fields that `resolve` accepts",
+      "category": "documentation",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "location": "docs/agents.md:5",
+      "evidence": "Line 5 says that resolve 'accepts {operation_id, parent_id, body?}'. RESOLVE_FIELDS (src/contract.rs:226) also has evidence (and requires_response, allow_queue), and a later paragraph of the same document describes the evidence array.",
+      "reproduction": "Compare docs/agents.md line 5 with the paragraph on resolutions further down and with src/contract.rs:226-233.",
+      "root_cause": "The field was added later in its own paragraph; the summary at the top was not changed.",
+      "impact": "A reader who takes the field list at the top as complete does not use evidence, or believes that it is refused.",
+      "recommendation": "Write {operation_id, parent_id, body?, evidence?} on line 5.",
+      "tradeoffs": "None.",
+      "verification": "Read the line again."
+    }
+  ],
+  "strengths": [
+    "One table maps error codes to exit codes, with a unit test for the documented ones.",
+    "`here` names shared agents, archived, stopped and left channels in plain words, with the command that helps.",
+    "Connecting checks the credential store before a link is used up, and ends the issued credential when saving fails.",
+    "The skills installer checks before and again under its lock, and removes only files whose digest still matches.",
+    "The skills and prompts agree with the fields and rules the code enforces."
+  ],
+  "coverage": [
+    {
+      "module": "CLI20-001",
+      "depth": "full",
+      "note": "Fixed in the code: READABLE covers shared channels from visible_from_seq, participants, and local threads without a recipient. The test a_member_of_a_shared_channel_reads_threads_it_takes_no_part_in would fail without it. The built-in help was not changed: CLI21-003."
+    },
+    {
+      "module": "CLI20-002",
+      "depth": "full",
+      "note": "ambiguous_binding counts as no binding only with --channel; --agent alone is refused. Tested in two_folders_with_one_name_are_two_agents."
+    },
+    {
+      "module": "CLI20-003",
+      "depth": "full",
+      "note": "A second folder of the same name gets name-2 and so on; a shared agent is announced; folders that are gone or moved are ignored. Tested."
+    },
+    {
+      "module": "CLI20-004",
+      "depth": "full",
+      "note": "docs/agents.md, docs/system.md, implementation notes, operator reference and help agree with messages::inbox about --open."
+    },
+    {
+      "module": "CLI19-005",
+      "depth": "full",
+      "note": "Same text as CLI20-004, now correct."
+    },
+    {
+      "module": "CLI20-005",
+      "depth": "full",
+      "note": "prompts/README.md hands work over with a question; matches the skills and the code, where a status has no recipient."
+    },
+    {
+      "module": "CLI18-003",
+      "depth": "full",
+      "note": "Fixed for `here --agent`. A similar silent move remains through interactive connect: CLI21-002."
+    },
+    {
+      "module": "Other CLI findings of cycles 1-19",
+      "depth": "partial",
+      "note": "Fixes seen in place while reading the current code: CLI19-001/002/003, CLI18-001, CLI17-001..004, CLI16-001/002, CLI15-001/003, CLI14-001, CLI13-002/003, CLI10-003, CLI9-001, CLI8-001/002, CLI7-004/005, CLI6-001/002/005/006, CLI5-001/002, CLI4-001, CLI3-003/004, CLI2-002/005/006/007, CLI-001/005..011. Their tests were not each examined. CLI7-001 was not checked."
+    },
+    {
+      "module": "ARCH-01 and PQ-079 (deferred)",
+      "depth": "partial",
+      "note": "Read the stated reasons; found nothing to challenge."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "partial",
+      "note": "Read about 1-2900 and 3000-6660. Not read: about 2900-3000 and most unit tests after 6660."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "partial",
+      "note": "All product code read; unit tests at the end only in part."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read in two sittings."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "partial",
+      "note": "Lines 1-1100 and 1236-1311. Not read: the rest of uninstall, the rest of the diff code, tests."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "not_read",
+      "note": "Its output was cut off and it was not read again."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "partial",
+      "note": "Outside the area: run_to_end, the search for the inherited session, reading the handle, the Linux launch."
+    },
+    {
+      "module": "skills/",
+      "depth": "full",
+      "note": "Both SKILL.md and both openai.yaml files."
+    },
+    {
+      "module": "prompts/",
+      "depth": "full",
+      "note": "README.md."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Checked against the commands."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "partial",
+      "note": "Nearly all; the end of the wake policy and a small part on attachments were cut off in the output."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "full",
+      "note": "Text only, without the markup."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "partial",
+      "note": "Text of about sections 2 to 9.3; start and end not read."
+    },
+    {
+      "module": "Code followed from the CLI",
+      "depth": "partial",
+      "note": "Relevant parts of src/bindings.rs, service.rs, messages.rs, threads.rs, contract.rs, domain.rs, client/http.rs, server/http.rs, server/db.rs, server/people.rs and tests/onboard.rs."
+    }
+  ],
+  "checks_run": [
+    "Reading and searching with cat, sed, grep and in-memory Python only",
+    "The report parses as JSON and was compared with the fields and allowed values of schema.json"
+  ],
+  "limitations": [
+    "No build, test, product run, network, git or docker, as the brief requires. The results claimed in review-context/evidence.md were not checked.",
+    "CLI21-001 and CLI21-002 were derived from the code and not reproduced.",
+    "src/main.rs was not read; other gaps are listed in coverage."
+  ],
+  "release_blockers": []
+}

@@ -1140,35 +1140,35 @@ pub fn mark_state(
     Ok(())
 }
 
-/// Record that the server refused a send. One in doubt stays so: an earlier
-/// attempt may have arrived, and only its receipt tells.
+/// Record that the server refused a send, or could not be asked. One in doubt
+/// stays so: an earlier attempt may have arrived, and only its receipt tells.
+/// Returns whether that receipt is still to be asked for.
 pub fn mark_refused(
     connection: &Connection,
     channel_id: &str,
     agent_id: &str,
     operation_id: &str,
     code: &str,
-) -> Result<(), ErrorBody> {
-    let in_doubt: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox
-             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-               AND state = 'uncertain')",
-            params![channel_id, agent_id, operation_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
-    if in_doubt {
-        return Ok(());
+) -> Result<bool, ErrorBody> {
+    let waiting = waiting_upload(connection, channel_id, agent_id, operation_id)?;
+    if waiting.is_some_and(|waiting| waiting.uncertain) {
+        return Ok(true);
     }
+    let in_doubt = waiting.is_some_and(|waiting| waiting.may_have_arrived);
+    let (state, code) = if in_doubt {
+        ("uncertain", "uncertain_outcome")
+    } else {
+        ("failed", code)
+    };
     mark_state(
         connection,
         channel_id,
         agent_id,
         operation_id,
-        "failed",
+        state,
         Some(code),
-    )
+    )?;
+    Ok(in_doubt)
 }
 
 /// Record that a send got no answer in time, unless it was settled meanwhile.
@@ -2125,19 +2125,20 @@ fn move_to_held(
     let payload = entry.payload.clone().unwrap_or_default();
     // Read the stored manifest from the outbox row, so a caller that built a
     // QueueEntry without the staged files still keeps the spool references.
-    let staged_files: Option<String> = transaction
+    let stored: Option<(String, bool)> = transaction
         .query_row(
-            "SELECT staged_files FROM outbox
+            "SELECT staged_files, may_have_arrived OR state = 'uncertain' FROM outbox
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
             params![
                 &entry.channel_id,
                 &entry.sender_agent_id,
                 &entry.operation_id
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| journal_error())?;
+    let (staged_files, may_have_arrived) = stored.unzip();
     let payload = match staged_files {
         Some(staged_files) => spool::merge_manifest_into_payload(&payload, &staged_files),
         None => payload,
@@ -2146,8 +2147,8 @@ fn move_to_held(
         .execute(
             "INSERT INTO held_drafts
              (channel_id, sender_agent_id, operation_id, message_id, generation,
-              digest, payload, reason, held_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+              digest, payload, reason, may_have_arrived, held_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
                 &entry.channel_id,
@@ -2158,6 +2159,7 @@ fn move_to_held(
                 &entry.digest,
                 payload,
                 reason,
+                may_have_arrived.unwrap_or(false),
             ],
         )
         .map_err(|_| journal_error())?;
@@ -2538,6 +2540,9 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
         }));
     }
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    // What is taken back here may have been delivered before. The person has to
+    // know, because after this nothing can tell them any more.
+    let in_doubt = may_have_arrived(&transaction, operation_id)?;
     let held = transaction
         .execute(
             "DELETE FROM held_drafts WHERE operation_id = ?1",
@@ -2558,6 +2563,7 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
             "operation_id": operation_id,
             "discarded": true,
             "state": "held",
+            "may_have_arrived": in_doubt,
         }));
     }
     let state: Option<String> = transaction
@@ -2588,6 +2594,7 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
                 "operation_id": operation_id,
                 "discarded": true,
                 "state": "queued",
+                "may_have_arrived": in_doubt,
             }))
         }
         Some("uncertain") => Err(ErrorBody::new(
@@ -2628,6 +2635,25 @@ pub struct ResubmitSource {
     /// the local generation can still equal the draft's until catch-up lands
     /// and a stale draft is never rebased (S4-R3).
     pub reason: Option<String>,
+}
+
+/// True when a queued or held message may be on the server already. Without all
+/// of its files it cannot be.
+fn may_have_arrived(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT (EXISTS(SELECT 1 FROM outbox
+                            WHERE operation_id = ?1 AND may_have_arrived = 1)
+                     OR EXISTS(SELECT 1 FROM held_drafts
+                               WHERE operation_id = ?1 AND may_have_arrived = 1))
+                    AND NOT EXISTS(
+                        SELECT 1 FROM upload_progress
+                        WHERE operation_id = ?1
+                          AND (state <> 'complete' OR upload_id IS NULL))",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
 }
 
 #[allow(clippy::type_complexity)] // One row of the resubmit source columns.
@@ -2851,6 +2877,7 @@ pub fn resubmit_commit(
         )
         .map_err(|_| journal_error())?;
     let operation_id = source.operation_id.clone();
+    let in_doubt = may_have_arrived(&transaction, &operation_id)?;
     // The server was asked in between. If the row was discarded or settled
     // meanwhile, writing it again would send a message nobody wants sent.
     let taken = if source.held {
@@ -2883,11 +2910,11 @@ pub fn resubmit_commit(
             "INSERT INTO outbox
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
-              payload, created_at, updated_at)
+              payload, may_have_arrived, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', 1,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8),
-                     ?9,
+                     ?9, ?10,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
@@ -2900,6 +2927,7 @@ pub fn resubmit_commit(
                 &source.staged_files,
                 format!("+{QUEUE_EXPIRY_HOURS} hours"),
                 &source.payload,
+                in_doubt,
             ],
         )
         .map_err(|_| journal_error())?;
@@ -6463,6 +6491,39 @@ mod tests {
                 .code,
             "invalid_payload"
         );
+    }
+
+    /// The mark follows the message wherever it waits, and a discard tells it.
+    #[test]
+    fn a_discard_says_that_the_message_may_have_arrived() {
+        for doubted in [false, true] {
+            let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+            let (context, _) = remote_fixture(&mut journal);
+            let operation_id = Uuid::new_v4().to_string();
+            send_remote(
+                journal.connection_mut(),
+                &context,
+                &send_fields(&operation_id, true, "synthetic"),
+            )
+            .unwrap();
+            if doubted {
+                doubt_queued(journal.connection()).unwrap();
+            }
+            let entry = queue_entry(journal.connection(), &operation_id)
+                .unwrap()
+                .unwrap();
+            hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+            assert_eq!(
+                may_have_arrived(journal.connection(), &operation_id).unwrap(),
+                doubted,
+                "held"
+            );
+            let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+            resubmit_commit(journal.connection_mut(), &source).unwrap();
+            let answer = discard(journal.connection_mut(), &operation_id).unwrap();
+            assert_eq!(answer["state"], "queued");
+            assert_eq!(answer["may_have_arrived"], doubted);
+        }
     }
 
     #[test]

@@ -1490,6 +1490,21 @@ mod linux {
         assert_eq!(resolution_row.1, "resolution");
 
         // Every peer message has exactly one ingest row in the receiving home.
+        // Each remembers the share that has it.
+        for table in ["legacy_ingest", "legacy_publish WHERE state = 'published'"] {
+            let (known, all): (i64, i64) = journal(&owner.home)
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FILTER (WHERE share_channel_id IN
+                             (SELECT legacy_channel_id FROM legacy_attachments)), count(*)
+                         FROM {table}"
+                    ),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("shares");
+            assert!(known > 0 && known == all, "{table}: {known} of {all}");
+        }
         assert_eq!(
             count(&journal(&owner.home), "legacy_ingest", &owner_channel),
             1

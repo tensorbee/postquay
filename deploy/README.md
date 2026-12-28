@@ -86,6 +86,9 @@ pass. It never fetches a binary, never writes a secret and never applies the
 firewall.
 
 You can run it again, for example with a new binary or another `--admin-cidr`.
+Before you run it with a new binary, follow [Before an upgrade](rollback.md#before-an-upgrade).
+The new version may change the database when it starts, and the old version
+cannot read it after that. A backup is then the only way back.
 It then replaces the binary, the Caddyfile, the unit and the firewall file. It
 keeps `/etc/postquay/server.toml` with every setting in it, such as a legal
 hold, and stops if the address there is not the one of `--domain`. Only

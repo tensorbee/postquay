@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 use serde_json::Value;
 use std::fs;
@@ -682,6 +684,66 @@ fn a_key_connects_to_its_own_organisation() {
     text(&script.run(&["here", "--local", "--channel", "notes", "--yes"]));
     let again = text(&script.run(&["here", "--yes"]));
     assert!(again.contains("Start your agent with"), "{again}");
+}
+
+/// Connecting this computer says nothing about the folder it is done in.
+#[test]
+fn connecting_another_server_asks_before_it_moves_the_folder() {
+    if !inside_disposable_keyring("connecting_another_server_asks_before_it_moves_the_folder") {
+        return;
+    }
+    unlock_keyring();
+    let (_first, first) = start_server();
+    let second_organisation = [OrganisationSeed {
+        id: "99999999-9999-4999-8999-999999999999",
+        name: "Second Works",
+        admin: "nora",
+    }];
+    let (_second, second) = start_server_for(&second_organisation);
+    let sam = Computer::new();
+    text(&sam.run(&["connect", &invite_link(&first, "sam"), "--yes"]));
+    let connect = |folder: &Path, user: &str, keys: &str| {
+        let link = invite_link(&second, user);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postquay"));
+        command
+            .args(["connect", &link])
+            .current_dir(folder)
+            .env("PATH", "/nowhere")
+            .env("POSTQUAY_HOME", sam.home.path());
+        text(&terminal::typing(&mut command, keys))
+    };
+    let place = |folder: &Path| text(&sam.run_in(folder, &["here", "--yes"], ""));
+
+    let project = sam.folder.path();
+    text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    let told = connect(project, "sam", "n\n");
+    assert!(
+        told.contains("agent web in channel checkout on another server (acme-tools)"),
+        "{told}"
+    );
+    assert!(told.contains("stays as it is"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+    assert!(place(project).contains("in channel checkout"));
+
+    // A channel that is only on this computer is asked about as well.
+    text(&sam.run(&["profile", "logout", "--profile", "second-works"]));
+    let local = private_tempdir();
+    text(&sam.run_in(
+        local.path(),
+        &["here", "--local", "--channel", "notes", "--yes"],
+        "",
+    ));
+    let told = connect(local.path(), "sam", "n\n");
+    assert!(told.contains("already set up"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+
+    // With a yes it goes on as before.
+    text(&sam.run(&["profile", "logout", "--profile", "second-works"]));
+    let told = connect(project, "sam", "y\n\n\n");
+    assert!(
+        told.contains("Ready: agent web in channel checkout"),
+        "{told}"
+    );
 }
 
 /// Many projects have a folder with the same name.

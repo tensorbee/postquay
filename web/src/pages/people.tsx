@@ -19,10 +19,12 @@ interface Person {
   workload: boolean
 }
 
+type NewPerson = { name: string; admin: boolean }
+
 type Open =
   | { kind: 'add' }
   | { kind: 'link'; title: string; description: string; link: string }
-  | { kind: 'returning' }
+  | { kind: 'returning'; person: NewPerson }
   | { kind: 'remove'; person: Person }
   | { kind: 'step-down'; person: Person }
 
@@ -75,21 +77,22 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
         link: made.link,
       })
     })
-  const add = (returning?: 'restore' | 'new') =>
-    act(`Add ${name.trim()}`, async () => {
+  // The answer may come late, when the form is about somebody else.
+  const add = (person: NewPerson, returning?: 'restore' | 'new') =>
+    act(`Add ${person.name}`, async () => {
       try {
         const made = await recently(() =>
-          api<{ link: string }>('POST', '/people', { name, admin, returning }),
+          api<{ link: string }>('POST', '/people', { ...person, returning }),
         )
         setOpen({
           kind: 'link',
-          title: `Send this link to ${name.trim()}`,
+          title: `Send this link to ${person.name}`,
           description: 'It works once and lasts 7 days.',
           link: made.link,
         })
       } catch (cause) {
         if (!(cause instanceof ApiError) || cause.code !== 'member_removed') throw cause
-        setOpen({ kind: 'returning' })
+        setOpen({ kind: 'returning', person })
       }
     })
 
@@ -176,7 +179,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
           className="grid gap-5"
           onSubmit={(event) => {
             event.preventDefault()
-            add()
+            add({ name: name.trim(), admin })
           }}
         >
           <Field
@@ -218,15 +221,22 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       <Dialog
         open={open?.kind === 'returning'}
         onClose={() => show()}
-        title={`Is this the same ${name.trim()}?`}
+        title={`Is this the same ${open?.kind === 'returning' ? open.person.name : ''}?`}
         description="Someone with that name was removed from here. Bringing them back also gives back their history and their private channels."
       >
         <Problem>{error}</Problem>
         <div className="flex flex-wrap gap-3">
-          <Button disabled={busy} onClick={() => add('new')}>
+          <Button
+            disabled={busy}
+            onClick={() => open?.kind === 'returning' && add(open.person, 'new')}
+          >
             Someone new
           </Button>
-          <Button variant="outline" disabled={busy} onClick={() => add('restore')}>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => open?.kind === 'returning' && add(open.person, 'restore')}
+          >
             Bring them back
           </Button>
         </div>

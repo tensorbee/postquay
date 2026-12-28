@@ -1,0 +1,175 @@
+{
+ "summary": "The assigned parts of src/service.rs were read in full. The earlier fixes checked here hold. Two defects remain, both about repeating a change whose answer was not seen: an override or duty with a lost answer is reported as not done (P3), and a repeated release or effect resolution is refused although it succeeded (P4). Nothing found loses, duplicates or misroutes messages.",
+ "findings": [
+  {
+   "id": "LC21C-01",
+   "title": "An override or duty whose answer was lost is reported as 'the server is unreachable; retry', although it may have been committed",
+   "category": "functional correctness / retry ambiguity",
+   "location": "src/workers.rs:2516-2539 (WorkerRequest::DutyCreate, CoordinatorOverride), 1794-1833 (RenameAgent, AssignAgent, PatchDevice); src/service.rs remote_failure_body, DeferredKind::DutyCreate/CoordinatorOverride/Rename/Assign/DeviceLabel in resolve_deferred",
+   "evidence": "The five workers call remote_body directly. call_with_token (src/workers.rs:3009) maps every transport error, also a read timeout after the request was sent, to WorkerFailure::Unavailable. resolve_deferred passes that to remote_failure_body(.., Command), which answers service_unavailable, retryable, 'The remote service is unreachable; retry when it is available.' without operation_id and without details.may_have_happened. Every sibling change (transition, coordinator request/grant/policy, leave, trim, cancel, policy, archive, restore, purge, purge approval) uses mutation_with_recovery, which looks the receipt up and otherwise returns Uncertain. The server writes the receipt that this lookup needs for an override (src/server/transitions.rs override_proposal, write_receipt KIND_OVERRIDE) and for a duty (src/server/duties.rs). changes_the_server() lists all five kinds, so the 75 s time limit says 'may have happened', but the HTTP limit is 30 s (src/client/http.rs:14) and is met first. docs/agents.md says that a transition, leave or coordinator mutation whose commit response is lost is reconciled inside the deferred command.",
+   "reproduction": "By reading, not run. 1) An administrator runs `coordination override ...`. 2) The server commits the approved proposal, but the connection breaks or the answer takes longer than 30 s. 3) The command answers service_unavailable, 'unreachable; retry'. 4) The same command is repeated: service::coordination_override makes a new operation ID each time (Uuid::new_v4), so the server finds no receipt and refuses with stale_preview, because the first run consumed the preview. The operator then makes a new preview and overrides a second time. For `coordination duty create` the repeat answers duty_exists.",
+   "root_cause": "These requests were not moved to mutation_with_recovery, and the operation ID made for override and duty is dropped from the failure answer.",
+   "impact": "The operator is told that an audited administrative change did not happen when it did. Following the advice leads to a misleading refusal, and possibly to a second override of the same work. Nothing in the answer allows a lookup. A rename or assignment repeated with the same --operation-id and a repeated device label are harmless; there only the statement is wrong. No message is lost.",
+   "recommendation": "Run DutyCreate and CoordinatorOverride through mutation_with_recovery with the operation ID in their body, and answer Uncertain with with_operation_id, as TransitionApply does. Do the same for RenameAgent and AssignAgent if their receipts can be read by the same lookup. For PatchDevice, or wherever there is no receipt, add may_have_happened to the Unavailable answer of a kind for which changes_the_server is true.",
+   "tradeoffs": "One more request after a failure. A server that was never reached is then reported as uncertain (exit 7) instead of unavailable (exit 4), as for the sibling commands.",
+   "verification": "A worker test with a remote whose transition_override and duty_create return a transport error: with a stored receipt the outcome is the committed result, without one it is Uncertain. A service test that the answer carries the operation ID.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC21C-02",
+   "title": "Repeating a finished release or effect resolution with the same operation ID is refused, and a released lease is called superseded",
+   "category": "idempotency",
+   "location": "src/service.rs release_lease_command (lease.state match, line 14046) and effect_resolve_command (line 14259)",
+   "evidence": "release_lease_command accepts only a lease whose local state is active; every other state except expired falls to `_ => return Err(lease_superseded())`, also `released`, with the text 'a newer fencing number superseded it'. effect_resolve_command refuses when effect.resolution.is_some(). Both checks run before the operation ID is sent, so the server's stored receipt for the same ID (src/server/claims.rs release and resolve_effect, `outcome.replayed = true`) is never reached. The local state changes without the caller having seen the answer: keep_for_a_late_result keeps ReleaseLease and EffectResolve for LATE_RESULT_TIMEOUT (600 s) after the caller was told service_unavailable with may_have_happened, and resolve_deferred then stores the result.",
+   "reproduction": "By reading, not run. 1) `agent release LEASE --stdin` with an operation ID waits behind other jobs of a slow server for more than 75 s, or its process is ended while it waits. 2) The worker's answer arrives and the lease is stored as released. 3) The agent repeats the command with the same operation ID and gets lease_superseded instead of its receipt. The same steps with `agent effect resolve` give invalid_effect_state.",
+   "root_cause": "The local precondition is checked without first telling a repeat from a new request. PQ-007 and LC13-02 repaired the same order for thread resolutions.",
+   "impact": "An agent that repeats as the skill tells it to is told that somebody else took its work, or that its resolution is not allowed, although its own request succeeded. No state is damaged, and `agent receipt OPERATION_ID` still finds the result.",
+   "recommendation": "Let a release of a lease that is locally released go to the server, which answers a repeat from its receipt and a second release with `released`. Let a resolution of an effect already settled with the same resolution go through as well, or answer it locally as replayed. At least give a released lease its own words.",
+   "tradeoffs": "A repeat costs one request. If the server session has ended meanwhile, a repeated release is answered session_closed, so a local answer for a released lease may be simpler.",
+   "verification": "Dispatch a release for a lease whose local state is released, and a resolution for an effect with the same stored resolution; neither may answer lease_superseded or invalid_effect_state. A different resolution must still be refused.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One place decides which deferred commands change the server, without a default, so a new kind has to be classified.",
+  "Late answers to changes are still applied after the caller was told about the delay.",
+  "Pages fetched before a detach, a repair or a newer removal revision are discarded instead of applied.",
+  "A 404 never counts as proof of a purge, and unsent work is held rather than deleted.",
+  "Background work is limited per profile and in total, and work without a place is kept for later."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs assigned lines",
+   "depth": "full",
+   "note": "Read: 1731-2984, 12404-12696, 12801-12914, 13111-13674, 13749-16596, 17011-17698, 17789-19010, 19263-20722, 20794-21005, 21291-21767."
+  },
+  {
+   "module": "src/service.rs other lines",
+   "depth": "partial",
+   "note": "Followed calls only: 885-1012, 1401-1423, 3126-3261, 3679-3703, 6493-6586, 8560-8640, 9190-9255, 11624-11677, 12690-12802, 12914-13110, 17698-17790, and the tests named below. Everything else not read."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "Lines 1-420; tests skimmed."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime state, lines 270-800 only."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Registry, recovery of lost answers, receipts, reconciliation and the request arms that my lines submit."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "complete_remote_channel, adopt_remote_channel, free_the_name, delete_pending_channel, channel_list."
+  },
+  {
+   "module": "src/server (claims, transitions, duties, routes/messages)",
+   "depth": "partial",
+   "note": "Only release, renew, resolve_effect, override_proposal, duty creation and the receipt lookup, to check what a repeat gets."
+  },
+  {
+   "module": "src/journal.rs, src/messages.rs, src/domain.rs, src/contract.rs, src/ipc, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Belong to the other parts of this pass; single functions were looked up by search."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "full",
+   "note": "Refused before the request and again before the answer is stored, with a check of the removal revision. The test fails without the first check; the second has none, as stated."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "partial",
+   "note": "detach accepts a detached channel with remove_cache; tests/detach.rs seeds a message and asserts that it is gone and detached_at is unchanged. The transaction itself was not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "share_in_use excludes retired attachments; used when a policy is enabled and in only_copy_here before each scheduled run. The test covers pause, refusal and switching off."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "full",
+   "note": "Session failures with not_found call ask_whether_removed, limited to running channels without a probe in flight. The test exists; its body was not read."
+  },
+  {
+   "module": "ARCH20-001",
+   "depth": "partial",
+   "note": "Renew, release and effect record compare the lease's agent with the session's; effect resolve sends agent_id when another agent recorded it. Server half not re-read in full."
+  },
+  {
+   "module": "C20-OPS-001",
+   "depth": "partial",
+   "note": "background_start uses process_group(0) on Unix and a no-window flag on Windows. Callers not checked."
+  },
+  {
+   "module": "LC6-01",
+   "depth": "full",
+   "note": "The channel is released from inflight before anything can fail, and each error path schedules another fetch."
+  },
+  {
+   "module": "LC6-02",
+   "depth": "full",
+   "note": "not_found settles only a local uncertain effect; the test shows that forbidden does not."
+  },
+  {
+   "module": "LC5-02",
+   "depth": "full",
+   "note": "forget_effect removes only an intent created by the same call, when nothing was submitted."
+  },
+  {
+   "module": "LC12-02",
+   "depth": "full",
+   "note": "Read errors in the purge, retirement and follow-up passes schedule a retry instead of counting as checked."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "adopt_remote_channel frees the name; apply_reconcile goes on after channel_exists or invalid_name."
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "full",
+   "note": "operation_conflict keeps the pending row and the reconciliation brings the channel in."
+  },
+  {
+   "module": "LC19-02",
+   "depth": "partial",
+   "note": "Ticket, preview, lease, effect and job IDs in my lines go through standard_id or optional_uuid. Session commands not re-read."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "The roster counts bindings with the local channel ID."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "The preview command is separate, takes only action override and adds the phrase. See LC21C-01 for the answer to a lost override."
+  }
+ ],
+ "checks_run": [
+  "Static reading and text search only",
+  "The report was parsed and compared with the required keys and enumerations of schema.json"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; both findings are traced in code, not reproduced.",
+  "Only the findings listed in coverage were verified; the list of earlier findings was read shortened for the local core and by search for the rest.",
+  "changes.diff, evidence.md, baseline.md and coverage.md were not read."
+ ],
+ "release_blockers": []
+}

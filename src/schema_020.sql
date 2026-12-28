@@ -73,6 +73,27 @@ CREATE INDEX outbox_by_operation ON outbox(operation_id);
 ALTER TABLE outbox ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
     CHECK(may_have_arrived IN (0, 1));
 
+-- The same mark for a draft that was held after that.
+ALTER TABLE held_drafts ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
+    CHECK(may_have_arrived IN (0, 1));
+
+-- A channel can be moved to another old share. Which share holds a message tells
+-- whether it has a second copy. What was copied before the share of now was
+-- attached is of a share nobody knows any more, and stays without one.
+ALTER TABLE legacy_ingest ADD COLUMN share_channel_id TEXT;
+ALTER TABLE legacy_publish ADD COLUMN share_channel_id TEXT;
+
+UPDATE legacy_ingest SET share_channel_id = (
+    SELECT a.legacy_channel_id FROM legacy_attachments a
+    WHERE a.channel_id = legacy_ingest.channel_id
+      AND a.attached_at <= legacy_ingest.ingested_at);
+
+UPDATE legacy_publish SET share_channel_id = (
+    SELECT a.legacy_channel_id FROM legacy_attachments a
+    WHERE a.channel_id = legacy_publish.channel_id
+      AND a.attached_at <= legacy_publish.published_at)
+WHERE state = 'published';
+
 CREATE TABLE legacy_quarantine_new (
     cutover_id TEXT NOT NULL REFERENCES legacy_cutovers(cutover_id) ON DELETE CASCADE,
     item_id TEXT NOT NULL CHECK(length(item_id) = 36),

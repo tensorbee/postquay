@@ -692,6 +692,54 @@ fn a_sign_in_that_ended_while_a_request_waited_gives_nothing() {
     }
 }
 
+/// Taking something away needs no recent sign-in, but it does need one.
+#[test]
+fn a_change_that_waited_behind_the_sign_out_is_not_made() {
+    let server = start();
+    let code = invite(server.address, "sam", None);
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": code, "password": "a synthetic pass phrase"}),
+    );
+    let browser = password_browser(&server, &joined);
+    let nobody = "00000000-0000-4000-8000-00000000dead";
+    let of = |kind: &str| format!("/web/api/{kind}/{nobody}");
+    let (person, computer, key, passkey) =
+        (of("people"), of("computers"), of("keys"), of("passkeys"));
+    let asks = [
+        ("PATCH", "/web/api/organisation", json!({"name": "Other"})),
+        ("PATCH", person.as_str(), json!({"state": "disabled"})),
+        ("DELETE", computer.as_str(), json!({})),
+        ("DELETE", key.as_str(), json!({})),
+        ("DELETE", passkey.as_str(), json!({})),
+    ];
+    let mut database = rusqlite::Connection::open(server.database()).expect("database");
+    database
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    for (method, path, body) in &asks {
+        let held = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("hold");
+        let answer = std::thread::scope(|scope| {
+            let asked = scope.spawn(|| browser.change(method, path, body.clone()));
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            held.execute(
+                "UPDATE web_sessions SET revoked_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .expect("sign out");
+            held.commit().expect("release");
+            asked.join().expect("answer")
+        });
+        assert_eq!(answer.status, 401, "{path} {}", answer.body);
+        database
+            .execute("UPDATE web_sessions SET revoked_at = NULL", [])
+            .expect("signed in");
+    }
+}
+
 /// The whole life of a password: chosen from a link, used to sign in and change
 /// things, changed, and replaced by an administrator's link.
 #[test]

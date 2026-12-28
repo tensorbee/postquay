@@ -693,6 +693,7 @@ struct Name {
 async fn rename(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     body: Option<Json<Name>>,
 ) -> Reply {
     let name = people::clean_name(
@@ -703,6 +704,7 @@ async fn rename(
         &state,
         move |connection, now| {
             in_transaction(connection, |transaction| {
+                sessions::goes_on(transaction, &session.session_hash, now)?;
                 require_admin(transaction, &context)?;
                 transaction
                     .execute(
@@ -950,9 +952,10 @@ async fn change_person(
         move |connection, now| {
             let allowed = |transaction: &Transaction<'_>| {
                 if gives {
-                    sessions::still_recent(transaction, &session, now)?;
+                    sessions::still_recent(transaction, &session, now)
+                } else {
+                    sessions::goes_on(transaction, &session.session_hash, now)
                 }
-                Ok(())
             };
             tenancy::patch_member_if(
                 connection,
@@ -1033,12 +1036,14 @@ async fn add_computer(
 async fn remove_computer(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     Path(device_id): Path<String>,
 ) -> Response {
     write(
         &state,
         move |connection, now| {
             in_transaction(connection, |transaction| {
+                sessions::goes_on(transaction, &session.session_hash, now)?;
                 let mine: bool = transaction
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM devices
@@ -1145,12 +1150,14 @@ async fn add_key(
 async fn remove_key(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     Path(key_id): Path<String>,
 ) -> Response {
     write(
         &state,
         move |connection, now| {
             in_transaction(connection, |transaction| {
+                sessions::goes_on(transaction, &session.session_hash, now)?;
                 let mine = people::list_keys(transaction, &context.org.org_id)?
                     .iter()
                     .any(|key| key.key_id == key_id && key.account_id == context.account_id);
@@ -1223,12 +1230,12 @@ async fn add_passkey(
 
 async fn remove_passkey(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
     Path(passkey_id): Path<String>,
 ) -> Response {
     write(
         &state,
-        move |connection, now| sessions::remove_passkey(connection, &context, &passkey_id, now),
+        move |connection, now| sessions::remove_passkey(connection, &session, &passkey_id, now),
         |()| done(),
     )
     .await

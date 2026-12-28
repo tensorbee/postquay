@@ -338,11 +338,15 @@ pub enum WorkerRequest {
     /// Create one named duty (F-035).
     DutyCreate {
         channel_id: String,
+        /// Also in the body. A lost answer is looked up by it.
+        operation_id: String,
         body: Value,
     },
     /// Apply an operator override (F-035).
     CoordinatorOverride {
         channel_id: String,
+        /// Also in the body. A lost answer is looked up by it.
+        operation_id: String,
         body: Value,
     },
     /// Reserve one manifest entry on the server (F-029).
@@ -2513,30 +2517,34 @@ fn run_job(
                 Err(failure) => WorkerReport::failed(failure),
             }
         }
-        WorkerRequest::DutyCreate { channel_id, body } => {
-            match remote_body(cache, identity, store, remote, |token| {
-                remote.duty_create(&identity.origin, token, &channel_id, &body)
-            }) {
-                Ok(body) => WorkerReport {
-                    outcome: WorkerOutcome::DutyCreated(body),
-                    status: WorkerStatus::Connected,
-                    last_sync: Some(now_text()),
-                },
-                Err(failure) => WorkerReport::failed(failure),
-            }
-        }
-        WorkerRequest::CoordinatorOverride { channel_id, body } => {
-            match remote_body(cache, identity, store, remote, |token| {
-                remote.transition_override(&identity.origin, token, &channel_id, &body)
-            }) {
-                Ok(body) => WorkerReport {
-                    outcome: WorkerOutcome::CoordinatorOverridden(body),
-                    status: WorkerStatus::Connected,
-                    last_sync: Some(now_text()),
-                },
-                Err(failure) => WorkerReport::failed(failure),
-            }
-        }
+        WorkerRequest::DutyCreate {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.duty_create(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::DutyCreated(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
+        WorkerRequest::CoordinatorOverride {
+            channel_id,
+            body,
+            operation_id,
+        } => match mutation_with_recovery(cache, identity, store, remote, &operation_id, |token| {
+            remote.transition_override(&identity.origin, token, &channel_id, &body)
+        }) {
+            Ok(body) => WorkerReport {
+                outcome: WorkerOutcome::CoordinatorOverridden(body),
+                status: WorkerStatus::Connected,
+                last_sync: Some(now_text()),
+            },
+            Err(failure) => WorkerReport::failed(failure),
+        },
         WorkerRequest::ReserveUpload {
             channel_id,
             agent_id,
@@ -6865,6 +6873,66 @@ mod tests {
             Some("00000000-0000-4000-8000-0000000000f1"),
             "the lookup reuses the mutation's operation ID"
         );
+    }
+
+    /// The operator would do it a second time after reading that it failed.
+    #[test]
+    fn a_dropped_override_or_duty_is_settled_from_its_receipt() {
+        let operation_id = "00000000-0000-4000-8000-0000000000f1";
+        let files = crate::file_io::FilePool::start(
+            crate::file_io::FILE_THREADS,
+            crate::file_io::FILE_QUEUE,
+            Arc::new(crate::file_io::RealFs),
+        )
+        .expect("file pool");
+        let (events, _receiver) = mpsc::channel();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store");
+        for (receipt, settled) in [
+            (mutation_receipt_response as fn() -> HttpResponse, true),
+            (not_found, false),
+        ] {
+            for duty in [false, true] {
+                let (channel_id, operation_id) = ("channel".to_owned(), operation_id.to_owned());
+                let body = serde_json::json!({});
+                let request = if duty {
+                    WorkerRequest::DutyCreate {
+                        channel_id,
+                        operation_id,
+                        body,
+                    }
+                } else {
+                    WorkerRequest::CoordinatorOverride {
+                        channel_id,
+                        operation_id,
+                        body,
+                    }
+                };
+                let (mut cache, mut sessions) = cached_state();
+                let report = run_job(
+                    &mut cache,
+                    &mut sessions,
+                    &identity(),
+                    &store,
+                    &NoAuth,
+                    &DroppedMutation::with_receipt(receipt),
+                    &files,
+                    &events,
+                    request,
+                );
+                match report.outcome {
+                    WorkerOutcome::DutyCreated(body)
+                    | WorkerOutcome::CoordinatorOverridden(body) => {
+                        assert!(settled);
+                        assert_eq!(body["replayed"], true);
+                    }
+                    WorkerOutcome::Failed(WorkerFailure::Uncertain) => assert!(!settled),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

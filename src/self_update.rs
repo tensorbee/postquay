@@ -1926,13 +1926,7 @@ pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, Erro
     };
     // The update paused a running service while it worked. Here that service is
     // the one that starts, so the pause ends with the update, however it ended.
-    let pause_is_ours = read_pending(&root)?.is_some_and(|pending| {
-        pending.prior_service_state == "running"
-            && !matches!(
-                pending.phase.as_str(),
-                PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK
-            )
-    });
+    let pause_is_ours = holds_a_pause(&root)?;
     // Before the update is marked as finished: after that nothing tells any more
     // whose pause it was. Nothing is sent until this start is through.
     if pause_is_ours {
@@ -1945,7 +1939,34 @@ pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, Erro
     recovered
 }
 
+/// True while an unfinished update answers for the pause of a service that was
+/// running.
+fn holds_a_pause(root: &Path) -> Result<bool, ErrorBody> {
+    Ok(read_pending(root)?.is_some_and(|pending| {
+        pending.prior_service_state == "running"
+            && !matches!(
+                pending.phase.as_str(),
+                PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK
+            )
+    }))
+}
+
 fn recover_pending_locked(
+    root: &Path,
+    state_dir: &Path,
+    spawn_service: bool,
+) -> Result<Option<String>, ErrorBody> {
+    // `service start` ends the pause itself, before it gets here.
+    let paused = spawn_service && holds_a_pause(root)?;
+    let recovered = recover_pending_steps(root, state_dir, spawn_service);
+    // Once the update is over, nothing tells any more whose pause it was.
+    if paused && !holds_a_pause(root).unwrap_or(true) {
+        let _ = service::resume();
+    }
+    recovered
+}
+
+fn recover_pending_steps(
     root: &Path,
     state_dir: &Path,
     spawn_service: bool,
@@ -2933,7 +2954,12 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             // Best effort: keep the current release active again.
             // While its service may still run, the release that was put in place
             // stays. It is written down as the current one already.
-            let held = stop_service_and_hold(&state_dir).map_err(|_| still_running(&previous))?;
+            let held = stop_service_and_hold(&state_dir).map_err(|_| {
+                if prior_state == "running" {
+                    let _ = service::resume();
+                }
+                still_running(&previous)
+            })?;
             let _ = activate_release(
                 &root,
                 &state.current_version,
@@ -3484,6 +3510,11 @@ pub fn continue_as_current() -> Result<(), ErrorBody> {
 fn restart_prior_service(prior: &str, paused: bool, spawn: bool) -> Result<(), ErrorBody> {
     if !spawn || !(prior == "running" || prior == "paused") {
         return Ok(());
+    }
+    // The pause outlives the service, and the update is over. End it before the
+    // start, which may fail or take longer than this waits.
+    if prior == "running" && !paused {
+        let _ = service::resume();
     }
     let root = managed_install_root().ok_or_else(update_unmanaged)?;
     spawn_daemon(&root.join("current").join(BIN_NAME))?;

@@ -27,6 +27,8 @@ pub(super) struct HereOptions {
     agent: Option<String>,
     local: bool,
     yes: bool,
+    /// `profile` was connected just now, and nobody asked to move this folder.
+    just_connected: bool,
 }
 
 pub(super) struct WebOptions {
@@ -84,6 +86,7 @@ pub(super) fn route_here(args: &[String]) -> Route {
                 agent: values.remove("agent"),
                 local: switches.contains("local"),
                 yes: switches.contains("yes"),
+                just_connected: false,
             })
         }
         _ => Route::Failure(ErrorBody::unsupported()),
@@ -358,6 +361,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
             agent: None,
             local: false,
             yes: false,
+            just_connected: true,
         }));
     }
     println!("In a project folder, run: postquay here");
@@ -667,7 +671,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
 
     let changes = options.channel.is_some()
         || options.agent.is_some()
-        || options.profile.is_some()
+        || (options.profile.is_some() && !options.just_connected)
         || options.local;
     let found = service::folder_binding(&folder.to_string_lossy()).map_err(service_failure)?;
     let current = if options.channel.is_some() && error_code(&found) == "ambiguous_binding" {
@@ -678,16 +682,34 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         // A parent folder that is set up says nothing about this one.
         read_binding(&data(Ok(found))?).filter(|binding| binding.folder == folder)
     };
+    // The folder works with another server. Moving it takes its agent out of
+    // that channel.
+    let elsewhere = current.as_ref().filter(|binding| {
+        options.just_connected && binding.profile.is_some() && binding.profile != options.profile
+    });
     let mut profile = None;
     if let Some(binding) = current.as_ref().filter(|_| !changes)
         && binding.profile.is_some()
+        && elsewhere.is_none()
     {
         // Nothing arrives, and nothing can be joined, while this computer is
         // signed out.
         choose_profile(binding.profile.clone())?;
     }
     let left = current.as_ref().filter(|binding| !changes && binding.left);
-    if let Some(binding) = left {
+    if let Some(binding) = elsewhere {
+        println!(
+            "This folder is already set up: agent {} in channel {} on another server ({}).",
+            binding.agent,
+            binding.channel,
+            binding.profile.as_deref().unwrap_or_default()
+        );
+        if !ask_yes("Use the server you just connected instead?") {
+            println!("This folder stays as it is.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        profile = choose_profile(options.profile)?;
+    } else if let Some(binding) = left {
         println!(
             "This folder belongs to agent {} in channel {}, but you are no longer in that channel, so nothing arrives.",
             binding.agent, binding.channel
@@ -713,7 +735,11 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         if binding.profile.is_none() {
             // The folder works without a server. When none can be chosen, there
             // is just none to offer.
-            profile = offered_profile()?;
+            profile = if options.just_connected {
+                options.profile.clone()
+            } else {
+                offered_profile()?
+            };
         }
         if binding.archived {
             println!(

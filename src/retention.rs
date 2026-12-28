@@ -2674,8 +2674,9 @@ mod tests {
             connection
                 .execute(
                     "INSERT INTO legacy_publish
-                     (channel_id, message_id, state, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                     (channel_id, message_id, state, created_at, updated_at, share_channel_id)
+                     VALUES (?1, ?2, ?3, ?4, ?4,
+                             (SELECT legacy_channel_id FROM legacy_attachments))",
                     params![channel_id, thread, state, now],
                 )
                 .expect("publish row");
@@ -2683,6 +2684,56 @@ mod tests {
         let preview =
             local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
         assert_eq!(reason(&preview, "local_only_history"), 2);
+        // Another share never had what went to the first one.
+        let move_to = |share: &str| {
+            connection
+                .execute(
+                    "UPDATE legacy_attachments SET legacy_channel_id = ?1",
+                    [share],
+                )
+                .expect("another share");
+        };
+        let first: String = connection
+            .query_row(
+                "SELECT legacy_channel_id FROM legacy_attachments",
+                [],
+                |row| row.get(0),
+            )
+            .expect("share");
+        // One was read from it, and one was imported from it.
+        connection
+            .execute(
+                "INSERT INTO legacy_ingest (channel_id, legacy_message_id, message_id,
+                     sender_role, ingested_at, share_channel_id)
+                 VALUES (?1, ?2, ?2, 'OWNER', ?3, ?4)",
+                params![channel_id, threads[0], now, first],
+            )
+            .expect("read");
+        let batch = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO legacy_import_batches (batch_id, channel_id, legacy_channel_id,
+                     share_root, role_map_json, state, started_at)
+                 VALUES (?1, ?2, ?3, '/synthetic/share', '{}', 'complete', ?4)",
+                params![batch, channel_id, first, now],
+            )
+            .expect("batch");
+        connection
+            .execute(
+                "INSERT INTO legacy_import_messages (channel_id, legacy_message_id, message_id,
+                     thread_id, sender_role, legacy_created_at, batch_id, imported_at)
+                 VALUES (?1, ?2, ?2, ?2, 'OWNER', ?3, ?4, ?3)",
+                params![channel_id, threads[1], now, batch],
+            )
+            .expect("imported");
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 0);
+        move_to(&uuid::Uuid::new_v4().to_string());
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 3);
+        move_to(&first);
         // After a cutover the share is out of use, so nothing has a second copy.
         connection
             .execute("UPDATE legacy_attachments SET state = 'retired'", [])

@@ -1,0 +1,713 @@
+{
+ "summary": "Operations and supply chain, cycle 21. The earlier fixes in this area are in the current code; one is incomplete: after a failed update the updater can leave its own pause behind (C21-OPS-001, P3). Two optional improvements: a missing reference to the backup step in the upgrade guide, and a missing cleanup in a rare restore failure. No P0, P1 or P2 was found. Everything comes from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C21-OPS-001",
+   "title": "After a failed update or rollback the service can stay paused for good, because the updater forgets that the pause was its own (C5-OPS-004 is incomplete)",
+   "category": "reliability",
+   "location": "src/self_update.rs: restart_prior_service (3484-3495), finish_replacement (2529-2566), run_update (2335-2384), rollback (2890-2968), recover_pending_before_start (1927-1943)",
+   "evidence": "run_update and stop_for_rollback call service::pause() when the service was running. The pause is durable: it is written to lifecycle.json (src/service.rs 3054-3080 and 7023). On a failure the old service is started by restart_prior_service, which does spawn_daemon()?, then wait_service_running()? (30 s), and only after that service::resume(). All its callers discard the result with `let _ =`. If the start fails or takes longer than 30 s, resume is never called; end_pending / fail_pending then mark the update as failed. The only other place that clears the pause, recover_pending_before_start, does so only while the journal phase is not committed, failed or rolled_back, and while the updater still runs it returns early with update_in_progress. So after that no start clears it. A later update reads the prior state as `paused` and keeps it on purpose. In rollback(), a failed stop in the health-failure branch (`stop_service_and_hold(...).map_err(...)?`) also leaves without a resume, and end_pending follows.",
+   "reproduction": "Traced in the code, not run. 1. The service runs, not paused. 2. `postquay self update` installs a release that fails its check. 3. The restored old service needs more than 30 s until it answers, for example on a very busy computer or with a slow disk (the same cause may have failed the check of the new release). 4. The command reports that the previous release remains active. 5. The old service comes up a little later; `postquay service state` says paused: true. 6. Restart the service or the computer: it is still paused, and nothing is sent until somebody runs `postquay service resume`.",
+   "root_cause": "Clearing the updater's own pause depends on the restarted service answering in time, and the record of whose pause it is ends with the update even when the pause was not cleared.",
+   "impact": "Messages stop flowing after a failed update, and the command does not say so. `postquay doctor` shows `paused` with the result ok. It needs a slow or failed start on top of a failed update, so it is rare; nothing is lost, and `service resume` repairs it.",
+   "recommendation": "Clear the updater's own pause in lifecycle.json while the state lock is still held, before the old program is started (as recover_pending_before_start does), in every failure path where the prior state was `running`. Where the lock cannot be had, keep the ownership of the pause in the update journal until it has been cleared, and name the pause and `postquay service resume` in the error.",
+   "tradeoffs": "The restarted old service sends queued messages at once instead of after its handshake. That is right here, because it is the program that was in use before.",
+   "verification": "A test like a_failed_update_starts_the_previous_service_again in tests/self_update.rs in which the start of the old service fails or answers late (a shorter limit for the test), then start the service again and expect paused: false. The same for a rollback. The present test covers only an old service that answers in time.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C21-OPS-002",
+   "title": "The deployment guide offers a second run of provision.sh for a new binary without saying to make a backup first",
+   "category": "operations",
+   "location": "deploy/README.md section 2 (line 88); deploy/provision.sh (check-config step and the final `systemctl restart postquay.service`); deploy/rollback.md, Before an upgrade",
+   "evidence": "README section 2 says: `You can run it again, for example with a new binary`, and lists what is replaced. provision.sh then installs the binary and restarts the service, and the start migrates the database, forward only. The check before it can print `schema N; it will be migrated to M on start` (src/server/check.rs 225-229), but the script goes on without stopping. The step to take a backup first is only in rollback.md; section 2 does not refer to it, and I found no automatic copy before a migration. The script keeps the old program as postquay.previous, which refuses the migrated database with unsupported_schema.",
+   "reproduction": "Read in the files, not run. 1. A server runs release A. 2. Follow README section 2 with the binary of release B, which has a newer schema. 3. The database is migrated on the restart. 4. Release B turns out to be faulty. 5. Put postquay.previous back: it refuses the database. Without a backup from before step 2 there is no way back.",
+   "root_cause": "The upgrade instruction and its precondition are in two documents without a link at the place where the upgrade is done.",
+   "impact": "An operator who follows the guide can lose the way back to the previous release, or has to use an older backup and lose the messages since then.",
+   "recommendation": "Add one sentence to README section 2: before a new binary, do `Before an upgrade` in rollback.md. Better still, let provision.sh stop when the check reports a migration, unless the operator confirms that a backup exists.",
+   "tradeoffs": "With the stop in the script, an upgrade needs one more option. The sentence alone costs nothing.",
+   "verification": "Read section 2 again. If the script gets the stop: a run over a database with an older schema ends before it replaces the binary, and goes on with the option.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C21-OPS-003",
+   "title": "A restore that cannot remove the empty data folder leaves a complete readable copy beside it",
+   "category": "reliability",
+   "location": "src/backup.rs: restore (1123-1131)",
+   "evidence": "After restore_into has succeeded, `std::fs::remove_dir(&target).map_err(|_| BackupError::target_not_empty())?` returns without removing `temporary`. The two neighbouring failures, of restore_into and of the rename, both remove it. The message says that the target must be absent or an empty directory, although it is one. remove_leftover_restores deletes such a folder only during another restore, and only when it is old enough.",
+   "reproduction": "Traced in the code, not run. 1. data_dir is an empty mount point, for example a separate volume at /var/lib/postquay. 2. Run `postquay backup restore` as root. 3. The check for an empty folder passes and the whole set is restored beside it. 4. remove_dir fails because the folder is a mount point. 5. The command says that the target is not empty, and `.postquay.restore-<id>` stays with the database and all files.",
+   "root_cause": "One early return after the staging folder was filled lacks the cleanup that the others have.",
+   "impact": "A decrypted copy of all messages and files stays on the disk of the parent folder and takes up its space, and the message points to the wrong cause. The folder is owner-only (0700), so other users cannot read it.",
+   "recommendation": "Remove `temporary` in this path too, and say that the folder could not be replaced, for example because it is a mount point. Checking this before the restore starts would also save the time.",
+   "tradeoffs": "None of note.",
+   "verification": "A test in which the empty target cannot be removed (for example a parent folder that forbids it after staging, or a function passed in that fails) and that expects no `.restore-` folder afterwards.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Signature, size and SHA-256 of a release are checked again from disk before it is activated.",
+  "The update journal has a recovery for every phase, and the state lock proves that the service is gone before a program or the journal is replaced.",
+  "A journal is restored only from a copy whose checksum matches and only when no newer writes would be lost.",
+  "The server restore verifies every digest, ends sessions, links and tickets, and asks for an independent log of deletions.",
+  "The cutover counts a message as present on the share only through recorded evidence, and checks the share again before activation.",
+  "Actions, images and the compiler are pinned, and a release waits for all checks.",
+  "provision.sh checks the new program and settings before it replaces anything."
+ ],
+ "coverage": [
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "doctor reads the records of the managed install root."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "doctor_check_bounds reads the `data` object and checks schema, protocol and results."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "The manifest is verified before the version is compared."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "The login item uses the `current` link."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "full",
+   "note": "The peer role is the other one for both roles; cutover::peer_role does the same."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "The installer keeps the path edit and the replay floor, and limits the characters of the address."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "The install record is read again after the recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "The copy gives up on a locked database and renews its lease once a minute."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "The check uses SCHEMA_VERSION; pilot-check.sh expects 18, and 018 is the newest schema file."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "Actions and images are pinned by digest, Rust by version and checksum."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "events_work_transferred is in the version 18 list of validate_objects, with the other indexes of that schema."
+  },
+  {
+   "module": "OPS-12",
+   "depth": "partial",
+   "note": "Partly fixed, partly rejected; the reason holds as far as Cargo.lock shows. `cargo tree` was not run."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "full",
+   "note": "The release waits for the checks and sets the build date."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "full",
+   "note": "A start that finishes an update hands over to the new program."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "full",
+   "note": "The updater follows the installer's record."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "full",
+   "note": "doctor reports an open update journal."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "full",
+   "note": "rollback settles an open update first."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "full",
+   "note": "Lease renewal at most once a minute."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "full",
+   "note": "The checksum of the copy is compared before the journal is touched. The restart paths after it have the gap of C21-OPS-001."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "full",
+   "note": "The uninstall waits for the service lock."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "full",
+   "note": "build_export sends a reply only after its parent and thread; what is left goes to quarantine."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "full",
+   "note": "Compiler pinned, date set, cargo deny job present."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "full",
+   "note": "An applied rotation is passed over; new keys are stored only after the health check."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "The restore SQL ends claims and role leases with their sessions."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "The fallback uninstall waits for the lock and asks before it removes anything."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "full",
+   "note": "The exact program path is compared."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "full",
+   "note": "The help text names the current schema."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "full",
+   "note": "recover_pending_before_start clears the updater's pause while the journal is open. The case after the journal was closed is C21-OPS-001."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "full",
+   "note": "build_export leaves out messages that evidence_matches finds on the share."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "full",
+   "note": "The state lock decides whether the service is gone."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "full",
+   "note": "The expiry of the signature is taken from the new manifest."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "full",
+   "note": "release.py keeps the rotation notice."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "full",
+   "note": "The fingerprint is compared again under the lock before a copy replaces the journal."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "full",
+   "note": "Present and sound as read."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "full",
+   "note": "Present and sound as read."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "full",
+   "note": "INCOMPLETE, see C21-OPS-001: the pause is cleared only if the restarted service answers within 30 s. The regression test covers only that case."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "full",
+   "note": "The rollback checks the old release with its own schema bounds."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "full",
+   "note": "The lock is held during the uninstall."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "full",
+   "note": "backup.lock excludes a second backup."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "full",
+   "note": "provision.sh checks the candidate before it replaces the installed binary."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "full",
+   "note": "The publish job depends on the checks and the page build."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "full",
+   "note": "The pilot check uses InvocationID and compares the exact number."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: fail_pending and end_pending in the right order."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: hold_snapshot protects the copy in use."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: safe.directory in the release build."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: cannot_resume ends an update that cannot go on."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: path blocks are recognised exactly."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: TimeoutStopSec=45 fits the drain time."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "full",
+   "note": "One of the group C6-OPS-001 to -007, read together; seen in the current code: documentation corrected."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "full",
+   "note": "Limits for connecting and for standing still, none in total; the signed size ends the download."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "A full disk has its own error; the test is named, its body was not read."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "full",
+   "note": "finish_rollback records whichever release is active."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "full",
+   "note": "The path line is written with its line end."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "full",
+   "note": "An update whose files no longer verify is given up without blocking the start."
+  },
+  {
+   "module": "C7-OPS-004",
+   "depth": "full",
+   "note": "The failure paths start the earlier service; the pause gap in them is C21-OPS-001."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "full",
+   "note": "The shell profile is resolved through links."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "full",
+   "note": "The guide says how to keep the firewall after a reboot."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "full",
+   "note": "The default Caddy log is filtered too."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "full",
+   "note": "install_root_for_exe follows links."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "full",
+   "note": "The uninstall removes the update notes."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "full",
+   "note": "The .unfinished-install marker is handled."
+  },
+  {
+   "module": "C8-OPS-004",
+   "depth": "full",
+   "note": "Covered by finish_rollback."
+  },
+  {
+   "module": "C8-OPS-005",
+   "depth": "full",
+   "note": "The updater's own manual stop is cleared."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "full",
+   "note": "remove_unrecorded_release removes a failed release without a record."
+  },
+  {
+   "module": "C9-OPS-002",
+   "depth": "full",
+   "note": "The text is corrected."
+  },
+  {
+   "module": "C9-OPS-003",
+   "depth": "full",
+   "note": "caddy validate runs as the caddy user."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "full",
+   "note": "holds_state guards the folder."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "full",
+   "note": "same_manifest compares the manifest."
+  },
+  {
+   "module": "C9-OPS-006",
+   "depth": "full",
+   "note": "cut_off_rollback is recognised."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "full",
+   "note": "A service that will not stop is reported as still running and nothing is changed under it."
+  },
+  {
+   "module": "C10-OPS-002",
+   "depth": "full",
+   "note": "The text is corrected."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "sync_dir handles a bare name."
+  },
+  {
+   "module": "C11-OPS-001",
+   "depth": "full",
+   "note": "new_journal and the kept release are handled."
+  },
+  {
+   "module": "C11-OPS-002",
+   "depth": "full",
+   "note": "enqueue_publication passes over a retired attachment."
+  },
+  {
+   "module": "C11-OPS-003",
+   "depth": "full",
+   "note": "remove_old_copies removes unused copies."
+  },
+  {
+   "module": "C11-OPS-004",
+   "depth": "full",
+   "note": "keep_previous ignores an identical file."
+  },
+  {
+   "module": "C12-OPS-001",
+   "depth": "full",
+   "note": "has_newer_writes keeps the new release when it has written messages."
+  },
+  {
+   "module": "C12-OPS-002",
+   "depth": "full",
+   "note": "The shutdown drops the event streams."
+  },
+  {
+   "module": "C12-OPS-003",
+   "depth": "full",
+   "note": "remove_old_releases removes unused releases."
+  },
+  {
+   "module": "C13-OPS-001",
+   "depth": "full",
+   "note": "is_protocol_file is used by the adapter and by build_export."
+  },
+  {
+   "module": "C13-OPS-002",
+   "depth": "full",
+   "note": "The rotation command and its text agree."
+  },
+  {
+   "module": "C13-OPS-003",
+   "depth": "partial",
+   "note": "The page links to the real files in deploy/. Seen by search, not read in full."
+  },
+  {
+   "module": "C13-OPS-004",
+   "depth": "full",
+   "note": "The Cache-Control header is set only where none exists."
+  },
+  {
+   "module": "C13-OPS-005",
+   "depth": "full",
+   "note": "write_bundle and its caller accept a bare name."
+  },
+  {
+   "module": "C13-OPS-006",
+   "depth": "full",
+   "note": "npm audit runs in preview.yml."
+  },
+  {
+   "module": "C14-OPS-001",
+   "depth": "full",
+   "note": "A rotation that is not needed does not stop an update."
+  },
+  {
+   "module": "C14-OPS-002",
+   "depth": "full",
+   "note": "The rotation is signed in a temporary folder first."
+  },
+  {
+   "module": "C14-OPS-003",
+   "depth": "full",
+   "note": "publishing.md is corrected."
+  },
+  {
+   "module": "C15-OPS-001",
+   "depth": "full",
+   "note": "fetch_rotation reads the rotation only beside stable."
+  },
+  {
+   "module": "C15-OPS-002",
+   "depth": "full",
+   "note": "key_words compares type and key in install.sh."
+  },
+  {
+   "module": "C16-OPS-001",
+   "depth": "full",
+   "note": "The worker reads the lease state again before it deletes files and records waiting_on=backup. The test writes a lease and a file and expects the file to stay, so it can fail."
+  },
+  {
+   "module": "C17-OPS-001",
+   "depth": "full",
+   "note": "readable_before and the previous_* fields are carried along."
+  },
+  {
+   "module": "C17-OPS-002",
+   "depth": "full",
+   "note": "evidence_rows marks a trimmed published message, evidence_matches compares time, role and kind, and compare counts it as trimmed. The runbook test trims a message and runs parity again, so it can fail."
+  },
+  {
+   "module": "C17-OPS-003",
+   "depth": "full",
+   "note": "activation_check names the lock file and says when to delete it."
+  },
+  {
+   "module": "C18-OPS-001",
+   "depth": "full",
+   "note": "put_previous_back restores the journal first and checks still_in_place."
+  },
+  {
+   "module": "C19-OPS-001",
+   "depth": "full",
+   "note": "from_limits is in the journal and used by state_before."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "full",
+   "note": "server.toml is kept, --replace-config is explicit, the origin is compared."
+  },
+  {
+   "module": "C20-OPS-001",
+   "depth": "full",
+   "note": "background_start gives the service its own process group. The test compares getpgid with the child and can fail."
+  },
+  {
+   "module": "C20-OPS-002",
+   "depth": "full",
+   "note": "README and rollback.md say that computers have to be connected again."
+  },
+  {
+   "module": "PQ-013, PQ-030, PQ-032, PQ-061, PQ-069 to PQ-073, PQ-078, PQ-079, PQ-081",
+   "depth": "partial",
+   "note": "Only the parts in this area; consistent with the current code. The reason for deferring PQ-079 holds."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "All code outside its tests; of its tests only some."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "All code outside its tests; of its tests only some."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Almost all code outside its tests; about lines 708-760 only in part."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Code outside its tests."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "Code outside its tests."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "full",
+   "note": "Code outside its tests."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "full",
+   "note": "Code outside its tests."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "full",
+   "note": "Code outside its tests."
+  },
+  {
+   "module": "src/legacy/inventory.rs, protocol.rs, share.rs, writer.rs",
+   "depth": "full",
+   "note": "Code outside their tests."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Lines 1-760."
+  },
+  {
+   "module": "src/server/fs.rs",
+   "depth": "partial",
+   "note": "Lines 1-560."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start in the background, foreground run, pause, resume and stop. The rest was not read."
+  },
+  {
+   "module": "src/lifecycle.rs",
+   "depth": "partial",
+   "note": "Lines 1-200."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "Only the waiting for backups."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "Only the list of checked objects for versions 16 to 18."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files."
+  },
+  {
+   "module": "scripts/release.py, verify.py, sprint_workflow.py, sync_agent_skills.py",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/host_pilot.py",
+   "depth": "partial",
+   "note": "Lines 1-520 of 578."
+  },
+  {
+   "module": "scripts/test_*.py",
+   "depth": "not_read",
+   "note": "Read in full."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "preview.yml and release.yml."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "By script: every crate but the project itself comes from crates.io with a checksum; every npm package has an integrity value or is bundled in one that has; only fsevents has an install script. No check for known vulnerabilities."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/self_update.rs, server_purge.rs, legacy_cutover.rs",
+   "depth": "partial",
+   "note": "Only the tests named for the earlier findings that I looked up."
+  },
+  {
+   "module": "changes.diff",
+   "depth": "not_read",
+   "note": "Too large; the current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed and grep.",
+  "Python script over Cargo.lock and web/package-lock.json: sources, checksums, duplicates, install scripts.",
+  "Parsed this report and compared its keys with the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested; the findings are traced in the code, not reproduced.",
+  "No network and no vulnerability database: whether a dependency has a known vulnerability was not checked.",
+  "Most tests were not read. For most earlier findings I confirmed the fix in the code, not that its test can fail; where I did, the coverage note says so.",
+  "src/service.rs, src/release.rs, src/server/fs.rs, src/server/purge.rs and src/server/migrate.rs were read only in part.",
+  "The behaviour on a real Linux server (systemd, Caddy, nftables) and of the GitHub workflows was only read."
+ ],
+ "release_blockers": []
+}

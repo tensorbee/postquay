@@ -1059,11 +1059,13 @@ pub fn list_passkeys(
 /// could let them back in.
 pub fn remove_passkey(
     connection: &mut Connection,
-    context: &AuthContext,
+    session: &WebSession,
     passkey_id: &str,
     now: SystemTime,
 ) -> Result<(), AuthError> {
+    let context = &session.context;
     let transaction = begin(connection)?;
+    goes_on(&transaction, &session.session_hash, now)?;
     let passkeys = list_passkeys(&transaction, context)?;
     if !passkeys.iter().any(|entry| entry.passkey_id == passkey_id) {
         return Err(AuthError::NotFound);
@@ -1238,13 +1240,12 @@ mod tests {
         let (old, new) = (SoftPasskey::new(7), SoftPasskey::new(8));
         let who = Registrant::Invite(outcome.code.clone());
         let session = add(&mut connection, &who, &old, at(1)).expect("add");
-        let context = lookup(&connection, &session.session, at(2))
-            .expect("session")
-            .context;
-        let first = list_passkeys(&connection, &context).expect("list")[0]
+        let opened = lookup(&connection, &session.session, at(2)).expect("session");
+        let context = &opened.context;
+        let first = list_passkeys(&connection, context).expect("list")[0]
             .passkey_id
             .clone();
-        assert!(remove_passkey(&mut connection, &context, &first, at(3)).is_err());
+        assert!(remove_passkey(&mut connection, &opened, &first, at(3)).is_err());
         let me = browser(&session);
         assert_eq!(
             add(&mut connection, &me, &new, at(601)).err(),
@@ -1267,7 +1268,7 @@ mod tests {
                 .expect("links")
         };
         link(&connection);
-        assert!(remove_passkey(&mut connection, &context, &first, at(5)).is_ok());
+        assert!(remove_passkey(&mut connection, &opened, &first, at(5)).is_ok());
         assert_eq!(open_links(&connection), 0, "a link made with it ends too");
         // Only the browser opened with the removed passkey is signed out.
         assert!(lookup(&connection, &session.session, at(6)).is_err());
@@ -1276,7 +1277,7 @@ mod tests {
         assert!(enter(&mut connection, &new).is_ok());
         // Signing out the browsers on the page of computers ends them as well.
         link(&connection);
-        tenancy::revoke_device(&mut connection, &context, &context.device_id, at(7))
+        tenancy::revoke_device(&mut connection, context, &context.device_id, at(7))
             .expect("sign out");
         assert_eq!(open_links(&connection), 0);
     }
@@ -1549,11 +1550,10 @@ mod tests {
             Err(AuthError::PasskeyRequired)
         );
         change_password(&mut connection, &session, None, "first", at(60)).expect("set");
-        let context = session.context;
-        let only = list_passkeys(&connection, &context).expect("list")[0]
+        let only = list_passkeys(&connection, &session.context).expect("list")[0]
             .passkey_id
             .clone();
-        remove_passkey(&mut connection, &context, &only, at(61)).expect("the password remains");
+        remove_passkey(&mut connection, &session, &only, at(61)).expect("the password remains");
         assert!(lookup(&connection, &opened.session, at(62)).is_err());
         let checked = saved(&connection, &outcome);
         assert!(sign_in_with_password(&mut connection, &checked, at(62)).is_ok());

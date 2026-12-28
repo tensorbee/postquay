@@ -1,0 +1,50 @@
+{
+  "summary": "Specialist pass 2 (sync client), cycle 21. The one sync-client fix of cycle 20 (SC20-001) removes its cause, and the earlier fixes checked are still in place. A fresh reading of the client side of remote messaging (sync, workers, WebSocket, credential store, profiles, snapshot, attachments, wake, and the service code that drives them) produced no defect that could be proven. Several suspicions were followed to a guard and dropped. The report is therefore empty of findings. It rests on reading only: nothing was built or run.",
+  "findings": [],
+  "strengths": [
+    "Page application is transactional and conservative: gaps, regressions, detached and purged channels, and pages older than the applied removals are all refused before the cursor moves (src/sync.rs, apply_events_page in src/service.rs).",
+    "A message is settled by its receipt before any replay, and an answer that may follow a commit is recorded as uncertain, never as failed (attempt_publish and queue_pass in src/workers.rs, mark_refused and expire_queued in src/messages.rs).",
+    "Replay and ingest wait for the removal probe and the retirement feed, and inconclusive answers are repeated with a delay (background_purge_checks, background_retirement_checks, background_queue_reconcile).",
+    "Work in the background is bounded per profile and in all, so that one silent server leaves places for the others and for commands (Room, MAX_PROFILE_UPLOADS).",
+    "The wake supervisor orders launches and cancellations by one sequence number, and a late report cannot undo a cancellation (src/wake.rs)."
+  ],
+  "coverage": [
+    {"module": "SC20-001", "depth": "full", "note": "Cause gone. A not_found for a session of a running channel (resolve_deferred, DeferredKind::Session), an events 404 and a snapshot 404 all start the tombstone probe; its uniform 404 for a non-member holds the drafts, cancels wakes and stops the channel. The probe is single flight, and an answer of 'present' for a person who still has another agent there changes nothing. The regression test a_running_channel_the_server_no_longer_finds_is_asked_about can fail for the helper, is_not_found and the events 404. It does not run the call in the Session branch nor the snapshot 404; that is a limit of the test, not a defect found in the code."},
+    {"module": "SC18-003", "depth": "full", "note": "In place: resume_after_break records uncertain when an earlier run may have sent it and all files were complete. The test covers the three combinations and can fail."},
+    {"module": "SC18-002", "depth": "full", "note": "In place: a retired message gives no arrival. The test includes a retired message addressed to the agent and expects one wake record only."},
+    {"module": "SC17-001", "depth": "full", "note": "In place: reserve_upload opens one new session after session_closed and otherwise reports the refusal. The test covers both."},
+    {"module": "SC17-002", "depth": "full", "note": "In place: Blocked::refuse bars neither agent nor channel for thread_retired. The test can fail."},
+    {"module": "SC17-003", "depth": "full", "note": "In place: poll_sync respects the retry time. The test compares a waiting and a due channel."},
+    {"module": "ARCH18-001", "depth": "full", "note": "In place: a reconnect forgets the own wait and keeps the server's. The test can fail for both halves."},
+    {"module": "SC16-001 and ARCH17-002", "depth": "full", "note": "In place: stream events name their sign-in and an older one is ignored. The first part of the shared test was read and covers an older sign-in number."},
+    {"module": "SC15-001", "depth": "full", "note": "In place: first_visible is used by plan, repair, quarantine and cache clearing. The test asserts the last three."},
+    {"module": "SC9-001 and SC8-003", "depth": "partial", "note": "Code in place: StoreCheck asks again, and a locked store maps to locked and not to an ended sign-in. The beginnings of the tests were read."},
+    {"module": "ARCH16-001 and ARCH17-001", "depth": "partial", "note": "Limits per profile and in all are in place. The three tests of ARCH17-001 were read; those of ARCH16-001 were not."},
+    {"module": "src/sync.rs", "depth": "full", "note": "All production code. Of the tests only those named above."},
+    {"module": "src/sync_quarantine.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/workers.rs", "depth": "full", "note": "All production code. Of the tests only those named above."},
+    {"module": "src/client/mod.rs, src/client/ws.rs, src/client/credential.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/client/http.rs", "depth": "partial", "note": "Read except the declaration of the RemoteApi trait, which was read as a list of signatures; tests not read."},
+    {"module": "src/profiles.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/snapshot.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/attachments.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/wake.rs", "depth": "full", "note": "Production code; tests not read."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Read the parts that use the area: startup and the daemon loop, uploads and hydration, channel start, sync repair, login completion, the answers for publish, receipt, queue, session, tombstone, retirements, sync and history retrieval, heartbeats, page application, polling and the background checks. The other commands were not read."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "Read the outbox states, queue entries, barriers, held drafts, retirement holds, discard and resubmit. Sending, inbox, threads and receipts were not read."},
+    {"module": "src/server/sync.rs, src/server/sessions.rs, src/server/error.rs, src/server/routes/channels.rs", "depth": "partial", "note": "Only the answers the client depends on: event pages with the thread filter, session creation, the tombstone route and the extra fields of refusals."},
+    {"module": "src/bindings.rs", "depth": "skimmed", "note": "Only running_remote_targets and the calls into it."},
+    {"module": "src/claims.rs, src/file_io.rs, src/spool.rs", "depth": "not_read", "note": "Reached from the area but not read."},
+    {"module": "review-context", "depth": "partial", "note": "findings.md: the head, cycles 15 to 20 with long rows cut, and a search of the earlier ones. evidence.md in full. baseline.md, coverage.md and changes.diff were not opened."}
+  ],
+  "checks_run": [
+    "Reading and searching the exported checkout with sed, grep, ls, wc and cat.",
+    "Parsing this report as JSON and comparing its keys with the schema."
+  ],
+  "limitations": [
+    "Nothing was built, run, tested or linted, as the brief requires. That the regression tests can fail is a judgement from reading them.",
+    "The test results in review-context/evidence.md are the implementer's and were not checked.",
+    "Earlier findings of the sync client before cycle 15 were not verified one by one, apart from those listed in the coverage.",
+    "Timing, races between threads and behaviour under load were judged from the code only."
+  ],
+  "release_blockers": []
+}

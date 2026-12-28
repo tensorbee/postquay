@@ -201,7 +201,7 @@ function sentence({ action, person, computer }: Activity): string {
     passkey_reset: `reset how ${who} signs in`,
     password_set: 'chose a password',
     password_change: 'changed their password',
-    action_approve: `approved a deletion for ${who}`,
+    action_approve: `approved a request from ${who}`,
     organisation_rename: 'renamed the organisation',
   }
   return sentences[action] ?? action

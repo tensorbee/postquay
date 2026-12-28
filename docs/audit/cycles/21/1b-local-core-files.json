@@ -1,0 +1,80 @@
+{
+  "summary": "The ten files of this pass are sound. The fixes of cycle 20 that belong here do what they say, with one gap: a legacy share counts as the second copy of messages that came from a different, earlier share. After a channel moves from one legacy share to another, a local history cleanup can therefore remove messages that the attached share never held. Nothing else in this area needs a change. All conclusions come from reading the code; nothing was built or run.",
+  "findings": [
+    {
+      "id": "LC21B-01",
+      "title": "After moving a channel to another legacy share, a local cleanup counts the old share's messages as held by the new one (LC20B-02 and PQ-014 incomplete)",
+      "category": "messaging integrity and durability",
+      "location": "src/legacy/adapter.rs:1428 share_in_use and src/legacy/adapter.rs:1441 messages_on_share, used by src/retention.rs local_preview_inner (local_only_history, about line 651)",
+      "evidence": "local_preview_inner protects a thread of a local channel as local_only_history unless every message is in messages_on_share, and it asks that only while share_in_use is true. share_in_use looks at the one current legacy_attachments row of the channel. messages_on_share selects from legacy_ingest, legacy_import_messages and published legacy_publish rows by channel_id only; it never compares them with the share that is attached now. legacy_detach (src/service.rs, about lines 7321-7380) deletes only the legacy_attachments row. docs/legacy-protocol.md says that the legacy_ingest rows stay intact, and no code outside a test deletes legacy_ingest, legacy_publish or legacy_import_messages rows. legacy_attach (src/service.rs, about lines 7230-7318) refuses a remote channel, a running import, an existing attachment, a running channel and pending work. It does not compare the new share, or its legacy_channel_id, with the earlier one.",
+      "reproduction": "Traced in code, not run. 1. Attach local channel C to share A, start it and let it ingest and publish messages. 2. Stop C, optionally finish a cutover so that A is retired, then run legacy detach. 3. Attach C to a different share B; the new row has state idle. 4. Run history preview --scope local on C with a cutoff after the messages from A, then history apply. share_in_use is true because of B, and messages_on_share returns the messages from A, so their resolved threads and standalone statuses are not local_only_history. trim_thread clears subject and body and deletes the attachment rows. B never had these messages. An enabled local policy does the same without a person present. Importing from A without attaching it, and then attaching B, has the same result.",
+      "root_cause": "The provenance rows say that a message was on some share of this channel, not on which one. The fix of LC20B-02 checks that a share is in use, but not that it is the share the rows are about.",
+      "impact": "Local history that the attached share does not hold can be emptied, although the product promises that such history is protected. If share A is gone, as may be the case after a cutover, the content is lost. history retrieve cannot bring it back, because it is only for server channels. It needs a second legacy share for the same channel, which is rare. No security impact.",
+      "recommendation": "Count a message only when it is known to be on the share that is attached now. For example, record the legacy_channel_id with each ingest and publish row, and compare it with the one of the attachment; import rows can be joined to legacy_import_batches.legacy_channel_id. Treat older rows without that record as local only when the share cannot be established. A smaller alternative is to refuse attaching a channel that already has provenance rows from another legacy_channel_id, which also needs the earlier ID to be kept at detach.",
+      "tradeoffs": "Recording the share needs a journal column and a migration. Treating unknown rows as local only frees less space for existing attachments until they are established. Refusing a second share is simpler but takes away something that works today.",
+      "verification": "Extend an_attached_share_only_frees_messages_it_holds: ingest and publish under one legacy_channel_id, replace the attachment row by one with another legacy_channel_id, and expect all those threads under local_only_history. Attaching the first share again must make them eligible again.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Detach settles pending work, bindings, cache rows and the marker in one immediate transaction, and removes files only after the commit.",
+    "Exported messages and the folders made for them are flushed before the originals can be deleted.",
+    "A local trim works thread by thread, reports what it removed when it stops, and never returns a file that a kept row still names.",
+    "Preview and apply share one eligibility engine; apply recomputes at the recorded cutoff and sequence and compares a digest.",
+    "The journal refuses unknown, unversioned and incomplete schemas before migrating, and each migration commits together with its version.",
+    "The Unix endpoint checks the peer's user on both sides, bounds the time of a whole request, and answers slow clients away from the service thread.",
+    "The file pool is bounded, holds no journal connection and never drops a deletion."
+  ],
+  "coverage": [
+    {"module": "src/retention.rs", "depth": "full", "note": "All non-test code read; of the tests, those of the fixes named below."},
+    {"module": "src/journal.rs", "depth": "full", "note": "All non-test code read; tests listed by name and the first ones read. Migrations 14, 17 (part), 18 (part) and 20 read."},
+    {"module": "src/bindings.rs", "depth": "full", "note": "All non-test code and most tests read."},
+    {"module": "src/spool.rs", "depth": "full", "note": "All non-test code read; tests listed by name only."},
+    {"module": "src/file_io.rs", "depth": "full", "note": "All non-test code read; tests listed by name only."},
+    {"module": "src/domain.rs", "depth": "partial", "note": "Non-test code read except about lines 760-880, a run of error constructors of which only the beginning was seen. Tests not read."},
+    {"module": "src/contract.rs", "depth": "full", "note": "Read with its tests."},
+    {"module": "src/ipc/mod.rs", "depth": "full", "note": "Read with its tests."},
+    {"module": "src/ipc/unix.rs", "depth": "full", "note": "Read with its tests."},
+    {"module": "src/ipc/windows.rs", "depth": "full", "note": "All non-test code read; tests not read. Windows is not supported in this release."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Only followed calls: start-up, accept loop, channel start, stop, detach and reattach, legacy attach and detach, local history preview, apply, policy and retrieve, remote create, reconcile, tombstones."},
+    {"module": "src/legacy/adapter.rs, src/legacy/cutover.rs, src/attachments.rs, src/sync_quarantine.rs, src/messages.rs, src/sync.rs", "depth": "skimmed", "note": "Only the functions called from this area."},
+    {"module": "LC20B-02", "depth": "full", "note": "Incomplete, see LC21B-01. The reported case is fixed: a retired share no longer counts, a policy that is left pauses, and no new one is taken. Both named tests set the state to retired and would fail without the fix."},
+    {"module": "PQ-014", "depth": "full", "note": "Messages that were here before the share are protected, and the test can fail. The case of a second share is LC21B-01."},
+    {"module": "LC20B-01", "depth": "full", "note": "Detach with remove_cache is accepted on a detached channel, both before and inside the transaction, and keeps the first detached_at. The test in tests/detach.rs covers a revoked membership; the purged case was read in code only."},
+    {"module": "LC20-01", "depth": "full", "note": "history retrieve is refused before the request and again when the answer arrives. The test covers the first check only, as the record says."},
+    {"module": "LC-002", "depth": "full", "note": "Cache files are removed only when the cache was cleared in the same call."},
+    {"module": "LC-007", "depth": "full", "note": "origin and binding_count are read and written in the right order; the test checks both."},
+    {"module": "LC-009", "depth": "full", "note": "Quarantined sends are counted, exported and discarded; the test checks export and discard."},
+    {"module": "LC-011", "depth": "full", "note": "Both sides try the shared and then the private folder in the same order; the test takes the shared name first."},
+    {"module": "CONC-01", "depth": "full", "note": "An accepted connection must deliver the whole request within its time; the test drips bytes."},
+    {"module": "PQ-016", "depth": "full", "note": "Reads wait in slices of 100 ms up to the real timeout; the scripted reader in the test can fail."},
+    {"module": "LC13B-01", "depth": "full", "note": "A stopped trim returns its counts and files; files still named by a row are kept."},
+    {"module": "LC17B-01", "depth": "partial", "note": "The local trim and migration 20 clear staged_files; the test checks the trim. The path of a server deletion was not read."},
+    {"module": "LC17B-02", "depth": "full", "note": "Policy change, run and pause each store their record in the same transaction; the test refuses the record of a change."},
+    {"module": "LC19B-01", "depth": "partial", "note": "Open trims are ended at the start and before an import; the import tests were not read."},
+    {"module": "LC16B-001", "depth": "full", "note": "The earlier holder of an agent name gives it up inside the adopting transaction; the test covers it."},
+    {"module": "LC15B-001", "depth": "full", "note": "Binding a folder to a detached channel is refused inside the transaction; tested in tests/detach.rs."},
+    {"module": "LC14B-01", "depth": "full", "note": "Only a folder made for the export gets mode 0700; the test checks both kinds."},
+    {"module": "LC11B-02", "depth": "full", "note": "All pending spool rows are removed at the start, before requests are served."},
+    {"module": "LC10-04", "depth": "full", "note": "Each exported file and its folder are flushed. No test, as recorded."},
+    {"module": "LC11-03", "depth": "full", "note": "The folders above a new export folder are flushed too. No test, as recorded."},
+    {"module": "LC8-03", "depth": "partial", "note": "read_chunk reports only a missing or short copy as changed; the handling in the service was not traced again."},
+    {"module": "LC2-07", "depth": "full", "note": "Start and stop keep the archived state; purged and revoked are kept on a stop. The test covers archived, provisioning, revoked and running."}
+  ],
+  "checks_run": [
+    "Read and searched the source, tests, schemas and documents of the snapshot with shell commands.",
+    "Checked that this report parses as JSON."
+  ],
+  "limitations": [
+    "Nothing was built or run, as the brief requires. The finding was traced in code, not reproduced.",
+    "Whether a regression test can fail was judged by reading it, not by taking the fix out.",
+    "Earlier findings of the local core that concern only src/service.rs or src/messages.rs were left to the other pass.",
+    "Documentation-only fixes, such as LC18B-01, were not verified.",
+    "In src/ipc/windows.rs a pipe allows two instances, while the service now answers several clients at once. That could end the listener under parallel requests on Windows. It was not pursued, because Windows is not supported in this release."
+  ],
+  "release_blockers": []
+}

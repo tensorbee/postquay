@@ -1123,7 +1123,13 @@ pub fn restore(
     // The target is only replaced after every verification and SQL update
     // passed. An existing empty target directory is removed first.
     if target.exists() {
-        std::fs::remove_dir(&target).map_err(|_| BackupError::target_not_empty())?;
+        std::fs::remove_dir(&target).map_err(|_| {
+            // It holds every message in the clear.
+            let _ = std::fs::remove_dir_all(&temporary);
+            BackupError::failed(
+                "The folder data_dir could not be replaced, so nothing was restored. It may be a mount point, or something was put into it meanwhile. Name an empty folder that is not a mount point.",
+            )
+        })?;
     }
     std::fs::rename(&temporary, &target).map_err(|_| {
         let _ = std::fs::remove_dir_all(&temporary);
@@ -3459,6 +3465,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A copy left beside the target would hold every message in the clear.
+    #[test]
+    fn a_restore_that_cannot_take_its_place_leaves_no_copy() {
+        /// Puts something into the target while the restore runs.
+        struct Busy(std::path::PathBuf);
+        impl Clock for Busy {
+            fn now(&self) -> SystemTime {
+                let _ = std::fs::write(self.0.join("late.txt"), b"late");
+                FixedClock::at(NOW as u64).now()
+            }
+        }
+        let fixture = fixture();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        std::fs::create_dir(&restored_dir).unwrap();
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        let error = restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &Busy(restored_dir.clone()),
+        )
+        .unwrap_err();
+        assert!(error.description.contains("mount point"), "{error:?}");
+        assert!(restored_dir.join("late.txt").exists());
+        let left = std::fs::read_dir(fixture.root.path())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".restore-")
+            })
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]

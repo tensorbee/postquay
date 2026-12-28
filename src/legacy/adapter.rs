@@ -1436,18 +1436,25 @@ pub fn share_in_use(connection: &Connection, channel_id: &str) -> Result<bool, E
         .map_err(|_| crate::bindings::journal_error())
 }
 
-/// The messages the share holds too: read from it, imported from it or already
-/// published to it. Any other message exists only on this device.
+/// The messages the attached share holds too: read from it, imported from it or
+/// already published to it. Any other message exists only on this device, also
+/// one from a share the channel was attached to before.
 pub fn messages_on_share(
     connection: &Connection,
     channel_id: &str,
 ) -> Result<HashSet<String>, ErrorBody> {
     connection
         .prepare(
-            "SELECT message_id FROM legacy_ingest WHERE channel_id = ?1
-             UNION SELECT message_id FROM legacy_import_messages WHERE channel_id = ?1
+            "WITH share AS (SELECT legacy_channel_id AS id FROM legacy_attachments
+                            WHERE channel_id = ?1)
+             SELECT message_id FROM legacy_ingest
+                   WHERE channel_id = ?1 AND share_channel_id = (SELECT id FROM share)
+             UNION SELECT i.message_id FROM legacy_import_messages i
+                   JOIN legacy_import_batches b ON b.batch_id = i.batch_id
+                   WHERE i.channel_id = ?1 AND b.legacy_channel_id = (SELECT id FROM share)
              UNION SELECT message_id FROM legacy_publish
-                   WHERE channel_id = ?1 AND state = 'published'",
+                   WHERE channel_id = ?1 AND state = 'published'
+                     AND share_channel_id = (SELECT id FROM share)",
         )
         .and_then(|mut statement| {
             statement
@@ -2312,9 +2319,11 @@ pub fn apply_ingest(
         .execute(
             "INSERT OR IGNORE INTO legacy_ingest
              (channel_id, legacy_message_id, message_id, sender_role,
-              manifest_digest, ingested_at)
+              manifest_digest, ingested_at, share_channel_id)
              VALUES (?1, ?2, ?2, ?3, ?4,
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     (SELECT legacy_channel_id FROM legacy_attachments
+                      WHERE channel_id = ?1))",
             params![
                 channel_id,
                 &record.message_id,

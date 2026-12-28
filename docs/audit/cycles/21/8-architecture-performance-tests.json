@@ -1,0 +1,336 @@
+{
+ "summary": "No finding. The fixes of cycle 20 that touch this area, and the earlier ARCH fixes looked at, hold in the code by reading. The fresh review of the main loop, workers, places, transfers, sync pages, live connections, database access and shutdown found nothing that needs a change. Large parts of the program and most integration tests were not read, and nothing was run, so this says only that no defect was found in what the coverage lists as read.",
+ "findings": [],
+ "strengths": [
+  "One thread owns the local journal and one the server database; network, file and client work is kept off both.",
+  "Every queue looked at has a limit, and work that finds no place is refused before it starts or kept for later.",
+  "One silent server cannot take the places of other profiles or of a person's own commands.",
+  "An uncertain send is settled by asking for its receipt, not by sending again without knowing.",
+  "The regression tests read for cycle 20 check the behaviour and would fail without the fix."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH20-001",
+   "depth": "full",
+   "note": "renew, release and effect record look the lease up with the asking agent; another agent gets not_found. effect resolve names the asking agent when it did not record the effect, and the server compares it with the recorder. Both named tests could fail if the checks were removed. Fixed."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "not_found from a heartbeat, events page or snapshot starts the tombstone question; a refused question stops the channel and holds drafts. Side effect: with only one of several own agents gone, a cheap question repeats at heartbeat pace. Fixed."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "read_state orders what waits for the caller first and lists an expired proposal for one day; test read. Fixed."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "full",
+   "note": "The list of events that make the coordination view old contains assignment and rename; test read. Fixed."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "full",
+   "note": "The outcome of a job touches only the policy with this last_job_id and a grant not newer than the job; both trim tests read. Fixed."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "partial",
+   "note": "Only the test was read; it calls the writer function with a revoked device and expects DeviceRevoked."
+  },
+  {
+   "module": "C20-OPS-001",
+   "depth": "full",
+   "note": "One background_start with a process group of its own, used by onboard and self update; the test compares the group. Fixed on Unix by reading; the Windows branch was not judged."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "full",
+   "note": "history retrieve refuses a detached channel before the request and again when the answer arrives, and compares the retention revision. Fixed; the second check has no test, as findings.md says."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "partial",
+   "note": "detach --remove-cache works on a detached channel; code read, the test only by its assertions."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "partial",
+   "note": "Only a share in use counts as a second copy, and a policy that is left pauses; code read, tests not read in full."
+  },
+  {
+   "module": "CLI20-001",
+   "depth": "full",
+   "note": "One READABLE clause in messages::thread keeps the visibility limit; test covers boundary, participant and local channel. Fixed."
+  },
+  {
+   "module": "CLI20-002",
+   "depth": "partial",
+   "note": "Only the assertions of two_folders_with_one_name_are_two_agents were seen. Belongs to another area."
+  },
+  {
+   "module": "CLI20-003",
+   "depth": "partial",
+   "note": "As CLI20-002."
+  },
+  {
+   "module": "ARCH2-001",
+   "depth": "full",
+   "note": "Requests are read and answers written by threads of their own, with bounded numbers and a bound on open commands. Holds."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "full",
+   "note": "Requests are read and answers written by threads of their own, with bounded numbers and a bound on open commands. Holds."
+  },
+  {
+   "module": "ARCH2-002",
+   "depth": "full",
+   "note": "Separate threads for downloads, uploads and histories; read_thread is limited to 40 s and 32 MiB. Holds."
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "full",
+   "note": "Separate threads for downloads, uploads and histories; read_thread is limited to 40 s and 32 MiB. Holds."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "full",
+   "note": "serve_async stops background work, lets sockets say goodbye, closes readers and then the writer. Holds."
+  },
+  {
+   "module": "ARCH2-008",
+   "depth": "full",
+   "note": "bench.py is one file, takes a folder, looks for the message it sent and counts late ones apart. Holds."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "full",
+   "note": "bench.py is one file, takes a folder, looks for the message it sent and counts late ones apart. Holds."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "full",
+   "note": "A pass over the queue stops asking a server that did not answer. Holds."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "full",
+   "note": "A socket borrows a reader for each check; at most 8 idle readers are kept. Holds."
+  },
+  {
+   "module": "ARCH3-005",
+   "depth": "full",
+   "note": "Work is refused before a worker starts or files are copied. Holds."
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "full",
+   "note": "A failed accept for one client, or missing file descriptors, does not end the listener. Holds."
+  },
+  {
+   "module": "ARCH7-001",
+   "depth": "full",
+   "note": "A job without a place is given back and the catch-up is kept for later. Holds."
+  },
+  {
+   "module": "ARCH12-001",
+   "depth": "full",
+   "note": "A job without a place is given back and the catch-up is kept for later. Holds."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "full",
+   "note": "A paused upload is looked at only now and then. Holds."
+  },
+  {
+   "module": "ARCH7-003",
+   "depth": "full",
+   "note": "Calls not begun are answered at the stop. Holds; no test, as documented."
+  },
+  {
+   "module": "ARCH13-002",
+   "depth": "full",
+   "note": "Calls not begun are answered at the stop. Holds; no test, as documented."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "Overdue background reads are dropped and answered. Holds."
+  },
+  {
+   "module": "ARCH11-001",
+   "depth": "full",
+   "note": "Progress at most once a second. Holds."
+  },
+  {
+   "module": "ARCH16-001",
+   "depth": "full",
+   "note": "At most 4 of 16 uploads for one profile. Holds."
+  },
+  {
+   "module": "ARCH17-001",
+   "depth": "full",
+   "note": "Room limits background work to 16 for a profile and 48 in all, below the 64 places; test read. Holds."
+  },
+  {
+   "module": "ARCH17-002",
+   "depth": "full",
+   "note": "Late events name their sign-in; a reconnect forgets only the own wait; lapsed leases end locally and the rest wait for a place. Hold."
+  },
+  {
+   "module": "ARCH18-001",
+   "depth": "full",
+   "note": "Late events name their sign-in; a reconnect forgets only the own wait; lapsed leases end locally and the rest wait for a place. Hold."
+  },
+  {
+   "module": "ARCH19-001",
+   "depth": "full",
+   "note": "Late events name their sign-in; a reconnect forgets only the own wait; lapsed leases end locally and the rest wait for a place. Hold."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Deferral challenged and accepted: service.rs is one very large file, but no defect found here follows from it alone."
+  },
+  {
+   "module": "PQ-079",
+   "depth": "partial",
+   "note": "Deferral accepted from its written reason; the advisory was not looked up, since the network is not allowed."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start, main loop, shutdown, attendants, places, dispatch entry, resolve, downloads, uploads, waits, claims, retrieve, background jobs, page application, queue reconciliation, local policy, tests of cycle 20. Not read: most other commands, legacy and wake wiring, most tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "About 836 to 5060 read nearly completely, with run_job, renewal and queue_pass. Not read: 100 to 836 and most tests."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Runtime, retirement application, event ingest and most of the snapshot ingest. Not read: the end of the snapshot ingest, rehydration, tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "The whole program part; tests only at the beginning."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 480: transport, accept, endpoint, lock. Tests not read; ipc/windows.rs not read (Windows is not in this release)."
+  },
+  {
+   "module": "src/client/ws.rs",
+   "depth": "partial",
+   "note": "The whole program part; tests only at the beginning."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Agents, timeouts, kept connections and transfer helpers; route wrappers skimmed or not read."
+  },
+  {
+   "module": "src/messages.rs, src/bindings.rs, src/retention.rs",
+   "depth": "partial",
+   "note": "Inbox, thread, detach and local policy parts only."
+  },
+  {
+   "module": "src/server/mod.rs, src/server/shutdown.rs",
+   "depth": "partial",
+   "note": "Start, background work, order of the stop; tests at the end not read."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, queue, readers and part of the request loop; the rest of the loop not read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "The whole program part; most tests not read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Lines 60 to 620, both page queries; the rest not read."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Router, timeouts, body drain, logging. Request parsing and tests not read."
+  },
+  {
+   "module": "src/server/auth/tokens.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 30 and 118 to 420 for the repeated renewal; other operations not read."
+  },
+  {
+   "module": "src/server/transitions.rs, coordination.rs, claims.rs, retention.rs, tenancy.rs, routes/channels.rs, schema 018",
+   "depth": "partial",
+   "note": "Only the parts of the cycle 20 fixes and their tests."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": ".github/workflows/preview.yml, release.yml, Cargo.toml, build.rs",
+   "depth": "full",
+   "note": "Read in full. The Windows test step may fail without failing the run; that is documented."
+  },
+  {
+   "module": "tests/support/agent.rs",
+   "depth": "full",
+   "note": "Children are killed when the guard is dropped."
+  },
+  {
+   "module": "tests/support/server.rs, proxy.rs, host.rs, terminal.rs",
+   "depth": "skimmed",
+   "note": "Output was cut off; only the beginning of server.rs was seen."
+  },
+  {
+   "module": "tests/ (integration tests)",
+   "depth": "skimmed",
+   "note": "File list and sizes; assertions of two tests in onboard.rs and detach.rs. Bodies otherwise not read."
+  },
+  {
+   "module": "src/server/{uploads,messages,purge,sessions,membership,lifecycle}.rs",
+   "depth": "not_read",
+   "note": "Not read in this pass."
+  },
+  {
+   "module": "src/cli.rs, src/tui.rs, src/spool.rs, src/journal.rs, src/snapshot.rs, src/wake, src/legacy, web app",
+   "depth": "not_read",
+   "note": "Not read, apart from a few lines met while following a fix."
+  },
+  {
+   "module": "scripts/, deploy/, packaging/",
+   "depth": "not_read",
+   "note": "Not read in this pass."
+  },
+  {
+   "module": "review-context/changes.diff, coverage.md",
+   "depth": "not_read",
+   "note": "Not read; the current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source with shell tools (sed, grep, ls, wc).",
+  "Followed four suspicions. Dropped: a renewal interrupted by a stop (the old secret works again for an hour, a documented limit) and evidence missing from a message with files (resolve takes no files). Left as unproven and negligible: a journal error for one local policy delays the others until the next hourly run, and answers wait if a writing thread panics.",
+  "Parsed this report as JSON and compared its keys with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no benchmark, no network, git, docker or process inspection. All verdicts rest on reading.",
+  "No performance number was measured or checked; the baseline itself says that nothing was measured after cycles 11 to 20.",
+  "src/service.rs, src/workers.rs and the server modules were read in part, see coverage.",
+  "Most integration tests and their support files were not read, so the quality of the test suite as a whole is not judged.",
+  "While writing this report an empty file /private/tmp/gen_unused was created by mistake and removed at once, against the rule on scratch files. Nothing else was written."
+ ],
+ "release_blockers": []
+}

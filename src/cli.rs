@@ -646,7 +646,17 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::QueueList { channel, profile } => {
             service_result(service::queue_list(channel.as_deref(), profile.as_deref()))
         }
-        Route::QueueDiscard(operation_id) => service_result(service::queue_discard(&operation_id)),
+        Route::QueueDiscard(operation_id) => {
+            let answer = service::queue_discard(&operation_id);
+            if let Ok(value) = &answer
+                && value["data"]["may_have_arrived"] == true
+            {
+                eprintln!(
+                    "This message may have been delivered before you discarded it. Ask in the channel before you send it again."
+                );
+            }
+            service_result(answer)
+        }
         Route::QueueResubmit(operation_id) => {
             service_result(service::queue_resubmit(&operation_id))
         }
@@ -5439,6 +5449,13 @@ fn auth_server_error(body: &Value) -> ErrorBody {
             false,
             "The connection was revoked; connect again with a new link.",
         ),
+        "queue_full" => ErrorBody::invite_error("queue_full"),
+        // Unlike a full queue, these may come after the link was used up.
+        "shutdown_timeout" | "internal_error" => ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The server could not finish this. Try again in a moment. If it then says that the link was already used, ask for a new one.",
+        ),
         "payload_too_large" => {
             ErrorBody::new("payload_too_large", false, "The request was too large.")
         }
@@ -6390,7 +6407,9 @@ All commands:
                                 only; a stop, revoke or expiry returns its
                                 documented error.
   postquay agent thread ID --json
-                                Read a thread this agent participates in.
+                                Read a thread of this channel. In a channel that is
+                                only on this computer: one this agent takes part in,
+                                or one without a recipient.
   postquay agent receipt OPERATION_ID --json
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
@@ -8093,5 +8112,16 @@ mod tests {
         ] {
             assert_eq!(service_exit_code(code), exit, "{code}");
         }
+    }
+
+    #[test]
+    fn a_busy_server_does_not_end_a_connect_for_good() {
+        for code in ["queue_full", "shutdown_timeout", "internal_error"] {
+            let error = auth_server_error(&serde_json::json!({"error": {"code": code}}));
+            assert!(error.retryable, "{code}");
+            assert_eq!(error.exit_code(), 4, "{code}");
+        }
+        let odd = auth_server_error(&serde_json::json!({"error": {"code": "other"}}));
+        assert_eq!((odd.code, odd.retryable), ("invalid_response", false));
     }
 }

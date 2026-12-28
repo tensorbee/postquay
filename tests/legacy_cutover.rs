@@ -545,8 +545,11 @@ fn seed_resolved_thread_with_pending(home: &Path, channel: &str) {
         connection
             .execute(
                 "INSERT INTO legacy_publish
-                 (channel_id, message_id, state, attempts, last_error, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 0, NULL, ?4, ?4)",
+                 (channel_id, message_id, state, attempts, last_error, created_at, updated_at,
+                  share_channel_id)
+                 VALUES (?1, ?2, ?3, 0, NULL, ?4, ?4,
+                         (SELECT legacy_channel_id FROM legacy_attachments
+                          WHERE channel_id = ?1))",
                 rusqlite::params![channel_id, message_id, state, now],
             )
             .expect("publish");

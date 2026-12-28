@@ -9637,6 +9637,8 @@ fn apply_legacy_events(
                     "UPDATE legacy_publish
                      SET state = 'published', published_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                          last_error = NULL,
+                         share_channel_id = (SELECT legacy_channel_id FROM legacy_attachments
+                                             WHERE channel_id = ?1),
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1 AND message_id = ?2",
                     rusqlite::params![channel_id, message_id],
@@ -13811,6 +13813,15 @@ fn lease_superseded() -> ErrorBody {
     )
 }
 
+/// The code is the same as for a lost claim, because the way on is the same.
+fn lease_released() -> ErrorBody {
+    ErrorBody::new(
+        "lease_superseded",
+        false,
+        "This claim was released already; acquire a fresh one before acting.",
+    )
+}
+
 fn invalid_effect_state() -> ErrorBody {
     ErrorBody::new(
         "invalid_effect_state",
@@ -13967,6 +13978,7 @@ fn renew_lease_command(
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
             crate::claims::EXPIRED => return Err(lease_expired()),
+            crate::claims::RELEASED => return Err(lease_released()),
             _ => return Err(lease_superseded()),
         }
         let receiver = workers
@@ -14041,7 +14053,9 @@ fn release_lease_command(
             })
             .ok_or_else(lease_not_found)?;
         match lease.state.as_str() {
-            crate::claims::ACTIVE => {}
+            // A released one may be a repeat after a lost answer. The server
+            // answers it again.
+            crate::claims::ACTIVE | crate::claims::RELEASED => {}
             crate::claims::EXPIRED => return Err(lease_expired()),
             _ => return Err(lease_superseded()),
         }
@@ -14136,6 +14150,7 @@ fn effect_record_command(
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
             crate::claims::EXPIRED => return Err(lease_expired()),
+            crate::claims::RELEASED => return Err(lease_released()),
             _ => return Err(lease_superseded()),
         }
         let existing = crate::claims::find_effect(journal.connection(), effect_id)?;
@@ -14255,7 +14270,14 @@ fn effect_resolve_command(
         let effect = crate::claims::find_effect(journal.connection(), effect_id)?
             .filter(|effect| effect.channel_id == context.channel_id)
             .ok_or_else(lease_not_found)?;
-        if effect.phase != crate::claims::PHASE_UNCERTAIN || effect.resolution.is_some() {
+        // The same resolution again may be a repeat after a lost answer. The
+        // server knows, and answers that from its receipt.
+        if effect.phase != crate::claims::PHASE_UNCERTAIN
+            || effect
+                .resolution
+                .as_ref()
+                .is_some_and(|settled| settled != resolution)
+        {
             return Err(invalid_effect_state());
         }
         // The server takes whoever recorded the effect for the caller, unless
@@ -15460,6 +15482,7 @@ fn coordination_duty_create_command(
                 &row.profile_id,
                 WorkerRequest::DutyCreate {
                     channel_id: remote_channel_id,
+                    operation_id: operation_id.to_owned(),
                     body,
                 },
             )
@@ -15552,6 +15575,7 @@ fn coordination_override_command(
                 &row.profile_id,
                 WorkerRequest::CoordinatorOverride {
                     channel_id: remote_channel_id,
+                    operation_id: operation_id.to_owned(),
                     body,
                 },
             )
@@ -15940,6 +15964,19 @@ fn apply_worker_status_guarded(
         last_sync,
         wake,
     )
+}
+
+/// The failure of a change whose answer cannot be looked up afterwards.
+fn change_failure_body(failure: &WorkerFailure) -> ErrorBody {
+    if *failure != WorkerFailure::Unavailable {
+        return remote_failure_body(failure, RemoteFailureClass::Command);
+    }
+    ErrorBody::new(
+        "service_unavailable",
+        true,
+        "The server could not be reached or did not answer. The change may have been made; check before you repeat it.",
+    )
+    .with_details(json!({"may_have_happened": true}))
 }
 
 #[derive(Clone, Copy)]
@@ -16419,10 +16456,9 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::Renamed(body) => success(request_id, body),
-                WorkerOutcome::Failed(worker_failure) => failure(
-                    request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
-                ),
+                WorkerOutcome::Failed(worker_failure) => {
+                    failure(request_id, change_failure_body(&worker_failure))
+                }
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
@@ -16442,10 +16478,9 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::Assigned(body) => success(request_id, body),
-                WorkerOutcome::Failed(worker_failure) => failure(
-                    request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
-                ),
+                WorkerOutcome::Failed(worker_failure) => {
+                    failure(request_id, change_failure_body(&worker_failure))
+                }
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
@@ -16473,10 +16508,9 @@ fn resolve_deferred(
                         "hostname_label": body.get("hostname_label").cloned().unwrap_or(Value::Null),
                     }),
                 ),
-                WorkerOutcome::Failed(worker_failure) => failure(
-                    request_id,
-                    remote_failure_body(&worker_failure, RemoteFailureClass::Command),
-                ),
+                WorkerOutcome::Failed(worker_failure) => {
+                    failure(request_id, change_failure_body(&worker_failure))
+                }
                 WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
@@ -16714,24 +16748,32 @@ fn resolve_deferred(
                         return failure(request_id, barrier_body(reason));
                     }
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
-                    let _ = messages::mark_refused(
+                    if messages::mark_refused(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
                         body.code,
-                    );
+                    )
+                    .unwrap_or(false)
+                    {
+                        sync_runtime.reconcile_due.insert(profile_id.clone());
+                    }
                     failure(request_id, body)
                 }
                 WorkerOutcome::Failed(worker_failure) => {
                     let body = remote_failure_body(&worker_failure, RemoteFailureClass::Command);
-                    let _ = messages::mark_refused(
+                    if messages::mark_refused(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
                         body.code,
-                    );
+                    )
+                    .unwrap_or(false)
+                    {
+                        sync_runtime.reconcile_due.insert(profile_id.clone());
+                    }
                     failure(request_id, body)
                 }
                 WorkerOutcome::Panicked => {
@@ -18290,6 +18332,10 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -18328,6 +18374,10 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -23828,6 +23878,53 @@ mod tests {
             .expect("its own");
         for command in commands {
             assert_eq!(ask(&mut harness, command), "lease_expired", "{command}");
+        }
+        // A release may be repeated after a lost answer. The server knows it.
+        harness
+            .journal
+            .connection()
+            .execute("UPDATE claim_leases SET state = 'released'", [])
+            .expect("released");
+        for command in ["renew", "effect_record", "release"] {
+            let refused_here = ask(&mut harness, command) == "lease_superseded";
+            assert_eq!(refused_here, command != "release", "{command}");
+        }
+    }
+
+    /// The same resolution again may be a repeat after a lost answer.
+    #[test]
+    fn a_resolution_can_be_repeated_but_not_changed() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let effect_id = Uuid::new_v4().to_string();
+        let connection = harness.journal.connection();
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO claim_effect_intents
+                 (effect_id, lease_id, channel_id, message_id, phase, effect_ref, resolution,
+                  created_at, updated_at)
+                 VALUES (?1, ?1, ?2, ?1, 'uncertain', 'synthetic', 'completed',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&effect_id, &channel_id],
+            )
+            .unwrap();
+        for (resolution, refused_here) in [("not_started", true), ("completed", false)] {
+            let answer = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "effect_resolve",
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "effect_id": effect_id,
+                "resolution": resolution,
+            }));
+            let code = answer.error.expect("no server answers here").code;
+            assert_eq!(code == "invalid_effect_state", refused_here, "{code}");
         }
     }
 
@@ -30779,6 +30876,48 @@ mod tests {
         }
     }
 
+    /// The last run may have sent it. An outage now says nothing about that.
+    #[test]
+    fn a_send_the_last_run_may_have_made_is_not_given_up() {
+        for (doubted, state) in [(false, "failed"), (true, "uncertain")] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let operation_id = queue_row(&journal, &channel_id, &agent_id, false, "queued");
+            if doubted {
+                messages::doubt_queued(journal.connection()).expect("doubt");
+            }
+            harness.journal = journal;
+            let answer = harness.finish(
+                DeferredKind::Publish {
+                    channel_id,
+                    agent_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    operation_id,
+                    allow_queue: false,
+                    thread_id: Uuid::new_v4().to_string(),
+                    kind: "question".into(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert!(answer.error.is_some());
+            let connection = harness.journal.connection();
+            let (now, kept): (String, bool) = connection
+                .query_row("SELECT state, payload IS NOT NULL FROM outbox", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("row");
+            assert_eq!((now.as_str(), kept), (state, doubted));
+            let asks = harness.sync_runtime.reconcile_due.contains(&profile_id);
+            assert_eq!(asks, doubted, "its receipt decides");
+        }
+    }
+
     /// A pass that brought nothing is followed by another one.
     #[test]
     fn a_pass_that_broke_off_may_have_sent_its_messages() {
@@ -30842,6 +30981,21 @@ mod tests {
         assert_eq!(change, Some(json!({"may_have_happened": true})));
         assert!(changes_the_server(&DeferredKind::Rename));
         assert!(changes_the_server(&DeferredKind::Assign));
+        // Nothing can look these up after the connection broke either.
+        for kind in [DeferredKind::Rename, DeferredKind::Assign] {
+            let answer = Harness::new().finish(
+                kind,
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            let details = answer.error.expect("no answer").details;
+            assert_eq!(details, Some(json!({"may_have_happened": true})));
+        }
         assert_eq!(details(DeferredKind::JoinPreview), None);
     }
 

@@ -871,6 +871,16 @@ impl Writer {
                                 &input,
                                 clock.now(),
                             );
+                            // Everybody shows the name and sends to it.
+                            if let (Ok(renamed), Some(hints)) = (&result, &hints)
+                                && !renamed.replayed
+                            {
+                                hints.publish_members_changed(
+                                    &connection,
+                                    &context.org.org_id,
+                                    &channel_id,
+                                );
+                            }
                             let _ = reply.send(result);
                         }
                         WriteRequest::AssignAgent {

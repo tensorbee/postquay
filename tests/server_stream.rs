@@ -420,6 +420,18 @@ fn a_channel_joined_while_connected_gets_hints_at_once() {
         }
     };
     assert_eq!(hint["channel_id"].as_str(), Some(channel_id));
+
+    // A new name is used by everybody who writes to the agent.
+    let admin = access(&exchange(&server, "subject-a", ORG_A));
+    let (status, renamed) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/agents/{agent_id}/rename"),
+        &json!({"operation_id": uuid::Uuid::new_v4().to_string(), "name": "ops"}),
+        Some(&admin),
+    );
+    assert_eq!(status, 200, "{renamed}");
+    let hint = read_json(&mut socket);
+    assert!(hint["head_seq"].as_i64() > sent["seq"].as_i64(), "{hint}");
 }
 
 /// A stopping server says so, so that a client connects again instead of

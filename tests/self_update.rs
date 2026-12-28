@@ -1012,6 +1012,13 @@ fn interrupt_an_update(directory: &Path) {
     }
     let _ = updater.kill();
     let _ = updater.wait();
+    // A process it was just starting has the lock until it runs its program.
+    let lock = fs::File::open(root.join("updates/update.lock")).expect("lock");
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "the updater is still there");
+        sleep(Duration::from_millis(5));
+    }
+    drop(lock);
     fs::write(&ready, "").expect("ready");
 }
 
@@ -1198,6 +1205,29 @@ fn a_failed_update_starts_the_previous_service_again() {
     let _ = run_installed(&directory, &["service", "stop"]);
     stop_service(&directory, guard);
     assert_eq!(paused, false, "messages must flow again");
+}
+
+/// The pause for an update ends with the update, also when the service does not
+/// come up again at once.
+#[test]
+fn a_failed_update_leaves_no_pause_when_the_service_does_not_start() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let guard = start_service(&directory);
+    // This release fails its check, and takes the program before it along.
+    let old = install_root(&directory).join("releases/0.1.0/postquay");
+    let broken = directory.join("broken-postquay");
+    let script = format!("#!/bin/sh\nchmod 600 '{}'\nexit 1\n", old.display());
+    fs::write(&broken, script).expect("write the broken release");
+    set_executable(&broken);
+    promote_011(&mirror, &key, &broken);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_error(&output, "update_health_failed", 8);
+    let _ = binary;
+    let lifecycle = state_dir(&directory).join("lifecycle.json");
+    assert_eq!(read_json(&lifecycle)["paused"].as_bool(), Some(false));
+    set_executable(&old);
+    stop_service(&directory, guard);
 }
 
 fn set_executable(path: &Path) {

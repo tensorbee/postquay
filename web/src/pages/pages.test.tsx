@@ -14,6 +14,8 @@ import { Join, Setup } from './welcome'
 /** What the server answers, by method and path without the query. */
 let answers: Record<string, () => unknown>
 const asked: string[] = []
+/** The bodies of the same requests. */
+const sent: string[] = []
 
 class Refusal {
   constructor(
@@ -59,17 +61,22 @@ class Feed {
 
 beforeEach(() => {
   asked.length = 0
+  sent.length = 0
   answers = {}
   vi.stubGlobal('EventSource', Feed)
-  vi.stubGlobal('fetch', async (url: string, { method }: { method: string }) => {
-    const path = url.replace('/web/api', '')
-    asked.push(`${method} ${path}`)
-    const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
-    if (answer instanceof Refusal) {
-      return Response.json({ error: { code: answer.code } }, { status: answer.status })
-    }
-    return answer === undefined ? new Response(null, { status: 204 }) : Response.json(answer)
-  })
+  vi.stubGlobal(
+    'fetch',
+    async (url: string, { method, body }: { method: string; body?: string }) => {
+      const path = url.replace('/web/api', '')
+      asked.push(`${method} ${path}`)
+      sent.push(String(body))
+      const answer = await answers[`${method} ${path.split('?')[0]}`]?.()
+      if (answer instanceof Refusal) {
+        return Response.json({ error: { code: answer.code } }, { status: answer.status })
+      }
+      return answer === undefined ? new Response(null, { status: 204 }) : Response.json(answer)
+    },
+  )
 })
 afterEach(cleanup)
 
@@ -775,4 +782,28 @@ test('a page that cannot learn whom it acts for stops showing the last person', 
   answers['GET /state'] = () => state
   press('Try again')
   await screen.findByRole('navigation')
+})
+
+test('a late answer about a removed person asks about that person', async () => {
+  answers['GET /people'] = () => ({ people: [] })
+  let answer = () => {}
+  answers['POST /people'] = async () => {
+    await new Promise<void>((go) => (answer = go))
+    return new Refusal(409, 'member_removed')
+  }
+  render(<People me={{ ...me, admin: true }} onChanged={async () => {}} />)
+  press('Add person')
+  fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Sam' } })
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await waitFor(() => expect(asked).toContain('POST /people'))
+  fireEvent.keyDown(screen.getByLabelText('Name'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  press('Add person')
+  fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Maya' } })
+  answer()
+  await screen.findByRole('dialog', { name: 'Is this the same Sam?' })
+  answers['POST /people'] = () => ({ link: 'https://comms.example.test/join/CODE' })
+  press('Someone new')
+  await screen.findByRole('dialog', { name: 'Send this link to Sam' })
+  expect(sent.filter((body) => body.includes('"name":"Sam"'))).toHaveLength(2)
 })
