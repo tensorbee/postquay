@@ -34,6 +34,17 @@ def check_web():
     return int(web_changed_the_build())
 
 
+def left_out():
+    """Say which tests cannot run here. They end early and count as passed."""
+    tools = ("dbus-run-session", "gnome-keyring-daemon")
+    if sys.platform == "linux" and not all(shutil.which(tool) for tool in tools):
+        print(
+            "NOT RUN: the tests that sign in to a server. They need "
+            "dbus-run-session and gnome-keyring-daemon.",
+            flush=True,
+        )
+
+
 def main():
     commands = [
         [sys.executable, "scripts/sprint_workflow.py", "check"],
@@ -52,7 +63,9 @@ def main():
         result = subprocess.run(argv, cwd=ROOT)
         if result.returncode:
             return result.returncode
-    return check_web()
+    code = check_web()
+    left_out()
+    return code
 
 
 if __name__ == "__main__":

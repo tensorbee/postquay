@@ -2095,7 +2095,7 @@ fn history_preview_ipc_validates_before_any_preview() {
     cleanup(&home);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn pending_waits_are_bounded_and_report_service_busy() {
     let home = home();
@@ -2170,7 +2170,7 @@ fn pending_waits_are_bounded_and_report_service_busy() {
 /// F-051: the delivery stages are committed with the message and the
 /// supervisor's report is applied by the service thread. A fixed synthetic
 /// launcher exits immediately, so no real host is started.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
     use std::os::unix::fs::PermissionsExt;

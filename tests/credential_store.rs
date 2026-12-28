@@ -49,7 +49,7 @@ fn private_dir(path: &Path) {
 fn disposable_secret_service_login_and_logout() {
     if std::env::var_os(ENV_MARKER).is_none() {
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return;
         }
         let temp = tempfile::tempdir().expect("temp dir");

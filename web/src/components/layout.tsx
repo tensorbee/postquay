@@ -74,7 +74,7 @@ export function Frame({
                 href={place.href}
                 aria-current={here ? 'page' : undefined}
                 className={cn(
-                  'rounded-control px-2 py-1.5 font-semibold hover:bg-ink-deep',
+                  'rounded-control px-2 py-1.5 font-semibold whitespace-nowrap hover:bg-ink-deep',
                   here && 'bg-white text-ink hover:bg-white',
                 )}
               >
@@ -155,7 +155,7 @@ export function Row({
   return (
     <li className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3">
       <div className="min-w-0">
-        <p className="font-semibold break-words">{title}</p>
+        <p className="font-semibold">{title}</p>
         <p className="text-sm text-quiet">{detail}</p>
       </div>
       {action}

@@ -36,7 +36,7 @@ fn inside_disposable_keyring(test: &str) -> bool {
             .is_ok_and(|output| output.status.success())
     };
     if !present("dbus-run-session") || !present("gnome-keyring-daemon") {
-        eprintln!("SKIPPED: no disposable Secret Service");
+        crate::support::skip::no_secret_service();
         return false;
     }
     let temp = private_tempdir();

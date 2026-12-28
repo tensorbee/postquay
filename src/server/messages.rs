@@ -791,14 +791,16 @@ const RECEIPT_SQL: &str = "SELECT r.operation_id, r.channel_id, r.message_id, r.
      FROM message_receipts r
      JOIN channels c ON c.channel_id = r.channel_id
      JOIN channel_agents a ON a.agent_id = r.sender_agent_id
-     WHERE r.operation_id = ?1 AND c.org_id = ?2 AND a.account_id = ?3
+     LEFT JOIN events e ON e.channel_id = r.channel_id AND e.seq = r.seq
+     WHERE r.operation_id = ?1 AND c.org_id = ?2
+       AND COALESCE(e.actor_account_id, a.account_id) = ?3
        AND (?4 IS NULL OR r.channel_id = ?4)
        AND (?5 IS NULL OR r.sender_agent_id = ?5)
      ORDER BY r.created_at, r.channel_id LIMIT 1";
 
-/// Read one receipt for its authorised submitter. The caller's account and
-/// pinned organisation must own the submitting agent; anything else is the
-/// uniform 404.
+/// Read one receipt for its authorised submitter: the account that sent it, also
+/// when the agent has gone to somebody else since. Anything else is the uniform
+/// 404.
 pub fn receipt(
     connection: &Connection,
     context: &AuthContext,
@@ -1713,6 +1715,11 @@ mod tests {
             FixedClock::at(T0 + 20).now(),
         )
         .expect("reassign");
+        // Whoever sent it still finds out that it arrived.
+        let scope = ReceiptScope::default();
+        let sent = &root_input.operation_id;
+        assert!(receipt(&connection, &fixture.admin, sent, &scope).is_ok());
+        assert!(receipt(&connection, &fixture.member, sent, &scope).is_err());
         connection
             .execute(
                 "UPDATE channel_memberships SET visible_from_seq = 1

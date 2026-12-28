@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
-//! F-048 terminal History policy controls on a real Linux pseudo-terminal. The
+//! F-048 terminal History policy controls on a real pseudo-terminal. The
 //! journal is synthetic and disposable; no credential, identity provider or
 //! server is contacted.
 

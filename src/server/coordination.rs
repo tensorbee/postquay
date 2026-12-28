@@ -66,6 +66,9 @@ pub const KIND_ACKNOWLEDGE: &str = "coordinator_acknowledge";
 /// JSON response at 64 KiB; the view stays well inside that with its envelope.
 pub const MAX_VIEW_BYTES: usize = 60 * 1024;
 
+/// More than one receipt takes in it.
+const MAX_RECEIPT_BYTES: usize = 320;
+
 /// How many unsettled effects one view shows, so they leave room for the rest.
 const MAX_VIEW_EFFECTS: usize = 100;
 
@@ -1741,6 +1744,23 @@ pub fn coordination_view_with(
     let (transitions, omitted_proposals) =
         crate::server::transitions::read_state(connection, channel_id, &caller_agents, now)?;
     let mut used = transitions.to_string().len();
+    // The receipts that were asked for come last, but their place is kept.
+    let kept: usize = match event_id {
+        Some(event_id) => connection
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM notice_receipts
+                     WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
+                       AND event_id = ?3"
+                ),
+                params![channel_id, context.account_id, event_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count as usize * MAX_RECEIPT_BYTES)
+            .map_err(|_| AuthError::Internal)?,
+        None => 0,
+    };
+    used += kept;
     // These stop work until somebody looks at them, so they come before what is
     // only history. The oldest come first and make room when they are settled.
     let unsettled = format!(
@@ -1835,6 +1855,7 @@ pub fn coordination_view_with(
         }
     }
 
+    used -= kept;
     let mut receipts = Vec::new();
     let mut has_unacknowledged = false;
     if !caller_agents.is_empty() {
@@ -3586,6 +3607,39 @@ mod tests {
             Some(MAX_VIEW_EFFECTS)
         );
         assert_eq!(view["omitted"]["uncertain_effects"].as_i64(), Some(50));
+
+        // Members alone could fill the rest. A receipt that is asked for by
+        // name has its place all the same.
+        let (admin, device) = (&fixture.admin.account_id, &fixture.admin.device_id);
+        let id = "printf('00000000-0000-4000-9000-%012d', i)";
+        fill(&format!(
+            "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             SELECT {id}, ?1, '{admin}', 'active', '2026-01-01T00:00:00Z' FROM n
+             WHERE ?2 IS NOT NULL"
+        ));
+        fill(&format!(
+            "INSERT INTO channel_agent_names (channel_id, name, agent_id)
+             SELECT ?1, printf('a-long-agent-name-%d', i), {id} FROM n WHERE ?2 IS NOT NULL"
+        ));
+        fill(&format!(
+            "INSERT INTO channel_memberships
+             (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+             SELECT ?1, {id}, '{admin}', '{device}', 'member', 1, 'active', '2026-01-01T00:00:00Z'
+             FROM n WHERE ?2 IS NOT NULL"
+        ));
+        let named = "00000000-0000-4000-8000-000000000007";
+        let view = coordination_view_with(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            Some(named),
+            FixedClock::at(T0 + 11).now(),
+        )
+        .expect("view");
+        assert!(view["omitted"]["eligible_members"].as_i64() > Some(0));
+        assert_eq!(view["receipts"][0]["event_id"].as_str(), Some(named));
+        assert!(view["receipts"][0].to_string().len() < MAX_RECEIPT_BYTES);
+        assert!(view.to_string().len() < 63 * 1024);
     }
 
     #[test]

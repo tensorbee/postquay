@@ -3,8 +3,7 @@
 //! Every share here is synthetic and lives under a disposable temp directory
 //! (S10-O1). No real Desktop/comms share, credential or channel is used. The
 //! attach/detach/status half runs on every platform; the two-daemon
-//! interoperability half is Linux-only because an approved agent session needs
-//! the sealed memfd handle until F-065.
+//! interoperability half runs on Unix, where an approved agent session exists.
 
 mod support;
 
@@ -21,7 +20,7 @@ const CHANNEL: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_CHANNEL: &str = "22222222-2222-4222-8222-222222222222";
 const BODY_MARKER: &str = "SYNTHETIC_LEGACY_BODY_5f054";
 const SUBJECT_MARKER: &str = "SYNTHETIC_LEGACY_SUBJECT_5f054";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const ATTACHMENT_BYTES: &[u8] = b"synthetic legacy attachment bytes";
 
 fn hex_sha(bytes: &[u8]) -> String {
@@ -1146,8 +1145,8 @@ fn a_peer_message_over_the_spool_scope_quota_is_reported_and_copies_nothing() {
     fs::remove_dir_all(&root).ok();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(unix)]
+mod two_daemons {
     use super::*;
 
     fn bind(node: &Node, workspace: &Path, channel: &str, agent_name: &str) -> String {

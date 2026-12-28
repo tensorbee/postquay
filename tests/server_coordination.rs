@@ -476,6 +476,30 @@ fn world() -> World {
 }
 
 #[test]
+fn two_simultaneous_requests_make_one_coordinator() {
+    let world = world();
+    let server = &world.server;
+    let ready = std::sync::Barrier::new(2);
+    let ask = |token: &str, session: &str| {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        ready.wait();
+        request_role(server, token, &world.channel_id, &operation_id, session, 0)
+    };
+    let mut answers = std::thread::scope(|scope| {
+        let member = scope.spawn(|| ask(&world.member_token, &world.member_session));
+        let third = scope.spawn(|| ask(&world.third_token, &world.third_session));
+        [member.join().expect("member"), third.join().expect("third")]
+    });
+    answers.sort_by_key(|(status, _)| *status);
+    let [(won, winner), (status, refused)] = answers;
+    assert_eq!(won, 201, "{winner}");
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("coordinator_held"));
+    assert_eq!(refused["holder_agent_id"], winner["holder_agent_id"]);
+    assert_eq!(count(server, "coordinator_leases", &world.channel_id), 1);
+}
+
+#[test]
 fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
     let world = world();
     let server = &world.server;

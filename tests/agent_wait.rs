@@ -1,8 +1,7 @@
 //! F-049 bounded `agent wait`: timeout, new item, stop, revoke, cursor skip and
-//! a concurrent read that proves the accept loop stays responsive. Linux only
-//! because an approved session needs the sealed memfd handle.
+//! a concurrent read that proves the accept loop stays responsive.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 

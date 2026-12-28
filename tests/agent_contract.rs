@@ -1,8 +1,8 @@
 //! F-049 versioned agent command contract. Each fixture runs against one real
 //! disposable daemon and asserts the documented exit, envelope shape and data
-//! keys. Linux only because an approved session needs the sealed memfd handle.
+//! keys.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 

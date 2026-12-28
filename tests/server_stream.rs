@@ -179,13 +179,14 @@ fn close_code(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Option<u16> 
     loop {
         match socket.read() {
             Ok(Message::Close(frame)) => return frame.map(|frame| u16::from(frame.code)),
+            Ok(Message::Text(text)) => panic!("nothing more may be told: {text}"),
             Ok(_) => continue,
             Err(_) => return None,
         }
     }
 }
 
-/// Read frames until the server closes, ignoring data frames. Returns `None`
+/// Read until the server closes. It must not tell anything more. Returns `None`
 /// when the socket produced no close frame before the deadline.
 fn wait_for_close(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
@@ -195,6 +196,7 @@ fn wait_for_close(
     loop {
         match socket.read() {
             Ok(Message::Close(frame)) => return frame.map(|frame| u16::from(frame.code)),
+            Ok(Message::Text(text)) => panic!("nothing more may be told: {text}"),
             Ok(_) => {}
             Err(WsError::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>

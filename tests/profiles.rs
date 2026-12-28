@@ -57,7 +57,7 @@ fn private_dir(path: &Path) {
 fn profiles_and_channels_end_to_end() {
     if std::env::var_os(ENV_MARKER).is_none() {
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return;
         }
         let temp = tempfile::tempdir().expect("temp dir");
@@ -299,12 +299,6 @@ fn snapshot(home: &Path) -> Value {
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).expect("read snapshot");
     serde_json::from_slice(&buffer).expect("snapshot envelope")
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 struct PtyRun {
@@ -1013,22 +1007,17 @@ fn run_flow() {
             assert!(!text.contains(marker), "secret material leaked: {marker}");
         }
     }
-    let journal = std::fs::read(home.path().join("journal.sqlite")).expect("journal");
-    for marker in [
-        b"pqa_".as_slice(),
-        b"pqr_".as_slice(),
-        invite_secret.as_bytes(),
-        pty_secret.as_bytes(),
-    ] {
+    let journal = support::leak::stored(&home.path().join("journal.sqlite"));
+    for marker in ["pqa_", "pqr_", invite_secret.as_str(), pty_secret.as_str()] {
         assert!(
-            !contains(&journal, marker),
+            !journal.contains(marker),
             "journal contains secret material"
         );
     }
-    let database = std::fs::read(server.database()).expect("server database");
-    for marker in [invite_secret.as_bytes(), pty_secret.as_bytes()] {
+    let database = support::leak::stored(&server.database());
+    for marker in [invite_secret.as_str(), pty_secret.as_str()] {
         assert!(
-            !contains(&database, marker),
+            !database.contains(marker),
             "server database contains an invitation secret"
         );
     }

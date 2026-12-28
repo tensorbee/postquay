@@ -345,8 +345,10 @@ fn pages_are_serialized_bounded_and_a_maximal_escaped_message_fits() {
         assert!(next > after, "a page must advance: {after} -> {next}");
         after = next;
     }
+    let read = seen.len();
     seen.sort();
     seen.dedup();
+    assert_eq!(read, seen.len(), "no page repeats a message");
     assert_eq!(
         seen.len(),
         13,
@@ -399,8 +401,10 @@ fn pages_are_serialized_bounded_and_a_maximal_escaped_message_fits() {
         }
         after = page["next_after_seq"].as_i64().expect("next");
     }
+    let read = rebuilt.len();
     rebuilt.sort();
     rebuilt.dedup();
+    assert_eq!(read, rebuilt.len(), "no page repeats a message");
     assert_eq!(
         rebuilt.len(),
         13,

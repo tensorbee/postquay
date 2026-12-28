@@ -10265,8 +10265,10 @@ impl PendingImport {
                             } else {
                                 "partial"
                             };
+                            // A reply without its parent does not hold the cutover up here:
+                            // parity counts it, and the activation asks about it.
                             if let Some(cutover_id) = &self.cutover_id
-                                && state == "complete"
+                                && !plan.has_more
                             {
                                 let _ = crate::legacy::cutover::complete_delta(
                                     journal.connection(),
@@ -27007,6 +27009,35 @@ mod tests {
         };
         apply_queue_outcomes(&mut harness.journal, &[nothing]).expect("applied");
         assert_eq!(outcome(&harness, &before), expired);
+    }
+
+    /// Its time may run out while the server still has the request.
+    #[test]
+    fn a_message_that_expired_on_its_way_is_asked_about() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let passed = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let sent = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let connection = harness.journal.connection();
+        connection
+            .execute("UPDATE outbox SET expires_at = '2026-01-01T00:00:00Z'", [])
+            .expect("a day later");
+        assert_eq!(messages::expire_queued(connection).expect("expire"), 2);
+        messages::doubt_operation(connection, &passed).expect("a pass without an answer");
+        messages::mark_unanswered(connection, &channel_id, &agent_id, &sent).expect("no answer");
+        for operation_id in [&passed, &sent] {
+            let entry = messages::queue_entry(connection, operation_id)
+                .expect("read")
+                .expect("row");
+            assert_eq!(entry.state, "uncertain");
+        }
+        let entry = messages::queue_entry(harness.journal.connection(), &passed)
+            .expect("read")
+            .expect("row");
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        assert!(prepared[0].replay.is_none(), "never sent again");
     }
 
     /// Nobody else asks for the next pass while the connection holds.

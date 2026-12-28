@@ -14,8 +14,8 @@ use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use support::server::{
-    OrganisationSeed, TestServer, config_text, get, invite, post, post_once, private_tempdir,
-    wait_until_ready,
+    OrganisationSeed, TestServer, approve, config_text, get, invite, post, post_once,
+    private_tempdir, wait_until_ready,
 };
 
 const ORG: &str = "88888888-8888-4888-8888-888888888888";
@@ -810,10 +810,28 @@ fn restore_and_purge_cannot_both_win() {
 
     let phrase_purge = format!("PURGE pilot {}", &channel_id[..8]);
     let phrase_restore = format!("RESTORE pilot {}", &channel_id[..8]);
+    // The purge is approved before the race. Otherwise it would always lose.
+    let path = format!("/v1/admin/channels/{channel_id}/purge");
+    let request = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "ticket_id": purge_ticket,
+        "confirm": phrase_purge,
+    });
+    let purge = || post_once(server.address, &path, &request, Some(&token));
+    let (status, asked) = purge();
+    assert_eq!(status, 403, "{asked}");
+    approve(
+        server.address,
+        asked["approval_id"].as_str().expect("approval id"),
+    );
+    let ready = std::sync::Barrier::new(2);
     let (purge_status, restore_status) = std::thread::scope(|scope| {
-        let purge =
-            scope.spawn(|| purge(&server, &token, &channel_id, &purge_ticket, &phrase_purge).0);
+        let purge = scope.spawn(|| {
+            ready.wait();
+            purge().0
+        });
         let restore = scope.spawn(|| {
+            ready.wait();
             restore(
                 &server,
                 &token,

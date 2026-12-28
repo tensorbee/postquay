@@ -2588,6 +2588,11 @@ fn finish_replacement(
         kept = Some(failed);
     }
 
+    // A rollback compares with what is there now, so nothing that is accepted
+    // from here on goes unnoticed.
+    if !resumed && kept.is_none() && pending.new_journal.is_some() {
+        pending.new_journal = journal_fingerprint(state_dir).ok();
+    }
     // Messages flow again also when the rest cannot be written down.
     if spawn_service && prior == "running" {
         let _ = service::resume();
@@ -2608,12 +2613,11 @@ fn finish_replacement(
     )?);
     write_pending(root, pending)?;
 
-    // A rollback compares with this. What was written while the update was open
-    // counts as well.
-    let fingerprint = if resumed && pending.snapshot_id.is_some() {
-        pending.new_journal.clone().unwrap_or_default()
-    } else {
-        journal_fingerprint(state_dir).unwrap_or_default()
+    // What was written while the update was open counts as well.
+    let fingerprint = match &pending.new_journal {
+        Some(before) if !resumed => before.clone(),
+        before if resumed && pending.snapshot_id.is_some() => before.clone().unwrap_or_default(),
+        _ => journal_fingerprint(state_dir).unwrap_or_default(),
     };
     let compiled =
         run_version_output(&binary).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
@@ -2977,12 +2981,12 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 "restored_current": state.current_version,
             })));
         }
+        // Once more, now that the service wrote to the journal, and before any
+        // message is accepted.
+        next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
         if prior_state == "running" {
             let _ = service::resume();
         }
-
-        // Once more, now that the service wrote to the journal.
-        next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
         write_update_state(&root, &next)?;
         Ok(snapshot_restored)
     })();

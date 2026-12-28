@@ -5,9 +5,9 @@
 //! the deferred scan, the journal compare-and-set and the export writer are the
 //! production paths. Each test snapshots the share tree before and after every
 //! Postquay command and proves nothing was created, locked, renamed or written
-//! there (S10-R3). Native macOS and Windows acceptance is deferred to F-065.
+//! there (S10-R3).
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 
@@ -1479,6 +1479,47 @@ fn the_documented_runbook_order_with_live_traffic_reaches_parity() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The delta may bring new messages and such a reply together.
+#[test]
+fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
+    let root = std::env::temp_dir().join(format!("pq-f056-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    base_share(&share);
+    let node = Node::new();
+    create_channel(&node, "mixed", "owner");
+    attach(&node, &share, "mixed");
+    import(&node, &share, "mixed");
+    let channel = channel_id(&node, "mixed");
+    for action in ["plan", "freeze"] {
+        let (value, code) = cutover(&node, action, "mixed");
+        assert_eq!(code, Some(0), "{action}: {value}");
+    }
+    for (id, parent) in [(DELTA, ANSWER), (ORPHAN, ABSENT_PARENT)] {
+        write_peer_message(
+            &share,
+            "INFRA",
+            id,
+            ROOT,
+            Some(parent),
+            "answer",
+            "2026-01-02T03:06:00.000Z",
+            SUBJECT_MARKER,
+            format!("{BODY_MARKER}-{id}").as_bytes(),
+        );
+    }
+    write_state(&share, "INFRA", &[ANSWER, DELTA, ORPHAN]);
+    let (imported, code) = cutover(&node, "import-delta", "mixed");
+    assert_eq!(code, Some(0), "{imported}");
+    assert_eq!(imported["data"]["inserted"].as_i64(), Some(1), "{imported}");
+    let unresolved = imported["data"]["unresolved"].as_array().map(Vec::len);
+    assert_eq!(unresolved, Some(1));
+    assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
+    let (parity, code) = cutover(&node, "parity", "mixed");
+    assert_eq!(code, Some(0), "{parity}");
+    assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Finding 2 (S10-R9): an unresolved reply never blocks parity by itself but
 /// activation refuses until the operator accepts exactly that count; accepted
 /// replies are quarantined and appear in a later rollback bundle.
@@ -1735,7 +1776,8 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
 
 /// Finding 6: a non-UTF-8 role entry is reported by the inventory and the
 /// import, and parity cannot claim equality while an entry was skipped.
-#[cfg(unix)]
+/// The file system of macOS cannot hold such a name.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
     use std::os::unix::ffi::OsStringExt;
@@ -1827,7 +1869,8 @@ fn a_non_utf8_share_entry_is_reported_and_blocks_parity() {
 
 /// Finding 6: the running adapter reports a non-UTF-8 peer entry as a
 /// content-free `invalid_name` problem instead of silently skipping it.
-#[cfg(unix)]
+/// The file system of macOS cannot hold such a name.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_adapter_reports_a_non_utf8_peer_entry() {
     use std::os::unix::ffi::OsStringExt;

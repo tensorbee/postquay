@@ -1,12 +1,11 @@
-//! Real-daemon attachment acceptance for F-028 on Linux. Session launch is
-//! implemented only on Linux (F-065 defers macOS and Windows); the portable
+//! Real-daemon attachment acceptance for F-028 on Linux and macOS. The portable
 //! unit tests in `src/service.rs`, `src/spool.rs`, `src/file_io.rs` and
 //! `src/attachments.rs` cover the same rules on every target.
 //!
 //! Every state directory, workspace and file is disposable and synthetic. No
 //! server, credential or live channel is contacted.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use serde_json::Value;
 use std::fs::{self, File};
@@ -636,6 +635,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
     {
         sleep(Duration::from_millis(5));
     }
+    assert!(Instant::now() < deadline, "the copy never started");
 
     let started = Instant::now();
     let status = run(&home, &["service", "status"]);
@@ -686,6 +686,7 @@ fn a_large_copy_does_not_block_status_inbox_or_a_second_send() {
     connection
         .execute_batch("BEGIN IMMEDIATE; SELECT count(*) FROM messages; COMMIT;")
         .expect("no long journal transaction is held during the copy");
+    assert!(!large_send.is_finished(), "the copy was over too soon");
 
     let large = large_send.join().expect("large send");
     assert_eq!(

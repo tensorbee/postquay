@@ -18,17 +18,25 @@ use support::server::{
 };
 
 const ORG: &str = "55555555-5555-4555-8555-555555555555";
+const OTHER_ORG: &str = "66666666-6666-4666-8666-666666666666";
 const CHUNK: usize = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
 fn start() -> TestServer {
     let directory = private_tempdir();
     let config = directory.path().join("server.toml");
-    let seeds = [OrganisationSeed {
-        id: ORG,
-        name: "Synthetic",
-        admin: "subject-a",
-    }];
+    let seeds = [
+        OrganisationSeed {
+            id: ORG,
+            name: "Synthetic",
+            admin: "subject-a",
+        },
+        OrganisationSeed {
+            id: OTHER_ORG,
+            name: "Other",
+            admin: "subject-o",
+        },
+    ];
     std::fs::write(
         &config,
         config_text(directory.path(), "127.0.0.1:0", &seeds),
@@ -367,6 +375,92 @@ fn attachment_count(server: &TestServer, channel_id: &str, message_id: &str) -> 
             |row| row.get(0),
         )
         .expect("attachment count")
+}
+
+/// Neither the file of a message nor an upload that is under way.
+#[test]
+fn another_organisation_reaches_no_file() {
+    let server = start();
+    let token = access(&exchange(&server, "subject-a", "host-a"));
+    let login = json!({
+        "invite": invite(server.address, "subject-o", OTHER_ORG),
+        "device": {"hostname_label": "host-o", "platform": "linux"},
+    });
+    let (status, login) = post(server.address, "/v1/auth/exchange", &login, None);
+    assert_eq!(status, 200, "{login}");
+    let other = access(&login);
+
+    let channel = create_channel(&server, &token);
+    let channel_id = channel["channel_id"].as_str().expect("channel");
+    let agent_id = channel["agent_id"].as_str().expect("agent");
+    let session = create_session(&server, &token, channel_id, agent_id);
+    let session_id = session["session_id"].as_str().expect("session");
+    let id = || uuid::Uuid::new_v4().to_string();
+    let (message_id, operation_id, bytes) = (id(), id(), b"synthetic evidence");
+    let (upload_id, sha) = upload_file(
+        &server,
+        &token,
+        channel_id,
+        session_id,
+        &message_id,
+        &operation_id,
+        "evidence.txt",
+        bytes,
+    );
+    let (status, published) = publish(
+        &server,
+        &token,
+        channel_id,
+        &json!({
+            "message_id": message_id,
+            "operation_id": operation_id,
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "status",
+            "subject": "Evidence",
+            "body": "See the file.",
+            "attachments": [{
+                "manifest_index": 1,
+                "upload_id": upload_id,
+                "name": "evidence.txt",
+                "size_bytes": bytes.len(),
+                "sha256": sha,
+            }],
+        }),
+    );
+    assert_eq!(status, 201, "{published}");
+    let (status, read) = download(server.address, &token, channel_id, &message_id, 1);
+    assert_eq!((status, &read[..]), (200, &bytes[..]));
+    let (status, read) = download(server.address, &other, channel_id, &message_id, 1);
+    assert_eq!(status, 404);
+    let refusal: Value = serde_json::from_slice(&read).expect("an error");
+    assert_eq!(refusal["error"]["code"].as_str(), Some("not_found"));
+
+    let size = bytes.len() as u64;
+    let open = reservation_body(&id(), &id(), session_id, 1, "open.txt", size, &sha);
+    let (status, reserved) = reserve(&server, &token, channel_id, &open);
+    assert_eq!(status, 201, "{reserved}");
+    let upload = reserved["upload_id"].as_str().expect("upload");
+    let path = format!("/v1/uploads/{upload}");
+    let complete = format!("{path}/complete");
+    let answers = [
+        reserve(&server, &other, channel_id, &open),
+        patch_chunk(server.address, &other, upload, 0, bytes).expect("an answer"),
+        get(server.address, &path, Some(&other)),
+        post(server.address, &complete, &json!({}), Some(&other)),
+        delete(server.address, &path, Some(&other)),
+    ];
+    for (number, (status, body)) in answers.iter().enumerate() {
+        assert_eq!(*status, 404, "{number}: {body}");
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("not_found"),
+            "{number}"
+        );
+    }
+    let (status, kept) = get(server.address, &path, Some(&token));
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["offset"].as_u64(), Some(0));
 }
 
 #[test]

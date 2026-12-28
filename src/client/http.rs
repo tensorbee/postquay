@@ -19,6 +19,12 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// a maximal page is never refused by the client.
 pub const MAX_PAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// True for an answer that is not our server's own words but most likely those
+/// of a proxy in front of it, while it is starting or busy. Trying again helps.
+pub fn from_a_proxy(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502..=504)
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub body: Value,

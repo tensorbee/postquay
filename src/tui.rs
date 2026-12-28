@@ -2153,8 +2153,9 @@ impl CoordForm {
         &mut self.fields[self.focus].value
     }
 
-    fn toggle(&mut self) {
-        self.focus = (self.focus + 1) % self.fields.len();
+    fn step(&mut self, back: bool) {
+        let fields = self.fields.len();
+        self.focus = (self.focus + if back { fields - 1 } else { 1 }) % fields;
     }
 
     /// The confirmation phrase a destructive step requires.
@@ -5931,7 +5932,7 @@ impl LiveState {
                 KeyAction::Continue
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                form.toggle();
+                form.step(code == KeyCode::BackTab);
                 form.error.clear();
                 self.coord_form = Some(form);
                 KeyAction::Continue
@@ -9207,6 +9208,15 @@ mod tests {
         let fields = |state: &LiveState| state.coord_form.as_ref().expect("form").fields.clone();
         let error = |state: &LiveState| state.coord_form.as_ref().expect("form").error.clone();
 
+        // Shift+Tab goes to the field before.
+        for (key, focus) in [
+            (KeyCode::Tab, 2),
+            (KeyCode::BackTab, 1),
+            (KeyCode::BackTab, 0),
+        ] {
+            state.handle_key(key);
+            assert_eq!(state.coord_form.as_ref().expect("form").focus, focus);
+        }
         // The scope belongs to the policy that was read.
         state.coord_form.as_mut().expect("form").focus = 0;
         state.handle_key(KeyCode::Char('x'));

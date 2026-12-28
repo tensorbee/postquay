@@ -195,17 +195,17 @@ class HarnessTests(unittest.TestCase):
         self.host_log = self.root / "host.log"
         self.host_marker = self.root / "host.marker"
         self.project = self.root / "project"
-        # A minimal PATH: the stub binaries plus the interpreter directory.
-        # The real PATH is excluded so an installed codex or claude can never be
-        # resolved by a test (S9-O1).
-        interpreter = str(Path(sys.executable).parent)
+        # Only the stub binaries. The folder of the interpreter may hold an
+        # installed codex or claude too, and no test may find one (S9-O1).
         self.environment = {
-            "PATH": str(self.bin) + os.pathsep + interpreter,
+            "PATH": str(self.bin),
             "STUB_HOST_LOG": str(self.host_log),
             "STUB_HOST_MARKER": str(self.host_marker),
         }
 
     def write_executable(self, path, text):
+        # The stubs name the interpreter, because it is not on their PATH.
+        text = text.replace("/usr/bin/env python3", sys.executable, 1)
         path.write_text(text, encoding="utf-8")
         path.chmod(0o700)
 

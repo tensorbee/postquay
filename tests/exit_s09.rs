@@ -1802,7 +1802,8 @@ mod acceptance {
         // The final sweep: no secret or real repository path in any captured
         // output or in the journal and server databases; the server carries
         // only the synthetic bodies and subjects this test created.
-        let secrets = [access.clone(), invite.clone()];
+        let code = invite.rsplit(['#', '/']).next().expect("code").to_owned();
+        let secrets = [access.clone(), invite.clone(), code];
         for text in &captured {
             for secret in &secrets {
                 assert!(!text.contains(secret), "a captured output carries a secret");
@@ -1813,8 +1814,7 @@ mod acceptance {
             );
         }
         for database in [requester_home.join("journal.sqlite"), server.database()] {
-            let bytes = fs::read(&database).expect("database bytes");
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::support::leak::stored(&database);
             for secret in &secrets {
                 assert!(
                     !text.contains(secret),

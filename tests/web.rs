@@ -710,6 +710,7 @@ fn a_change_that_waited_behind_the_sign_out_is_not_made() {
     let asks = [
         ("PATCH", "/web/api/organisation", json!({"name": "Other"})),
         ("PATCH", person.as_str(), json!({"state": "disabled"})),
+        ("DELETE", person.as_str(), json!({})),
         ("DELETE", computer.as_str(), json!({})),
         ("DELETE", key.as_str(), json!({})),
         ("DELETE", passkey.as_str(), json!({})),
@@ -817,8 +818,12 @@ fn a_person_signs_in_with_a_name_and_password_alone() {
     assert_eq!(browser.get("/web/api/people").status, 401);
     assert_eq!(enter("maya", second).status, 401);
 
-    let directory = server.directory.as_ref().expect("directory");
     // Neither the terminal log nor the database holds a password.
+    let (_, log, directory) = server.stop_keep_directory();
+    assert!(!log.is_empty(), "there is a log to look at");
+    for password in [first, second, "third time is fine"] {
+        assert!(!log.contains(password), "the log holds a password");
+    }
     for entry in std::fs::read_dir(directory.path())
         .expect("files")
         .flatten()

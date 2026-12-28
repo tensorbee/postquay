@@ -3065,9 +3065,7 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         .and_then(Value::as_str)
         .unwrap_or_default();
     match code {
-        // Not our server's own words, so most likely from a proxy in front of a
-        // server that is starting or busy.
-        "" if matches!(response.status, 408 | 429 | 500 | 502..=504) => WorkerFailure::Unavailable,
+        "" if crate::client::http::from_a_proxy(response.status) => WorkerFailure::Unavailable,
         "" => WorkerFailure::InvalidResponse,
         "device_revoked" | "grant_revoked" | "refresh_reuse" | "account_disabled" => {
             WorkerFailure::GrantRevoked

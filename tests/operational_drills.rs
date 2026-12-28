@@ -70,7 +70,7 @@ fn twenty_five_channels_two_profiles() {
         if !tools_available() {
             // S11-R6: a skip is recorded pending, never passed. The tools are
             // present on this machine, so this path is not taken here.
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             eprintln!("the drill is recorded pending, never passed");
             return;
         }

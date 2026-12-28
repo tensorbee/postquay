@@ -4942,14 +4942,25 @@ fn channel_detach(
     if !yes && typed_confirmation("Type DETACH to confirm the local detach: ", "DETACH").is_none() {
         return failure(ClientError::ConfirmationRequired.to_error_body());
     }
-    service_result(service::channel_detach(
+    let answer = service::channel_detach(
         profile,
         channel,
         keep_held,
         discard_pending,
         export.as_deref(),
         remove_cache,
-    ))
+    );
+    if let Ok(value) = &answer
+        && value["data"]["may_have_arrived"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    {
+        eprintln!(
+            "{} of the discarded messages may have been delivered before. Ask in the channel before you send them again.",
+            value["data"]["may_have_arrived"]
+        );
+    }
+    service_result(answer)
 }
 
 /// Re-bind one detached remote channel locally (F-039/F-043). The channel stays
@@ -5404,12 +5415,19 @@ fn profile_logout(profile: String) -> ExitCode {
 
 /// Map a server authentication error to a stable local error body. Server
 /// descriptions are not echoed; the code set is fixed.
-fn auth_server_error(body: &Value) -> ErrorBody {
+fn auth_server_error(status: u16, body: &Value) -> ErrorBody {
     let code = body
         .get("error")
         .and_then(|error| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let unfinished = || {
+        ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The server could not finish this. Try again in a moment. If it then says that the link was already used, ask for a new one.",
+        )
+    };
     match code {
         "invite_not_found" => ErrorBody::new(
             "invite_not_found",
@@ -5451,11 +5469,8 @@ fn auth_server_error(body: &Value) -> ErrorBody {
         ),
         "queue_full" => ErrorBody::invite_error("queue_full"),
         // Unlike a full queue, these may come after the link was used up.
-        "shutdown_timeout" | "internal_error" => ErrorBody::new(
-            "service_unavailable",
-            true,
-            "The server could not finish this. Try again in a moment. If it then says that the link was already used, ask for a new one.",
-        ),
+        "shutdown_timeout" | "internal_error" => unfinished(),
+        "" if client::http::from_a_proxy(status) => unfinished(),
         "payload_too_large" => {
             ErrorBody::new("payload_too_large", false, "The request was too large.")
         }
@@ -8117,11 +8132,16 @@ mod tests {
     #[test]
     fn a_busy_server_does_not_end_a_connect_for_good() {
         for code in ["queue_full", "shutdown_timeout", "internal_error"] {
-            let error = auth_server_error(&serde_json::json!({"error": {"code": code}}));
+            let error = auth_server_error(503, &serde_json::json!({"error": {"code": code}}));
             assert!(error.retryable, "{code}");
             assert_eq!(error.exit_code(), 4, "{code}");
         }
-        let odd = auth_server_error(&serde_json::json!({"error": {"code": "other"}}));
+        // A proxy in front of a server that restarts answers with nothing.
+        for (status, again) in [(502, true), (503, true), (504, true), (404, false)] {
+            let error = auth_server_error(status, &serde_json::Value::Null);
+            assert_eq!(error.retryable, again, "{status}");
+        }
+        let odd = auth_server_error(400, &serde_json::json!({"error": {"code": "other"}}));
         assert_eq!((odd.code, odd.retryable), ("invalid_response", false));
     }
 }

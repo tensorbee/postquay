@@ -1,13 +1,12 @@
 //! F-051 notifications and wake receipts.
 //!
-//! The local acceptance test runs on Linux through the real `postquay service
+//! The local acceptance tests run on Linux and macOS through the real `postquay service
 //! start` binary and a synthetic launcher script; no real host is launched and
 //! no model credit is spent. The remote acceptance test runs only inside a
 //! disposable Secret Service against the real server binary and one-use
-//! invites. macOS and Windows native launcher and PTY acceptance is deferred to
-//! F-065.
+//! invites. Windows is deferred to F-065.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 #[path = "support/terminal.rs"]
 mod terminal;
@@ -263,6 +262,8 @@ impl Harness {
     }
 }
 
+// Two fields are only read by the test with a server, on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 struct Record {
     received: Option<String>,
@@ -378,14 +379,20 @@ fn wait_pids(pid_file: &Path, child_file: &Path) -> (i32, i32) {
 /// True while the process exists and is not a zombie. A cancelled process group
 /// may leave a zombie that init has not reaped yet; that is not a running child.
 fn process_running(pid: i32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit(") ")
-            .next()
-            .map(|rest| !rest.starts_with('Z'))
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    use std::process::Command;
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    #[cfg(target_os = "linux")]
+    let output = output.or_else(|_| {
+        // A small image may have no `ps`.
+        Command::new("sed")
+            .args(["s/.*) //", &format!("/proc/{pid}/stat")])
+            .output()
+    });
+    let state = output.expect("ask for the process").stdout;
+    let state = String::from_utf8_lossy(&state).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// The cancellation must stop the launcher and its forked child within a few
@@ -1133,7 +1140,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");

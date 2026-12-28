@@ -724,13 +724,14 @@ fn session_expiry_and_revocation_fail_closed() {
     let root = workspace(&home);
     let binding = prepare(&home, "cleanroom", "infra", &root);
 
-    let expiring = SessionHandle::launch(&home, &binding, 1);
+    let expiring = SessionHandle::launch(&home, &binding, 5);
+    let launched = Instant::now();
     let context = raw_request(
         &home,
         session_request(&expiring.capability, "context", json!({})),
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
-    sleep(Duration::from_millis(1_200));
+    sleep(Duration::from_millis(5_200).saturating_sub(launched.elapsed()));
     let expired = raw_request(
         &home,
         session_request(&expiring.capability, "context", json!({})),

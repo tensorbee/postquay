@@ -4,10 +4,9 @@
 //! (S10-O1). No real Desktop/comms share, credential or channel is used. The
 //! import runs through the real `postquay service` binary against a stopped
 //! local channel, so the deferred chunk commit, the file-pool copies and the
-//! journal writes are the production paths. Native macOS and Windows acceptance
-//! is deferred to F-065, so this target is Linux-only.
+//! journal writes are the production paths.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 

@@ -297,28 +297,22 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     // Two open sessions on two devices race for the same message.
     let first_op = uuid::Uuid::new_v4().to_string();
     let second_op = uuid::Uuid::new_v4().to_string();
-    let (status_a, first) = claim(
-        server,
-        &world.member_token,
-        channel_id,
-        &message_id,
-        &json!({
-            "operation_id": first_op,
-            "session_id": world.member_session,
+    let ready = std::sync::Barrier::new(2);
+    let ask = |token: &str, session: &str, operation_id: &str| {
+        ready.wait();
+        let body = json!({
+            "operation_id": operation_id,
+            "session_id": session,
             "generation": generation,
-        }),
-    );
-    let (status_b, second) = claim(
-        server,
-        &world.member_token_b,
-        channel_id,
-        &message_id,
-        &json!({
-            "operation_id": second_op,
-            "session_id": world.member_session_b,
-            "generation": generation,
-        }),
-    );
+        });
+        claim(server, token, channel_id, &message_id, &body)
+    };
+    let ((status_a, first), (status_b, second)) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| ask(&world.member_token, &world.member_session, &first_op));
+        let second =
+            scope.spawn(|| ask(&world.member_token_b, &world.member_session_b, &second_op));
+        (first.join().expect("first"), second.join().expect("second"))
+    });
     let (winner_status, winner, winner_token, winner_session, loser_token, loser_session) =
         if status_a == 201 {
             (

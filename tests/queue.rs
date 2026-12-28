@@ -311,7 +311,7 @@ fn question(operation_id: &str, subject: &str, body: &str, allow_queue: bool) ->
 fn kill_during_and_before_a_send() {
     if std::env::var_os(ENV_MARKER).is_none() {
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return;
         }
         let temp = tempfile::tempdir().expect("temp dir");

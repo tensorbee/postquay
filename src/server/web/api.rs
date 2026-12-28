@@ -54,7 +54,7 @@ pub fn session_routes() -> Router<AppState> {
         .route("/web/api/people", get(list_people).post(add_person))
         .route(
             "/web/api/people/{account_id}",
-            patch(change_person).delete(routes::admin::delete_member),
+            patch(change_person).delete(remove_person),
         )
         .route("/web/api/people/{account_id}/link", post(person_link))
         .route("/web/api/computers", get(list_computers).post(add_computer))
@@ -968,6 +968,27 @@ async fn change_person(
             )
         },
         |member| json_reply(routes::admin::member_json(&member)),
+    )
+    .await)
+}
+
+async fn remove_person(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Extension(session): Extension<WebSession>,
+    Path(account_id): Path<String>,
+) -> Reply {
+    if uuid::Uuid::parse_str(&account_id).is_err() {
+        return Err(AuthError::InvalidPayload);
+    }
+    Ok(write(
+        &state,
+        move |connection, now| {
+            tenancy::delete_member_if(connection, &context, &account_id, now, |transaction| {
+                sessions::goes_on(transaction, &session.session_hash, now)
+            })
+        },
+        |()| StatusCode::NO_CONTENT.into_response(),
     )
     .await)
 }

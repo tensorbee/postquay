@@ -77,6 +77,12 @@ ALTER TABLE outbox ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
 ALTER TABLE held_drafts ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
     CHECK(may_have_arrived IN (0, 1));
 
+-- The same for a message set aside for good.
+ALTER TABLE sync_quarantine ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
+    CHECK(may_have_arrived IN (0, 1));
+
+UPDATE sync_quarantine SET may_have_arrived = 1 WHERE source_state = 'uncertain';
+
 -- A channel can be moved to another old share. Which share holds a message tells
 -- whether it has a second copy. What was copied before the share of now was
 -- attached is of a share nobody knows any more, and stays without one.

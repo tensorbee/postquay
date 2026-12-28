@@ -1338,7 +1338,7 @@ mod proxy_acceptance {
     fn dropped_first_response_is_settled_by_the_receipt_or_replay() {
         if std::env::var_os(ENV_MARKER).is_none() {
             if !tools_available() {
-                eprintln!("SKIPPED: no disposable Secret Service");
+                crate::support::skip::no_secret_service();
                 return;
             }
             let temp = tempfile::tempdir().expect("temp dir");

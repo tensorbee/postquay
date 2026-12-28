@@ -42,6 +42,9 @@ jobs:
       # reported, but only Linux and macOS failures block a change.
       - run: cargo +${{ env.RUST_VERSION }} test --locked --no-fail-fast
         continue-on-error: ${{ runner.os == 'Windows' }}
+        env:
+          # The tests that sign in must run here, not be left out.
+          POSTQUAY_REQUIRE_SECRET_SERVICE: ${{ runner.os == 'Linux' && '1' || '' }}
       - run: cargo +${{ env.RUST_VERSION }} build --locked
   macos-native:
     strategy:

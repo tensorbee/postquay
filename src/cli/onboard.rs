@@ -216,7 +216,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
             let (origin, code) = parse_link(link).map_err(client_failure)?;
             let preview = client::http::invite_preview(&origin, &code).map_err(client_failure)?;
             if preview.status != 200 {
-                return Err(failure(auth_server_error(&preview.body)));
+                return Err(failure(auth_server_error(preview.status, &preview.body)));
             }
             if preview.body.get("connects").and_then(Value::as_bool) != Some(true) {
                 let adds_passkey =
@@ -292,7 +292,7 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
     }
     let response = client::http::exchange(&origin, &Value::Object(body)).map_err(client_failure)?;
     if response.status != 200 {
-        return Err(failure(auth_server_error(&response.body)));
+        return Err(failure(auth_server_error(response.status, &response.body)));
     }
     let credentials = client::http::parse_credentials(&response.body).map_err(client_failure)?;
     let profile = match known {

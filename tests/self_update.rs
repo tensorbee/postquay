@@ -832,6 +832,53 @@ fn an_update_that_may_change_the_journal_copies_it_first() {
     assert!(index.to_string().contains(snapshot), "{index}");
 }
 
+/// Messages flow again before the update is over. One that arrives then is not
+/// in the copy, so going back would lose it.
+#[test]
+fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    build_release_for_schema(
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
+    );
+    let _guard = start_service(&directory);
+    let lifecycle = state_dir(&directory).join("lifecycle.json");
+    let database = state_dir(&directory).join("journal.sqlite");
+    let arrival = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for paused in [true, false] {
+            loop {
+                let now = fs::read(&lifecycle)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|value| value["paused"].as_bool());
+                if now == Some(paused) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "never paused: {paused}");
+                std::thread::yield_now();
+            }
+        }
+        let connection = rusqlite::Connection::open(database).expect("journal");
+        connection
+            .busy_timeout(Duration::from_secs(10))
+            .expect("timeout");
+        connection
+            .execute_batch(
+                "CREATE TABLE update_write_probe (id INTEGER PRIMARY KEY, updated_at TEXT);
+                 INSERT INTO update_write_probe (updated_at) VALUES ('2099-01-01T00:00:00Z');",
+            )
+            .expect("write a probe row");
+    });
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    arrival.join().expect("the arrival");
+    let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
+    assert_error(&output, "rollback_would_lose_writes", 6);
+    let _ = run_installed(&directory, &["service", "stop"]);
+}
+
 /// `service start` can finish an interrupted update. The program that did so is
 /// the old one, and must hand over to the new one instead of serving.
 #[test]

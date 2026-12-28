@@ -283,9 +283,10 @@ pub fn set_resolved_state(
             "UPDATE channels
              SET desired_state = ?1,
                  observed_state = CASE
+                     WHEN observed_state = 'purged' AND ?1 = 'stopped' THEN 'purged'
                      WHEN detached_at IS NOT NULL AND ?1 = 'stopped' THEN 'detached'
                      WHEN observed_state IN ('archived', 'provisioning') THEN observed_state
-                     WHEN observed_state IN ('purged', 'membership_revoked')
+                     WHEN observed_state = 'membership_revoked'
                           AND ?1 = 'stopped' THEN observed_state
                      ELSE ?1 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -464,7 +465,11 @@ pub fn detach(
             "channel_detached",
         )?;
     }
+    // Those that are discarded although they may have been delivered.
+    let mut may_have_arrived = 0;
     if options.discard_pending {
+        may_have_arrived =
+            crate::messages::count_may_have_arrived(&transaction, &resolved.channel_id)?;
         spool_ids = discard_pending_rows(&transaction, &resolved.channel_id)?;
     }
     let cache_cleared = if options.remove_cache {
@@ -496,9 +501,9 @@ pub fn detach(
                  cache_cleared_at = CASE WHEN ?1 = 1
                      THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      ELSE cache_cleared_at END,
-                 -- A revoked server membership is durable and cannot be
-                 -- rediscovered offline, so keep it across a detach.
-                 last_error = CASE WHEN last_error = 'membership_revoked'
+                 -- A revoked server membership and a purge are durable and
+                 -- cannot be rediscovered offline, so keep them across a detach.
+                 last_error = CASE WHEN last_error IN ('membership_revoked', 'channel_purged')
                      THEN last_error ELSE NULL END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?2",
@@ -552,6 +557,7 @@ pub fn detach(
         "queued": pending.queued,
         "uncertain": pending.uncertain,
         "held": pending.held,
+        "may_have_arrived": may_have_arrived,
         "exported": exported,
     }))
 }
@@ -689,6 +695,10 @@ fn export_pending(
             .unwrap_or_default();
         object.insert("operation_id".into(), json!(operation_id));
         object.insert("message_id".into(), json!(message_id));
+        object.insert(
+            "may_have_arrived".into(),
+            json!(crate::messages::may_have_arrived(connection, operation_id)?),
+        );
         let manifest = staged_files
             .clone()
             .or_else(|| object.get("staged_files").map(Value::to_string))
@@ -2638,13 +2648,30 @@ mod tests {
         };
         #[cfg(unix)]
         mode(folder.path(), Some(0o755));
+        assert_eq!(
+            crate::messages::count_may_have_arrived(journal.connection(), &channel_id).unwrap(),
+            0
+        );
+        journal
+            .connection()
+            .execute("UPDATE sync_quarantine SET may_have_arrived = 1", [])
+            .unwrap();
+        assert_eq!(
+            crate::messages::count_may_have_arrived(journal.connection(), &channel_id).unwrap(),
+            1
+        );
         for place in [folder.path().to_owned(), folder.path().join("new/one")] {
             let exported = export_pending(journal.connection(), &channel_id, &place);
             assert_eq!(exported.unwrap(), 1);
             #[cfg(unix)]
             for entry in std::fs::read_dir(&place).unwrap() {
                 let path = entry.unwrap().path();
-                assert!(path.is_dir() || mode(&path, None) == 0o600);
+                if path.is_dir() {
+                    continue;
+                }
+                assert_eq!(mode(&path, None), 0o600);
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains("\"may_have_arrived\":true"), "{text}");
             }
         }
         #[cfg(unix)]

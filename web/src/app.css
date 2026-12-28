@@ -27,6 +27,8 @@
     color: var(--color-ink);
     font-size: 16px;
     line-height: 1.5;
+    /* Names, links and paths can be long and have no place to break. */
+    overflow-wrap: anywhere;
     -webkit-font-smoothing: antialiased;
   }
   h1,

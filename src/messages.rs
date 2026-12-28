@@ -1185,7 +1185,7 @@ pub fn mark_unanswered(
                  uncertain_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-               AND state = 'queued'",
+               AND (state = 'queued' OR (state = 'failed' AND result = 'queue_expired'))",
             params![channel_id, agent_id, operation_id],
         )
         .map_err(|_| journal_error())?;
@@ -1686,11 +1686,20 @@ pub fn doubt_queued(connection: &Connection) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// The same for one whose queue pass gave no answer.
+/// The same for one whose queue pass gave no answer. Its time may have run out
+/// meanwhile, but only its receipt tells whether it arrived before that.
 pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<(), ErrorBody> {
     connection
         .execute(
-            "UPDATE outbox SET may_have_arrived = 1 WHERE operation_id = ?1",
+            "UPDATE outbox
+             SET may_have_arrived = 1,
+                 uncertain_since = CASE WHEN state = 'failed' AND result = 'queue_expired'
+                     THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE uncertain_since END,
+                 result = CASE WHEN state = 'failed' AND result = 'queue_expired'
+                     THEN 'uncertain_outcome' ELSE result END,
+                 state = CASE WHEN state = 'failed' AND result = 'queue_expired'
+                     THEN 'uncertain' ELSE state END
+             WHERE operation_id = ?1",
             [operation_id],
         )
         .map_err(|_| journal_error())?;
@@ -2530,6 +2539,7 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
     // A quarantined row is outside the sync queue and is removed by full
     // operation ID, together with its upload progress (S7-R2 decision 22).
     if crate::sync_quarantine::find(connection, operation_id)?.is_some() {
+        let in_doubt = may_have_arrived(connection, operation_id)?;
         let discarded = crate::sync_quarantine::discard(connection, operation_id)?
             .ok_or_else(unknown_receipt)?;
         return Ok(json!({
@@ -2537,6 +2547,7 @@ pub fn discard(connection: &mut Connection, operation_id: &str) -> Result<Value,
             "discarded": true,
             "state": "quarantined",
             "reason": discarded.1,
+            "may_have_arrived": in_doubt,
         }));
     }
     let transaction = connection.transaction().map_err(|_| journal_error())?;
@@ -2637,14 +2648,45 @@ pub struct ResubmitSource {
     pub reason: Option<String>,
 }
 
-/// True when a queued or held message may be on the server already. Without all
-/// of its files it cannot be.
-fn may_have_arrived(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
+/// How many of the messages that wait in a channel may be on the server already.
+pub(crate) fn count_may_have_arrived(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<usize, ErrorBody> {
+    let waiting = connection
+        .prepare(
+            "SELECT operation_id FROM outbox
+             WHERE channel_id = ?1 AND state IN ('queued','uncertain')
+             UNION SELECT operation_id FROM held_drafts WHERE channel_id = ?1
+             UNION SELECT operation_id FROM sync_quarantine WHERE channel_id = ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| journal_error())?;
+    let mut count = 0;
+    for operation_id in waiting {
+        count += usize::from(may_have_arrived(connection, &operation_id)?);
+    }
+    Ok(count)
+}
+
+/// True when a message that waits, is held or was set aside may be on the server
+/// already. Without all of its files it cannot be.
+pub(crate) fn may_have_arrived(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<bool, ErrorBody> {
     connection
         .query_row(
             "SELECT (EXISTS(SELECT 1 FROM outbox
-                            WHERE operation_id = ?1 AND may_have_arrived = 1)
+                            WHERE operation_id = ?1
+                              AND (may_have_arrived = 1 OR state = 'uncertain'))
                      OR EXISTS(SELECT 1 FROM held_drafts
+                               WHERE operation_id = ?1 AND may_have_arrived = 1)
+                     OR EXISTS(SELECT 1 FROM sync_quarantine
                                WHERE operation_id = ?1 AND may_have_arrived = 1))
                     AND NOT EXISTS(
                         SELECT 1 FROM upload_progress
@@ -6523,6 +6565,52 @@ mod tests {
             let answer = discard(journal.connection_mut(), &operation_id).unwrap();
             assert_eq!(answer["state"], "queued");
             assert_eq!(answer["may_have_arrived"], doubted);
+        }
+    }
+
+    /// Setting a message aside after the server lost data keeps the mark too.
+    #[test]
+    fn a_discard_of_a_message_set_aside_says_that_it_may_have_arrived() {
+        for (waits, doubted) in [
+            ("queued", false),
+            ("queued", true),
+            ("uncertain", true),
+            ("held", false),
+            ("held", true),
+        ] {
+            let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+            let (context, _) = remote_fixture(&mut journal);
+            let operation_id = Uuid::new_v4().to_string();
+            send_remote(
+                journal.connection_mut(),
+                &context,
+                &send_fields(&operation_id, true, "synthetic"),
+            )
+            .unwrap();
+            if waits == "uncertain" {
+                journal
+                    .connection()
+                    .execute("UPDATE outbox SET state = 'uncertain'", [])
+                    .unwrap();
+            } else if doubted {
+                doubt_queued(journal.connection()).unwrap();
+            }
+            if waits == "held" {
+                let entry = queue_entry(journal.connection(), &operation_id)
+                    .unwrap()
+                    .unwrap();
+                hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+            }
+            let channel_id: String = journal
+                .connection()
+                .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+                .unwrap();
+            let transaction = journal.connection_mut().transaction().unwrap();
+            crate::sync_quarantine::quarantine_purged(&transaction, &channel_id).unwrap();
+            transaction.commit().unwrap();
+            let answer = discard(journal.connection_mut(), &operation_id).unwrap();
+            assert_eq!(answer["state"], "quarantined");
+            assert_eq!(answer["may_have_arrived"], doubted, "{waits}");
         }
     }
 

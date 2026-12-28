@@ -1,0 +1,280 @@
+{
+ "summary": "Second half of the local core. The earlier fixes checked here hold, except two that are incomplete at the edges. Two P4 findings, both confirmed by reading the code: a purged channel can lose its purge marker through detach and stop, and two ways of discarding a send do not say that it may have arrived.",
+ "findings": [
+  {
+   "id": "LC22B-01",
+   "title": "Detaching and then stopping a purged channel erases the purge marker, so it can be reattached and started (LC2-07 and LC20B-01 incomplete)",
+   "category": "functional correctness",
+   "location": "src/bindings.rs:281-297 (set_resolved_state), 489-507 (detach), 854-865 (channel_purged), 737-742 (reattach)",
+   "evidence": "channel_purged() is true when observed_state='purged' or last_error='channel_purged'. detach() keeps observed_state='purged' but its last_error CASE keeps only 'membership_revoked' and sets 'channel_purged' to NULL. set_resolved_state() then tests `detached_at IS NOT NULL AND ?1='stopped' THEN 'detached'` before the branch that keeps 'purged'. After both, neither marker is left. The channel_stop handler has no purge or detach check, and resolve_channel accepts the tombstone name. The own membership stays, so reattach() finds the agent.",
+   "reproduction": "1. apply_purged sets 'purged'/'channel_purged' and renames the channel to NAME~purged-ID. 2. `channel detach --profile P --channel NAME~purged-ID --yes` (needed to remove its history, LC20B-01): observed 'purged', last_error NULL, detached_at set. 3. `channel stop NAME~purged-ID --profile P`: observed 'detached'. 4. `channel reattach --profile P --channel NAME~purged-ID --yes` succeeds instead of answering channel_purged. 5. `channel start` is accepted too. Traced in code, not run.",
+   "root_cause": "The durable purge fact has two markers; detach clears one, and the CASE order in stop overwrites the other. The state test covers neither 'purged' nor a detached channel.",
+   "impact": "Status no longer says that the channel was deleted for everyone, and the promise that a purged channel can never be reattached or restarted on this computer is broken. The reattached folder is bound to a dead channel. When the profile is online, the tombstone check after a start marks it purged again; offline it stays wrong. No message is exposed or lost.",
+   "recommendation": "In set_resolved_state put `WHEN observed_state='purged' THEN observed_state` before the detached branch, and in detach keep last_error when it is 'channel_purged' as well as 'membership_revoked'.",
+   "tradeoffs": "None of note. Rows that already lost both markers are corrected by the next tombstone check.",
+   "verification": "Extend stopping_and_starting_keeps_what_the_server_said_about_a_channel, or tests/detach.rs, with apply_purged, detach, stop, reattach and start; the last two must answer channel_purged.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC22B-02",
+   "title": "Discarding a quarantined send, or all pending sends in a detach, does not say that a message may have arrived (LC21-02 incomplete)",
+   "category": "messaging integrity",
+   "location": "src/sync_quarantine.rs:125-190 (quarantine_rows); src/messages.rs:2529-2541 (discard); src/bindings.rs:366-388, 541-556, 593-721 (pending_counts, detach answer, export_pending)",
+   "evidence": "quarantine_rows copies outbox and held_drafts without may_have_arrived, and sync_quarantine has no such column. discard() returns early for a quarantined row without the may_have_arrived key, even when source_state is 'uncertain'; the CLI prints its warning only when that key is true (src/cli.rs:649-657). detach --discard-pending deletes the same rows and answers only queued/uncertain/held counts. doubt_queued marks every queued row at each service start, so such a row is counted as plain 'queued'. The exported JSON has neither the state nor the mark.",
+   "reproduction": "A: a send is uncertain, the server is restored to an older state, and the regression quarantines the send. `queue discard OPERATION_ID` answers discarded:true, state quarantined, with no may_have_arrived and no sentence. B: a queued send is marked by a service restart; `channel detach --discard-pending --export DIR` reports queued:1, and nothing in the answer or file says that it may have been delivered. Traced in code, not run.",
+   "root_cause": "LC21-02 added the mark to outbox and held_drafts and to the single discard, but not to the other two ways a pending send is discarded.",
+   "impact": "A person who writes the message again from the export, or after the discard, may deliver it twice without a warning. After the discard nothing on this computer can tell them.",
+   "recommendation": "Return may_have_arrived from the quarantine discard, at least for source_state 'uncertain', and carry the mark into sync_quarantine. In detach report how many discarded sends may have arrived, and write the state and mark into each exported file.",
+   "tradeoffs": "Carrying the mark needs one more column in schema 20 or a later schema. Deriving it from source_state needs none, but misses marked queued and held rows.",
+   "verification": "Extend a_discard_says_that_the_message_may_have_arrived with a quarantined uncertain send and a quarantined marked queued send, and the export test with a marked row.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Local trims are one transaction per thread, and files are deleted only after the rows commit; a start-up sweep removes what a crash leaves.",
+  "Eligibility for clean-up is one pure function for server and local use, and an unknown server time never counts as old.",
+  "Each migration is one transaction, and unknown, unversioned or incomplete journals are refused before a migration runs.",
+  "The local socket checks the peer's user, has bounded reads and writes, and a private fallback folder that both sides find in the same order.",
+  "The file pool has a bounded queue, refuses instead of blocking the service thread, and never drops a deletion."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Of its tests, only the names and those cited for earlier findings were read."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "partial",
+   "note": "All non-test code read. Windows is not supported in this release."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the paths called from this area: history preview/apply/policy, channel start/stop/detach/reattach, legacy attach and publish events, start-up sweeps, accept loop, hydration settlement."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only discard, resubmit source, move_to_held, clear_membership_revoked and the queue list of quarantined rows."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Only cache listing, orphan sweep and clear_channel_cache_rows."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Only share_in_use, messages_on_share, pending publication and the ingest insert."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "quarantine_rows and find."
+  },
+  {
+   "module": "src/schema.sql to src/schema_019.sql",
+   "depth": "not_read",
+   "note": "Not read, apart from a search in schema_018.sql."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "Holds: messages_on_share excludes everything the share does not have; the test can fail."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Holds: reads wait in 100 ms slices up to the full timeout; the scripted reader test can fail."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Holds in code: channel_cache_files is walked only when cache_cleared. No test of its own."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Holds: origin and binding_count are selected and destructured in the same order."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Holds: quarantine is counted, exported and discarded; the test covers export and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Holds: both sides try the same two folders in the same order; the test can fail."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "full",
+   "note": "Holds: an accepted connection must deliver the whole request within the timeout."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "Incomplete for a purged channel that is also detached: LC22B-01."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone tells a half-closed client from one that left; the test can fail."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "read_chunk reports Changed only for a missing or short copy, otherwise Io."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Each export file and folder is flushed before the originals are deleted."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "New ancestor folders are flushed too."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "The service refuses a relative export folder and the command makes it absolute."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "All pending rows are released at the start, after temp files are removed."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "Holds: a stopped trim counts what it removed and keeps files that rows still name; the test can fail."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Holds: the recorded name is used only while it is an own agent."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Holds: only new folders get mode 0700; the test checks both cases."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "Holds: bind_resolved refuses a detached channel inside the transaction."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "partial",
+   "note": "adopt_remote_channel calls free_agent_name for a new member; the callee was not read."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "Holds: trim_thread and schema 20 clear staged_files; both tests can fail."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Holds: policy set, run and pause write their record in the same transaction."
+  },
+  {
+   "module": "LC18B-01",
+   "depth": "full",
+   "note": "docs/retention.md now states the difference between an attached share and a shared channel."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "full",
+   "note": "Holds: interrupted trims are ended at the start and in the import code."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "The removal works on a detached channel, but a detach clears one of the two purge markers: LC22B-01."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "Holds: share_in_use excludes a retired share in preview, apply, policy and scheduler; both tests can fail."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "Holds: ingest and publish rows record the share, imports use the batch; the test moves the share and can fail."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "full",
+   "note": "Holds for one queued or held message, incomplete for quarantine and detach: LC22B-02."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the checkout with cat, sed, grep, awk, diff and wc. Nothing was built or run."
+ ],
+ "limitations": [
+  "No test, build, service or crash experiment was run; both reproductions are traced in code.",
+  "changes.diff, evidence.md, baseline.md and coverage.md were not opened; the fixes were judged from the current code and findings.md.",
+  "Earlier findings of the local core that live in src/service.rs and src/messages.rs were left to the other half of this pass, apart from those listed in coverage.",
+  "Windows code was read only."
+ ],
+ "release_blockers": []
+}

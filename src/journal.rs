@@ -812,11 +812,9 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             &["event_sequence"],
         )?);
         missing.extend(missing_columns(connection, "outbox", V20_OUTBOX_COLUMNS)?);
-        missing.extend(missing_columns(
-            connection,
-            "held_drafts",
-            V20_OUTBOX_COLUMNS,
-        )?);
+        for table in ["held_drafts", "sync_quarantine"] {
+            missing.extend(missing_columns(connection, table, V20_OUTBOX_COLUMNS)?);
+        }
         for table in ["legacy_ingest", "legacy_publish"] {
             missing.extend(missing_columns(connection, table, V20_SHARE_COLUMNS)?);
         }

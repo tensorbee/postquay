@@ -1448,9 +1448,18 @@ fn two_simultaneous_leaves_commit_once() {
         "action": "leave",
         "session_id": world.admin_session,
     });
-    let (status, left) = apply(server, &world.admin_token, channel_id, &first);
-    assert_eq!(status, 200, "{left}");
-    let (status, refused) = apply(server, &world.admin_token, channel_id, &second);
+    let ready = std::sync::Barrier::new(2);
+    let ask = |body| {
+        ready.wait();
+        apply(server, &world.admin_token, channel_id, body)
+    };
+    let mut answers = std::thread::scope(|scope| {
+        let (first, second) = (scope.spawn(|| ask(&first)), scope.spawn(|| ask(&second)));
+        [first.join().expect("first"), second.join().expect("second")]
+    });
+    answers.sort_by_key(|(status, _)| *status);
+    let [(left, answer), (status, refused)] = answers;
+    assert_eq!(left, 200, "{answer}");
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("session_closed"));
     assert_eq!(event_count(server, "member_left", channel_id), 1);

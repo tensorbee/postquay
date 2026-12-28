@@ -132,10 +132,10 @@ fn quarantine_rows(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
                     digest, payload, staged_files, 'queued', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
              FROM outbox
              WHERE channel_id = ?1 AND state = 'queued'",
             params![channel_id, reason],
@@ -146,10 +146,10 @@ fn quarantine_rows(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
                     digest, payload, staged_files, 'uncertain', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
              FROM outbox
              WHERE channel_id = ?1 AND state = 'uncertain'",
             params![channel_id, reason],
@@ -160,14 +160,14 @@ fn quarantine_rows(
             "INSERT OR REPLACE INTO sync_quarantine
              (channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at)
+              quarantined_at, may_have_arrived)
              SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
                     digest, payload,
                     CASE WHEN json_valid(payload)
                          THEN COALESCE(json_extract(payload, '$.staged_files'), '[]')
                          ELSE '[]' END,
                     'held', reason, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
              FROM held_drafts
              WHERE channel_id = ?1",
             params![channel_id, reason],

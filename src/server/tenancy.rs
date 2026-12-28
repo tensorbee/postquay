@@ -466,10 +466,22 @@ pub fn delete_member(
     target_account_id: &str,
     now: SystemTime,
 ) -> Result<(), AuthError> {
+    delete_member_if(connection, context, target_account_id, now, |_| Ok(()))
+}
+
+/// The same, if `allowed` agrees in the same transaction.
+pub fn delete_member_if(
+    connection: &mut Connection,
+    context: &AuthContext,
+    target_account_id: &str,
+    now: SystemTime,
+    allowed: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), AuthError>,
+) -> Result<(), AuthError> {
     let now_text = rfc3339_utc(now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
+    allowed(&transaction)?;
     let concurrently_demoted = require_admin_transaction(&transaction, context)?;
 
     let current: Option<(String, String, String)> = transaction

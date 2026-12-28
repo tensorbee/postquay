@@ -1,0 +1,407 @@
+{
+ "summary": "One small finding. The newest fix, 4SS21-001, missed a sixth place: removing a person in the web app does not read the browser session again before writing. The other earlier fixes checked in this area hold in the current code, and the fresh review found nothing else that needs a change. This was a reading of the source only; nothing was built or run, and some files were not read (see coverage).",
+ "findings": [
+  {
+   "id": "4SS22-001",
+   "title": "Removing a person from a browser is still carried out after that browser was signed out (4SS21-001 is incomplete)",
+   "category": "3 identity, authorization and trust boundaries",
+   "location": "src/server/web/api.rs:55-58; src/server/routes/admin.rs:113-133; src/server/tenancy.rs:463-517; src/server/membership.rs:1385-1415; tests/web.rs:697-745",
+   "evidence": "The fix for 4SS21-001 reads the browser session again inside the write transaction (sessions::goes_on or still_recent) for the organisation name, changing a person, and removing a computer, key or passkey. DELETE /web/api/people/{account_id} is a sixth such change and was left out: the web router sends it straight to routes::admin::delete_member, the handler of the /v1 API. That handler takes only the AuthContext and queues try_delete_member(context, account_id). tenancy::delete_member then checks the caller with require_admin_transaction, which uses membership::require_active_member. That looks at the organisation membership, the device and its grant, never at web_sessions. All browsers of a person share one 'Web browser' device, and signing out (sessions::sign_out) sets only web_sessions.revoked_at, so this check still passes. The regression test a_change_that_waited_behind_the_sign_out_is_not_made asks for five requests, and DELETE of a person is not among them.",
+   "reproduction": "Traced in the code, not run. 1) Sign in to the web app as an administrator. 2) Keep the writer busy, as the existing test does by holding BEGIN IMMEDIATE on the database. 3) Send DELETE /web/api/people/{another person}; the session check before the handler passes and the write waits. 4) End that browser's session: sign out, or change the password from another browser. 5) Release the writer. The person is removed and the answer is 204, where the other five changes answer 401. In the existing test, adding (\"DELETE\", person, {}) to `asks` should give 404 instead of 401, because its made-up ID is looked up after the caller was accepted.",
+   "root_cause": "The web route reuses a handler of the /v1 API, which knows nothing of browser sessions. The fix was applied to the handlers written for the web app only.",
+   "impact": "Small. The request must have been sent while the browser was still signed in, and must still be waiting when the session ends; the writer normally answers quickly. The effect is larger than for the five repaired places, though: removing a person also ends their computers, keys, passkeys, password and links, and bringing them back needs a new link.",
+   "recommendation": "Give the web app its own handler for removing a person, as change_person has. Let tenancy::delete_member accept a check that runs in the same transaction, like patch_member_if, and pass sessions::goes_on(transaction, &session.session_hash, now). Keep the /v1 route as it is. Add (\"DELETE\", person, {}) to `asks` in the regression test.",
+   "tradeoffs": "One more small handler and one more parameter. No change to the public API, and no recent sign-in is asked for, in line with the rule that taking something away only needs a valid sign-in.",
+   "verification": "Extend a_change_that_waited_behind_the_sign_out_is_not_made with the sixth request: it must fail before the change (404) and pass after it (401). A test with a real second person should also show that the membership stays active.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Authority is checked again inside the write transaction, so a request that waited in the queue is judged by the rights at that moment.",
+  "Browser routes and /v1 are separate: strict cookies, a change token and an origin check on one side, bearer credentials on the other.",
+  "Message text is rendered by React as plain text, with no Markdown or raw HTML, under a strict content policy. Attachments are always sent as downloads.",
+  "Deletion keeps honest records: unknown file state is an error, partial trims are announced, and a restore brings back no spent link, approval or running policy.",
+  "Organisation scope comes from the credential, and other organisations get the same 404 as a missing resource."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "All production code read. Every session route checked for a session recheck in its write; the only write without one is the finding. Approving and confirming a password have the password or passkey itself as proof."
+  },
+  {
+   "module": "src/server/people.rs, tenancy.rs, invitations.rs, approvals.rs, limiter.rs",
+   "depth": "full",
+   "note": "Production code read, except perhaps the last lines before the tests of people.rs and tenancy.rs."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "partial",
+   "note": "extractor.rs, mod.rs and nearly all of tokens.rs read; only the start of auth/config.rs."
+  },
+  {
+   "module": "src/server/membership.rs, lifecycle.rs, purge.rs, http.rs, retention.rs",
+   "depth": "full",
+   "note": "Production code read. The tests of these files were not read through."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "full",
+   "note": "Descriptions are fixed strings and carry no secrets."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "partial",
+   "note": "The parser and its refusals read; part of the output was cut off."
+  },
+  {
+   "module": "src/server/routes/",
+   "depth": "partial",
+   "note": "admin, org, channels, invitations, uploads and retention read in full, lifecycle to line 350. sessions, messages, claims, coordination and transitions not read."
+  },
+  {
+   "module": "src/server/uploads.rs, stream.rs, sync.rs, agents.rs, account_leave.rs, mod.rs",
+   "depth": "full",
+   "note": "Followed out of the area. Production code read; most tests not."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Restore, the snapshot and deletion records read. Creating sets, leases, encryption and copying not read."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "api, session, passkeys, router, live, approvals, utils, sign-in, setup, join, approve, channels, confirmation and password components read, and most of people. Settings, computers, layout and the ui components only searched for unsafe rendering."
+  },
+  {
+   "module": "deploy/, deny.toml, docs/hld/17 Limits",
+   "depth": "partial",
+   "note": "Caddy template, service unit, server.toml template, licence and advisory rules and the limits read. provision.sh, firewall.nft, rollback.md, docs/release and docs/system.md not read. Lock files not audited."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "Incomplete. The five named places recheck the session in the transaction and the test covers them. Removing a person does not: see 4SS22-001."
+  },
+  {
+   "module": "4SS20-002",
+   "depth": "full",
+   "note": "Fixed. require_active_member reads the device and grant in the same transaction and every member change uses it. The test uses a disconnected device and expects device_revoked; it calls add_member only."
+  },
+  {
+   "module": "4SS20-001",
+   "depth": "full",
+   "note": "Fixed. record_policy_job_outcome changes only a grant no newer than the job, and a job with nothing pending needs no rights. The test sets a newer grant and would fail without this."
+  },
+  {
+   "module": "4SS19-001",
+   "depth": "full",
+   "note": "Fixed. fail_trim_job skips the pending items on operator_revoked, for policy and manual trims. The test covers both."
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Fixed. retire_batch skips what is pending when the policy was ended, expired, replaced or given a longer age; a failed job can be cancelled. The named tests exist but were not all read."
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "Fixed. retire_batch skips what is pending when the policy was ended, expired, replaced or given a longer age; a failed job can be cancelled. The named tests exist but were not all read."
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "Fixed. retire_batch skips what is pending when the policy was ended, expired, replaced or given a longer age; a failed job can be cancelled. The named tests exist but were not all read."
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "Fixed. A job's end keeps an existing pause reason (COALESCE)."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "Fixed. Restore pauses enabled policies and skips pending trim items."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "Fixed. The default minimum age is 7,776,000 seconds, 90 days."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "Fixed. announce_early_end publishes what a stopped job deleted, and a resumed job takes the current revision."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Fixed. announce_early_end publishes what a stopped job deleted, and a resumed job takes the current revision."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "Fixed. operator_qualifies looks for any administrator membership of the account first."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "Fixed. complete_through_revision never exceeds the published revision."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "Fixed. The end date kept is the one stored with the approval."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Fixed. An unknown job goes through purge::job_status, which gives outsiders the uniform 404."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "Fixed. Trim and sweep both clear name and checksum of deleted files, and the sweep takes files of deleted messages in an archive."
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "full",
+   "note": "Fixed. Trim and sweep both clear name and checksum of deleted files, and the sweep takes files of deleted messages in an archive."
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "full",
+   "note": "Fixed. Trim and sweep both clear name and checksum of deleted files, and the sweep takes files of deleted messages in an archive."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "Fixed. recheck_stream calls goes_on for a browser; the named test exists."
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "full",
+   "note": "Fixed. Messages and frames are limited to 4 KiB, data ends the connection, and 100 connections per account are allowed."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "Fixed. Rename and assign check the administrator role in the transaction."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "Fixed. Conflicting owners are refused in merge_deletions and check_deletion; restore revokes pending invitations, invites, approvals and tickets."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "Fixed. Conflicting owners are refused in merge_deletions and check_deletion; restore revokes pending invitations, invites, approvals and tickets."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "Fixed. The page keeps the token it was loaded with and refuses to act once the cookie differs."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "Fixed. A withdrawn channel clears its data and messages."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "Fixed. Unknown file state is an error, and retirements stay until the tombstone is written."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Fixed. Unknown file state is an error, and retirements stay until the tombstone is written."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "Fixed. Links, keys, new people and wider rights read a recent session again in the transaction; a replaced session ends."
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "Fixed. Links, keys, new people and wider rights read a recent session again in the transaction; a replaced session ends."
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "full",
+   "note": "Fixed. Links, keys, new people and wider rights read a recent session again in the transaction; a replaced session ends."
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "full",
+   "note": "Fixed. Links, keys, new people and wider rights read a recent session again in the transaction; a replaced session ends."
+  },
+  {
+   "module": "4SS18-001",
+   "depth": "full",
+   "note": "Fixed. Reconnecting removes the old credentials, and expired ones are deleted in bounded steps."
+  },
+  {
+   "module": "4SS18-002",
+   "depth": "full",
+   "note": "Fixed. Reconnecting removes the old credentials, and expired ones are deleted in bounded steps."
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "full",
+   "note": "Fixed. Reconnecting removes the old credentials, and expired ones are deleted in bounded steps."
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "full",
+   "note": "Fixed. Reconnecting removes the old credentials, and expired ones are deleted in bounded steps."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Fixed. Readers answer unknown and finished secrets before the writer."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Fixed. Readers answer unknown and finished secrets before the writer."
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "full",
+   "note": "Fixed. Readers answer unknown and finished secrets before the writer."
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "full",
+   "note": "Fixed. end_computer_links runs with each of these changes."
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "full",
+   "note": "Fixed. end_computer_links runs with each of these changes."
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "full",
+   "note": "Fixed. end_computer_links runs with each of these changes."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS16-002",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS17-001",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS17-002",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "Fixed in the current code."
+  },
+  {
+   "module": "4SS16-001",
+   "depth": "full",
+   "note": "Documented under Limits in docs/hld/17-keys-and-web-app.md. The text matches the code and the reason is acceptable."
+  }
+ ],
+ "checks_run": [
+  "Read the production code named in coverage and traced requests from route to transaction.",
+  "Compared every web route that writes with the calls to goes_on and still_recent.",
+  "Confirmed by search that 16 of the named regression tests exist, and read those of 4SS19-001, 4SS20-001, 4SS20-002 and 4SS21-001.",
+  "Searched web/src for raw HTML, unsafe links and browser storage; none found that carries message text or secrets.",
+  "Checked that this report parses and has the fields and values the schema asks for."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, network, git, docker or dependency scan. The finding is traced in the code, not reproduced.",
+  "Whether a regression test fails without its fix was judged by reading, and only for the few tests named in checks_run.",
+  "Known vulnerabilities in dependencies were not looked up; only deny.toml was read.",
+  "Files marked partial in coverage may hold defects this review did not see.",
+  "While writing this report an empty file, /tmp/.nul, was created by mistake and removed at once. No other file besides this report was written."
+ ],
+ "release_blockers": []
+}

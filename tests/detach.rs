@@ -1046,6 +1046,49 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// A channel that was deleted for everybody stays deleted here, whatever is done
+/// to its rest.
+#[test]
+fn a_purged_channel_stays_purged_after_a_detach_and_a_stop() {
+    let home = home("purged");
+    let guard = start(&home);
+    {
+        let connection = open(&home);
+        seed_profile(&connection);
+        seed_channel(&connection, true, "pilot");
+        connection
+            .execute(
+                "UPDATE channels SET observed_state = 'purged', last_error = 'channel_purged'
+                 WHERE channel_id = ?1",
+                rusqlite::params![CHANNEL_ID],
+            )
+            .expect("purged");
+    }
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let folder = workspace.to_str().expect("workspace");
+    for (action, refusal) in [
+        ("channel_detach", None),
+        ("channel_stop", None),
+        ("channel_reattach", Some("channel_purged")),
+    ] {
+        let mut request = json!({"channel": "pilot", "profile": "ops"});
+        if action == "channel_reattach" {
+            request["root"] = folder.into();
+        }
+        let answer = raw_request(&home, action, request);
+        assert_eq!(answer["error"]["code"].as_str(), refusal, "{answer}");
+        assert_eq!(channel_state(&home, CHANNEL_ID).1, "purged", "{action}");
+        let reason: Option<String> = open(&home)
+            .query_row("SELECT last_error FROM channels", [], |row| row.get(0))
+            .expect("reason");
+        assert_eq!(reason.as_deref(), Some("channel_purged"), "{action}");
+    }
+
+    stop(&home, guard);
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn local_channels_and_already_detached_channels_fail_closed() {
     let home = home("local");
@@ -1134,7 +1177,7 @@ mod acceptance {
             return true;
         }
         if !tools_available() {
-            eprintln!("SKIPPED: no disposable Secret Service");
+            crate::support::skip::no_secret_service();
             return false;
         }
         let temp = tempfile::tempdir().expect("temp dir");

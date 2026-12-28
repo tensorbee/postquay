@@ -401,7 +401,7 @@ function ChannelView({
                   entry === thread && 'md:bg-white md:shadow-[inset_4px_0_0_var(--color-ink)]',
                 )}
               >
-                <span className="font-semibold wrap-anywhere">{entry.subject}</span>
+                <span className="font-semibold">{entry.subject}</span>
                 <span className="flex items-center justify-between gap-3 text-sm text-quiet">
                   <State thread={entry} />
                   {ago(entry.latest)}
@@ -485,7 +485,7 @@ function Conversation({
         <Button variant="quiet" size="small" className="-ml-3 md:hidden" onClick={onBack}>
           Back to conversations
         </Button>
-        <h2 className="text-2xl font-bold wrap-anywhere">{thread.subject}</h2>
+        <h2 className="text-2xl font-bold">{thread.subject}</h2>
         <State thread={thread} />
       </div>
       <ol className="grid gap-6">
@@ -510,9 +510,9 @@ function Conversation({
             ) : (
               <>
                 {message.kind === 'status' ? (
-                  <p className="font-semibold wrap-anywhere">{message.subject}</p>
+                  <p className="font-semibold">{message.subject}</p>
                 ) : null}
-                <p className="wrap-anywhere whitespace-pre-wrap">{message.body}</p>
+                <p className="whitespace-pre-wrap">{message.body}</p>
               </>
             )}
             {message.attachments.map((file) => (

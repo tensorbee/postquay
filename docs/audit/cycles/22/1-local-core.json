@@ -1,0 +1,188 @@
+{
+ "summary": "src/messages.rs (non-test) and src/service.rs 1-4117 are sound in what was traced: publish, stage, replay, hold, expire, discard, resubmit, receipts, inbox, thread, the daemon loop, local IPC and shutdown. The fixes of cycles 20 and 21 that touch this code are in place. One P4 remains: LC21-02 does not cover quarantined messages, although docs/agents.md says that it does.",
+ "findings": [
+  {
+   "id": "LC22-01",
+   "title": "Discarding a quarantined message does not say that it may have arrived (LC21-02 is incomplete)",
+   "category": "Messaging integrity / contract",
+   "location": "src/messages.rs:2531 discard; src/sync_quarantine.rs:125 quarantine_rows; src/cli.rs:651; docs/agents.md:48",
+   "evidence": "discard() returns early for a row in sync_quarantine with only operation_id, discarded, state and reason. The mark is read further down, and may_have_arrived() looks only at outbox and held_drafts. quarantine_rows copies queued, uncertain and held rows but not their may_have_arrived column, and sync_quarantine has no such column (schema_012.sql). So the mark of a queued or held row is lost at that move; an uncertain row can still be recognised by source_state='uncertain', which discard does not read either. The CLI prints its warning only when data.may_have_arrived is true. docs/agents.md:48 describes `queue discard` for 'a held draft, queued row or quarantined row' and then says 'Its may_have_arrived is true when an earlier attempt may have delivered the message already'.",
+   "reproduction": "Established by reading, not run. 1) A remote send gets no answer, so its outbox row is uncertain (or it is queued with may_have_arrived=1 after a service restart). 2) Before its receipt is read, the server is restored from an older backup; quarantine_regression moves the row to sync_quarantine. 3) `postquay queue discard ID --json` answers {discarded:true, state:'quarantined', reason:'server_regression'} without may_have_arrived, and no sentence is printed. In a unit test: send_remote, doubt_queued, quarantine_regression, discard.",
+   "root_cause": "The fix of LC21-02 added the mark to outbox and held_drafts and to two of the three discard answers. The third table and answer were left out.",
+   "impact": "The person is not told that recipients may already have the message, and after the discard nothing records it. They may send it a second time. This needs a server restore or purge while a message is in doubt, so it is rare; for a purged channel it hardly matters. No message is lost and there is no security impact.",
+   "recommendation": "Carry the mark into sync_quarantine (a column filled from outbox.may_have_arrived OR state='uncertain', and from held_drafts.may_have_arrived), read it with the same check for unfinished uploads before the row is deleted, and return may_have_arrived in the quarantined answer too. Alternatively, answer conservatively from source_state and state in the documentation that the field is absent otherwise.",
+   "tradeoffs": "A column needs a schema change, which is easy only while schema 20 is unreleased. Using source_state needs none, but misses queued and held rows.",
+   "verification": "Extend a_discard_says_that_the_message_may_have_arrived with a queued, a held and an uncertain row that pass through quarantine_regression, with and without the mark.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Local publish commits message, event, outbox, attachments and legacy publication in one transaction; remote staging commits outbox and upload progress together.",
+  "mark_state never overwrites an accepted row, and mark_refused and mark_unanswered keep a send in doubt until its receipt decides.",
+  "resubmit_commit takes the source row in its transaction, so a discard or settlement during the server lookup wins.",
+  "Background work has limits per service and per profile, which leaves places for commands; clients that are slow to take an answer do not block the journal thread.",
+  "On shutdown unanswered publishes are recorded as uncertain and every waiting caller is answered."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Lines 1-4206 read in full. Of the tests (4207-6590) only those named below."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Lines 1-4117 read in full. After that only what calls led to: hydration, wait and upload state machines (parts of 4125-5700), 6500-6660, queue commands, send/reply/resolve/inbox/thread/receipt dispatch (8590-9330), 13670-13800, 16625-17020, 18930-19260, 20773-20883, 21100-21345, 21620-21670. The rest was not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 40-250 and the discard test."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "validate_session_context, the start of apply_purged and searches for visible_from_seq."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Worker registry, failure classes and the start of publish_message."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "publish_with_hints up to the receipt and state checks, to confirm that a replay is answered first."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Not reviewed in this pass; single definitions looked up only."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "Fixed. mark_refused keeps a row with may_have_arrived in doubt and schedules its receipt; uploads do the same in resume_after_break. a_send_the_last_run_may_have_made_is_not_given_up compares both cases and would fail without the mark."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "full",
+   "note": "Fixed for queued, held and resubmitted rows, and its test can fail. Incomplete for quarantined rows, see LC22-01."
+  },
+  {
+   "module": "CLI20-001",
+   "depth": "full",
+   "note": "READABLE limits a non-participant to visible_from_seq in a shared channel and to threads without a recipient in a local one. The test checks both sides of the limit."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "partial",
+   "note": "deliver_staged refuses a queued row that is being sent; being_sent is recomputed in each loop before a request is handled, and includes late results. Code read, test not read."
+  },
+  {
+   "module": "LC15-01",
+   "depth": "partial",
+   "note": "resubmit_source refuses a channel without remote ID or profile. Code read, test not read."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "full",
+   "note": "accept_held uses an upsert; its test covers the moved draft."
+  },
+  {
+   "module": "LC14-02",
+   "depth": "partial",
+   "note": "may_wait lets a stored operation through while offline. Code read; the variant with files has no test, as findings.md says."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "full",
+   "note": "expire_queued makes a doubted row uncertain and prepare_queue_entries asks only for its receipt; the test covers both ways of doubt. The call at service start is present and has no test."
+  },
+  {
+   "module": "LC11-01",
+   "depth": "partial",
+   "note": "PendingAttach clears spool_ids after the commit, so a later error releases nothing. Code read, test not read."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "full",
+   "note": "set_aside is checked in receipt and before a new row is staged; the test covers held, repeated and changed content."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "partial",
+   "note": "PendingWait ends when its client is gone. Code read."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "partial",
+   "note": "resubmit_commit keeps the operation ID. Code read, test not read."
+  },
+  {
+   "module": "LC3-06",
+   "depth": "partial",
+   "note": "OPERATION_IN_USE includes sync_quarantine. Code read, test not read."
+  },
+  {
+   "module": "LC3-02",
+   "depth": "partial",
+   "note": "Only a queued row is published again; settled rows return their receipt. Code read, test not read."
+  },
+  {
+   "module": "LC2-06",
+   "depth": "partial",
+   "note": "settled_upload_operations covers accepted and failed rows and is called in every loop. Code read, test not read."
+  },
+  {
+   "module": "LC2-05",
+   "depth": "partial",
+   "note": "An upload stops when waiting_upload finds no row. Code read, test not read."
+  },
+  {
+   "module": "LC2-04",
+   "depth": "partial",
+   "note": "keep_for_a_late_result records the send as uncertain before the caller is told. Code read, test not read."
+  },
+  {
+   "module": "LC2-01",
+   "depth": "partial",
+   "note": "resubmit keeps staged_files and progress. Code read, test not read."
+  },
+  {
+   "module": "LC-012",
+   "depth": "partial",
+   "note": "The loop drains every pending list with an answer and stops accepting before it waits for threads. Code read."
+  },
+  {
+   "module": "LC-005",
+   "depth": "partial",
+   "note": "settle_unanswered marks the row and schedules reconciliation. Code read, test not read."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "partial",
+   "note": "validate_local_reply returns early for a known operation and publish answers with the receipt. Code read, test not read."
+  },
+  {
+   "module": "PQ-005",
+   "depth": "partial",
+   "note": "complete_progress is limited to one manifest_index. Code read, test not read."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell searches and reading of the checkout",
+  "Parsed this report as JSON and compared its keys and enum values with schema.json"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires; the finding rests on reading the code.",
+  "Earlier findings about other parts of the local core were not verified here. For ids marked partial, the code was read but the ability of the named test to fail was not judged.",
+  "changes.diff was not read.",
+  "Windows-specific behaviour was not assessed."
+ ],
+ "release_blockers": []
+}

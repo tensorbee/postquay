@@ -788,15 +788,7 @@ fn cross_tenant_lookups_are_uniform_404_and_the_exit_scenario_holds() {
         "B lists none of A's channels for the same account"
     );
 
-    // No file endpoint exists in S03, so a different organisation can reach no
-    // file: the route is simply absent.
-    let (status, _) = get(
-        server.address,
-        &format!("/v1/channels/{}/files", setup.channel_id),
-        Some(&d_token),
-    );
-    assert_eq!(status, 404, "no file endpoint exists in S03");
-
+    // Files: see `another_organisation_reaches_no_file` in server_uploads.rs.
     let _ = setup.server.stop_gracefully();
 }
 

@@ -2,13 +2,12 @@
 //! freeze, import the delta, check parity and roll back to a separate bundle
 //! without ever modifying the source share.
 //!
-//! The whole demonstration is Linux-only because approved sessions and the
-//! legacy rehearsal are Linux-only until F-065. It has no skip path, uses no
+//! It has no skip path, uses no
 //! Secret Service, or server and must finish well under 120 s
 //! (S9-R7). Every share, journal and bundle here is synthetic and disposable
 //! (S10-O1); no real Desktop/comms share is read or written.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 mod support;
 

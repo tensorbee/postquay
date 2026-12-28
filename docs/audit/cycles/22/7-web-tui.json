@@ -1,0 +1,169 @@
+{
+ "summary": "Three P4 findings, no release blocker in this area. The four pending web and terminal fixes hold where they were applied. The session check of 4SS21-001 misses the removal of a person, and the wrapping fix of WT21-01 leaves out names. Shift+Tab moves forward in a terminal form with seven fields.",
+ "findings": [
+  {
+   "id": "WT22-01",
+   "title": "Removing a person is still done after the browser that asked was signed out (4SS21-001 incomplete)",
+   "category": "identity and browser session",
+   "location": "src/server/web/api.rs:57 (route), src/server/routes/admin.rs:113 delete_member, src/server/tenancy.rs:463 delete_member",
+   "evidence": "The fix of 4SS21-001 checks the session again inside the write transaction for the organisation name, a changed person, a computer, a key and a passkey (goes_on in api.rs:707, 957, 1046, 1160 and sessions.rs:1068). DELETE /web/api/people/{account_id} uses the handler shared with /v1, routes::admin::delete_member. It takes only the AuthContext and sends WriteRequest::DeleteMember. tenancy::delete_member checks membership, the administrator role and whether the device was disconnected (membership.rs:1385), but never the browser session. a_change_that_waited_behind_the_sign_out_is_not_made (tests/web.rs:697) lists five requests and leaves this one out.",
+   "reproduction": "1. An administrator signed in with a password or passkey sends DELETE /web/api/people/{id}; require_session accepts it. 2. The request waits behind another write. 3. That session is revoked meanwhile by Sign out, or by a password change in another browser. Neither disconnects the shared browser device. 4. The waiting removal runs and answers 204, where the other five changes answer 401.",
+   "root_cause": "The removal reuses a handler that knows no browser session, so it was missed in the list of places to correct.",
+   "impact": "The most far-reaching change of the People page (it ends the person's computers, keys, password and passkeys) can still be made by a session that has ended. The window is only the wait for the writer, and the request was accepted while the session was valid.",
+   "recommendation": "Give the web route its own handler that takes the WebSession and runs the same goes_on check in the transaction, as patch_member_if does. Leave the /v1 handler as it is.",
+   "tradeoffs": "One more small handler; the /v1 contract does not change.",
+   "verification": "Add DELETE of a real other person to the existing test; expect 401 and that the person is still a member.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT22-02",
+   "title": "Shift+Tab goes forward in the forms of the terminal",
+   "category": "terminal usability",
+   "location": "src/tui.rs:5933 handle_coord_form_key, src/tui.rs:2156 CoordForm::toggle",
+   "evidence": "Tab and BackTab share one arm that calls form.toggle(), which always does (focus + 1) % fields.len(). That is right for two fields, but the retention policy form has seven (src/tui.rs:5434-5470).",
+   "reproduction": "Open History with Z, press G, press Tab to reach Interval, then Shift+Tab to correct Older than. The mark goes on to Max batch threads. Getting back one field takes six presses.",
+   "root_cause": "The toggle for two fields was kept when a form with more fields was added.",
+   "impact": "Somebody who corrects a field may type into the wrong one. The checks of each field and the server policy phrase limit the harm; a local policy has no phrase.",
+   "recommendation": "Move back by one on BackTab: (focus + len - 1) % len.",
+   "tradeoffs": "None.",
+   "verification": "A key test on the policy form: Tab, Tab, BackTab leaves the focus one field after the start.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT22-03",
+   "title": "A long name without a break still widens the People, Computers and Settings pages on a phone",
+   "category": "responsive web layout",
+   "location": "web/src/components/layout.tsx:158 Row, :99 Page; web/src/pages/channels.tsx:498-505 message header",
+   "evidence": "Row gives its title break-words (overflow-wrap: break-word), which does not lower the min-content width. The list is an item of the implicit auto column of Page or Section (display: grid), whose smallest width is that min-content width; min-w-0 on the inner div does not change it. So the column grows instead of the word wrapping. The detail line has no wrapping rule. WT21-01 corrected the same cause for message texts and subjects with wrap-anywhere, but not here, nor for user and host names in a message header. Key labels and names of people may have 64 characters (people.rs MAX_KEY_LABEL, clean_name).",
+   "reproduction": "At 375 px, open Computers with a script key labelled nightly_build_and_deploy_production_europe_west. Underscores give no place to break and the text is wider than the row, so the page becomes wider than the window and scrolls sideways. Derived from the CSS rules; not rendered in this review.",
+   "root_cause": "overflow-wrap: break-word inside a grid whose column is sized by min-content.",
+   "impact": "Sideways scrolling, and buttons of rows may lie outside the window. Only for unusually long unbroken names on narrow screens or at high zoom (WCAG 1.4.10).",
+   "recommendation": "Use wrap-anywhere for the title and detail of Row and for the names in a message header.",
+   "tradeoffs": "None; ordinary names look the same.",
+   "verification": "In the browser check, add a person and a key with a 64-letter name and compare scrollWidth with clientWidth of the document at 375 px.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message text is shown as plain React text under a content policy without inline scripts, and the terminal removes control and direction characters.",
+  "Browser changes need the server's own origin; those of a signed-in person also need the page's token and a password or passkey session.",
+  "Readings of a channel are serialised and start again when a deletion falls between two pages, so deleted text does not stay on the page.",
+  "Late previews in the terminal cannot open a confirmation in a view that no longer waits for them."
+ ],
+ "coverage": [
+  {
+   "module": "WT18-02",
+   "depth": "full",
+   "note": "Views scroll and count hidden rows; leave and transfer confirmations carry the warnings. The tests render the views and can fail. Holds."
+  },
+  {
+   "module": "WT21-01",
+   "depth": "full",
+   "note": "Message text, status subject, conversation title and list entry have wrap-anywhere, and web/dist has the class. Holds for those; the same cause remains for names, see WT22-03."
+  },
+  {
+   "module": "WT21-02",
+   "depth": "full",
+   "note": "The returning dialog keeps its own person and both answers use it. The test types another name first and checks both request bodies, so it can fail. Holds."
+  },
+  {
+   "module": "WT21-03",
+   "depth": "full",
+   "note": "The sentence says approved a request, in source and web/dist. Channel lifecycle actions go to a separate audit table, not this list. Holds."
+  },
+  {
+   "module": "4SS21-001",
+   "depth": "full",
+   "note": "The five named places are corrected and tested. Removing a person was missed, see WT22-01."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "Only the terminal part: may_have_happened counts as uncertain and blocks changes until a newer reading. Holds."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "All product files read except components/logo.tsx, plus pages.test.tsx. The unit tests in lib/ were not read."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Searched for the strings and classes of the latest fixes; not compared as a whole."
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "full",
+   "note": "Routes, headers, content policy, cookies, origin and token checks."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "full",
+   "note": "All routes and the live feed."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "Product code read; tests only in part."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not."
+  },
+  {
+   "module": "src/server/web/passwords.rs",
+   "depth": "partial",
+   "note": "Product code read; tests not."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, results, workers and main loop read; many value parsers and most tests not."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live views, forms and messages read; the demo's drawing and the tests mostly not."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "skimmed",
+   "note": "Statements about the web app, joining and the terminal compared with the code."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Terminal section compared with the keys; other sections searched only."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "Web and terminal rows from cycle 6 on, the start of the file, cycle 21 and rows not independently verified, some shown only cut short. Older verified rows were not checked again one by one."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search of the checkout",
+  "Search of web/dist for strings and CSS rules of the latest fixes",
+  "This report was parsed and its fields and enums compared with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no browser, terminal, test, axe or screen reader check.",
+  "WT22-03 follows from CSS sizing rules and was not rendered.",
+  "No performance was measured.",
+  "That web/dist matches the source as a whole rests on evidence.md."
+ ],
+ "release_blockers": []
+}
