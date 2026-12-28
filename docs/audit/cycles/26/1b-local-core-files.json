@@ -1,0 +1,235 @@
+{
+ "summary": "Second half of the local core: retention, journal, bindings, spool, file pool, error and command contract, and local IPC. The earlier fixes in these files that were checked are in place and hold in the code. One new P3: a manual local clean-up has no size limit and runs on the only service thread with one database commit per conversation, so a large first clean-up can outlast the 10 second answer time and hold up every other command meanwhile. The mechanism is read from the code; how long it takes was not measured. No release blocker.",
+ "findings": [
+  {
+   "id": "LC26B-01",
+   "title": "A large local history clean-up holds up the whole service, one commit per conversation, with no limit",
+   "category": "reliability / resource lifecycle (domains 5, 9, 10)",
+   "location": "src/retention.rs apply_local_rows (loop over eligible_threads) and trim_thread; src/service.rs history_apply_command and run_local_policy_due_at; docs/retention.md (F-045: 'keeps the 10 s local budget')",
+   "evidence": "history_apply_command passes all of recomputed.eligible_threads to retention::apply_local_rows within one dispatch call. apply_local_rows calls trim_thread for each, and each trim_thread opens and commits its own transaction with about five statements. journal::configure sets WAL but not `synchronous`, so nothing in this repository relaxes SQLite's default of flushing each commit. dispatch runs on the service thread that owns the journal, so no other command is answered until the loop ends. No code limits the number of threads for a manual apply; the only size check there is the 64 KiB bound on the preview's counts, which does not grow with the threads. The scheduled policy uses the same loop: its limit defaults to 100 conversations but may be set to 10,000, and up to 50 due policies run in one pass, also right after the ready line at start. client_read_timeout gives history_apply ipc::ANSWER_TIMEOUT (10 s), which a unit test pins. For scale, baseline.md measures 1,500 to 1,900 local sends a second for eight senders on the benchmark computer, so roughly half a millisecond for a small stored operation there. If a trimmed conversation costs about the same, 10 s is reached near 15,000 to 20,000 conversations; a disk that needs 5 ms for a flush would reach it near 2,000. These are estimates, not measurements.",
+   "reproduction": "1. On a joined channel, collect many old conversations that qualify: each standalone status message is one. 2. `postquay history preview --scope local --older-than 90d`, then `postquay history apply --preview ID`. 3. While it runs, call `postquay agent inbox` or `agent send` in any channel. With enough conversations for the disk, the apply is reported after 10 s as a change that may still happen, and the other calls wait and reach their own limits too. Not run here; the rules forbid running the product.",
+   "root_cause": "The clean-up was made safe by one short transaction per conversation, but the loop over them is not divided between rounds of the service loop and has no upper limit.",
+   "impact": "No data is lost: each conversation is trimmed whole, and the clean-up finishes. But the person gets an uncertain answer without counts for the clean-up they asked for, and all agents on the computer, in every channel, are not served meanwhile. The first clean-up of a long history, the main use of the command, is the most exposed. The statement in docs/retention.md that it keeps the 10 s budget does not hold for any size. No security effect.",
+   "recommendation": "Either trim a bounded number of conversations in each round of the service loop and answer when the last is done (keeping the channel closed for an import meanwhile, as now), with a longer client limit; or, smaller, commit a group of conversations (for example 100) in one transaction and fall back to single ones when a group fails, and refuse or split a clean-up above a tested size. Correct the sentence in docs/retention.md.",
+   "tradeoffs": "Rounds need state for a running trim and must check new holds between rounds. Groups are simple and remove most flushes, but the time still grows with the size, so they need a limit too.",
+   "verification": "Count the commits or database steps of apply_local_rows for, say, 2,000 standalone messages and set a limit in a unit test. With rounds, a test that another command is answered while a trim is under way. Measure 20,000 conversations once on Linux with a real disk.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "medium",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "Eligibility is one pure function with named reasons. A message without a confirmed server time is never eligible, and events after the preview make the ticket stale instead of widening it.",
+  "File deletion always follows the committed rows, and leftovers of the spool, cache and temp folders are swept at the start.",
+  "Detach checks pending work again inside its write transaction, flushes exported files and folders before originals go, and keeps the purged and revoked marks.",
+  "Each migration and its version number are one transaction, and newer, foreign or incomplete databases are refused before anything is written.",
+  "The local socket checks the owner of the other side in both directions, and a request must arrive in full within a fixed time.",
+  "The file pool is bounded, never drops a deletion, and leaves threads to others during an import."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Product code read in full, and the tests to about line 2150 and 2551-2745; the names of the others only."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests by name only. schema.sql in part, 008, 013, 016 and 020 without comments; the other migrations not read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Product code read in full, and part of the tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Product code read in full; tests by name only."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Product code read in full, and the test of imports and stopping."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full, with the tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full, with the tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full, with the tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full. Windows is not supported in this release, and nothing was run."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only what calls into these files: start-up, accept loop, detach, reattach and bind, the local history commands and policy run, settling a download, lifecycle results."
+  },
+  {
+   "module": "src/attachments.rs, src/messages.rs, src/sync_quarantine.rs, src/legacy/adapter.rs, src/sync.rs",
+   "depth": "partial",
+   "note": "Single functions reached from this area."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Cause gone: detach collects the channel's cache folder only when the cache was cleared. Still no test found that would fail without this."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Cause gone: columns and fields of roster match. The named test checks origin and binding_count and would fail if they were swapped."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Cause gone: quarantined sends are counted, exported and discarded, the sweep keeps their files, and removing the cache is refused while they remain. The named test covers export and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Cause gone: service and client try the same two folders in the same order, and each must be private to the user. The named test covers a taken name and that both sides agree."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "Holds: only messages known to the share in use are freed, and none after a cutover."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Holds: reads wait in slices of 100 ms up to the limit of the connection."
+  },
+  {
+   "module": "PQ-084",
+   "depth": "full",
+   "note": "Holds: a time limit refused by macOS on a closed connection no longer loses the answer."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "Holds: the service refuses a relative export folder."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Holds: the sweep at the start removes every pending copy."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "Holds: a trim that stops returns what it removed, and both callers remove those files and record it as failed."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "Holds: bind_resolved refuses a detached channel inside its transaction."
+  },
+  {
+   "module": "LC15B-001 (enabling on reattach)",
+   "depth": "full",
+   "note": "Read: an existing folder is switched on again. Still without a test, as findings.md says."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "Holds: the file names in the receipt go in the same transaction as the content. The test checks it."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Holds: the policy change and its record share one transaction."
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "partial",
+   "note": "Only the part in bindings.rs read: a repeated creation keeps the stored operation ID."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "full",
+   "note": "Holds: legacy commands resolve the local channel first."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "Holds at the start of the service: open trims are ended. The call before an import was not read."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "Holds: a detached channel accepts another detach only to remove its cache."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "Holds: the policy run pauses when this computer has the only copy."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "Holds: messages are matched to the share attached now."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "full",
+   "note": "Holds: detach and stop keep the purged state and its reason, and reattach refuses it."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "Holds: the count is taken before the rows go, and each exported file carries the mark."
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "full",
+   "note": "Holds: remote_pending lists reads explicitly, and an unknown command counts as a change."
+  },
+  {
+   "module": "ARCH25-001",
+   "depth": "full",
+   "note": "Holds: an import takes at most two places, and each is given back also when the queue is full. The test checks both."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "full",
+   "note": "Holds: waiting copies are dropped, running ones end at the next piece, and deletions still run."
+  },
+  {
+   "module": "Other earlier findings of the local core",
+   "depth": "not_read",
+   "note": "Not checked in this pass; most concern src/messages.rs and src/service.rs, which another pass covers."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with shell commands only.",
+  "The report was parsed and compared with the field names of the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run, tested or measured, as the rules require. The times in LC26B-01 are estimates from baseline.md.",
+  "The regression tests were judged by reading, not by taking the fixes out.",
+  "changes.diff was not read; the current code was reviewed instead.",
+  "While looking for the output folder, the names of three earlier report files were listed; none was opened.",
+  "Against the rule on scratch files, one empty file, /tmp/.x, was made and removed at once. Had a file of that name existed, it would have been lost; this was not checked first."
+ ],
+ "release_blockers": []
+}

@@ -534,6 +534,15 @@ fn account_leave_revokes_membership_sessions_agents_work_and_role() {
         0,
     );
     assert_eq!(status, 201, "{granted}");
+    let (status, claimed) = claim(
+        server,
+        &world.member_token,
+        channel_id,
+        &question,
+        &world.member_session,
+    );
+    assert_eq!(status, 201, "{claimed}");
+    assert_eq!(active_claims(server, channel_id, &world.member_agent), 1);
 
     let operation_id = uuid::Uuid::new_v4().to_string();
     let body = leave_body(&operation_id, None);

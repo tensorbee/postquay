@@ -6582,7 +6582,7 @@ bounded at 10 s per attempt, frames and messages at 256 KiB; a `ready` frame of
 any channel count is accepted because the server chunks it at 100. A 4001 close
 at the access token's own expiry clears the cached token and reconnects at the
 first rung so the worker refreshes it; only a refresh that fails auth pauses. A
-1008 close or a 401/403 at the upgrade after one forced refresh marks only that
+1008 close or a refusal by the server at the upgrade after one refresh marks only that
 profile `reauth_required` and stops its socket until re-login. `sync repair` rewinds the cursor, preserves
 receipts and schedules a fixed-head snapshot rebuild in the background. An
 ingested peer is

@@ -828,6 +828,8 @@ struct MessageMeta {
     actor_session_id: String,
     /// Why the text is not here any more.
     removed: Option<String>,
+    /// The server does not have it any more.
+    only_here: bool,
 }
 
 struct Threads {
@@ -854,31 +856,50 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
         )
         .map_err(|_| journal_error())?;
 
-    let mut statement = connection
-        .prepare(
-            "SELECT m.message_id, m.thread_id, m.parent_id,
+    let mut metadata = Vec::new();
+    // What has no event is only on this computer, since the server was restored
+    // to a time before it. It is looked for when there is room.
+    for (from, order) in [
+        (
+            "events e
+             CROSS JOIN messages m ON m.channel_id = e.channel_id
+                  AND e.kind = 'message_published'
+                  AND m.message_id = json_extract(e.payload, '$.message_id')",
+            "e.sequence",
+        ),
+        ("messages m", "m.rowid"),
+    ] {
+        let only_here = order == "m.rowid";
+        let room = MAX_MESSAGES_PER_CHANNEL.saturating_sub(metadata.len());
+        if room == 0 || (only_here && message_count as usize <= metadata.len()) {
+            break;
+        }
+        let wanted = if only_here {
+            "m.event_sequence IS NULL"
+        } else {
+            "e.channel_id = ?1"
+        };
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.created_at,
                     m.requires_response, length(CAST(m.body AS BLOB)),
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id,
                     CASE WHEN m.evicted_at IS NOT NULL
                          THEN COALESCE(m.eviction_reason, 'local_trim') END
-             FROM events e
-             CROSS JOIN messages m ON m.channel_id = e.channel_id
-                  AND m.message_id = json_extract(e.payload, '$.message_id')
+             FROM {from}
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
-             WHERE m.channel_id = ?1 AND e.kind = 'message_published'
-             ORDER BY e.sequence DESC
-             LIMIT ?2",
-        )
-        .map_err(|_| journal_error())?;
-    let rows = statement
-        .query_map(
-            params![channel_id, MAX_MESSAGES_PER_CHANNEL as i64],
-            |row| {
+             WHERE m.channel_id = ?1 AND {wanted}
+             ORDER BY {order} DESC
+             LIMIT ?2"
+            ))
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id, room as i64], |row| {
                 Ok(MessageMeta {
                     message_id: row.get(0)?,
                     thread_id: row.get(1)?,
@@ -897,15 +918,14 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                     actor_hostname: row.get(14)?,
                     actor_session_id: row.get(15)?,
                     removed: row.get(16)?,
+                    only_here,
                 })
-            },
-        )
-        .map_err(|_| journal_error())?;
-    let mut metadata = Vec::new();
-    for row in rows {
-        metadata.push(row.map_err(|_| journal_error())?);
+            })
+            .map_err(|_| journal_error())?;
+        for row in rows {
+            metadata.push(row.map_err(|_| journal_error())?);
+        }
     }
-    drop(statement);
 
     let mut truncated = (message_count as usize) > metadata.len();
     let mut remaining = budget;
@@ -963,6 +983,7 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
                 "body": body,
                 "body_truncated": body_truncated,
                 "removed": meta.removed,
+                "only_here": meta.only_here,
                 "requires_response": meta.requires_response,
                 "created_at": meta.created_at,
                 "attachments": crate::messages::message_attachments(
@@ -2042,6 +2063,47 @@ mod tests {
             assert_eq!(messages[0]["body_truncated"].as_bool(), Some(true));
             assert_eq!(channel["truncated"].as_bool(), Some(true));
         }
+    }
+
+    /// After a restore of the server, or a repair of what this computer has.
+    #[test]
+    fn a_message_that_only_this_computer_has_is_shown() {
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, agent_id) = insert_channel(journal.connection(), "restored");
+        for (sequence, subject) in [(1, "both"), (2, "here")] {
+            insert_message(
+                journal.connection(),
+                &channel_id,
+                &agent_id,
+                sequence,
+                subject,
+                "x",
+            );
+        }
+        journal
+            .connection()
+            .execute("DELETE FROM events WHERE sequence = 2", [])
+            .unwrap();
+        let value = snapshot(
+            journal.connection(),
+            &ProfileRuntime::empty(),
+            std::path::Path::new("/tmp/postquay-snapshot-test"),
+            &CoordinationCache::default(),
+        )
+        .unwrap();
+        let channel = &value["channels"][0];
+        let shown: Vec<_> = channel["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thread| &thread["messages"][0])
+            .map(|message| (message["subject"].as_str(), message["only_here"].as_bool()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(Some("both"), Some(false)), (Some("here"), Some(true))]
+        );
+        assert_eq!(channel["truncated"].as_bool(), Some(false), "{value}");
     }
 
     #[test]

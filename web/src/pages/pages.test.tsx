@@ -876,6 +876,17 @@ test('a page that cannot learn whom it acts for stops showing the last person', 
   await screen.findByRole('navigation')
 })
 
+test('a sign-in whose page cannot be loaded says so', async () => {
+  answers['GET /state'] = () => ({ ...state, me: null })
+  render(<App />)
+  await screen.findByLabelText('Password')
+  answers['GET /state'] = () => new Refusal(500, 'internal')
+  type('Name', 'Alex')
+  type('Password', 'synthetic password')
+  press('Sign in')
+  await screen.findByText(/You are signed in, but the page could not be loaded/)
+})
+
 test('nothing of a person is left after a sign-out when the server does not answer', async () => {
   answers['GET /state'] = () => state
   answers['GET /approvals'] = () => ({ approvals: [] })

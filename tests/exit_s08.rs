@@ -74,11 +74,17 @@ impl Drop for ServiceGuard {
 }
 
 fn start(home: &Path) -> ServiceGuard {
+    // One log for every start of the test.
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("daemon.log"))
+        .expect("daemon log");
     let child = command(home)
         .args(["service", "start"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(log.try_clone().expect("the log twice")))
+        .stderr(Stdio::from(log))
         .spawn()
         .expect("spawn service");
     let guard = ServiceGuard(child);
@@ -1131,11 +1137,15 @@ mod acceptance {
         // The server and both devices carry no retired content in logs or
         // output; the status read is content-free.
         let status = ok(&laptop, &["sync", "status", "--json"]);
-        assert!(!status.to_string().contains("retired body"));
-        assert!(!status.to_string().contains("queued reply"));
-
         stop(&laptop, laptop_guard);
         stop(&desk, desk_guard);
+        let log = |home: &Path| fs::read_to_string(home.join("daemon.log")).expect("log");
+        let logs = [log(&laptop), log(&desk)];
+        for told in logs.into_iter().chain([status.to_string()]) {
+            assert!(!told.is_empty(), "there is something to look at");
+            assert!(!told.contains("retired body"), "{told}");
+            assert!(!told.contains("queued reply"), "{told}");
+        }
 
         // Restore the pre-trim backup with the exported deletion log on a
         // replacement host. None of the retired content is served.
@@ -1185,7 +1195,11 @@ mod acceptance {
             )
             .expect("open count");
         assert_eq!(open_count, 1, "the open thread survives");
-        let _ = restored_server.stop_gracefully();
-        let _ = server.stop_gracefully();
+        for stopped in [restored_server, server] {
+            let (_, log) = stopped.stop_gracefully();
+            assert!(!log.is_empty(), "there is a log to look at");
+            assert!(!log.contains("retired body"), "{log}");
+            assert!(!log.contains("queued reply"), "{log}");
+        }
     }
 }

@@ -137,6 +137,12 @@ fn read_body_with_limit(response: ureq::Response, maximum: usize) -> Result<Valu
     serde_json::from_slice(&buffer).map_err(|_| ClientError::InvalidResponse)
 }
 
+/// True for a decision that the server did not make: it always gives a code. A
+/// proxy that forbids an address, or lost its way to the server, does not.
+fn decided_elsewhere(status: u16, body: &Value) -> bool {
+    matches!(status, 401 | 403 | 404 | 409 | 410) && server_error_code(body).is_none()
+}
+
 /// An answer that is not a success. One from a proxy may be a page for people,
 /// which says as much as an empty one: its status counts.
 fn refusal(
@@ -144,13 +150,18 @@ fn refusal(
     response: ureq::Response,
     maximum: usize,
 ) -> Result<HttpResponse, ClientError> {
+    let retry_after = read_retry_after(&response);
+    let body = match read_body_with_limit(response, maximum) {
+        Err(_) if from_a_proxy(status) => Value::Null,
+        body => body?,
+    };
+    if decided_elsewhere(status, &body) {
+        return Err(ClientError::InvalidResponse);
+    }
     Ok(HttpResponse {
         status,
-        retry_after: read_retry_after(&response),
-        body: match read_body_with_limit(response, maximum) {
-            Err(_) if from_a_proxy(status) => Value::Null,
-            body => body?,
-        },
+        retry_after,
+        body,
     })
 }
 
@@ -957,11 +968,15 @@ fn bearer_download_with(
     let content_range = response.header("content-range").map(str::to_owned);
     if !matches!(status, 200 | 206) {
         // An error body is not part of the file, so it never reaches the sink.
+        let error = read_body(response).unwrap_or(Value::Null);
+        if decided_elsewhere(status, &error) {
+            return Err(ClientError::ServiceUnavailable);
+        }
         return Ok(DownloadMeta {
             status,
             content_range,
             bytes: 0,
-            error: read_body(response).unwrap_or(Value::Null),
+            error,
         });
     }
     // Stream in bounded chunks. A response that exceeds the per-file bound is
@@ -1924,17 +1939,23 @@ mod tests {
     /// The page of a proxy says as much as an empty answer: try again.
     #[test]
     fn the_error_page_of_a_proxy_keeps_its_status() {
-        for (status, kept, signed_in) in [
-            ("502 Bad Gateway", true, false),
-            ("503 Service Unavailable", true, true),
-            ("404 Not Found", false, false),
+        let page = "<html>Synthetic</html>";
+        let other = r#"{"message":"no Route matched"}"#;
+        for (status, page, kept, signed_in) in [
+            ("502 Bad Gateway", page, true, false),
+            ("503 Service Unavailable", page, true, true),
+            ("404 Not Found", page, false, false),
+            // Nothing of this is a word of the server about a person.
+            ("401 Unauthorized", "", false, true),
+            ("403 Forbidden", "", false, true),
+            ("404 Not Found", other, false, true),
+            ("410 Gone", other, false, false),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
             let origin = format!("http://{}", listener.local_addr().expect("stub address"));
             let proxy = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("accept one request");
                 read_request_headers(&mut stream);
-                let page = "<html>Synthetic</html>";
                 let length = page.len();
                 write!(
                     stream,

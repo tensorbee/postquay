@@ -36,6 +36,10 @@ const CHANGED =
 
 const OFFLINE = 'The server did not answer. Check your connection.'
 
+/** The change may be made without anybody hearing of it. */
+const UNKNOWN =
+  'The server did not answer in time, so this may have been done. Reload the page and check before you try again.'
+
 /** In milliseconds. A read that takes longer keeps the next ones waiting. */
 const LONGEST_READ = 30_000
 
@@ -56,7 +60,7 @@ export async function api<T = void>(method: string, path: string, body?: unknown
       }),
     )
   } catch {
-    throw new ApiError('offline', OFFLINE)
+    throw new ApiError('offline', method === 'GET' ? OFFLINE : UNKNOWN)
   }
   // Another tab may have signed in while the server was answering. What it said
   // is then about that person. A change was still refused, or made for this one.
@@ -67,6 +71,9 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   const value = await response.json().catch(() => null)
   if (!response.ok) {
     const code: string = value?.error?.code ?? 'unknown'
+    if (code === 'unknown' && method !== 'GET' && [408, 502, 504].includes(response.status)) {
+      throw new ApiError(code, UNKNOWN)
+    }
     if (code === 'sign_in_required') window.dispatchEvent(new Event(SIGNED_OUT))
     throw new ApiError(
       code,

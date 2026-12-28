@@ -828,8 +828,15 @@ mod acceptance {
             "{blocked}"
         );
 
-        // The recording agent with a live session resolves the effect, then a
-        // fresh claim succeeds with a higher fencing number.
+        // Another computer of an administrator, which did not record the effect,
+        // resolves it. Then a fresh claim succeeds with a higher fencing number.
+        rusqlite::Connection::open(state.path().join("journal.sqlite"))
+            .expect("journal")
+            .execute(
+                "DELETE FROM claim_effect_intents WHERE effect_id = ?1",
+                [&effect_id],
+            )
+            .expect("forget the effect");
         let deadline = Instant::now() + Duration::from_secs(60);
         let resolved = loop {
             let output = session_run_stdin(

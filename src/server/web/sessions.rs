@@ -30,7 +30,7 @@ const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 const LINK_LIFETIME: Duration = Duration::from_secs(60);
 const PERSON_SESSION: Duration = Duration::from_secs(7 * 86_400);
 const LINK_SESSION: Duration = Duration::from_secs(12 * 3_600);
-const BROWSER_PLATFORM: &str = "web";
+pub(crate) const BROWSER_PLATFORM: &str = "web";
 pub const MAX_PASSKEY_LABEL: usize = 64;
 const MAX_PASSKEYS: i64 = 20;
 /// Adding a way in needs a sign-in this recent, so a browser somebody

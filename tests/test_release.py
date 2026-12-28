@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -85,6 +86,19 @@ class DownloadSiteTests(unittest.TestCase):
             self.assertIn("git push", first.stdout)
             again = publish()
             self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+            stable = pathlib.Path(TARGET) / "stable" / "manifest.json"
+            for site, seq in (("site", 2), ("public", 3)):
+                (temp / site / stable).parent.mkdir(parents=True, exist_ok=True)
+                (temp / site / stable).write_text(json.dumps({"release_seq": seq}))
+            shutil.rmtree(temp / "public" / TARGET / "releases")
+            older = publish()
+            self.assertEqual(older.returncode, 1, older.stdout)
+            self.assertIn("a newer release", older.stderr)
+            kept = json.loads((temp / "public" / stable).read_text())
+            self.assertEqual(kept["release_seq"], 3)
+            (temp / "public" / stable).write_text(json.dumps({"release_seq": 1}))
+            newer = publish()
+            self.assertEqual(newer.returncode, 0, newer.stderr)
             (release / "manifest.json").write_text("another build")
             other = publish()
             self.assertEqual(other.returncode, 1)

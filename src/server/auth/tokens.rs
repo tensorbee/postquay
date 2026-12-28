@@ -618,9 +618,11 @@ pub(crate) fn resolve_device(
     if let Some(requested) = requested_device_id {
         let owned: Option<String> = transaction
             .query_row(
+                // A computer never takes the place of a browser.
                 "SELECT device_id FROM devices
-                 WHERE device_id = ?1 AND account_id = ?2 AND revoked_at IS NULL",
-                params![requested, account_id],
+                 WHERE device_id = ?1 AND account_id = ?2 AND revoked_at IS NULL
+                   AND (COALESCE(platform, '') = 'web') = (COALESCE(?3, '') = 'web')",
+                params![requested, account_id, platform],
                 |row| row.get(0),
             )
             .optional()

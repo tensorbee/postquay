@@ -92,15 +92,18 @@ test.each([
   [500, null],
   [200, { organisations: [] }],
   [200, { signed_in: false }],
-])('an answer of %s that changes no sign-in never adopts the one of another tab', async (status, body) => {
-  fetched.mockImplementationOnce(async () => {
-    signIn('robin')
-    return reply(status, body)
-  })
-  await lib.api('POST', '/sign-in/password', {}).catch(() => undefined)
-  expect(lib.token()).toBe('alex')
-  expect(lib.changedElsewhere()).toBe(true)
-})
+])(
+  'an answer of %s that changes no sign-in never adopts the one of another tab',
+  async (status, body) => {
+    fetched.mockImplementationOnce(async () => {
+      signIn('robin')
+      return reply(status, body)
+    })
+    await lib.api('POST', '/sign-in/password', {}).catch(() => undefined)
+    expect(lib.token()).toBe('alex')
+    expect(lib.changedElsewhere()).toBe(true)
+  },
+)
 
 test('the token only the server can set comes first', async () => {
   browser.cookie = 'postquay-csrf=planted; __Host-postquay-csrf=alex'
@@ -127,4 +130,23 @@ test('only a refusal takes loaded content away, a lost connection does not', () 
     true,
   ])
   expect(['offline', 'unknown'].map((code) => lib.isWithdrawn(error(code)))).toEqual([false, false])
+})
+
+test('a change that was cut off is not called a failure', async () => {
+  const told = (method: string) =>
+    lib.api(method, '/people').then(
+      () => '',
+      (cause) => lib.messageOf(cause),
+    )
+  for (const status of [408, 502, 504]) {
+    fetched.mockResolvedValue(reply(status))
+    expect(await told('POST')).toContain('may have been done')
+    expect(await told('GET')).not.toContain('may have been done')
+  }
+  fetched.mockRejectedValue(new TypeError('synthetic'))
+  expect(await told('POST')).toContain('may have been done')
+  expect(await told('GET')).toBe('The server did not answer. Check your connection.')
+  // The server itself says that nothing was done.
+  fetched.mockResolvedValue(reply(500, { error: { code: 'internal_error' } }))
+  expect(await told('POST')).not.toContain('may have been done')
 })

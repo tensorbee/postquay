@@ -578,7 +578,20 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
             |row| row.get(0),
         )
         .expect("next due");
-    assert!(next_due.as_str() > "2020-01-01T00:00:00Z");
+    // From now, not from the slot that was missed.
+    let (ahead, interval): (i64, i64) = connection
+        .query_row(
+            "SELECT CAST(strftime('%s', next_due_at) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER),
+                    interval_seconds
+             FROM retention_policies WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("time to the next run");
+    assert!(
+        ahead > interval - 300 && ahead <= interval,
+        "{next_due}: {ahead} of {interval} seconds"
+    );
     drop(connection);
 
     // An expired grant pauses visibly and creates no further job.

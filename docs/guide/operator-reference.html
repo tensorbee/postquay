@@ -515,8 +515,8 @@ postquay demo --no-color</pre>
   <thead><tr><th>Key</th><th>View</th><th>Keys inside the view</th></tr></thead>
   <tbody>
     <tr><td><span class="kbd">C</span></td><td>Coordinator</td><td><span class="kbd">E</span> request a vacant role; <span class="kbd">X</span> release your held role; <span class="kbd">G</span> grant a vacant role as an admin; <span class="kbd">R</span> re-read.</td></tr>
-    <tr><td><span class="kbd">H</span></td><td>Handover</td><td><span class="kbd">A</span> accept; <span class="kbd">D</span> decline; <span class="kbd">C</span> cancel; <span class="kbd">I</span> read the last receipt; <span class="kbd">R</span> re-read.</td></tr>
-    <tr><td><span class="kbd">T</span></td><td>Transfer</td><td><span class="kbd">Space</span> toggle an item; <span class="kbd">T</span> cycle the target; <span class="kbd">Enter</span> preview; then type <code>TRANSFER</code>.</td></tr>
+    <tr><td><span class="kbd">H</span></td><td>Handover</td><td><span class="kbd">A</span> accept, then type <code>ACCEPT</code>; <span class="kbd">D</span> decline, then type <code>DECLINE</code>; <span class="kbd">C</span> cancel, then type <code>CANCEL</code>; <span class="kbd">I</span> read the last receipt; <span class="kbd">R</span> re-read.</td></tr>
+    <tr><td><span class="kbd">T</span></td><td>Transfer</td><td><span class="kbd">Space</span> toggle an item; <span class="kbd">T</span> cycle the target; <span class="kbd">Enter</span> preview; then type <code>TRANSFER</code>. Work and duties need a handover message, so the agent that holds them makes that offer; here only the coordinator role can be offered.</td></tr>
     <tr><td><span class="kbd">J</span></td><td>Join</td><td>Enter a profile and a masked invitation, preview, then type <code>JOIN</code>.</td></tr>
     <tr><td><span class="kbd">V</span></td><td>Departure</td><td>Preview your own work, duties and coordinator role; choose a consenting successor; then type <code>LEAVE</code>.</td></tr>
     <tr><td><span class="kbd">L</span></td><td>Detach</td><td>Preview queued and held counts and spool bytes; then type <code>DETACH</code>.</td></tr>
@@ -527,7 +527,7 @@ postquay demo --no-color</pre>
   </tbody>
 </table>
 
-<p>The help overlay lists the global keys, the current view's keys and the typed confirmation phrases. Forms use <span class="kbd">Tab</span> to move between fields, <span class="kbd">Enter</span> to submit and <span class="kbd">Esc</span> to cancel. A confirmation form stays pinned to the selected immutable channel, thread or binding ID across reordered, renamed or removed rows; a vanished target is refused before any IPC command, and a typed phrase always carries the immutable ID.</p>
+<p>The help overlay lists the global keys, the current view's keys and the typed confirmation phrases. Forms use <span class="kbd">Tab</span> to move between fields, <span class="kbd">Enter</span> to submit and <span class="kbd">Esc</span> to cancel. A confirmation form stays pinned to the selected immutable channel, thread or binding ID across reordered, renamed or removed rows; a vanished target is refused before any IPC command, and the phrases for archive, restore, purge and trim also contain a part of the ID.</p>
 
 <h3>6.4 Stale and partial states</h3>
 

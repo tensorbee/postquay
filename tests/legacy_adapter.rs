@@ -619,6 +619,36 @@ fn a_second_home_writer_is_refused_and_channel_mismatch_freezes() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// A drive that is mounted after the service began.
+#[test]
+fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
+    let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    make_share(&share, CHANNEL);
+    let mut node = node();
+    create_channel(&node, "cleanroom", "owner");
+    let map = "OWNER=owner,INFRA=infra";
+    let (attached, code) = attach(&node, &share, "OWNER", "cleanroom", map);
+    assert_eq!(code, Some(0), "{attached}");
+    let (started, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
+    let (stopped, code) = run_json(&node.home, &["service", "stop"]);
+    assert_eq!(code, Some(0), "{stopped}");
+    let away = root.join("away");
+    fs::rename(&share, &away).expect("unmount");
+    node._guard = agent::start(&node.home);
+    agent::wait_ready(&node.home);
+    let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
+    assert_eq!(shown()["state"], "frozen", "{}", shown());
+    assert_eq!(shown()["freeze_reason"], "missing_mount");
+    // Asking for it does not end the wait for it.
+    let (refused, code) = start_channel(&node, "cleanroom");
+    assert_ne!(code, Some(0), "{refused}");
+    fs::rename(&away, &share).expect("mount");
+    wait_for("the share opens", || shown()["state"] == "running");
+    assert!(shown()["freeze_reason"].is_null(), "{}", shown());
+}
+
 #[test]
 fn unsupported_operator_commands_answer_unsupported_legacy() {
     let root = scratch::dir(format!("pq-f054-{}", Uuid::new_v4()));

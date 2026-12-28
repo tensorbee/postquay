@@ -1086,6 +1086,8 @@ fn parse_exchange(value: &Value) -> Result<Exchange, AuthError> {
             if value.is_empty()
                 || value.len() > MAX_PLATFORM_LENGTH
                 || value.chars().any(char::is_control)
+                // The server marks browsers so, which keep no copy of messages.
+                || value.trim().eq_ignore_ascii_case(crate::server::web::sessions::BROWSER_PLATFORM)
             {
                 return Err(AuthError::InvalidPayload);
             }

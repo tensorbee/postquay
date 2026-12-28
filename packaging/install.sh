@@ -128,6 +128,7 @@ cleanup() {
   if [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; then
     rm -rf "$STAGING_DIR"
   fi
+  if [ -n "${temp_binary:-}" ]; then rm -f "$temp_binary"; fi
 }
 
 trap cleanup 0
@@ -1045,7 +1046,11 @@ fallback_uninstall() {
     for dir in "$INSTALL_ROOT"/releases/*; do
       [ -d "$dir" ] || continue
       [ -L "$dir" ] && continue
-      # An update that failed leaves a program that the record does not know.
+      # An update that failed leaves a program that the record does not know,
+      # or a part of one.
+      for file in "${dir:?}/.${PROGRAM:?}.tmp"[-.]*; do
+        if [ -L "$file" ] || [ -f "$file" ]; then rm -f "${file:?}"; fi
+      done
       if [ "$(ls -A "$dir")" = "$PROGRAM" ] && [ ! -L "$dir/$PROGRAM" ]; then
         rm -f "${dir:?}/${PROGRAM:?}"
       fi

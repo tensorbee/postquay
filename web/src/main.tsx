@@ -46,7 +46,11 @@ export function App() {
       return undefined
     }
   }, [])
-  const signedIn = useCallback(async () => void (await refresh()), [refresh])
+  const signedIn = useCallback(async () => {
+    if (!(await refresh())) {
+      throw new Error('You are signed in, but the page could not be loaded. Reload it.')
+    }
+  }, [refresh])
   useEffect(() => {
     void refresh()
     let asking = false

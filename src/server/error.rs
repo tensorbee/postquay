@@ -517,7 +517,9 @@ impl AuthError {
             Self::NotRequester => {
                 "The caller may not acknowledge, answer, clarify or resolve this thread."
             }
-            Self::ThreadResolved => "The thread is resolved and accepts no further replies.",
+            Self::ThreadResolved => {
+                "The thread is resolved: it takes no more replies, and its work is done."
+            }
             Self::ThreadNotAnswered => {
                 "The thread has no substantive answer yet, so it cannot be resolved."
             }

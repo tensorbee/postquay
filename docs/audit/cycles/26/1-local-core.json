@@ -1,0 +1,151 @@
+{
+ "summary": "The assigned part is sound. The earlier fixes checked here hold in the code. One new finding: messages kept on purpose after a server restore cannot be read by any reader, and a thread is shown empty or shortened without a notice. Everything is from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC26-01",
+   "title": "After a server restore the messages that are kept only on this computer can no longer be read, and `agent thread` answers with an empty or shortened conversation without saying so",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:3333-3480 `thread` (count query against page query, `m.event_sequence > ?5`); src/messages.rs:3222 `inbox`; src/sync_quarantine.rs:70-75 `quarantine_regression`; src/schema_020.sql trigger `event_leaves_its_message`",
+   "evidence": "`quarantine_regression` deletes the events above the restored head and deliberately keeps the messages (test `a_regression_quarantines_every_pending_row_and_keeps_local_history`; docs/system.md, docs/removal.md: \"keeps accepted messages and receipts\"). The trigger `event_leaves_its_message` then sets `messages.event_sequence` to NULL for each of them. `thread` counts readable messages without looking at `event_sequence`, so it does not answer `unknown_thread`, but the page query requires `m.event_sequence > ?5`, which is never true for NULL. `inbox` has the same condition. `load_thread` does include such rows (`ORDER BY m.event_sequence IS NULL, ...`), so the state shown is derived from messages that are not shown. The operator snapshot (src/snapshot.rs:857-875) also starts from `events`.",
+   "reproduction": "By reading, not run. 1. A computer has synced a shared channel to sequence 60. 2. The server is restored from a backup whose head is 50. 3. The next pass calls `apply_regression`, which deletes local events 51-60; their messages stay with `event_sequence` NULL, and the server does not have them, so the snapshot rebuild brings no event for them. 4. `agent thread T` for a thread that began at 55 answers ok with `messages: []`, `count: 0`, `next_cursor: null` and a state. For a thread that began at 45 and was answered at 55, it shows only the question while the state is `answered`.",
+   "root_cause": "The committed order is taken from the event, and a message whose event was removed has no place in it. The readers treat that as absent, although the regression path keeps the row on purpose. The check for an unknown thread and the page use different conditions.",
+   "impact": "After a restore with a data gap this computer may hold the only copy of those messages. They stay in the journal, but the inbox, the thread and the terminal do not show them, and nothing says that something is left out. An agent sees an answered conversation without its answer. No data is deleted. The page query before schema 20 joined the events and hid them too, so this is not new.",
+   "recommendation": "Let `thread` return messages without an event after the others, with a cursor that can express that place (as `load_thread` already orders them), and mark them, for example as no longer on the server. At the least use one condition for the count and the page and report how many messages are left out. State in docs/removal.md how the kept messages can be read.",
+   "tradeoffs": "The cursor needs a second part, or a reserved range, for messages without a sequence. Stand-ins made by `insert_unreadable` also have no event; they have `evicted_at` set and need to stay hidden or be shown as removed.",
+   "verification": "A test that stores a question at sequence 45 and its answer at 55, calls `quarantine_regression` with head 50, and expects `thread` to return both, or to say that one is missing; a second one for a thread that lies wholly above the head.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox and attachment rows commit in one transaction, and a repeated operation returns its stored receipt.",
+  "Sends in doubt are kept apart from failed ones on every path that was read: timeout, panic, stop, restart, expiry, hold and discard.",
+  "Only one thread writes the journal, and waiting remote work, uploads, downloads, waits, imports and open calls are all bounded.",
+  "Lists of job kinds that change the server or have a receipt have no default, so a new kind must be decided."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Lines 1-4311 (non-test code) read. Of the tests only parts were read: about 4585-4660, 5740-5800 and 6120-6262."
+  },
+  {
+   "module": "src/service.rs lines 1-4111",
+   "depth": "full",
+   "note": "All read."
+  },
+  {
+   "module": "src/service.rs lines 4112-35085",
+   "depth": "partial",
+   "note": "Only what calls led to: parts of the upload state machine (5020-5690), late results (6470-6640), queue list and discard, detach and channel start, login, send/reply/resolve dispatch (8560-9080), import and cutover polling in part, resubmit, publish and receipt results (16700-17180), timeouts (18755-18870), delivery (19300-19500), regression, queue pass (21229-21420), wait and limit_response, and the tests named below. The rest was not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 30-200 and the regression test."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "validate_session_context and most of detach."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "Read for the triggers and columns that messages.rs uses."
+  },
+  {
+   "module": "src/snapshot.rs, src/sync.rs, src/attachments.rs",
+   "depth": "partial",
+   "note": "Only the queries that concern messages without an event."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Left to the other passes, apart from search hits; of src/contract.rs only the constants were looked at."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "A thread is read in pages by size and number, one message always fits, and the cursor is bound to channel and agent. The test pages through 17 long messages and would fail on a lost or repeated one. Messages without an event are never on any page: LC26-01."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "full",
+   "note": "`move_to_held` leaves a row alone that failed meanwhile; the test holds an expired row late and expects it to stay expired."
+  },
+  {
+   "module": "LC25-01",
+   "depth": "full",
+   "note": "At most 200 of each kind, 50 expired, with totals and `more`; docs/agents.md says the same. The test uses 4,000 held rows and checks the size."
+  },
+  {
+   "module": "LC23-01",
+   "depth": "full",
+   "note": "`background_queue_reconcile` skips what is being sent and asks again soon; both uses of `being_sent` in the loop are refreshed before it."
+  },
+  {
+   "module": "LC24C-01",
+   "depth": "partial",
+   "note": "The import commands use IMPORT_READ_TIMEOUT, five seconds above the limit of the service, and the budget test names them. The adapter side was not read."
+  },
+  {
+   "module": "LC24C-02",
+   "depth": "partial",
+   "note": "The loop and `time_is_up` wait while copies run, and `fail` releases them afterwards. The test was not read in full."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "full",
+   "note": "`operation_of` names every kind with a receipt and has no default; its test checks one kind and one read."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "partial",
+   "note": "A scan whose command has gone ends in the import and in the validation step of a cutover; the test covers the import and a cutover scan."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "`doubt_operation` and `mark_unanswered` turn an expired row into an uncertain one."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "`mark_refused` and `expire_queued` keep a send in doubt whose files are complete."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "full",
+   "note": "`deliver_staged` refuses a repeat while the first attempt runs."
+  },
+  {
+   "module": "LC14-02",
+   "depth": "full",
+   "note": "`may_wait` lets a repeat of a stored send through while offline."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "full",
+   "note": "`set_aside` answers `held` or `quarantined` for a receipt and `send_held` for a repeat."
+  },
+  {
+   "module": "LC25C-01",
+   "depth": "partial",
+   "note": "Only the failing branch of `channel_start` was read: it sets the channel back to stopped and records the error. `start_channel` itself was not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, the tests, the documents and review-context with shell commands. No test, build or measurement was run.",
+  "Parsed this report as JSON and compared its keys and values with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires, so the finding rests on the code path and not on a reproduction.",
+  "Earlier findings of this area that are not listed in the coverage were not verified again by this pass.",
+  "The names of earlier report files in the output folder were seen in a directory listing; none was opened."
+ ],
+ "release_blockers": []
+}

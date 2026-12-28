@@ -3207,9 +3207,23 @@ pub fn inbox(
     // Read one row beyond the response bound so `next_cursor` can advance past a
     // block of resolved threads without claiming the inbox is exhausted.
     let scan = MAX_INBOX + 1;
-    let mut statement = connection
-        .prepare(
-            "SELECT m.event_sequence, m.message_id, m.thread_id, m.parent_id,
+    // What is only here comes last. Two questions, so that the index serves both.
+    let mut rows: Vec<Value> = Vec::new();
+    for (place, wanted, order) in [
+        (
+            "m.event_sequence".to_owned(),
+            "m.event_sequence > ?3".to_owned(),
+            "m.event_sequence",
+        ),
+        (
+            format!("{ONLY_HERE} + m.rowid"),
+            format!("m.event_sequence IS NULL AND m.rowid > ?3 - {ONLY_HERE}"),
+            "m.rowid",
+        ),
+    ] {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {place}, m.message_id, m.thread_id, m.parent_id,
                     s.display_name, m.kind, m.subject, m.requires_response, m.created_at,
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id,
@@ -3219,46 +3233,49 @@ pub fn inbox(
              CROSS JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
-               AND m.event_sequence > ?3
-             ORDER BY m.event_sequence
-             LIMIT ?4",
-        )
-        .map_err(|_| journal_error())?;
-    let rows = statement
-        .query_map(
-            params![
-                &context.channel_id,
-                &context.agent_id,
-                after_seq,
-                scan as i64
-            ],
-            |row| {
-                Ok(json!({
-                    "sequence": row.get::<_, i64>(0)?,
-                    "message_id": row.get::<_, String>(1)?,
-                    "thread_id": row.get::<_, String>(2)?,
-                    "parent_id": row.get::<_, Option<String>>(3)?,
-                    "sender": row.get::<_, String>(4)?,
-                    "kind": row.get::<_, String>(5)?,
-                    "subject": row.get::<_, String>(6)?,
-                    "requires_response": row.get::<_, i64>(7)? != 0,
-                    "created_at": row.get::<_, String>(8)?,
-                    "attribution": {
-                        "agent": row.get::<_, String>(9)?,
-                        "account_id": row.get::<_, String>(10)?,
-                        "username": row.get::<_, String>(11)?,
-                        "device_id": row.get::<_, String>(12)?,
-                        "hostname": row.get::<_, String>(13)?,
-                        "session_id": row.get::<_, String>(14)?,
-                    },
-                    "removed": row.get::<_, Option<String>>(15)?,
-                }))
-            },
-        )
-        .map_err(|_| journal_error())?;
-    let rows = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| journal_error())?;
+               AND {wanted}
+             ORDER BY {order}
+             LIMIT ?4"
+            ))
+            .map_err(|_| journal_error())?;
+        let found = statement
+            .query_map(
+                params![
+                    &context.channel_id,
+                    &context.agent_id,
+                    after_seq,
+                    (scan - rows.len()) as i64
+                ],
+                |row| {
+                    let sequence: i64 = row.get(0)?;
+                    Ok(json!({
+                        "sequence": sequence,
+                        "only_here": sequence >= ONLY_HERE,
+                        "message_id": row.get::<_, String>(1)?,
+                        "thread_id": row.get::<_, String>(2)?,
+                        "parent_id": row.get::<_, Option<String>>(3)?,
+                        "sender": row.get::<_, String>(4)?,
+                        "kind": row.get::<_, String>(5)?,
+                        "subject": row.get::<_, String>(6)?,
+                        "requires_response": row.get::<_, i64>(7)? != 0,
+                        "created_at": row.get::<_, String>(8)?,
+                        "attribution": {
+                            "agent": row.get::<_, String>(9)?,
+                            "account_id": row.get::<_, String>(10)?,
+                            "username": row.get::<_, String>(11)?,
+                            "device_id": row.get::<_, String>(12)?,
+                            "hostname": row.get::<_, String>(13)?,
+                            "session_id": row.get::<_, String>(14)?,
+                        },
+                        "removed": row.get::<_, Option<String>>(15)?,
+                    }))
+                },
+            )
+            .map_err(|_| journal_error())?;
+        for value in found {
+            rows.push(value.map_err(|_| journal_error())?);
+        }
+    }
     let truncated_scan = rows.len() == scan;
 
     let mut messages = Vec::new();
@@ -3281,7 +3298,8 @@ pub fn inbox(
         // Nobody can answer what is not there any more.
         if open
             && (summary.state == Some(threads::ThreadState::Resolved)
-                || !value["removed"].is_null())
+                || !value["removed"].is_null()
+                || value["only_here"] == true)
         {
             continue;
         }
@@ -3335,6 +3353,11 @@ pub fn inbox(
         "head_seq": head_seq,
     }))
 }
+
+/// A message without an event is only on this computer: the server was restored
+/// to a time before it. In a list its place is this plus its row, after all that
+/// have an event.
+const ONLY_HERE: i64 = 1 << 62;
 
 /// Which messages `m` of a thread agent `?3` may read. `?4` says whether it
 /// takes part in the thread.
@@ -3403,15 +3426,15 @@ pub fn thread(
                     m.actor_device_id, m.actor_hostname, m.actor_session_id,
                     CASE WHEN m.evicted_at IS NOT NULL
                          THEN COALESCE(m.eviction_reason, 'local_trim') END,
-                    m.event_sequence
+                    COALESCE(m.event_sequence, {ONLY_HERE} + m.rowid) AS place
              FROM messages m
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
              WHERE m.channel_id = ?1 AND m.thread_id = ?2
-               AND m.event_sequence > ?5 AND {READABLE}
-             ORDER BY m.event_sequence LIMIT ?6"
+               AND place > ?5 AND {READABLE}
+             ORDER BY place LIMIT ?6"
         ))
         .map_err(|_| journal_error())?;
     let arguments = params![
@@ -3447,6 +3470,7 @@ pub fn thread(
                         "session_id": row.get::<_, String>(15)?,
                     },
                     "removed": row.get::<_, Option<String>>(16)?,
+                    "only_here": sequence >= ONLY_HERE,
                 }),
             ))
         })
@@ -4701,6 +4725,47 @@ mod tests {
         let thread = thread(journal.connection(), &context, question, None).unwrap();
         assert_eq!(thread["messages"][0]["message_id"].as_str(), Some(question));
         assert_eq!(thread["messages"][1]["message_id"].as_str(), Some(answer));
+    }
+
+    /// The server was restored to a time before them, so their events are gone.
+    #[test]
+    fn messages_that_are_only_here_are_listed_last() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (_, infra, owner, attribution, _) = local_pair(&mut journal);
+        let mut sent = Vec::new();
+        for body in ["one", "two", "three"] {
+            let fields = send_fields(&Uuid::new_v4().to_string(), false, body);
+            let value = send(journal.connection_mut(), &infra, &attribution, &fields).unwrap();
+            sent.push(value["message_id"].as_str().unwrap().to_owned());
+        }
+        journal
+            .connection()
+            .execute("DELETE FROM events WHERE sequence < 3", [])
+            .unwrap();
+        let connection = journal.connection();
+        let (mut cursor, mut seen) = (None::<String>, Vec::new());
+        loop {
+            let page = inbox(connection, &owner, false, 1, cursor.as_deref()).unwrap();
+            let message = &page["messages"][0];
+            seen.push((
+                message["message_id"].as_str().unwrap().to_owned(),
+                message["only_here"].as_bool().unwrap(),
+            ));
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let expected =
+            [(2, false), (0, true), (1, true)].map(|(at, here)| (sent[at].clone(), here));
+        assert_eq!(seen, expected);
+        // Nobody can answer them there.
+        let open = inbox(connection, &owner, true, 9, None).unwrap();
+        assert_eq!(open["count"], 1);
+        let page = thread(connection, &owner, &sent[0], None).unwrap();
+        assert_eq!(page["count"], 1, "{page}");
+        assert_eq!(page["messages"][0]["only_here"], true);
+        assert_eq!(page["messages"][0]["body"], "one");
     }
 
     #[test]

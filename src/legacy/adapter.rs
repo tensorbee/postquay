@@ -78,10 +78,22 @@ pub const STATE_RETIRED: &str = "retired";
 pub const FREEZE_MISSING_MOUNT: &str = "missing_mount";
 pub const FREEZE_CHANNEL_MISMATCH: &str = "channel_mismatch";
 pub const FREEZE_CUTOVER: &str = "cutover";
+pub const FREEZE_WRITER_CONFLICT: &str = "writer_conflict";
+
+/// Why a channel cannot run whose start failed with `code`.
+pub fn freeze_reason(code: &str) -> &'static str {
+    match code {
+        "legacy_writer_conflict" => FREEZE_WRITER_CONFLICT,
+        "legacy_channel_mismatch" | "legacy_channel_invalid" => FREEZE_CHANNEL_MISMATCH,
+        _ => FREEZE_MISSING_MOUNT,
+    }
+}
 
 /// A bounded supervisor tick. Commands are drained on every pass.
 const TICK: Duration = Duration::from_millis(50);
 const IDLE: Duration = Duration::from_secs(3600);
+/// How often a share that could not be opened is tried again.
+const REOPEN: Duration = Duration::from_secs(5);
 /// The control-command reply budget on the service thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the events are read while a command waits for its answer.
@@ -309,6 +321,8 @@ enum Command {
         request: StartRequest,
         reply: SyncSender<Result<(), ErrorBody>>,
     },
+    /// Start as soon as the share can be opened. `Resumed` says that it was.
+    StartWhenReady(StartRequest),
     Stop {
         channel_id: String,
         /// The caller waits no longer and was told that nothing was stopped.
@@ -448,6 +462,11 @@ impl LegacyRuntime {
         started
     }
 
+    /// For a channel that should run while its share cannot be opened.
+    pub fn start_when_ready(&self, request: StartRequest) {
+        let _ = self.commands.send(Command::StartWhenReady(request));
+    }
+
     /// Stop the channel's reading and writing. After an error it still runs.
     pub fn stop_channel(&self, channel_id: &str) -> Result<(), ErrorBody> {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -532,6 +551,7 @@ fn invalid_parent() -> ErrorBody {
 
 fn run(commands: Receiver<Command>, events: SyncSender<Event>, waiting: &AtomicUsize) {
     let mut adapters: HashMap<String, Adapter> = HashMap::new();
+    let mut later: HashMap<String, (StartRequest, Instant)> = HashMap::new();
     loop {
         loop {
             match commands.try_recv() {
@@ -539,7 +559,7 @@ fn run(commands: Receiver<Command>, events: SyncSender<Event>, waiting: &AtomicU
                     adapters.clear();
                     return;
                 }
-                Ok(command) => handle_command(command, &mut adapters, &events),
+                Ok(command) => handle_command(command, &mut adapters, &mut later, &events),
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -561,14 +581,34 @@ fn run(commands: Receiver<Command>, events: SyncSender<Event>, waiting: &AtomicU
                 adapter.next_publish_attempt = now + adapter.poll_interval;
             }
         }
+        let mut opened = Vec::new();
+        for (channel_id, (request, next)) in &mut later {
+            if waiting.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            if now >= *next {
+                *next = now + REOPEN;
+                if start_adapter(request.clone(), &mut adapters).is_ok() {
+                    opened.push(channel_id.clone());
+                }
+            }
+        }
+        for channel_id in opened {
+            later.remove(&channel_id);
+            let _ = events.send(Event::Resumed { channel_id });
+        }
         // With no folder attached there is nothing to do until a command comes.
-        let wait = if adapters.is_empty() { IDLE } else { TICK };
+        let wait = match (adapters.is_empty(), later.is_empty()) {
+            (false, _) => TICK,
+            (true, false) => REOPEN,
+            (true, true) => IDLE,
+        };
         match commands.recv_timeout(wait) {
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 adapters.clear();
                 return;
             }
-            Ok(command) => handle_command(command, &mut adapters, &events),
+            Ok(command) => handle_command(command, &mut adapters, &mut later, &events),
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
@@ -577,14 +617,23 @@ fn run(commands: Receiver<Command>, events: SyncSender<Event>, waiting: &AtomicU
 fn handle_command(
     command: Command,
     adapters: &mut HashMap<String, Adapter>,
+    later: &mut HashMap<String, (StartRequest, Instant)>,
     events: &SyncSender<Event>,
 ) {
     match command {
         Command::Attach { share, role, reply } => {
             let _ = reply.send(attach_share(&share, &role));
         }
+        Command::StartWhenReady(request) => {
+            let next = Instant::now() + REOPEN;
+            later.insert(request.channel_id.clone(), (request, next));
+        }
         Command::Start { request, reply } => {
+            let channel_id = request.channel_id.clone();
             let result = start_adapter(request, adapters);
+            if result.is_ok() {
+                later.remove(&channel_id);
+            }
             let _ = reply.send(result);
         }
         Command::Stop {
@@ -594,6 +643,7 @@ fn handle_command(
         } => {
             if !given_up.load(Ordering::SeqCst) {
                 adapters.remove(&channel_id);
+                later.remove(&channel_id);
             }
             let _ = reply.send(Ok(()));
         }

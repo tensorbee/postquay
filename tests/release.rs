@@ -922,6 +922,11 @@ fn uninstall_removes_only_owned_files_and_preserves_data() {
     fs::write(&foreign, b"own").expect("a file of somebody else");
     let unfinished = root.join("updates").join(".pending.json.tmp-0");
     fs::write(&unfinished, b"synthetic").expect("a write that was cut off");
+    for (version, part) in [("9.9.8", ".postquay.tmp.7"), ("9.9.9", ".postquay.tmp-7")] {
+        let release = root.join("releases").join(version);
+        fs::create_dir_all(&release).expect("a release that was cut off");
+        fs::write(release.join(part), b"synthetic").expect("a part of a program");
+    }
 
     let output = run_exe(&binary, &state, &["uninstall", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");

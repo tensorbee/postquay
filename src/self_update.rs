@@ -1013,10 +1013,7 @@ fn remove_unrecorded_release(directory: &Path) {
     for entry in entries {
         let Ok(entry) = entry else { return };
         let name = entry.file_name();
-        let ours = name == BIN_NAME
-            || name
-                .to_string_lossy()
-                .starts_with(&format!(".{BIN_NAME}.tmp-"));
+        let ours = name == BIN_NAME || is_unfinished(&name.to_string_lossy(), BIN_NAME);
         if !ours || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             return;
         }
@@ -1026,6 +1023,13 @@ fn remove_unrecorded_release(directory: &Path) {
         let _ = fs::remove_file(program);
     }
     let _ = fs::remove_dir(directory);
+}
+
+/// Whether `file` is what a cut-off write of `name` left. `packaging/install.sh`
+/// puts a dot before its number, and this program a hyphen.
+fn is_unfinished(file: &str, name: &str) -> bool {
+    file.strip_prefix(&format!(".{name}.tmp"))
+        .is_some_and(|rest| rest.starts_with(['-', '.']))
 }
 
 /// A write that was cut off leaves its temporary file, here or by
@@ -1042,10 +1046,7 @@ fn remove_unfinished_writes(root: &Path) {
         for entry in entries.flatten() {
             let file = entry.file_name();
             let file = file.to_string_lossy();
-            let ours = names.iter().any(|name| {
-                file.strip_prefix(&format!(".{name}.tmp"))
-                    .is_some_and(|rest| rest.starts_with(['-', '.']))
-            });
+            let ours = names.iter().any(|name| is_unfinished(&file, name));
             if ours && entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
                 let _ = fs::remove_file(entry.path());
             }

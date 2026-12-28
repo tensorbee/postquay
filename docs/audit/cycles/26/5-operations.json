@@ -1,0 +1,434 @@
+{
+ "summary": "The updater, rollback, backup, restore, supervisor, migration from the old share, and release path hold up when read. Two minor defects remain. The fix for C25-OPS-002 misses the temporary program inside releases/<version>, so a removed install can still block a new one. And the publish job lets an older, never published release replace a newer stable one. No release blocker was found.",
+ "findings": [
+  {
+   "id": "C26-OPS-001",
+   "title": "A cut-off copy of the program still keeps a removed Postquay from being installed again (C25-OPS-002 is incomplete)",
+   "category": "operations / packaging and recovery",
+   "location": "src/self_update.rs:1008-1031 remove_unrecorded_release; packaging/install.sh:794-797 extract_and_install, 124-134 cleanup, 1045-1054 fallback_uninstall",
+   "evidence": "install.sh copies the program to releases/<version>/.postquay.tmp.$$ (a dot before the process id). remove_unrecorded_release accepts only `postquay` and names that start with `.postquay.tmp-` (a hyphen), and returns without removing anything when it meets another name. remove_unfinished_writes accepts both separators, but looks only in the root, trust and updates, not in releases/<version>. In the other direction, fallback_uninstall removes a program from an unrecorded release only when `ls -A` prints exactly `postquay`, so a `.postquay.tmp-<uuid>` that the updater left in activate_release stays too. The cleanup trap of install.sh removes only TMP_DIR and STAGING_DIR, and a failed `cp` ends in `fail` without removing its target.",
+   "reproduction": "1. Install release A. 2. Run the installer for release B and let the copy at install.sh:795 fail or be interrupted: the disk fills up (the free-space check at 764-770 asks only for the size of the compressed archive plus 1 MiB, while the extracted program and this second copy both need room), Ctrl-C, or a power cut. releases/B/.postquay.tmp.PID remains. The first-install repair does not apply, because install.json exists. 3. Run `postquay uninstall --yes`. It reports success and removes install.json, but releases/B, releases and the install root stay. 4. Run the installer again: check_install_state finds a folder that is not empty, without install.json and without .unfinished-install, and stops with install_conflict, `the install directory is not managed by Postquay; it is never overwritten`. A later successful install of B does not help: its process id differs, so the old file stays beside the program. Traced by reading; not run.",
+   "root_cause": "The two programs that write temporary files use different separators. The fix for C25-OPS-002 taught both uninstallers the names in the root, trust and updates, but not the temporary program inside releases/<version>. Neither regression test puts such a file there: tests/release.rs uses only updates/.pending.json.tmp-0, and tests/installer.rs uses updates/.pending.json.tmp-0, trust/.keys.tmp.1 and .current.tmp.1, with a complete program in releases/9.9.9.",
+   "impact": "After an uninstall that reported success, Postquay cannot be installed in the default folder again until the person finds and deletes a hidden file by hand. The leftover can also be as large as the program. No messages are lost.",
+   "recommendation": "Accept `.postquay.tmp-*` and `.postquay.tmp.*` in remove_unrecorded_release, and remove both patterns in fallback_uninstall before the check for a lone `postquay`. Also remove $temp_binary in the cleanup function of install.sh.",
+   "tradeoffs": "Only names that the two writers use are matched, so files of other people in that folder still stay.",
+   "verification": "Extend both existing tests: put releases/9.9.9/.postquay.tmp.1 and .postquay.tmp-0 beside, and in place of, the program, uninstall by each route, assert that the root is gone, then install again. Add a case with a `cp` shim that fails after writing part of the file.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C26-OPS-002",
+   "title": "Running the publish job of an older release puts the download site back to that release, and the workflow cannot undo it",
+   "category": "operations / release and supply chain",
+   "location": ".github/workflows/release.yml:164-187 `Push to the download site`; docs/publishing.md:26",
+   "evidence": "The script checks only whether site/*/releases/<its own version> is already in the gh-pages checkout. If it is not, it deletes every file in */stable/ except the rotation and copies its own stable files and install.sh over them. Nothing compares its release_seq with the one in public/<target>/stable/manifest.json. When its version is already there and the files are the same, it exits 0 before it touches stable.",
+   "reproduction": "1. Tag v0.1.1. The workflow signs it with run number N, and publish does not complete, for example because the release environment is not approved or a download fails. 2. Tag v0.1.2 with the correction; run N+1 is published. 3. Follow docs/publishing.md:26 (`If the publish job fails halfway, run it again`) on the first run while its artifact still exists. releases/0.1.1 is not on the site, so stable and install.sh go back to 0.1.1 with release_seq N. 4. Run the publish job of v0.1.2 again to repair it: pushed=1, exit 0, stable stays at 0.1.1. Traced by reading; the workflow was not run.",
+   "root_cause": "The job is safe to repeat for one release, but the order between releases is not checked. The concurrency group only keeps runs from overlapping.",
+   "impact": "New installs get the older release, including any hole that the newer one closed. Computers on 0.1.2 get downgrade_refused from `self update` (src/self_update.rs:1868-1870), so the replay floor protects them. The site stays wrong until a third version is published or gh-pages is edited by hand.",
+   "recommendation": "Before deleting stable, read release_seq from each public/<target>/stable/manifest.json and stop with a clear message when it is higher than the one being published. Say in docs/publishing.md that only the newest release may be published again.",
+   "tradeoffs": "A deliberate return to an older release needs a new version, which the replay floor of the clients already requires.",
+   "verification": "Extend test_a_publication_that_stopped_after_the_push_can_go_on in tests/test_release.py: publish seq 2, then a different version with seq 1, and assert a refusal and an unchanged stable folder.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Updates keep a restart journal, verify again on resume, and put the journal back before the program.",
+  "The service lock, not an answer from the service, decides whether files may be replaced or erased.",
+  "Signature, expiry, revocation and a replay floor are checked before a release is used.",
+  "The import and the cutover only read the share, and every step is a compare-and-set in the journal.",
+  "Backups are verified, bounded, and hold a lease that the sweep respects."
+ ],
+ "coverage": [
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "doctor uses managed_install_root and reads updates/state.json and pending.json there."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "doctor_check_bounds reads data.*, and requires checks to be present with none failed."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "`current` is answered only after the metadata is verified with rotation."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "login_executable gives current/postquay; both supervisors use it."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "full",
+   "note": "The recipient of a status is the peer of its sender's role."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "path_edit is read whatever the key order; check_release_order reads the floor; characters of the base URL are limited."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "rollback and its preview read the record again after recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "30 s limit on a busy database; the lease is renewed at most once a minute."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "check.rs uses migrate::SCHEMA_VERSION, which is 18; pilot-check.sh expects 18."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "Actions and images are pinned by digest, Rust and cargo-deny by version and checksum; the default address is the project's pages."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "events_work_transferred is in the list checked for version 18 (src/server/migrate.rs:711)."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "full",
+   "note": "The start that finishes an update hands over to the new program and lifts its own pause."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "full",
+   "note": "follow_installer reads what the installer recorded."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "full",
+   "note": "An unfinished phase gives the warning update_unfinished."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "full",
+   "note": "rollback settles an open update first."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "full",
+   "note": "Lease renewal is limited to once a minute."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "full",
+   "note": "restore_snapshot compares the checksum before the journal is replaced."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "full",
+   "note": "The uninstall waits for the lock and holds it until the programs are gone."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "full",
+   "note": "The export uses parents_first; a reply without its parent is quarantined."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "full",
+   "note": "SOURCE_DATE_EPOCH and the pinned compiler are set; a cargo deny job exists. Not run."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "full",
+   "note": "Applied rotations are passed over; a rotation is kept only after the health check."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "A restore ends sessions, claims and coordinator leases."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "Consent is asked before anything is removed; state_in_use is checked again before data is erased."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "full",
+   "note": "The login item is compared by the exact program path, escaped as the supervisor writes it."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "full",
+   "note": "The pilot check names schema 18."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "full",
+   "note": "The own pause is lifted when a start finishes the update."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "full",
+   "note": "build_export decides by the same evidence as parity (on_share)."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "full",
+   "note": "wait_until_stopped decides by the lock."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "full",
+   "note": "The install record takes expires_at of the new manifest."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "full",
+   "note": "The clean-up of stable leaves rotation.json*; the test runs that very line."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "full",
+   "note": "Pages is asked to build after the push, and the same release can be published again. Order between releases is not checked: see C26-OPS-002."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "full",
+   "note": "safe.directory is set before git log. Only a run on GitHub can prove it."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "full",
+   "note": "Limits for connecting and for standing still, none in total; the read is limited by the signed size."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "partial",
+   "note": "State, lock and pending notes are removed by both uninstallers. Still incomplete for the temporary program: see C26-OPS-001."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "full",
+   "note": "The .unfinished-install mark is written before the first file and removed at the end; the test makes mv fail."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "full",
+   "note": "A complete program that no record names is removed by both uninstallers. A partial one is not: see C26-OPS-001."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "full",
+   "note": "put_previous_back touches nothing unless the service is known to be stopped."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "sync_dir treats an empty parent as the current folder."
+  },
+  {
+   "module": "C11-OPS-001",
+   "depth": "full",
+   "note": "A resumed update with a changed journal keeps the new release."
+  },
+  {
+   "module": "C12-OPS-001",
+   "depth": "full",
+   "note": "An unknown journal fingerprint counts as changed."
+  },
+  {
+   "module": "C12-OPS-003",
+   "depth": "full",
+   "note": "remove_old_releases keeps the current and previous release and writes the record first."
+  },
+  {
+   "module": "C13-OPS-001",
+   "depth": "full",
+   "note": "Messages with a protocol file name are quarantined with reserved_file_name."
+  },
+  {
+   "module": "C13-OPS-005",
+   "depth": "full",
+   "note": "write_bundle takes a bare name as the current folder."
+  },
+  {
+   "module": "C17-OPS-001",
+   "depth": "full",
+   "note": "readable_before picks the limit of the right release."
+  },
+  {
+   "module": "C17-OPS-002",
+   "depth": "full",
+   "note": "Trimmed published messages are compared by role, kind and time, and counted as trimmed."
+  },
+  {
+   "module": "C17-OPS-003",
+   "depth": "full",
+   "note": "The error names the lock file and says when to delete it."
+  },
+  {
+   "module": "C18-OPS-001",
+   "depth": "full",
+   "note": "The journal is put back before the link; a failure leaves the new release and an open update."
+  },
+  {
+   "module": "C23-OPS-001",
+   "depth": "full",
+   "note": "Profile lines are handled as bytes; the test has a line that is not UTF-8 and a Windows line end."
+  },
+  {
+   "module": "C23-OPS-002",
+   "depth": "full",
+   "note": "prepare_chosen_directory leaves an existing folder as it is; the test checks mode 0755."
+  },
+  {
+   "module": "C25-OPS-001",
+   "depth": "full",
+   "note": "The snapshot is created with create_new and mode 0600 before SQLite opens it; the test checks the mode."
+  },
+  {
+   "module": "C25-OPS-002",
+   "depth": "partial",
+   "note": "write_atomic removes its file on failure, and names in the root, trust and updates are covered. Incomplete for releases/<version>: see C26-OPS-001."
+  },
+  {
+   "module": "ARCH25-001",
+   "depth": "full",
+   "note": "copy_for_import allows two at a time and gives the place back when dropped; the test holds the copies."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "full",
+   "note": "nobody_waits ends an import before its first write and a cutover step while it only reads; the export is not interrupted."
+  },
+  {
+   "module": "ARCH25-004",
+   "depth": "full",
+   "note": "parents_first makes one pass and is shared; the test counts 200,000 looks for 100,000 messages."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "full",
+   "note": "The build needs the complete check workflow; the compiler is pinned."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "All non-test code; tests only where they belong to a fix."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "All non-test code. Checked against the upload sweep, trim and purge: blob_id is cleared together with the bytes."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Non-test code except a few lines of the state check."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "Nearly all non-test code, systemd and launchd."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Manifest, trust, rotation and downgrade logic; the last helpers were not read."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/legacy/",
+   "depth": "partial",
+   "note": "mod, share, writer, protocol, import, cutover and inventory non-test code; adapter except small gaps in scan and its tail."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the legacy commands, import, cutover and ingest steps, and the start-up of adapters."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Import copies and their test."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "sweep_plan only."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "Templates, scripts and both guides."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Both workflows, by reading."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py and verify.py in full; host_pilot.py about half; sync_agent_skills.py in full; sprint_workflow.py and script tests not read."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "Cargo.lock",
+   "depth": "partial",
+   "note": "Checked by script: 376 registry packages, all from crates.io and all with a checksum. No vulnerability data."
+  },
+  {
+   "module": "web/package-lock.json",
+   "depth": "partial",
+   "note": "Checked by script: entries come from the npm registry with integrity, except six optional ones bundled in their parent; the only install script is the optional fsevents."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "partial",
+   "note": "Publishing and the decision in full; the candidate record to its evidence table."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "skimmed",
+   "note": "Only the list of changed files; the current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Static reading and searching of the checkout with sed, grep and awk.",
+  "A read-only script over Cargo.lock: every registry package has a checksum.",
+  "A read-only script over web/package-lock.json: source, integrity and install scripts.",
+  "This report was parsed and its fields compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief requires; both findings are traced in code, not reproduced.",
+  "The release workflow has not run on this branch according to review-context/evidence.md, and was only read here.",
+  "No vulnerability database was available, so no statement about known holes in dependencies.",
+  "Earlier operations ids that are not in coverage (parts of cycles 5 to 22, and OPS-12) were not traced one by one in this pass, although most of the code they concern was read.",
+  "Whether each regression test can fail was judged only for the tests named in coverage, by reading."
+ ],
+ "release_blockers": []
+}

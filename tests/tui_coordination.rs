@@ -869,11 +869,7 @@ mod acceptance {
         view_a.send(b" ");
         expect(&view_a, "builder", "A transfer target");
         view_a.send(b"\r");
-        expect(&view_a, "CONFIRM · TRANSFER", "A transfer confirmation");
-        expect(&view_a, &work_id, "A preview item");
-        expect(&view_a, "handover_missing", "A handover warning");
-        view_a.send(b"\x1b");
-        expect(&view_a, "Cancelled", "A preview cancellation");
+        expect(&view_a, "Not offered", "A missing handover message");
         view_a.send(b"\x1b");
         expect(&view_a, "CHANNELS", "A back to channels");
 
@@ -985,8 +981,12 @@ mod acceptance {
         view_b.send(b"j");
         expect(&view_b, "JOIN · INVITATION", "B join form");
         view_b.send(second_invitation.as_bytes());
+        // The whole of it is there, and a part of it would already be too much.
+        expect(&view_b, &"•".repeat(24), "B masked invitation");
+        let part: String = second_secret.chars().take(8).collect();
+        assert_eq!(part.len(), 8, "there is a secret");
         assert!(
-            !view_b.text().contains(&second_secret),
+            !view_b.text().contains(&part),
             "the masked invitation was rendered:\n{}",
             view_b.text()
         );

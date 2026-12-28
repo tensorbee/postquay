@@ -1,0 +1,415 @@
+{
+ "summary": "All server, exit, web, sync, drill and backup tests, their support code and the web unit tests were read. They are sound: they run the real binary on disposable data and check stored state as well as answers. Two P4 gaps remain: an assertion about claims that cannot fail, and an incomplete fix of TESTA25-02 in tests/auth.rs. No product defect was found.",
+ "findings": [
+  {
+   "id": "TESTA26-01",
+   "title": "The account-leave test checks that claims ended, but nobody holds a claim in it",
+   "category": "tests",
+   "location": "tests/server_account_leave.rs:510-561 (assertion at 561); src/server/account_leave.rs:337-339",
+   "evidence": "account_leave_revokes_membership_sessions_agents_work_and_role publishes a question, makes a duty and grants the role, then leaves. It never calls claim(), so `assert_eq!(active_claims(..), 0)` at line 561 is true before the leave as well. The only test in the file that takes a claim, an_uncertain_effect_refuses_the_account_leave, records an effect and is refused, so the successful path with a held claim never runs. src/server/account_leave.rs has no unit tests. The other caller of claims::revoke_claims_for_agent (src/server/transitions.rs:2693) is the leave of one agent, a separate code path. The account leave in tests/onboard.rs:525 holds no claim either. docs/coordination.md:39 and docs/experience.md:89 promise that an account leave revokes the claims.",
+   "reproduction": "By reading, not run: remove the loop at src/server/account_leave.rs:337-339. No assertion in tests/server_account_leave.rs depends on it, so the test would still pass.",
+   "root_cause": "The assertion was written without the state that would make it meaningful.",
+   "impact": "The product code is right today. If the revocation were lost, a departed person's claim would stay active and claims.rs would refuse other agents on that thread with ClaimHeld until the lease ran out (LEASE_SECONDS is 120), and no test would tell.",
+   "recommendation": "In that test, let the member claim the question before leaving, assert that active_claims is 1, and after the leave assert that the claim row is `revoked`. The claim() helper is already in the file.",
+   "tradeoffs": "None; a few lines in an existing test.",
+   "verification": "Remove the loop temporarily: the test must fail. Put it back: it must pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA26-02",
+   "title": "The secrets test in tests/auth.rs still looks for a key and tokens that were never sent (TESTA25-02 incomplete)",
+   "category": "tests",
+   "location": "tests/auth.rs:334-360",
+   "evidence": "The fix of TESTA25-02 is recorded as `the secrets are used first, also in tests/auth.rs, and there must be a log`. In tests/auth.rs only the invite code and the first refresh secret are sent to the server. The script key is made by operator(), which runs a separate `postquay server` process (tests/support/server.rs:240) and is never exchanged, so the serving process never sees it. Neither access token is ever sent as a bearer token, and the renewed refresh secret is not used. The test also has no check that the log is not empty, which tests/server_tenancy.rs:740 and tests/server_membership.rs:941 do have. server_tenancy.rs covers sent refresh secrets and a sent access token, but no test that reads the server log was found to send a script key first: tests/web.rs and tests/onboard.rs exchange keys without looking for them in the log.",
+   "reproduction": "By reading, not run: if the exchange route logged the `key` field of its request, this test would still pass, because no request with a key is made.",
+   "root_cause": "The fix added a refresh but left the key and the access tokens unused, and added the log check only in the other two files.",
+   "impact": "A script key written to the server log would go unnoticed. No such leak was seen in the product.",
+   "recommendation": "Before stopping the server, exchange the key at /v1/auth/exchange, call /v1/session with the access tokens, and add `assert!(!log.is_empty())`. Read the database after those requests.",
+   "tradeoffs": "None; a few lines in an existing test.",
+   "verification": "Log the request body of the exchange temporarily: the test must fail on the key. Without it, it must pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests drive the real binary on loopback ports with temporary folders and one-use synthetic invites.",
+  "Race tests use barriers and accept either valid winner while checking one consistent result.",
+  "Refusals are paired with proof that the allowed case works and that nothing was written.",
+  "Restores are checked with a real attachment, so the removal of a purged channel's files is proven (tests/backup.rs).",
+  "Keyring tests run in a disposable session, and a skip can be turned into a failure."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-001",
+   "depth": "full",
+   "note": "tests/server.rs: 40 rounds of a signal right after the ready line, exit 0 required."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Barriers and either-side-may-win outcomes in the coordination, claims, leave and purge races."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "server_sync.rs compares the count before repeats are removed."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "server_stream.rs: the close helpers panic on any text frame."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "tests/web.rs stops the server, requires a log, then looks for all three passwords in log and database files."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "A real published file and a real open upload; the owner still reaches them."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "full",
+   "note": "The profile in tests/sync.rs is signed_out; so are those in local_trim, detach, tui, tui_retention and the legacy suites by search. tests/doctor.rs seeds signed_in, but only after the service stopped, and src/doctor.rs names no credential store."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "operational_drills.rs leaves the loop before counting once the transfer has published, and requires at least one sample."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "full",
+   "note": "tests/support/scratch.rs removes the folders on drop."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "One member of both organisations; 404 from the wrong one, 200 from the right one."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "full",
+   "note": "Complete in server_tenancy.rs and server_membership.rs; incomplete in tests/auth.rs, see TESTA26-02."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "The preview test adds a browser and expects two devices. Preview, retention and lifecycle use the one query in lifecycle::computers."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Archive part: sessions and claims end, the effect is uncertain, a heartbeat is refused."
+  },
+  {
+   "module": "LC-009",
+   "depth": "partial",
+   "note": "exit_s07.rs exports the send that was set aside (exported 1). The unit test in src/bindings.rs was found by name, not read."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "one_conversation_can_be_read_on_its_own and threads.test.ts hold it."
+  },
+  {
+   "module": "PQ-060",
+   "depth": "full",
+   "note": "threads.test.ts: a note keeps its own subject."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "full",
+   "note": "session.test.ts: four answers that change no sign-in never adopt another tab's token."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "session.test.ts: a form is refused after another tab signed in; pages.test.tsx covers the whole page."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "session.test.ts covers only which refusals count as withdrawn; the page behaviour was checked in Chrome according to findings.md."
+  },
+  {
+   "module": "WT2-07",
+   "depth": "full",
+   "note": "Two tests in pages.test.tsx."
+  },
+  {
+   "module": "WT24-01",
+   "depth": "full",
+   "note": "The reload is refused with 503 after the approval and the page still says Approved."
+  },
+  {
+   "module": "WT24-02",
+   "depth": "full",
+   "note": "The page offers earlier messages and does not say that there are none."
+  },
+  {
+   "module": "WT25-01",
+   "depth": "full",
+   "note": "Tests with a past date that is not expired and a future date that is."
+  },
+  {
+   "module": "WT25-02",
+   "depth": "full",
+   "note": "Wide and narrow case each check where the keyboard is."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "tests/backup.rs writes to a bare file name in the current folder."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "partial",
+   "note": "tests/web.rs invites a name with a direction mark and operator() refuses it raw in the output; tests/skills.rs not read."
+  },
+  {
+   "module": "SC24-001",
+   "depth": "skimmed",
+   "note": "Its test is in src/sync.rs, outside this part; only its presence was checked."
+  },
+  {
+   "module": "SC25-001",
+   "depth": "skimmed",
+   "note": "Its test is in src/client/ws.rs, outside this part; only its presence was checked."
+  },
+  {
+   "module": "tests/backup.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s07.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s08.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s09.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s10.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/exit_s11.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/operational_drills.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_account_leave.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_claims.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_coordination.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_deletions.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_leave.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_lifecycle.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_membership.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_messages.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_purge.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_retention.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_stream.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_sync.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_tenancy.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_transfers.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_transitions.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_trim.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/server_uploads.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/sync.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/web.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/agent.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/host.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/leak.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/mod.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/proxy.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/scratch.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/server.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/skip.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/terminal.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/lib/approvals.test.ts",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/lib/clipboard.test.ts",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/lib/session.test.ts",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/lib/threads.test.ts",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/lib/utils.test.ts",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/pages/pages.test.tsx",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/auth.rs",
+   "depth": "partial",
+   "note": "Only the secrets test, for TESTA25-02."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, ls, find and wc only.",
+  "The report was parsed as JSON and compared with the required fields of the schema."
+ ],
+ "limitations": [
+  "No build, test, product run, network, git, docker or process command was used, as the brief requires. Both findings rest on reading; the suggested code removals were not tried.",
+  "changes.diff was only searched.",
+  "Tests in src/ were looked at only to follow a call."
+ ],
+ "release_blockers": []
+}

@@ -428,7 +428,19 @@ fn thread_kinds_and_requester_rules_are_enforced_over_http() {
     );
     assert_eq!(status, 201, "{resolution}");
 
-    // Resolved is terminal.
+    // Resolved is terminal, and there is nothing left to do.
+    let (status, refused) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/messages/{answer_id}/claim"),
+        &json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "session_id": a_session_id,
+            "generation": 1,
+        }),
+        Some(&a_token),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"].as_str(), Some("thread_resolved"));
     let (status, refused) = publish(
         &server,
         &b_token,

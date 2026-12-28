@@ -330,6 +330,20 @@ fn malformed_auth_payloads_are_rejected() {
     }
 }
 
+/// It would take the place of a browser, and a browser its place.
+#[test]
+fn a_computer_does_not_pass_for_a_browser() {
+    let server = start();
+    let code = invite(server.address, "subject-1", None);
+    for platform in ["web", " Web "] {
+        let device = json!({"hostname_label": "synthetic-host", "platform": platform});
+        let (status, refused) = exchange(&server, &json!({"invite": code, "device": device}));
+        assert_eq!(status, 400, "{refused}");
+    }
+    let (status, issued) = exchange(&server, &json!({"invite": code, "device": device()}));
+    assert_eq!(status, 200, "{issued}");
+}
+
 #[test]
 fn secrets_never_appear_in_logs_or_the_server_database() {
     let server = start();
@@ -337,15 +351,26 @@ fn secrets_never_appear_in_logs_or_the_server_database() {
     let (status, issued) = exchange(&server, &json!({"invite": code, "device": device()}));
     assert_eq!(status, 200, "{issued}");
     let created = operator(server.address, &["key", "create", "--user", "subject-1"]);
+    let key = text(&created, "key");
+    let (status, by_key) = exchange(&server, &json!({"key": key}));
+    assert_eq!(status, 200, "{by_key}");
     let (status, renewed) = refresh(&server, &text(&issued, "refresh_secret"));
     assert_eq!(status, 200, "{renewed}");
+    let (status, last) = refresh(&server, &text(&renewed, "refresh_secret"));
+    assert_eq!(status, 200, "{last}");
+    for answer in [&issued, &renewed, &by_key] {
+        let token = text(answer, "access_token");
+        let (status, _) = get(server.address, "/v1/session", Some(&token));
+        assert!(matches!(status, 200 | 401), "{status}");
+    }
     let secrets = [
         code,
         text(&issued, "access_token"),
         text(&issued, "refresh_secret"),
         text(&renewed, "access_token"),
         text(&renewed, "refresh_secret"),
-        text(&created, "key"),
+        text(&by_key, "access_token"),
+        key,
     ];
 
     let mut stored = std::fs::read(server.database()).expect("read database");
@@ -353,6 +378,7 @@ fn secrets_never_appear_in_logs_or_the_server_database() {
     stored.extend(std::fs::read(wal).unwrap_or_default());
     let stored = String::from_utf8_lossy(&stored).into_owned();
     let (_, log) = server.stop_gracefully();
+    assert!(!log.is_empty(), "there is a log to look at");
     for secret in &secrets {
         assert!(!stored.contains(secret.as_str()), "only hashes are stored");
         assert!(!log.contains(secret.as_str()), "the log holds no secret");

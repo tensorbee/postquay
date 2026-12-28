@@ -505,7 +505,8 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     );
     assert_eq!(blocked_claim["effect_ref"].as_str(), Some("deploy-1234"));
 
-    // The channel admin resolves the uncertain effect.
+    // The channel admin resolves the uncertain effect. A computer that did not
+    // record it names the agent that asks.
     let (status, resolved) = resolve_effect(
         server,
         &world.admin_token,
@@ -513,6 +514,7 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
         &effect_id,
         &json!({
             "operation_id": uuid::Uuid::new_v4().to_string(),
+            "agent_id": world.admin_agent,
             "resolution": "not_started",
         }),
     );

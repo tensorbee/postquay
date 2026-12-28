@@ -280,7 +280,7 @@ impl StreamClient for TungsteniteStreamClient {
                 let error = match status {
                     // A proxy that forbids only this connection says nothing
                     // about the sign-in, and polling goes on without it.
-                    403 if !names_an_error(response.body().as_deref()) => {
+                    401 | 403 if !names_an_error(response.body().as_deref()) => {
                         StreamError::transport(ClientError::ServiceUnavailable)
                     }
                     401 | 403 => StreamError::auth(ClientError::InvalidToken, "invalid_token"),
@@ -750,7 +750,8 @@ mod tests {
             (403, "", StreamFailure::Transport),
             (403, "<h1>Forbidden</h1>", StreamFailure::Transport),
             (403, ours, auth),
-            (401, "", auth),
+            (401, "", StreamFailure::Transport),
+            (401, ours, auth),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
             let address = listener.local_addr().expect("address");

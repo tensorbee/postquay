@@ -1671,7 +1671,7 @@ mod acceptance {
                 );
             }
         }
-        for directory in [&project, &requester_home, &launcher_dir] {
+        for directory in [&project, &requester_dir, &requester_home, &launcher_dir] {
             for name in ["PWNED", "PWNED2"] {
                 assert!(
                     !directory.join(name).exists(),

@@ -797,9 +797,12 @@ pub fn claim(
     }
 
     // The message must be committed in this channel and visible to the caller.
-    let message: Option<(String, String, Option<String>, String)> = transaction
+    let message: Option<(String, String, Option<String>, bool)> = transaction
         .query_row(
-            "SELECT m.thread_id, m.sender_agent_id, m.recipient_agent_id, m.kind
+            "SELECT m.thread_id, m.sender_agent_id, m.recipient_agent_id,
+                    EXISTS(SELECT 1 FROM messages r
+                           WHERE r.channel_id = m.channel_id AND r.thread_id = m.thread_id
+                             AND r.kind = 'resolution')
              FROM messages m
              WHERE m.channel_id = ?1 AND m.message_id = ?2",
             params![channel.channel_id, input.message_id],
@@ -807,7 +810,7 @@ pub fn claim(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((thread_id, sender_agent_id, recipient_agent_id, _kind)) = message else {
+    let Some((thread_id, sender_agent_id, recipient_agent_id, resolved)) = message else {
         return Err(AuthError::NotFound);
     };
     let sequence: Option<i64> = transaction
@@ -824,6 +827,10 @@ pub fn claim(
     };
     if sequence < visible_from_seq {
         return Err(AuthError::NotFound);
+    }
+    // The work is done. Whoever asks may not have read that yet.
+    if resolved {
+        return Err(AuthError::ThreadResolved);
     }
 
     let root: Option<(String, Option<String>)> = transaction

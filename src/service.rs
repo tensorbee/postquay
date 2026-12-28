@@ -703,13 +703,7 @@ fn daemon_loop(
         }
         // F-054: apply the legacy supervisor's content-free events here. The
         // supervisor never opens the journal; this thread alone writes.
-        apply_legacy_events(
-            journal,
-            legacy,
-            files,
-            spool_dir,
-            &mut pending_legacy_ingests,
-        );
+        apply_legacy_events(journal, legacy, spool_dir, &mut pending_legacy_ingests);
         // Legacy ingest copies run on the file pool after a short quota
         // reservation; the service thread only settles the journal rows.
         let mut legacy_index = 0;
@@ -1068,6 +1062,7 @@ fn daemon_loop(
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
             last_heartbeat = Instant::now();
+            let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
             for target in bindings::running_remote_targets(journal.connection()).unwrap_or_default()
             {
                 if !heartbeats_due.contains(&target) {
@@ -1310,10 +1305,7 @@ fn daemon_loop(
             &entry.deferred.kind,
             &entry.deferred.replies,
         );
-        let error = match entry.deferred.kind {
-            DeferredKind::Publish { .. } => ErrorBody::uncertain_outcome(),
-            _ => stopped(),
-        };
+        let error = cut_off(&entry.deferred.kind, stopped());
         answers.push((entry.deferred.request_id, entry.connection, error));
     }
     for mut upload in pending_uploads {
@@ -7431,14 +7423,7 @@ fn dispatch_async(
                 // digest) runs on a worker thread so the daemon keeps answering
                 // other requests (S5-R3). The short journal reads, the plan and
                 // the batch insert stay on the service thread.
-                let share_root = PathBuf::from(share);
-                let (sender, receiver) = mpsc::channel();
-                let scan_handle = thread::Builder::new()
-                    .name("postquay-legacy-import-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, scan_handle) = start_scan(PathBuf::from(share))?;
                 Ok(Box::new(PendingImport {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7497,14 +7482,7 @@ fn dispatch_async(
                 {
                     return Err(import_running());
                 }
-                let share_root = attachment.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, handle) = start_scan(attachment.share_root.clone())?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7584,14 +7562,7 @@ fn dispatch_async(
                         &resolved.channel_id,
                     ));
                 }
-                let share_root = row.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, handle) = start_scan(row.share_root.clone())?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7671,14 +7642,7 @@ fn dispatch_async(
                 {
                     return Err(ErrorBody::legacy_not_isolated("pending_work", Some(counts)));
                 }
-                let share_root = row.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let scan_handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, scan_handle) = start_scan(row.share_root.clone())?;
                 Ok(Box::new(PendingImport {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7737,14 +7701,7 @@ fn dispatch_async(
                 ) {
                     return Err(ErrorBody::legacy_conflict("state"));
                 }
-                let share_root = row.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, handle) = start_scan(row.share_root.clone())?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7810,14 +7767,7 @@ fn dispatch_async(
                 // Re-scan the share off the service thread and refuse a late
                 // peer write or a still-running peer poller before activating
                 // (S10-R2, S10-R3). The scan only reads the share.
-                let share_root = row.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, handle) = start_scan(row.share_root.clone())?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7901,14 +7851,7 @@ fn dispatch_async(
                         ));
                     })
                     .map_err(|_| service_busy())?;
-                let share_root = row.share_root.clone();
-                let (sender, receiver) = mpsc::channel();
-                let handle = thread::Builder::new()
-                    .name("postquay-legacy-cutover-scan".into())
-                    .spawn(move || {
-                        let _ = sender.send(crate::legacy::import::scan_share(&share_root));
-                    })
-                    .map_err(|_| service_busy())?;
+                let (receiver, handle) = start_scan(row.share_root.clone())?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -9471,8 +9414,8 @@ fn legacy_publish_after_commit(
 /// IDs and state words, never content.
 /// Resume the adapters of channels that were running before a restart (F-054).
 /// A held role lock or a missing share leaves the channel running but frozen
-/// with a content-free `last_error`; the operator's next `channel start`
-/// retries. A retired attachment starts as a plain local channel and is
+/// with a content-free `last_error`; it is tried again until it works, as after
+/// a share that went away. A retired attachment starts as a plain local channel and is
 /// skipped.
 fn start_legacy_adapters(
     journal: &mut Journal,
@@ -9509,7 +9452,7 @@ fn start_legacy_adapters(
             known: crate::legacy::adapter::known_ingest_ids(journal.connection(), &row.channel_id)
                 .unwrap_or_default(),
         };
-        match legacy.start_channel(request) {
+        match legacy.start_channel(request.clone()) {
             Ok(()) => {
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
@@ -9529,11 +9472,16 @@ fn start_legacy_adapters(
             Err(error) => {
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
-                     SET last_error = ?2,
+                     SET state = 'frozen', freeze_reason = ?3, last_error = ?2,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1",
-                    rusqlite::params![row.channel_id, error.code],
+                    rusqlite::params![
+                        row.channel_id,
+                        error.code,
+                        crate::legacy::adapter::freeze_reason(error.code)
+                    ],
                 );
+                legacy.start_when_ready(request);
             }
         }
     }
@@ -9546,7 +9494,6 @@ fn start_legacy_adapters(
 fn apply_legacy_events(
     journal: &mut Journal,
     legacy: &crate::legacy::LegacyRuntime,
-    files: &FilePool,
     spool_dir: &Spool,
     pending: &mut Vec<PendingIngest>,
 ) {
@@ -9594,8 +9541,6 @@ fn apply_legacy_events(
                             let message_id = record.message_id.clone();
                             match begin_legacy_ingest(
                                 journal,
-                                files,
-                                spool_dir,
                                 &channel_id,
                                 &attachment.role_map,
                                 record,
@@ -9691,14 +9636,24 @@ fn apply_legacy_events(
                     rusqlite::params![channel_id, reason, code],
                 );
             }
+            // The channel may have been stopped or moved since.
             Event::Resumed { channel_id } => {
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
                      SET state = 'running', freeze_reason = NULL, last_error = NULL,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
+                     WHERE channel_id = ?1 AND state = 'frozen'
+                       AND freeze_reason IS NOT 'cutover'",
                     rusqlite::params![channel_id],
                 );
+                // One that opens for the first time knows of none of these.
+                if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
+                    journal.connection(),
+                    &channel_id,
+                    spool_dir.root(),
+                ) {
+                    legacy.reconcile(&channel_id, jobs);
+                }
             }
         }
     }
@@ -9726,16 +9681,13 @@ struct PendingIngest {
     spool_ids: Vec<String>,
     receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>>,
     results: Vec<Option<Result<CopyResult, FileFailure>>>,
-    submit_failed: bool,
 }
 
-/// Reserve the F-028 quota through the same accounting as a local send and
-/// submit the copies. A message with no attachments reserves nothing and is
-/// ready to apply immediately.
+/// Reserve the F-028 quota through the same accounting as a local send. The
+/// copies begin when there is room. A message with no attachments reserves
+/// nothing and is ready to apply immediately.
 fn begin_legacy_ingest(
     journal: &mut Journal,
-    files: &FilePool,
-    spool_dir: &Spool,
     channel_id: &str,
     role_map: &crate::legacy::adapter::RoleMap,
     record: crate::legacy::adapter::IngestRecord,
@@ -9749,29 +9701,8 @@ fn begin_legacy_ingest(
         })
         .collect();
     let spool_ids = spool::reserve(journal.connection_mut(), channel_id, None, &candidates)?;
-    let mut receivers = Vec::with_capacity(record.attachments.len());
-    let results: Vec<Option<Result<CopyResult, FileFailure>>> =
-        (0..record.attachments.len()).map(|_| None).collect();
-    let mut submit_failed = false;
-    for (spool_id, attachment) in spool_ids.iter().zip(record.attachments.iter()) {
-        match files.copy(
-            &attachment.source.canonical,
-            &spool_dir.temp_path(spool_id),
-            &spool_dir.file_path(spool_id),
-            &attachment.source,
-        ) {
-            Ok(receiver) => receivers.push(Some(receiver)),
-            Err(_) => {
-                // Leave the remaining slots absent; the phase still finishes
-                // once the submitted jobs answer, then releases every row.
-                submit_failed = true;
-                break;
-            }
-        }
-    }
-    while receivers.len() < record.attachments.len() {
-        receivers.push(None);
-    }
+    let receivers = (0..record.attachments.len()).map(|_| None).collect();
+    let results = (0..record.attachments.len()).map(|_| None).collect();
     Ok(PendingIngest {
         channel_id: channel_id.to_owned(),
         role_map: role_map.clone(),
@@ -9779,7 +9710,6 @@ fn begin_legacy_ingest(
         spool_ids,
         receivers,
         results,
-        submit_failed,
     })
 }
 
@@ -9797,11 +9727,28 @@ impl PendingIngest {
         legacy: &crate::legacy::LegacyRuntime,
     ) -> bool {
         let mut complete = true;
+        // A few at a time, as for an import: the share may be slow, and others
+        // need the threads too.
+        let mut room = true;
         for (index, slot) in self.receivers.iter_mut().enumerate() {
             if self.results[index].is_some() {
                 continue;
             }
             let Some(receiver) = slot else {
+                complete = false;
+                if room {
+                    let source = &self.record.attachments[index].source;
+                    let spool_id = &self.spool_ids[index];
+                    *slot = files
+                        .copy_for_import(
+                            &source.canonical,
+                            &spool_dir.temp_path(spool_id),
+                            &spool_dir.file_path(spool_id),
+                            source,
+                        )
+                        .ok();
+                    room = slot.is_some();
+                }
                 continue;
             };
             match receiver.try_recv() {
@@ -9818,12 +9765,6 @@ impl PendingIngest {
         }
         if !complete {
             return false;
-        }
-        if self.submit_failed {
-            self.release(journal, files, spool_dir);
-            record_legacy_error(journal, &self.channel_id, "service_busy");
-            legacy.retry(&self.channel_id, vec![self.record.message_id.clone()]);
-            return true;
         }
         for (index, attachment) in self.record.attachments.iter().enumerate() {
             match self.results[index].as_ref() {
@@ -9919,6 +9860,57 @@ impl PendingIngest {
     }
 }
 
+/// How many shares are read at a time, also those whose command is gone and
+/// whose drive does not answer.
+const SHARE_SCANS: usize = 8;
+
+type Scanned = Result<crate::legacy::import::ShareScan, ErrorBody>;
+
+/// A share that is being read. Dropping it ends that.
+struct ShareScanning {
+    _wanted: Arc<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ShareScanning {
+    fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn start_scan(share_root: PathBuf) -> Result<(Receiver<Scanned>, ShareScanning), ErrorBody> {
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    struct Place;
+    impl Drop for Place {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let before = RUNNING.fetch_add(1, Ordering::SeqCst);
+    let place = Place;
+    if before >= SHARE_SCANS {
+        return Err(service_busy());
+    }
+    let wanted = Arc::new(());
+    let asked = Arc::downgrade(&wanted);
+    let (sender, receiver) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("postquay-legacy-scan".into())
+        .spawn(move || {
+            let _place = place;
+            crate::legacy::share::read_while(asked);
+            let _ = sender.send(crate::legacy::import::scan_share(&share_root));
+        })
+        .map_err(|_| service_busy())?;
+    let scanning = ShareScanning {
+        _wanted: wanted,
+        handle: Some(handle),
+    };
+    Ok((receiver, scanning))
+}
+
 /// One bounded legacy history import in progress (F-055). The read-only share
 /// scan runs on a worker thread; the service thread owns the journal, builds the
 /// plan and commits each chunk. The file pool copies every attachment. A chunk
@@ -9939,7 +9931,7 @@ struct PendingImport {
     cutover_id: Option<String>,
     /// The read-only share scan in flight before any batch row exists.
     scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
-    scan_handle: Option<thread::JoinHandle<()>>,
+    scan_handle: Option<ShareScanning>,
     /// Assigned only after a non-empty plan; a dry run or a no-op run writes no
     /// batch row.
     batch_id: Option<String>,
@@ -10006,7 +9998,7 @@ impl PendingImport {
                 };
                 self.scan = None;
                 if let Some(handle) = self.scan_handle.take() {
-                    let _ = handle.join();
+                    handle.join();
                 }
                 let scan = match result {
                     Ok(scan) => scan,
@@ -10461,7 +10453,7 @@ struct PendingCutover {
     /// (S10-R9). `None` refuses a non-zero count.
     accept_unresolved: Option<u64>,
     scan: Option<Receiver<Result<crate::legacy::import::ShareScan, ErrorBody>>>,
-    scan_handle: Option<thread::JoinHandle<()>>,
+    scan_handle: Option<ShareScanning>,
     /// A rollback target validation that runs before the channel is stopped.
     validate: Option<Receiver<Result<(), ErrorBody>>>,
     validate_handle: Option<thread::JoinHandle<()>>,
@@ -10609,7 +10601,7 @@ impl PendingCutover {
                     };
                     self.scan = None;
                     if let Some(handle) = self.scan_handle.take() {
-                        let _ = handle.join();
+                        handle.join();
                     }
                     let scan = match result {
                         Ok(scan) => scan,
@@ -17497,6 +17489,8 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
                     if code == "invalid_effect_state" {
+                        // A claim that ran out does not count.
+                        let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
                         // Under a live claim the action may still be open there,
                         // and then this entry alone keeps it from being repeated.
                         match crate::claims::held_by_active_lease(journal.connection(), &effect_id)
@@ -18804,6 +18798,22 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
 
 fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
     let error = remote_timeout_body(kind);
+    match operation_of(kind) {
+        Some(operation_id) => error.with_operation_id(operation_id),
+        None => error,
+    }
+}
+
+/// The answer for remote work that the end of the service cut off. A change may
+/// have happened, and its operation tells.
+fn cut_off(kind: &DeferredKind, stopped: ErrorBody) -> ErrorBody {
+    let mut error = match kind {
+        DeferredKind::Publish { .. } => ErrorBody::uncertain_outcome(),
+        _ => stopped,
+    };
+    if changes_the_server(kind) && error.details.is_none() {
+        error = error.with_details(json!({"may_have_happened": true}));
+    }
     match operation_of(kind) {
         Some(operation_id) => error.with_operation_id(operation_id),
         None => error,
@@ -24209,10 +24219,16 @@ mod tests {
         let error = remote_timeout(&leave);
         assert_eq!(error.operation_id, Some(operation_id));
         assert_eq!(error.details.expect("details")["may_have_happened"], true);
-        assert_eq!(
-            remote_timeout(&DeferredKind::ChannelList).operation_id,
-            None
-        );
+        let stopped = || ErrorBody::new("service_unavailable", true, "synthetic");
+        let error = cut_off(&leave, stopped());
+        assert_eq!(error.operation_id, operation_of(&leave).map(str::to_owned));
+        assert_eq!(error.details.expect("details")["may_have_happened"], true);
+        for error in [
+            remote_timeout(&DeferredKind::ChannelList),
+            cut_off(&DeferredKind::ChannelList, stopped()),
+        ] {
+            assert!(error.operation_id.is_none() && error.details.is_none());
+        }
     }
 
     /// A copy that ends after its row is gone would leave a file that nobody
@@ -24289,6 +24305,97 @@ mod tests {
         copied.send(Err(FileFailure::Io)).expect("copy");
         assert!(import.poll(&mut harness.journal, &harness.files, &harness.spool_dir));
         assert_eq!(harness.spool_rows().len(), 0);
+    }
+
+    /// The messages of an old share come one by one, so all that is in the way of
+    /// everybody else is one message with many files.
+    #[test]
+    fn a_delivery_from_a_share_leaves_room_for_other_files() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.local_capabilities(workspace.path());
+        let connection = harness.journal.connection();
+        let channel_id: String = connection
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        std::fs::write(workspace.path().join("file"), b"synthetic").expect("file");
+        let source = RealFs.inspect(workspace.path(), "file").expect("inspect");
+        let id = Uuid::new_v4().to_string();
+        let record = crate::legacy::adapter::IngestRecord {
+            message_id: id.clone(),
+            thread_id: id,
+            parent_id: None,
+            kind: "question".into(),
+            subject: String::new(),
+            body: "synthetic".into(),
+            requires_response: true,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            sender_role: "INFRA".into(),
+            recipient_role: "OWNER".into(),
+            share_manifest_digest: String::new(),
+            attachment_manifest_digest: None,
+            attachments: (0..8)
+                .map(|index| crate::legacy::adapter::IngestAttachment {
+                    index: index + 1,
+                    name: format!("{index}.txt"),
+                    size_bytes: 9,
+                    sha256: String::new(),
+                    source: source.clone(),
+                })
+                .collect(),
+        };
+        let role_map =
+            crate::legacy::adapter::RoleMap::parse_cli("OWNER=owner,INFRA=infra").expect("roles");
+        let mut ingest = begin_legacy_ingest(&mut harness.journal, &channel_id, &role_map, record)
+            .expect("reserve");
+        let legacy = crate::legacy::LegacyRuntime::start();
+        let mut turn = || {
+            let journal = &mut harness.journal;
+            let (files, spool) = (&harness.files, &harness.spool_dir);
+            ingest.poll(journal, files, spool, &harness.lifecycle, None, &legacy);
+            let running = ingest.receivers.iter().flatten().count();
+            let done = ingest.results.iter().flatten().count();
+            (running, done)
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (running, done) = turn();
+            assert!(running <= 2, "{running} at a time");
+            if done == 8 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{done} of 8");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Otherwise each repeat of an interrupted command reads the whole share
+    /// beside the ones before it.
+    #[test]
+    fn a_scan_that_nobody_waits_for_ends() {
+        let share = tempfile::tempdir().expect("share");
+        for role in crate::legacy::protocol::SUPPORTED_ROLES {
+            std::fs::create_dir(share.path().join(role)).expect("role");
+        }
+        let channel = json!({
+            "protocol_version": 1,
+            "channel_id": Uuid::new_v4().to_string(),
+            "roles": ["OWNER", "INFRA"],
+            "poll_interval_ms": 1000,
+            "created_at": "2026-01-02T03:04:05.678Z",
+        });
+        std::fs::write(share.path().join("channel.json"), channel.to_string()).expect("channel");
+        let scan = || start_scan(share.path().to_owned()).expect("scan");
+        let (receiver, scanning) = scan();
+        assert!(receiver.recv().expect("answer").is_ok());
+        scanning.join();
+        // It may be done before it hears of that, but not each time.
+        let ended = (0..200).any(|_| {
+            let (receiver, scanning) = scan();
+            drop(scanning);
+            receiver.recv().expect("answer").is_err()
+        });
+        assert!(ended);
     }
 
     /// A share that answers slowly or not at all would keep the channel locked
@@ -31468,9 +31575,16 @@ mod tests {
             "2099-01-01T00:00:00Z",
         )
         .unwrap();
-        for state in [crate::claims::ACTIVE, crate::claims::RELEASED] {
-            crate::claims::set_state(harness.journal.connection(), &effect_id, state).unwrap();
-            assert!(blocks(&harness), "{state}");
+        for (end, live) in [
+            ("2099-01-01T00:00:00Z", true),
+            ("2026-01-01T00:00:00Z", false),
+        ] {
+            harness
+                .journal
+                .connection()
+                .execute("UPDATE claim_leases SET expires_at = ?1", [end])
+                .unwrap();
+            assert!(blocks(&harness), "{end}");
             let answer = harness.finish(
                 DeferredKind::EffectResolve {
                     effect_id: effect_id.clone(),
@@ -31488,7 +31602,7 @@ mod tests {
                 None,
             );
             assert_eq!(answer.error.expect("refused").code, "invalid_effect_state");
-            assert_eq!(blocks(&harness), state == crate::claims::ACTIVE, "{state}");
+            assert_eq!(blocks(&harness), live, "{end}");
         }
     }
 

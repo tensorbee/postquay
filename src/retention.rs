@@ -1487,8 +1487,12 @@ pub fn abandon_interrupted_trims(connection: &Connection) -> Result<usize, Error
         .map_err(|_| journal_error())
 }
 
+/// How many threads one transaction trims. Each commit waits for the disk, and
+/// the whole service with it.
+const TRIM_GROUP: usize = 500;
+
 /// Evict each eligible thread's content or reset its verified attachments, every
-/// thread in a short transaction of its own. A thread that fails ends the trim,
+/// thread as a whole. A thread that fails ends the trim,
 /// and the ones before it stay trimmed: `stopped` says so. The caller schedules the returned files after the commit.
 /// A cache path still referenced by a retained message is never returned for
 /// deletion. The placeholder rows keep IDs, kind, timestamps and thread links.
@@ -1525,22 +1529,43 @@ pub fn apply_local_rows(
 
     let mut report = LocalTrimRows::default();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
-    for thread_id in eligible_threads {
-        match trim_thread(connection, channel_id, thread_id, attachments_only) {
-            Ok((done, paths)) => {
-                report.threads += done.threads;
-                report.messages += done.messages;
-                report.attachments += done.attachments;
-                files.extend(
-                    paths
-                        .into_iter()
-                        .filter(|(path, _)| !retained_paths.contains(path)),
-                );
+    for group in eligible_threads.chunks(TRIM_GROUP) {
+        let mut trimmed = Vec::new();
+        let mut stopped = None;
+        let mut trim = || -> Result<(), ErrorBody> {
+            let mut transaction = connection.transaction().map_err(|_| journal_error())?;
+            for thread_id in group {
+                let whole = transaction.savepoint().map_err(|_| journal_error())?;
+                match trim_thread(&whole, channel_id, thread_id, attachments_only) {
+                    Ok(done) => trimmed.push(done),
+                    // Leaving it takes back what it did, and nothing else.
+                    Err(error) => {
+                        stopped = Some(error);
+                        break;
+                    }
+                }
+                whole.commit().map_err(|_| journal_error())?;
             }
-            Err(error) => {
-                report.stopped = Some(error);
-                break;
-            }
+            transaction.commit().map_err(|_| journal_error())
+        };
+        if let Err(error) = trim() {
+            // Nothing of this group was kept.
+            report.stopped = Some(error);
+            break;
+        }
+        for (done, paths) in trimmed {
+            report.threads += done.threads;
+            report.messages += done.messages;
+            report.attachments += done.attachments;
+            files.extend(
+                paths
+                    .into_iter()
+                    .filter(|(path, _)| !retained_paths.contains(path)),
+            );
+        }
+        if stopped.is_some() {
+            report.stopped = stopped;
+            break;
         }
     }
     for (path, size) in files {
@@ -1568,19 +1593,18 @@ fn cached_somewhere(connection: &Connection, channel_id: &str, path: &str) -> bo
 
 /// Trim one thread, all of it or nothing. The files it named are returned.
 fn trim_thread(
-    connection: &mut Connection,
+    transaction: &Connection,
     channel_id: &str,
     thread_id: &str,
     attachments_only: bool,
 ) -> Result<(LocalTrimRows, BTreeMap<String, u64>), ErrorBody> {
     let mut done = LocalTrimRows::default();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
-    let transaction = connection.transaction().map_err(|_| journal_error())?;
     if attachments_only {
         let mut thread_attachments = 0i64;
         {
             let mut statement = transaction
-                .prepare(
+                .prepare_cached(
                     "SELECT ma.message_id, ma.attachment_index, ma.cache_path, ma.size_bytes
                      FROM message_attachments ma
                      JOIN messages m ON m.channel_id = ma.channel_id
@@ -1604,15 +1628,17 @@ fn trim_thread(
             for row in rows {
                 let (message_id, index, path, size) = row.map_err(|_| journal_error())?;
                 let changed = transaction
-                    .execute(
+                    .prepare_cached(
                         "UPDATE message_attachments
                          SET verification_state = 'remote', cache_path = NULL,
                              verified_at = NULL, error = NULL, download_offset = 0
                          WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
                            AND origin = 'remote' AND verification_state = 'verified'
                            AND cache_path IS NOT NULL",
-                        params![channel_id, message_id, index],
                     )
+                    .and_then(|mut statement| {
+                        statement.execute(params![channel_id, message_id, index])
+                    })
                     .map_err(|_| journal_error())?;
                 if changed > 0 {
                     thread_attachments += 1;
@@ -1620,7 +1646,6 @@ fn trim_thread(
                 }
             }
         }
-        transaction.commit().map_err(|_| journal_error())?;
         if thread_attachments > 0 {
             done.threads += 1;
             done.attachments += thread_attachments;
@@ -1630,7 +1655,7 @@ fn trim_thread(
 
     let message_ids: Vec<String> = {
         let mut statement = transaction
-            .prepare(
+            .prepare_cached(
                 "SELECT message_id FROM messages
                  WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
             )
@@ -1644,13 +1669,12 @@ fn trim_thread(
             .map_err(|_| journal_error())?
     };
     if message_ids.is_empty() {
-        transaction.commit().map_err(|_| journal_error())?;
         return Ok((done, files));
     }
     let mut thread_attachments = 0i64;
     {
         let mut statement = transaction
-            .prepare(
+            .prepare_cached(
                 "SELECT ma.cache_path, ma.size_bytes
                  FROM message_attachments ma
                  JOIN messages m ON m.channel_id = ma.channel_id
@@ -1674,37 +1698,36 @@ fn trim_thread(
     }
     // The names of the files are part of the content.
     transaction
-        .execute(
+        .prepare_cached(
             "UPDATE outbox SET staged_files = '[]'
              WHERE channel_id = ?1 AND state IN ('accepted', 'failed')
                AND staged_files <> '[]' AND message_id IN (
                  SELECT message_id FROM messages
                  WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
              )",
-            params![channel_id, thread_id],
         )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
         .map_err(|_| journal_error())?;
     transaction
-        .execute(
+        .prepare_cached(
             "DELETE FROM message_attachments
              WHERE channel_id = ?1 AND message_id IN (
                  SELECT message_id FROM messages
                  WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
              )",
-            params![channel_id, thread_id],
         )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
         .map_err(|_| journal_error())?;
     transaction
-        .execute(
+        .prepare_cached(
             "UPDATE messages
              SET subject = '', body = '', manifest_digest = NULL,
                  evicted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                  eviction_reason = 'local_trim'
              WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
-            params![channel_id, thread_id],
         )
+        .and_then(|mut statement| statement.execute(params![channel_id, thread_id]))
         .map_err(|_| journal_error())?;
-    transaction.commit().map_err(|_| journal_error())?;
     done.threads += 1;
     done.messages += message_ids.len() as i64;
     done.attachments += thread_attachments;
@@ -2617,6 +2640,48 @@ mod tests {
             )
             .expect("names");
         assert_eq!(named, 2, "only the trimmed one lost the names of its files");
+    }
+
+    /// Each commit waits for the disk, and everybody else for it.
+    #[test]
+    fn a_large_clean_up_commits_a_few_times() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let connection = journal.connection();
+        connection
+            .execute_batch(&format!(
+                "BEGIN;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+                 INSERT INTO messages
+                 (channel_id, message_id, thread_id, sender_agent_id, kind, requires_response,
+                  subject, body, created_at)
+                 SELECT '{channel_id}', printf('00000000-0000-4000-8000-%012d', i),
+                        printf('00000000-0000-4000-8000-%012d', i), '{agent_id}', 'status', 0, '',
+                        'synthetic', '2025-01-01T00:00:00Z' FROM n;
+                 INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at)
+                 SELECT channel_id, sender_agent_id, message_id, message_id, 1, 'digest', '[]',
+                        'accepted', created_at, created_at FROM messages;
+                 COMMIT;"
+            ))
+            .expect("many");
+        let threads: Vec<String> = (1..=1_200)
+            .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+            .collect();
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = commits.clone();
+        journal
+            .connection_mut()
+            .commit_hook(Some(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .expect("hook");
+        let rows =
+            apply_local_rows(journal.connection_mut(), &channel_id, &threads, false).expect("trim");
+        let commits = commits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..10).contains(&commits), "{commits} commits");
+        assert_eq!(rows.messages, 1_200);
     }
 
     /// Attaching an old share does not copy what was already here to it.

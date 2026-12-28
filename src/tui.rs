@@ -5750,6 +5750,21 @@ impl LiveState {
         let Some(pending) = self.pending_transfer.clone() else {
             return;
         };
+        // Nobody could accept it, and a message cannot be added afterwards.
+        if preview
+            .warnings
+            .iter()
+            .any(|warning| warning == "handover_missing")
+        {
+            self.preview = None;
+            self.pending_transfer = None;
+            self.set_action_notice(
+                "Not offered: work and duties need a handover message. Ask the agent that holds them to write one and make the offer.",
+                true,
+                false,
+            );
+            return;
+        }
         self.coord_form = Some(CoordForm {
             kind: CoordFormKind::TransferConfirm {
                 target_agent_id: pending.target_agent_id,
@@ -10308,14 +10323,7 @@ mod tests {
         else {
             panic!("the selection must ask for a preview");
         };
-        state.apply_action(
-            &action,
-            ActionOutcome {
-                ok: true,
-                message: "Preview ready".into(),
-                channel_id: Some("c1".into()),
-                uncertain: false,
-                data: Some(serde_json::json!({
+        let preview_data = serde_json::json!({
                     "preview_id": "00000000-0000-4000-8000-0000000000d1",
                     "action": "offer",
                     "expires_at": "2026-01-01T00:10:00Z",
@@ -10326,10 +10334,45 @@ mod tests {
                     "coordinator": {"disposition": "vacant"},
                     "required_approvals": ["target"],
                     "warnings": [],
-                })),
+        });
+        state.apply_action(
+            &action,
+            ActionOutcome {
+                ok: true,
+                message: "Preview ready".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(preview_data.clone()),
             },
         );
         assert!(state.coord_form.is_some());
+
+        // Without a handover message nobody could accept it.
+        let mut without = LiveState::default();
+        without.apply(snapshot(vec![remote_channel(false)]));
+        without.coord = CoordinationView::from_value(&coordination_value());
+        without.view = LiveView::Transfer;
+        without.handle_key(KeyCode::Char(' '));
+        assert!(matches!(
+            without.handle_key(KeyCode::Enter),
+            KeyAction::Submit(_)
+        ));
+        let mut data = preview_data.clone();
+        data["warnings"] = serde_json::json!(["handover_missing"]);
+        without.apply_action(
+            &action,
+            ActionOutcome {
+                ok: true,
+                message: "Preview ready".into(),
+                channel_id: Some("c1".into()),
+                uncertain: false,
+                data: Some(data),
+            },
+        );
+        assert!(without.coord_form.is_none());
+        let screen = text(&render(&without, 160, 34, true));
+        assert!(screen.contains("Not offered"), "{screen}");
+
         // Who gets what is part of the question, however small the window.
         let target = &state.transfer_targets()[state.transfer_target];
         let small = text(&render(&state, SUPPORTED_WIDTH, SUPPORTED_HEIGHT, true));

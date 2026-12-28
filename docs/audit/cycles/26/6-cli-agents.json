@@ -1,0 +1,199 @@
+{
+ "summary": "Both fixes of cycle 25 in this area are right. Two small text errors remain, both P4: the help was not updated for SC25-001, and docs/coordination.md names a field that the transition command refuses. No functional defect was proven in the parts read.",
+ "findings": [
+  {
+   "id": "CLI26-001",
+   "title": "The help still says that every 403 on the live connection ends the sign-in (SC25-001 incomplete)",
+   "category": "documentation",
+   "location": "src/cli.rs:6584-6586 (help text); src/client/ws.rs:281-287",
+   "evidence": "The help says: 'A 1008 close or a 401/403 at the upgrade after one forced refresh marks only that profile `reauth_required` and stops its socket until re-login.' Since SC25-001, src/client/ws.rs maps a 403 whose body names no error code to a transport error, so polling goes on. docs/agents.md line 5 and docs/implementation-notes.md line 451 were corrected ('a 401, or a 403 that carries an error code of the server'); the help was not.",
+   "reproduction": "Read `postquay --help`, section on sync, beside ws.rs:283-286 and the test a_proxy_that_forbids_the_connection_ends_no_sign_in, which expects Transport for a 403 with an empty or HTML body.",
+   "root_cause": "The SC25-001 change updated two of the three texts that describe the rule.",
+   "impact": "Somebody behind a proxy that forbids WebSockets is told by the help to expect reauth_required, which the program no longer reports. Text only.",
+   "recommendation": "Use the wording of docs/agents.md in the help.",
+   "tradeoffs": "None.",
+   "verification": "Search src/cli.rs for '401/403': no match should remain. Compare the sentence with docs/agents.md.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI26-002",
+   "title": "docs/coordination.md says that applying a transition takes an operation UUID, which the command refuses",
+   "category": "documentation",
+   "location": "docs/coordination.md:84; src/contract.rs:263-270; src/service.rs transition_apply_command",
+   "evidence": "The command table says of `transition --stdin --json`: 'Apply a preview using its ID and a persisted operation UUID'. TRANSITION_APPLY_FIELDS holds only preview_id, action, proposal_id, successor_agent_id, work_ids and duty_ids, the CLI refuses any other field, and the service makes the operation ID itself with Uuid::new_v4. docs/agents.md line 5 has the related phrase 'with a persisted operation ID', which does not say who makes it. The coordinator skill is right: preview_id and action 'and nothing else' for an offer or request.",
+   "reproduction": "By reading: a body {preview_id, action, operation_id} reaches reject_payload_fields(\"transition\", ...), which returns invalid_request 'The payload field `operation_id` is not accepted by this command.' Not run.",
+   "root_cause": "The table was written before the command and was not adjusted when the service began to make the ID.",
+   "impact": "An integrator who follows the table gets a clear refusal and nothing changes. The section is headed 'Proposed agent commands', which softens it, but the same section says these commands are implemented.",
+   "recommendation": "Say that the preview is applied by its ID and that the answer carries the operation ID for `receipt`. Clarify the phrase in docs/agents.md in the same way.",
+   "tradeoffs": "Accepting an operation_id from the caller would also work, but is a change of the contract and is not needed.",
+   "verification": "Compare the row with TRANSITION_APPLY_FIELDS.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One exit-code table serves the CLI and the service.",
+  "Unknown stdin fields are refused by name before dispatch, without repeating arbitrary text.",
+  "A test checks every postquay command in the two skills against the help.",
+  "A change whose answer is lost still returns its operation ID, so its receipt can be read."
+ ],
+ "coverage": [
+  {
+   "module": "CLI25-001",
+   "depth": "full",
+   "note": "Fix is right. Actions and fields in step 4 and under leave match transition_preview_command, transition_apply_command and the server's preview rules. No test, as recorded."
+  },
+  {
+   "module": "CLI25-002",
+   "depth": "full",
+   "note": "Fix is right. Skill, help and docs/agents.md name the fields that EFFECT_RECORD_FIELDS, EFFECT_RESOLVE_FIELDS and the service accept; phases, resolutions and who may resolve match the server. No test, as recorded."
+  },
+  {
+   "module": "SC25-001",
+   "depth": "partial",
+   "note": "Code in ws.rs is right and its test covers 403 without a code, 403 with one, and 401. The help was left behind: CLI26-001."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "partial",
+   "note": "Fix seen in current code: agent rename, agent assign and device are refused inside a session in route(). The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "partial",
+   "note": "Fix seen in current code: the skill has no join action and names operation_id correctly. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "partial",
+   "note": "Fix seen in current code: managed_roots uses only manifest entries when no --host is given. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "partial",
+   "note": "Fix seen in current code: self update --json without --yes answers confirmation_required. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "partial",
+   "note": "Fix seen in current code: one exit-code table, domain::exit_code_for. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "partial",
+   "note": "Fix seen in current code: run passes the current folder to session_launch. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "partial",
+   "note": "Fix seen in current code: an invalid job UUID gives invalid_payload. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "partial",
+   "note": "Fix seen in current code: repeated and swallowed flags are refused; passed-on words are left out. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "partial",
+   "note": "Fix seen in current code: checked_profiles waits only on refused codes; free_profile compares the organisation. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "partial",
+   "note": "Fix seen in current code: too long input gives input_too_large. The body of its regression test was not opened."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "Fix seen in current code: the approval link is parsed to its last path part. The body of its regression test was not opened."
+  },
+  {
+   "module": "PQ-003",
+   "depth": "partial",
+   "note": "Fix seen in current code: the skills lock waits 30 s and then says why. The body of its regression test was not opened."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Lines 1-6659 read: types, routing, parsers, handlers, help. Of the tests from 6660 only the names."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs",
+   "depth": "full",
+   "note": "Read; nothing to change found."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "All field lists and refusals read; the tests at the end not fully."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "Read to line 960 of 1220: capability, launcher socket, spawn, signals, run_to_end. The rest are tests."
+  },
+  {
+   "module": "skills/, prompts/README.md, docs/agents.md, README.md",
+   "depth": "full",
+   "note": "Read and compared with the code where a claim could be traced."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "full",
+   "note": "Both pages read as text; pictures not viewed. Limits checked: setup link one hour, session eight hours, ten wrong tries."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the outside-action and transition commands, client wrappers used by the CLI and operation_of."
+  },
+  {
+   "module": "src/server/transitions.rs, src/server/claims.rs, src/server/coordination.rs, src/claims.rs",
+   "depth": "partial",
+   "note": "Only the parts behind the skill's claims."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Error texts 900-1500 and most of the exit-code table."
+  },
+  {
+   "module": "src/wake.rs, src/doctor.rs",
+   "depth": "partial",
+   "note": "configure in wake.rs; run, write_bundle and service_check in doctor.rs. The rest not read."
+  },
+  {
+   "module": "docs/coordination.md",
+   "depth": "partial",
+   "note": "Lines 60-120."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Read: skills_name_only_commands_that_exist and part of a_proxy_that_forbids_the_connection_ends_no_sign_in. Otherwise names only."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching only (sed, grep, cat, ls, wc; python3 to show the guides as text and to write and parse this report)."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product, network, git or docker. All findings and verifications are by reading.",
+  "Regression tests of the older CLI ids were not opened, so whether they can fail was not judged.",
+  "review-context/changes.diff was only searched, and rows of findings.md were read shortened.",
+  "Unread parts are listed under coverage."
+ ],
+ "release_blockers": []
+}
