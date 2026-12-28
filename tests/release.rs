@@ -961,11 +961,22 @@ fn uninstall_purge_requires_confirmation() {
     assert!(root.join("install.json").exists());
     assert!(state.join("journal.sqlite").exists());
 
-    let output = run_exe(
-        &binary,
-        &state,
-        &["uninstall", "--purge-data", "--yes", "--json"],
-    );
+    // A service that starts or ends does not answer, but it holds its lock.
+    let lock = fs::File::create(state.join("service.lock")).expect("lock file");
+    lock.lock().expect("lock");
+    let mut uninstall = Command::new(&binary)
+        .args(["uninstall", "--purge-data", "--yes", "--json"])
+        .env("POSTQUAY_HOME", &state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("uninstall");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(uninstall.try_wait().expect("still waiting").is_none());
+    assert!(binary.exists() && state.join("journal.sqlite").exists());
+    drop(lock);
+    let output = uninstall.wait_with_output().expect("uninstall");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value = envelope(&output);
     assert_eq!(value["data"]["data_purged"].as_bool(), Some(true));

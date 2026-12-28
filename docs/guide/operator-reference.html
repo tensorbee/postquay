@@ -466,8 +466,7 @@ postquay demo --no-color</pre>
     <tr><td>64×20 or larger</td><td>The smallest fully supported layout for rendering and help.</td></tr>
     <tr><td>86×24 or larger</td><td>Both panes and the full key bar are shown.</td></tr>
     <tr><td>Below 86 columns or 24 rows</td><td>One pane at a time with <span class="kbd">Tab</span> and the compact key bar; Pause and Resume stay visible.</td></tr>
-    <tr><td>Below 64×20</td><td>A resize hint is shown; reads and <span class="kbd">Q</span> still work.</td></tr>
-    <tr><td>Below 60×16</td><td>The documented mutation gate blocks mutations because the selected channel or form cannot be displayed.</td></tr>
+    <tr><td>Below 64×20</td><td>Only a resize hint is shown, so changes are blocked; reads and <span class="kbd">Q</span> still work.</td></tr>
   </tbody>
 </table>
 
@@ -527,7 +526,7 @@ postquay demo --no-color</pre>
 
 <p>A coordination read older than 30 seconds, or missing after a restart, reads <code>STALE</code> and blocks mutations until <span class="kbd">R</span> re-reads. A stale, expired or consumed preview is refused with <code>stale_preview</code> (exit 6). A snapshot that is stale, overflowing or older than a pending uncertain outcome blocks mutations until a snapshot requested after that outcome reconciles the state. A refused mutation shows the server code and the current holder and revision. A lost response is settled through the receipt command with the same operation ID.</p>
 
-<p>Below 64×20 the view shows a resize hint and keeps reads and <span class="kbd">Q</span> working; below 60×16 the mutation gate blocks writes. In the one-pane compact mode, <span class="kbd">Tab</span> moves between panes and Pause and Resume stay visible.</p>
+<p>Below 64×20 the view shows a resize hint and keeps reads and <span class="kbd">Q</span> working, and blocks changes. In the one-pane compact mode, <span class="kbd">Tab</span> moves between panes and Pause and Resume stay visible.</p>
 
 <h3>6.5 What the terminal client never does</h3>
 

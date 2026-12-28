@@ -49,6 +49,18 @@ pub struct WebSession {
 }
 
 impl WebSession {
+    /// A session of nobody, for tests that never look it up.
+    #[cfg(test)]
+    pub fn unknown(context: AuthContext) -> Self {
+        Self {
+            context,
+            strong: false,
+            session_hash: [0; 32],
+            started_at: String::new(),
+            csrf_hash: [0; 32],
+        }
+    }
+
     pub fn has_csrf(&self, value: &str) -> bool {
         hash_secret(value).ct_eq(&self.csrf_hash).into()
     }

@@ -3,3 +3,14 @@
 -- reconciled, and transfers are a small part of a channel's events.
 CREATE INDEX events_work_transferred
     ON events(channel_id, seq) WHERE kind = 'work_transferred';
+
+-- Read one thread of a channel without reading the others. The web application
+-- does so for every conversation that began before the messages it shows.
+CREATE INDEX events_by_thread
+    ON events(channel_id, json_extract(payload, '$.thread_id'), seq)
+    WHERE json_extract(payload, '$.thread_id') IS NOT NULL;
+
+-- A trim asks for the uploads of each file it removes, and for the actions
+-- nobody has finished yet.
+CREATE INDEX uploads_by_blob ON uploads(channel_id, blob_id) WHERE blob_id IS NOT NULL;
+CREATE INDEX claim_effects_by_phase ON claim_effects(channel_id, phase, message_id);

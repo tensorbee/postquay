@@ -108,11 +108,13 @@ pub fn quarantine_regression(
         .map_err(|_| journal_error())?;
     // A restored server's generation is authoritative after a regression. The
     // schema-12 trigger only permits this decrease with the marker set in the
-    // same statement.
+    // same statement. Its removals are read again from the first one: it reuses
+    // the numbers above its backup, and applying one twice changes nothing.
     transaction
         .execute(
             "UPDATE channels
              SET generation = ?2, last_error = ?3,
+                 retention_revision = 0, retirement_applied_revision = 0,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id, server_generation, SERVER_REGRESSION],
@@ -508,6 +510,13 @@ mod tests {
     fn a_generation_regression_uses_the_generation_reason() {
         let mut journal = Journal::open_in_memory().unwrap();
         seed(&journal);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET retention_revision = 5, retirement_applied_revision = 5",
+                [],
+            )
+            .unwrap();
         let report = quarantine_regression(
             journal.connection_mut(),
             CHANNEL,
@@ -517,6 +526,8 @@ mod tests {
             GENERATION_REGRESSION,
         )
         .expect("quarantine");
+        let applied = crate::sync::local_retirement_applied_revision(journal.connection(), CHANNEL);
+        assert_eq!(applied.unwrap(), 0, "its removals are read again");
         assert_eq!(report.events_deleted, 0);
         let reason: String = journal
             .connection()

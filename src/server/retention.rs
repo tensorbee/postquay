@@ -4491,6 +4491,16 @@ mod tests {
                 params![channel_id, now_text],
             )
             .expect("open");
+        let lease = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, agent_id, account_id, device_id,
+                  hostname_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'host', ?7, ?7)",
+                params![lease, org_id, channel_id, AGENT, ACCOUNT, DEVICE, now_text],
+            )
+            .expect("session");
         let transaction = connection.transaction().expect("transaction");
         let count = 2 * TRIM_BATCH_THREADS as i64 + 2_000;
         for index in 0..count {
@@ -4531,6 +4541,38 @@ mod tests {
                     ],
                 )
                 .expect("receipt");
+            // The others have a file and a finished action each.
+            if index == TRIM_BATCH_THREADS as i64 {
+                transaction
+                    .execute(
+                        "INSERT INTO claims
+                         (channel_id, message_id, lease_id, holder_agent_id, session_id,
+                          device_id, fencing, state, granted_at, expires_at, released_at)
+                         VALUES (?1, ?2, ?3, ?4, ?3, ?5, 1, 'released', ?6, ?6, ?6)",
+                        params![channel_id, id, lease, AGENT, DEVICE, now_text],
+                    )
+                    .expect("claim");
+            }
+            if index >= TRIM_BATCH_THREADS as i64 && index < count - 2 {
+                for statement in [
+                    "INSERT INTO claim_effects
+                     (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                      effect_ref, phase, created_at, updated_at)
+                     VALUES (?1, ?2, ?2, ?3, 1, ?4, 'synthetic', 'completed', ?5, ?5)",
+                    "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                     SELECT ?2, ?1, 1, printf('%064d', 0), ?5 WHERE ?3 <> ?4",
+                    "INSERT INTO uploads
+                     (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                      message_id, manifest_index, name, size_bytes, sha256, state,
+                      durable_offset, blob_id, created_at, expires_at, completed_at)
+                     SELECT ?2, ?1, ?4, 1, ?2, ?2, 1, 'file', 1, printf('%064d', 0),
+                            'complete', 1, ?2, ?5, ?5, ?5 WHERE ?3 <> ?4",
+                ] {
+                    transaction
+                        .execute(statement, params![channel_id, id, lease, AGENT, now_text])
+                        .expect("file and action");
+                }
+            }
             // The last ones are named too, and were published after the preview.
             if index < TRIM_BATCH_THREADS as i64 - 2 || index >= count - 2 {
                 transaction
@@ -4584,6 +4626,22 @@ mod tests {
         assert_eq!(states, "retired48,skipped2");
         // About 500 steps for each thread of the batch, and none for the others.
         assert!(taken < 20 * count, "{taken} steps for {count} messages");
+        transaction
+            .execute("UPDATE trim_jobs SET phase = 'reclaiming'", [])
+            .expect("reclaiming");
+        transaction.commit().expect("commit");
+        // Each removed file is looked up by its own ID. What is left to remove is
+        // asked once, and that reads the files of the channel one time.
+        steps.store(0, Ordering::Relaxed);
+        let gone = || (0..25).map(|_| Uuid::new_v4().to_string()).collect();
+        let report = TrimFileReport {
+            handled: gone(),
+            deferred: gone(),
+            ..TrimFileReport::default()
+        };
+        trim_files_done(&mut connection, &job_id, &report, now).expect("files");
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(taken < 40 * count, "{taken} steps for 50 files");
     }
 
     #[test]
@@ -6354,7 +6412,7 @@ mod tests {
             assert_eq!(step, Ok(TrimStepAction::Continue));
         }
         let hub = StreamHub::new();
-        let mut hints = hub.subscribe();
+        let mut hints = hub.subscribe(&context.org.org_id);
         let cancel = TrimCancelInput {
             job_id: halfway,
             operation_id: Uuid::new_v4().to_string(),

@@ -776,6 +776,28 @@ fn state_machine_parity_rollback_and_read_only_share() {
     // stopped; the pending publication must be held at freeze.
     node.guard.take();
     seed_local_work(&node.home, "cutover");
+    // One of the share's messages arrived while the channel was attached
+    // rather than with the import. The export must know that one as well.
+    let connection = journal(&node.home);
+    let moved = connection
+        .execute(
+            "INSERT INTO legacy_ingest
+             (channel_id, legacy_message_id, message_id, sender_role, manifest_digest,
+              ingested_at)
+             SELECT channel_id, legacy_message_id, legacy_message_id, sender_role, manifest_digest,
+                    '2026-01-02T03:59:00.000Z'
+             FROM legacy_import_messages WHERE legacy_message_id = ?1",
+            rusqlite::params![ANSWER],
+        )
+        .expect("live message");
+    assert_eq!(moved, 1);
+    connection
+        .execute(
+            "DELETE FROM legacy_import_messages WHERE legacy_message_id = ?1",
+            rusqlite::params![ANSWER],
+        )
+        .expect("not imported");
+    drop(connection);
     node.restart();
 
     // freeze stops the writer, holds publications and records the watermark.

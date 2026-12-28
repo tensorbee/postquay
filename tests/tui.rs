@@ -1979,7 +1979,7 @@ fn resize_across_the_floor_and_inline_ssh_sessions() {
         inline.text()
     );
     assert!(
-        inline.wait_text("Mutations stay blocked below 60x16", Duration::from_secs(3)),
+        inline.wait_text("Mutations stay blocked below 64x20", Duration::from_secs(3)),
         "40x12 did not state the mutation gate: {:?}",
         inline.text()
     );

@@ -811,6 +811,7 @@ fn open_session_lenient(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<coordination::SessionRow, AuthError> {
     let row: Option<(String, String, String, String, String)> = transaction
         .query_row(
@@ -839,6 +840,7 @@ fn open_session_lenient(
     {
         return Err(AuthError::NotFound);
     }
+    sessions::require_heard(now, &last_seen)?;
     Ok(coordination::SessionRow {
         agent_id,
         device_id,
@@ -2227,8 +2229,13 @@ fn leave_preview(
         .session_id
         .as_deref()
         .ok_or(AuthError::InvalidPayload)?;
-    let session =
-        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?;
+    let session = coordination::open_session_strict(
+        &transaction,
+        context,
+        &channel.channel_id,
+        session_id,
+        now,
+    )?;
     let agent_id = session.agent_id.clone();
     let scope = leave_scope(&transaction, &channel.channel_id, &agent_id)?;
     let resolved = resolve_leave_proposal(
@@ -2919,15 +2926,24 @@ pub fn preview(
             .session_id
             .as_deref()
             .ok_or(AuthError::InvalidPayload)?;
-        Some(open_session_lenient(&transaction, context, &channel.channel_id, session_id)?.agent_id)
+        Some(
+            open_session_lenient(&transaction, context, &channel.channel_id, session_id, now)?
+                .agent_id,
+        )
     } else {
         let session_id = input
             .session_id
             .as_deref()
             .ok_or(AuthError::InvalidPayload)?;
         Some(
-            coordination::open_session(&transaction, context, &channel.channel_id, session_id)?
-                .agent_id,
+            coordination::open_session(
+                &transaction,
+                context,
+                &channel.channel_id,
+                session_id,
+                now,
+            )?
+            .agent_id,
         )
     };
 
@@ -3248,11 +3264,17 @@ pub fn apply(
         .as_deref()
         .ok_or(AuthError::InvalidPayload)?;
     let session = if input.action == ACTION_ACCEPT {
-        open_session_lenient(&transaction, context, &channel.channel_id, session_id)?
+        open_session_lenient(&transaction, context, &channel.channel_id, session_id, now)?
     } else if input.action == ACTION_LEAVE {
-        coordination::open_session_strict(&transaction, context, &channel.channel_id, session_id)?
+        coordination::open_session_strict(
+            &transaction,
+            context,
+            &channel.channel_id,
+            session_id,
+            now,
+        )?
     } else {
-        coordination::open_session(&transaction, context, &channel.channel_id, session_id)?
+        coordination::open_session(&transaction, context, &channel.channel_id, session_id, now)?
     };
 
     if let Some(result_json) = stored_receipt(
@@ -4696,6 +4718,16 @@ mod tests {
         assert_eq!(proposals, 0);
     }
 
+    /// As if the session had sent its heartbeats all along.
+    fn heard_until(connection: &Connection, session_id: &str, now: SystemTime) {
+        connection
+            .execute(
+                "UPDATE agent_sessions SET last_seen = ?1 WHERE session_id = ?2",
+                params![rfc3339_utc(now), session_id],
+            )
+            .expect("heartbeats");
+    }
+
     #[test]
     fn an_expired_preview_is_refused_without_a_write() {
         let mut connection = migrated_connection();
@@ -4718,11 +4750,14 @@ mod tests {
             None,
         )
         .expect("preview");
+        let later = FixedClock::at(T0 + 20 + PREVIEW_SECONDS + 1).now();
+        let session = &fixture.member_session.session_id;
+        heard_until(&connection, session, later);
         let error = apply(
             &mut connection,
             &fixture.member,
             &apply_input(&fixture, ACTION_REQUEST, &preview.preview_id, None),
-            FixedClock::at(T0 + 20 + PREVIEW_SECONDS + 1).now(),
+            later,
             None,
         )
         .expect_err("expired");
@@ -5398,6 +5433,8 @@ mod tests {
             )
             .expect("state");
         assert_eq!(stored, "pending", "a read never writes");
+        let session = &fixture.member_session.session_id;
+        heard_until(&connection, session, later.now());
         let events_before: i64 = connection
             .query_row(
                 "SELECT count(*) FROM events WHERE channel_id = ?1",

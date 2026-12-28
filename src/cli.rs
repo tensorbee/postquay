@@ -1561,11 +1561,17 @@ fn route_channel(args: &[String]) -> Route {
                     let Some(agent) = values.remove("agent") else {
                         return Route::Failure(ErrorBody::unsupported());
                     };
+                    let profile = values.remove("profile");
+                    let team_open = switches.contains("team-open");
+                    // A channel on this computer only has no team to be open to.
+                    if team_open && profile.is_none() {
+                        return Route::Failure(ErrorBody::invalid_request());
+                    }
                     Route::Channel(ChannelCommand::Create {
                         name: positionals[0].clone(),
                         agent,
-                        profile: values.remove("profile"),
-                        team_open: switches.contains("team-open"),
+                        profile,
+                        team_open,
                     })
                 }
                 _ => Route::Failure(ErrorBody::unsupported()),
@@ -2456,7 +2462,6 @@ fn route_wake(args: &[String]) -> Route {
             let mut rate_limit_per_hour: Option<i64> = None;
             let mut max_runtime_seconds: Option<i64> = None;
             let mut yes = false;
-            let mut json = false;
             let mut index = 0;
             while index < rest.len() {
                 match rest[index].as_str() {
@@ -2539,15 +2544,9 @@ fn route_wake(args: &[String]) -> Route {
                         yes = true;
                         index += 1;
                     }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
+                    "--json" => index += 1,
                     _ => return Route::Failure(ErrorBody::unsupported()),
                 }
-            }
-            if !json {
-                return Route::Failure(ErrorBody::json_required());
             }
             let Some(binding) = binding else {
                 return Route::Failure(ErrorBody::invalid_request());
@@ -3333,10 +3332,13 @@ fn route_agent(args: &[String]) -> Route {
         _ => {}
     }
     let json = args.iter().any(|arg| arg == "--json");
-    let operation = match args.iter().find(|arg| arg.as_str() != "--json") {
-        Some(operation) => operation.as_str(),
+    let operation = match args.first().map(String::as_str) {
+        Some("--json") if args.len() == 1 => return Route::Failure(ErrorBody::missing_command()),
+        Some(operation) => operation,
         None => return Route::Failure(ErrorBody::missing_command()),
     };
+    // One that forgot its input is told so; any other mistake is another one.
+    let without_stdin = !args.iter().any(|arg| arg == "--stdin");
     if !domain::AGENT_OPERATIONS.contains(&operation) {
         return Route::Failure(ErrorBody::unsupported());
     }
@@ -3360,8 +3362,12 @@ fn route_agent(args: &[String]) -> Route {
             },
             Err(error) => Route::Failure(error),
         },
-        "thread" if args.len() == 3 && args[2] == "--json" => Route::AgentThread(args[1].clone()),
-        "receipt" if args.len() == 3 && args[2] == "--json" => Route::AgentReceipt(args[1].clone()),
+        "thread" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
+            Route::AgentThread(args[1].clone())
+        }
+        "receipt" if args.len() == 3 && !args[1].starts_with("--") && args[2] == "--json" => {
+            Route::AgentReceipt(args[1].clone())
+        }
         "attachment" if args.len() == 4 && args[3] == "--json" => {
             if uuid::Uuid::parse_str(&args[1]).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
@@ -3422,7 +3428,10 @@ fn route_agent(args: &[String]) -> Route {
             {
                 Route::AgentEffectResolve
             }
-            _ => Route::Failure(ErrorBody::stdin_required()),
+            [_, verb, ..] if without_stdin && (verb == "record" || verb == "resolve") => {
+                Route::Failure(ErrorBody::stdin_required())
+            }
+            _ => Route::Failure(ErrorBody::unsupported_argument()),
         },
         "coordination" if exact(args, &["coordination", "--json"]) => Route::AgentCoordination,
         "coordination" if args.len() == 4 && args[1] == "grant" && args[3] == "--json" => {
@@ -3467,7 +3476,7 @@ fn route_agent(args: &[String]) -> Route {
             Err(error) => Route::Failure(error),
         },
         "resolve" if exact(args, &["resolve", "--stdin", "--json"]) => Route::AgentResolve,
-        "resolve" => Route::Failure(ErrorBody::stdin_required()),
+        "resolve" if without_stdin => Route::Failure(ErrorBody::stdin_required()),
         _ => Route::Failure(ErrorBody::unsupported_argument()),
     }
 }
@@ -3758,7 +3767,7 @@ fn wake_command(command: WakeCommand) -> ExitCode {
             if preview.get("ok").and_then(Value::as_bool) == Some(true) {
                 return print_service_value(&preview);
             }
-            if !io::stdin().is_terminal() {
+            if !may_ask() {
                 return print_service_value(&preview);
             }
             let details = preview
@@ -5567,8 +5576,8 @@ All commands:
                                 SSH; TERM=dumb also uses inline rendering.
                                 Ctrl-C restores the terminal and exits 0;
                                 SIGTERM exits 143 and SIGHUP exits 129.
-                                Rendering and help need 64x20; mutations stay
-                                blocked below the unchanged 60x16 gate.
+                                A window below 64x20 shows a resize hint and
+                                blocks every change.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -5796,7 +5805,7 @@ All commands:
                 (--enable --host HOST --launcher PROGRAM [--launcher-arg ARG]...
                  | --disable)
                 [--coalesce SECS] [--rate-limit N] [--max-runtime SECS]
-                [--yes] --json
+                [--yes] [--json]
                                 Enable, update or disable one binding's fixed
                                 launcher. The host is one of codex, claude-code,
                                 antigravity, opencode or omp; the launcher must
@@ -6352,6 +6361,46 @@ mod tests {
             "configure --launcher-arg --json --launcher-arg --json --json"
         )));
         assert!(flags_are_clear(&words("--ttl 5 -- tool --ttl --ttl")));
+    }
+
+    /// What a command cannot do is refused rather than left out.
+    #[test]
+    fn an_argument_that_has_no_effect_is_refused() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        for (line, code) in [
+            (
+                "channel create one --agent web --team-open",
+                "invalid_request",
+            ),
+            ("here --local --profile ops", "invalid_request"),
+            (
+                "server approve ID --organisation other",
+                "unsupported_command",
+            ),
+            ("agent thread --json --json", "unsupported_command"),
+            ("agent receipt --json --json", "unsupported_command"),
+            ("agent --json thread --json", "unsupported_command"),
+            ("agent effect bogus --stdin --json", "unsupported_command"),
+            ("agent effect record --json", "stdin_required"),
+            (
+                "agent resolve --stdin --extra --json",
+                "unsupported_command",
+            ),
+            ("agent resolve --json", "stdin_required"),
+        ] {
+            match route(&words(line), line.starts_with("agent")) {
+                Route::Failure(error) => assert_eq!(error.code, code, "{line}"),
+                _ => panic!("{line} is accepted"),
+            }
+        }
+        for line in [
+            "channel create one --agent web --team-open --profile ops",
+            "here --local",
+            "wake configure --binding 00000000-0000-4000-8000-000000000001 --disable",
+        ] {
+            let routed = route(&words(line), false);
+            assert!(!matches!(routed, Route::Failure(_)), "{line}");
+        }
     }
 
     #[test]

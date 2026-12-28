@@ -1618,9 +1618,7 @@ pub fn barrier_for(
         if desired == "signed_out" || observed == "logged_out" {
             return Ok(Some("profile_logged_out"));
         }
-        if last_error.as_deref() == Some("device_revoked")
-            || last_error.as_deref() == Some("grant_revoked")
-        {
+        if crate::profiles::is_revoked(last_error.as_deref()) {
             return Ok(Some("grant_revoked"));
         }
     }
@@ -2759,51 +2757,6 @@ pub fn accept_held(
     Ok(())
 }
 
-/// Messages with the event that published each, found from the event: every step
-/// is one lookup, and rows come out in committed order without sorting.
-pub(crate) const FROM_EVENTS: &str = "
-    FROM events e
-    CROSS JOIN messages m ON m.channel_id = e.channel_id
-         AND e.kind = 'message_published'
-         AND m.message_id = json_extract(e.payload, '$.message_id')";
-
-/// The same rows found from the message, which reads only one agent's messages.
-const FROM_MESSAGES: &str = "
-    FROM messages m
-    CROSS JOIN events e ON e.channel_id = m.channel_id
-         AND e.kind = 'message_published'
-         AND json_extract(e.payload, '$.message_id') = +m.message_id";
-
-/// Up to this many messages are cheaper to look up one by one than to look for
-/// among everybody's.
-const FEW_MESSAGES: i64 = 500;
-
-/// The cheaper way to read the messages addressed to one agent. SQLite cannot
-/// tell: an agent with little mail in a busy channel would make it walk the
-/// whole channel, and an agent with a lot would make it look up and sort it all.
-fn addressed_from(
-    connection: &Connection,
-    channel_id: &str,
-    agent_id: &str,
-) -> Result<&'static str, ErrorBody> {
-    let addressed: i64 = connection
-        .prepare_cached(
-            "SELECT count(*) FROM (SELECT 1 FROM messages
-             WHERE channel_id = ?1 AND recipient_agent_id = ?2 LIMIT ?3)",
-        )
-        .and_then(|mut statement| {
-            statement.query_row(params![channel_id, agent_id, FEW_MESSAGES + 1], |row| {
-                row.get(0)
-            })
-        })
-        .map_err(|_| journal_error())?;
-    Ok(if addressed > FEW_MESSAGES {
-        FROM_EVENTS
-    } else {
-        FROM_MESSAGES
-    })
-}
-
 /// The highest event sequence addressed to the caller's agent, or 0 when none
 /// is addressed. It is content-free and bound to the session's channel and
 /// agent (F-049).
@@ -2812,13 +2765,10 @@ pub fn addressed_head(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<i64, ErrorBody> {
-    let from = addressed_from(connection, channel_id, agent_id)?;
     connection
         .query_row(
-            &format!(
-                "SELECT COALESCE(MAX(e.sequence), 0) {from}
-             WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2"
-            ),
+            "SELECT COALESCE(MAX(event_sequence), 0) FROM messages
+             WHERE channel_id = ?1 AND recipient_agent_id = ?2",
             params![channel_id, agent_id],
             |row| row.get(0),
         )
@@ -2834,16 +2784,12 @@ pub fn addressed_item_above(
     agent_id: &str,
     after_seq: i64,
 ) -> Result<Option<Value>, ErrorBody> {
-    let from = addressed_from(connection, channel_id, agent_id)?;
     connection
         .query_row(
-            &format!(
-                "SELECT m.message_id, m.thread_id, m.kind, m.requires_response {from}
-             WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
-               AND e.sequence > ?3
-             ORDER BY e.sequence ASC
-             LIMIT 1"
-            ),
+            "SELECT message_id, thread_id, kind, requires_response FROM messages
+             WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND event_sequence > ?3
+             ORDER BY event_sequence
+             LIMIT 1",
             params![channel_id, agent_id, after_seq],
             |row| {
                 Ok(json!({
@@ -2915,20 +2861,20 @@ pub fn inbox(
     // Read one row beyond the response bound so `next_cursor` can advance past a
     // block of resolved threads without claiming the inbox is exhausted.
     let scan = MAX_INBOX + 1;
-    let from = addressed_from(connection, &context.channel_id, &context.agent_id)?;
     let mut statement = connection
-        .prepare(&format!(
-            "SELECT e.sequence, m.message_id, m.thread_id, m.parent_id,
+        .prepare(
+            "SELECT m.event_sequence, m.message_id, m.thread_id, m.parent_id,
                     s.display_name, m.kind, m.subject, m.requires_response, m.created_at,
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id {from}
-             JOIN memberships s ON s.channel_id = m.channel_id
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id
+             FROM messages m
+             CROSS JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              WHERE m.channel_id = ?1 AND m.recipient_agent_id = ?2
-               AND e.sequence > ?3
-             ORDER BY e.sequence
-             LIMIT ?4"
-        ))
+               AND m.event_sequence > ?3
+             ORDER BY m.event_sequence
+             LIMIT ?4",
+        )
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(
@@ -3078,15 +3024,13 @@ pub fn thread(
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
                     m.actor_device_id, m.actor_hostname, m.actor_session_id
              FROM messages m
-             CROSS JOIN events e ON e.channel_id = m.channel_id
-                         AND e.kind = 'message_published'
-                         AND json_extract(e.payload, '$.message_id') = +m.message_id
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
              WHERE m.channel_id = ?1 AND m.thread_id = ?2
-             ORDER BY e.sequence",
+               AND m.event_sequence IS NOT NULL
+             ORDER BY m.event_sequence",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -3500,22 +3444,14 @@ struct UploadSummary {
     entries: Vec<Value>,
 }
 
-/// Load every message in one local thread in committed event order. Local
-/// journals only hold complete threads (an orphan reply is stored as an event
-/// only), so every row here is visible. The attribution is already on the
-/// message row; the event payload is parsed in Rust to map each message to its
-/// committed sequence, so no `json_extract` scan is used and the order stays the
-/// event order rather than wall-clock time.
-/// One thread in the order its messages were committed. The order is on the
-/// event that published each message; one without an event comes last.
+/// Every message of one thread in the order they were committed; one without an
+/// event comes last. Local journals only hold complete threads (an orphan reply
+/// is stored as an event only), so every row here is visible.
 const THREAD_MESSAGES: &str = "SELECT m.message_id, m.parent_id, m.thread_id, m.sender_agent_id,
-            m.recipient_agent_id, m.kind, m.subject, m.actor_account_id,
-            (SELECT MAX(e.sequence) FROM events e
-             WHERE e.channel_id = m.channel_id AND e.kind = 'message_published'
-               AND json_extract(e.payload, '$.message_id') = +m.message_id) AS position
+            m.recipient_agent_id, m.kind, m.subject, m.actor_account_id
      FROM messages m
      WHERE m.channel_id = ?1 AND m.thread_id = ?2
-     ORDER BY position IS NULL, position";
+     ORDER BY m.event_sequence IS NULL, m.event_sequence";
 
 pub(crate) fn load_thread(
     connection: &Connection,
@@ -4022,14 +3958,15 @@ mod tests {
             .expect("steps");
         assert!(
             plan.iter()
-                .any(|step| step.contains("events_by_message (channel_id=? AND <expr>=?")),
+                .any(|step| step.contains("messages_by_thread (channel_id=? AND thread_id=?")),
             "{plan:?}"
         );
     }
 
-    /// Listing an inbox stays cheap for an agent with a lot of mail and for one
-    /// with none in a busy channel. SQLite's own steps are counted, because a plan
-    /// that names an index can still be the slow one.
+    /// Listing an inbox stays cheap for everybody in a busy channel: an agent with
+    /// a lot of mail, one with almost none, and one whose mail is all old or all
+    /// new. SQLite's own steps are counted, because a plan that names an index can
+    /// still be the slow one.
     #[test]
     fn an_inbox_stays_cheap_in_a_busy_channel() {
         use std::sync::atomic::{AtomicI64, Ordering};
@@ -4038,26 +3975,34 @@ mod tests {
         let (mut context, _) = remote_fixture(&mut journal);
         let created_at = "2026-01-01T00:00:00.000Z";
         let channel_id = context.channel_id.clone();
-        let (busy, quiet) = (context.agent_id.clone(), Uuid::new_v4().to_string());
+        let busy = context.agent_id.clone();
         let connection = journal.connection_mut();
-        connection
-            .execute(
-                "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1, 'quiet', ?2)",
-                params![&quiet, created_at],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
-                 VALUES (?1, ?2, 'quiet', ?3)",
-                params![&channel_id, &quiet, created_at],
-            )
-            .unwrap();
+        let [quiet, early, late] = ["quiet", "early", "late"].map(|name| {
+            let agent = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1, ?2, ?3)",
+                    params![&agent, name, created_at],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&channel_id, &agent, name, created_at],
+                )
+                .unwrap();
+            agent
+        });
         let transaction = connection.transaction().unwrap();
         for sequence in 1..=HISTORY {
             let id = Uuid::new_v4().to_string();
-            // The quiet agent got two messages, long ago.
-            let recipient = if sequence <= 2 { &quiet } else { &busy };
+            let recipient = match sequence {
+                1..=2 => &quiet,
+                3..=602 => &early,
+                15_001..=15_600 => &late,
+                _ => &busy,
+            };
             transaction
                 .execute(
                     "INSERT INTO messages
@@ -4097,7 +4042,13 @@ mod tests {
                 }),
             )
             .unwrap();
-        for (agent, count, head) in [(busy, 100, HISTORY), (quiet, 2, 2)] {
+        let agents = [
+            (busy, 100, HISTORY),
+            (quiet, 2, 2),
+            (early, 100, 602),
+            (late, 100, 15_600),
+        ];
+        for (agent, count, head) in agents {
             context.agent_id = agent;
             steps.store(0, Ordering::Relaxed);
             let page = inbox(connection, &context, false, MAX_INBOX, None).unwrap();
@@ -4110,11 +4061,14 @@ mod tests {
             let waiting = steps.swap(0, Ordering::Relaxed);
             assert_eq!(addressed_head(connection, channel, agent).unwrap(), head);
             let newest = steps.load(Ordering::Relaxed);
-            // Fixed limits: a longer history must not cost more. Reading every
-            // message once would take more than ten steps for each.
-            assert!(newest < 12_000, "{count}: the newest took {newest} steps");
-            assert!(listing < 40_000, "{count} listed in {listing} steps");
-            assert!(waiting < 12_000, "{count}: waited for {waiting} steps");
+            let sender = crate::snapshot::latest_attribution(connection, channel, agent);
+            assert!(sender.is_ok());
+            let seen = steps.load(Ordering::Relaxed) - newest;
+            // Fixed limits: a longer history must not cost more.
+            assert!(newest < 200, "{count}: the newest took {newest} steps");
+            assert!(listing < 20_000, "{count} listed in {listing} steps");
+            assert!(waiting < 200, "{count}: waited for {waiting} steps");
+            assert!(seen < 200, "{count}: last seen took {seen} steps");
         }
     }
 

@@ -777,6 +777,17 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     let _ = updater.wait();
     let current = || fs::read_link(root.join("current")).expect("current link");
     assert_eq!(current(), PathBuf::from("releases/0.1.0"));
+    // As if a running service had been paused for the update.
+    let mut journal = read_json(&pending);
+    journal["prior_service_state"] = "running".into();
+    fs::write(&pending, journal.to_string()).expect("update journal");
+    let lifecycle = state_dir(&directory).join("lifecycle.json");
+    let paused = r#"{"version":1,"manual_stop":false,"paused":true}"#;
+    fs::write(&lifecycle, paused).expect("pause");
+    let install = root.join("install.json");
+    let mut record = read_json(&install);
+    record["trust_store"]["expires_at"] = "2027-01-01T00:00:00Z".into();
+    fs::write(&install, record.to_string()).expect("install record");
 
     let old = root.join("releases/0.1.0/postquay");
     let child = Command::new(&old)
@@ -799,6 +810,11 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     }
     assert_eq!(current(), PathBuf::from("releases/0.1.1"));
     assert_eq!(read_json(&pending)["phase"].as_str(), Some("committed"));
+    assert_eq!(read_json(&lifecycle)["paused"].as_bool(), Some(false));
+    assert_eq!(
+        read_json(&install)["trust_store"]["expires_at"],
+        "2099-01-01T00:00:00Z"
+    );
     let running = Command::new("ps")
         .args(["-ww", "-o", "args=", "-p", &guard.child.id().to_string()])
         .output()

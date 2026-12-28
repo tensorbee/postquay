@@ -1528,6 +1528,12 @@ pub fn build_export(
 ) -> Result<ExportPlan, ErrorBody> {
     let provenance = provenance_rows(connection, &row.channel_id)?;
     let journal = journal_messages(connection, &row.channel_id)?;
+    let evidence = evidence_rows(connection, &row.channel_id, &row.role_map, &journal)?;
+    // A message the share already has, whichever way it came or went there.
+    let on_share = |message_id: &str| {
+        let found = evidence.get(message_id).zip(scan.scanned.get(message_id));
+        found.is_some_and(|(evidence, message)| evidence_matches(evidence, message))
+    };
     let names = membership_names(connection, &row.channel_id)?;
     let attachments = message_attachment_rows(connection, &row.channel_id)?;
     let share_ids: HashSet<String> = scan.scanned.keys().cloned().collect();
@@ -1575,7 +1581,7 @@ pub fn build_export(
     )> = Vec::new();
     for row in rows {
         let message = row.map_err(|_| journal_error())?;
-        if provenance.contains_key(&message.0) {
+        if provenance.contains_key(&message.0) || on_share(&message.0) {
             continue;
         }
         local.push(message);
@@ -2571,6 +2577,9 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE legacy_import_messages (legacy_message_id TEXT, sender_role TEXT,
                      legacy_created_at TEXT, manifest_digest TEXT, channel_id TEXT);
+                 CREATE TABLE legacy_ingest (legacy_message_id TEXT, sender_role TEXT,
+                     manifest_digest TEXT, channel_id TEXT);
+                 CREATE TABLE legacy_publish (message_id TEXT, state TEXT, channel_id TEXT);
                  CREATE TABLE events (event_id TEXT, kind TEXT, channel_id TEXT, created_at TEXT);
                  CREATE TABLE legacy_quarantine (item_id TEXT, item_kind TEXT, reason TEXT,
                      cutover_id TEXT);

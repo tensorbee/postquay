@@ -25,10 +25,8 @@ use uuid::Uuid;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// The unchanged mutation gate (S11-R5): mutations are blocked below 60×16.
-pub const MIN_WIDTH: u16 = 60;
-pub const MIN_HEIGHT: u16 = 16;
-/// The smallest fully supported layout for rendering and help (S11-R5).
+/// The smallest layout that shows the channels, forms and confirmations. Below
+/// it only a resize hint is drawn, so nothing may be changed there either.
 pub const SUPPORTED_WIDTH: u16 = 64;
 pub const SUPPORTED_HEIGHT: u16 = 20;
 const MAX_FIELD: usize = 240;
@@ -3076,9 +3074,13 @@ impl LiveState {
         self.update_block()
     }
 
+    pub fn is_too_small(width: u16, height: u16) -> bool {
+        width < SUPPORTED_WIDTH || height < SUPPORTED_HEIGHT
+    }
+
     fn size_block(&self) -> Option<&'static str> {
         self.too_small
-            .then_some("Resize to 60×16+ before changing local state.")
+            .then_some("Resize to 64×20+ before changing local state.")
     }
 
     /// Updating and rolling back work without the local service.
@@ -3199,11 +3201,17 @@ impl LiveState {
             .position(|channel| Some(&channel.id) == self.selected_channel.as_ref())
             .unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
-        self.selected_channel = Some(visible[next].id.clone());
+        let id = visible[next].id.clone();
+        if self.selected_channel.as_ref() == Some(&id) {
+            return;
+        }
         self.selected_thread = visible[next]
             .threads
             .first()
             .map(|thread| thread.id.clone());
+        self.selected_channel = Some(id);
+        self.message_scroll = 0;
+        self.message_rows.set(0);
     }
 
     pub fn move_thread(&mut self, delta: isize) {
@@ -3373,9 +3381,10 @@ impl LiveState {
         }
     }
 
-    /// Whether somebody still waits for this preview. One that arrives after its
-    /// view was closed, or was opened for another channel, must not ask for a
-    /// confirmation there, and must not start what was called off.
+    /// Whether somebody still waits for this read or preview. One that arrives
+    /// after its view was closed, or was opened for another channel, must not be
+    /// shown or ask for a confirmation there, and must not start what was called
+    /// off.
     fn awaits(&self, action: &OperatorAction) -> bool {
         let is_target = |target: &Option<(String, String, String)>, name: &str, owner: &str| {
             target
@@ -3411,6 +3420,62 @@ impl LiveState {
             OperatorAction::UpdateCheck | OperatorAction::RollbackPreview => {
                 self.view == LiveView::Updates
             }
+            OperatorAction::CoordinationRead { channel, profile } => {
+                matches!(
+                    self.view,
+                    LiveView::Coordinator
+                        | LiveView::Handover
+                        | LiveView::Transfer
+                        | LiveView::Departure
+                ) && self
+                    .selected_remote()
+                    .is_some_and(|(name, owner)| name == *channel && owner == *profile)
+            }
+            OperatorAction::TransitionPreview {
+                channel, profile, ..
+            } => {
+                self.view == LiveView::Transfer
+                    && self.pending_transfer.is_some()
+                    && self
+                        .coord
+                        .as_ref()
+                        .is_some_and(|coord| coord.channel == *channel && coord.profile == *profile)
+            }
+            OperatorAction::LeavePreview {
+                channel, profile, ..
+            } => {
+                self.view == LiveView::Departure
+                    && is_target(&self.departure_target, channel, profile)
+            }
+            OperatorAction::LifecycleStatus { channel, profile } => {
+                self.view == LiveView::Lifecycle
+                    && is_target(&self.lifecycle_target, channel, profile)
+            }
+            OperatorAction::JobStatus { job_id, .. } => {
+                self.view == LiveView::Lifecycle
+                    && self
+                        .lifecycle
+                        .as_ref()
+                        .and_then(|status| status.purge_job.as_ref())
+                        .is_some_and(|job| job.job_id == *job_id)
+            }
+            // A local policy is read by the ID of its channel.
+            OperatorAction::HistoryPolicyStatus {
+                channel,
+                profile,
+                scope,
+            } => {
+                self.view == LiveView::History
+                    && self.history_scope == *scope
+                    && self
+                        .history_target
+                        .as_ref()
+                        .is_some_and(|(id, name, owner)| match profile {
+                            Some(profile) => name == channel && owner == profile,
+                            None => id == channel,
+                        })
+            }
+            OperatorAction::UpdateStatus => self.view == LiveView::Updates,
             _ => true,
         }
     }
@@ -3423,7 +3488,10 @@ impl LiveState {
         self.action_error = !outcome.ok;
         self.action_uncertain = outcome.uncertain;
         self.action_notice = Some(outcome.message.clone());
-        if let Some(channel_id) = outcome.channel_id.clone() {
+        // A view stays with the channel it was opened for.
+        if let Some(channel_id) = outcome.channel_id.clone()
+            && matches!(self.view, LiveView::Channels | LiveView::Join)
+        {
             if self.selected_channel.as_deref() != Some(channel_id.as_str()) {
                 self.selected_thread = None;
                 self.message_scroll = 0;
@@ -3696,11 +3764,7 @@ impl LiveState {
                     if self.history_policy.is_some()
                         && let Some((channel_id, channel, profile)) = self.history_target.clone()
                     {
-                        let scope = self
-                            .history_policy
-                            .as_ref()
-                            .map(|policy| policy.scope.clone())
-                            .unwrap_or_else(|| self.history_scope.clone());
+                        let scope = self.history_scope.clone();
                         self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
                             channel: if scope == "server" {
                                 channel
@@ -3777,11 +3841,7 @@ impl LiveState {
                     if self.history_policy.is_some()
                         && let Some((channel_id, channel, profile)) = self.history_target.clone()
                     {
-                        let scope = self
-                            .history_policy
-                            .as_ref()
-                            .map(|policy| policy.scope.clone())
-                            .unwrap_or_else(|| self.history_scope.clone());
+                        let scope = self.history_scope.clone();
                         self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
                             channel: if scope == "server" {
                                 channel
@@ -4056,18 +4116,6 @@ impl LiveState {
     /// allows previews and R; it blocks the matching mutation.
     pub fn history_is_stale(&self) -> bool {
         self.history_preview_is_stale() || self.history_policy_is_stale()
-    }
-
-    /// The mutation gate for a History action: the snapshot gate plus a fresh
-    /// retention read.
-    pub fn history_mutation_block(&self) -> Option<&'static str> {
-        if let Some(reason) = self.mutation_block() {
-            return Some(reason);
-        }
-        if self.history_is_stale() {
-            return Some("History is STALE · press R to re-read before changing.");
-        }
-        None
     }
 
     /// A trim uses the server preview ticket, so only that read must be fresh.
@@ -4347,6 +4395,12 @@ impl LiveState {
                 self.coord_form = None;
                 self.preview = None;
                 self.departure = None;
+                self.departure_target = None;
+                self.pending_transfer = None;
+                self.detach = None;
+                self.coord = None;
+                self.coord_error = None;
+                self.coord_loading = false;
                 self.lifecycle = None;
                 self.lifecycle_preview = None;
                 self.lifecycle_job = None;
@@ -5522,7 +5576,7 @@ impl LiveState {
                 KeyAction::Submit(OperatorAction::Detach { channel, profile })
             }
             CoordFormKind::HistoryTrimConfirm { preview_id, phrase } => {
-                if let Some(reason) = self.history_mutation_block() {
+                if let Some(reason) = self.history_trim_mutation_block() {
                     form.error = reason.to_owned();
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
@@ -6562,7 +6616,7 @@ pub fn run(
                     return Ok(terminal::RunOutcome::Signal(signal));
                 }
                 let size = terminal.size()?;
-                state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;
+                state.too_small = LiveState::is_too_small(size.width, size.height);
                 while let Some((sequence, result)) = worker.try_result() {
                     match result {
                         Ok(snapshot) => state.apply_reconciled(sequence, snapshot),
@@ -7893,8 +7947,8 @@ mod tests {
             data: Some(data),
         };
         let eligible = serde_json::json!({
-            "scope": "local", "preview_id": "00000000-0000-4000-8000-0000000000a1",
-            "threads": 1, "messages": 1, "attachments": 0, "bytes": 1, "empty": false,
+            "scope": "local", "cutoff": "2026-01-01T00:00:00Z",
+            "preview_id": "00000000-0000-4000-8000-0000000000a1", "threads": 1, "messages": 1, "attachments": 0, "bytes": 1, "empty": false,
         });
         state.apply_action(&opened, outcome(eligible.clone()));
         state.pending_action = None;
@@ -7923,6 +7977,162 @@ mod tests {
         state.too_small = false;
         state.connected = false;
         assert!(state.block_for(&OperatorAction::RollbackApply).is_none());
+    }
+
+    /// The answer for one channel must not be shown, or be confirmed, as if it
+    /// were about the channel whose view was opened after it.
+    #[test]
+    fn an_answer_for_another_channel_is_dropped() {
+        let mut second = remote_channel(false);
+        second.id = "c2".into();
+        second.name = "beta".into();
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false), second]));
+        let outcome = |data: Value| ActionOutcome {
+            ok: true,
+            message: "Read.".into(),
+            channel_id: Some("c1".into()),
+            uncertain: false,
+            data: Some(data),
+        };
+        let submitted = |action: KeyAction| match action {
+            KeyAction::Submit(action) => action,
+            other => panic!("a request was expected: {other:?}"),
+        };
+        let read = submitted(state.handle_key(KeyCode::Char('v')));
+        state.apply_action(&read, outcome(coordination_value()));
+        let leave = submitted(state.handle_key(KeyCode::Enter));
+        state.handle_key(KeyCode::Esc);
+        assert!(state.coord.is_none() && state.departure_target.is_none());
+        state.apply_action(&read, outcome(coordination_value()));
+        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+        state.handle_key(KeyCode::Down);
+        assert_eq!(state.selected_channel.as_deref(), Some("c2"));
+        submitted(state.handle_key(KeyCode::Char('v')));
+        for late in [&read, &leave] {
+            state.apply_action(late, outcome(coordination_value()));
+        }
+        assert_eq!(state.selected_channel.as_deref(), Some("c2"));
+        assert!(state.coord.is_none() && state.coord_form.is_none());
+        assert!(state.coord_loading, "its own answer is still to come");
+
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Up);
+        let lifecycle = submitted(state.handle_key(KeyCode::Char('y')));
+        state.handle_key(KeyCode::Esc);
+        state.apply_action(&lifecycle, outcome(lifecycle_status_value("active")));
+        assert!(state.lifecycle.is_none());
+        let job = OperatorAction::JobStatus {
+            profile: "ops".into(),
+            job_id: "00000000-0000-4000-8000-0000000000b9".into(),
+        };
+        for late in [&job, &OperatorAction::UpdateStatus] {
+            state.apply_action(late, outcome(Value::Null));
+        }
+        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+
+        // A local policy is not the policy of the server.
+        state.handle_key(KeyCode::Char('z'));
+        let policy = state.pending_action.take().expect("the local policy");
+        assert!(state.awaits(&policy));
+        state.history_loading = false;
+        submitted(state.handle_key(KeyCode::Char('s')));
+        assert!(!state.awaits(&policy));
+        assert!(state.awaits(&state.pending_action.clone().expect("the server policy")));
+    }
+
+    /// What Space selects is the line that is marked, however long the list.
+    #[test]
+    fn a_long_transfer_list_selects_the_marked_line() {
+        let id = |group: char, index: usize| format!("00000000-0000-4000-8000-{group}{index:011}");
+        let mut value = coordination_value();
+        value["assignments"] = (0..20)
+            .map(|index| serde_json::json!({"work_id": id('a', index), "revision": 1}))
+            .collect();
+        value["duties"] = (0..10)
+            .map(|index| {
+                serde_json::json!({"duty_id": id('d', index), "name": format!("duty-{index}"),
+                                   "revision": 1})
+            })
+            .collect();
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Transfer;
+        state.coord = CoordinationView::from_value(&value);
+        assert_eq!(state.view_list_len(), 31);
+        for index in 0..31 {
+            state.handle_key(KeyCode::Char(' '));
+            let label = match index {
+                0..20 => id('a', index),
+                20..30 => format!("duty duty-{} ", index - 20),
+                _ => "coordinator role".to_owned(),
+            };
+            for (width, height) in [(SUPPORTED_WIDTH, SUPPORTED_HEIGHT), (120, 34)] {
+                let screen = text(&render(&state, width, height, true));
+                assert!(
+                    screen.contains(&format!("› [x] {label}")),
+                    "{index}: {screen}"
+                );
+            }
+            state.handle_key(KeyCode::Char(' '));
+            state.handle_key(KeyCode::Down);
+        }
+    }
+
+    #[test]
+    fn another_channel_starts_at_its_first_message() {
+        let mut state = LiveState::default();
+        let channels = vec![channel("c1", "one", vec![]), channel("c2", "two", vec![])];
+        state.apply(snapshot(channels));
+        state.message_rows.set(40);
+        state.message_scroll = 12;
+        state.move_channel(-1);
+        assert_eq!(state.message_scroll, 12, "the channel stayed the same");
+        state.move_channel(1);
+        assert_eq!((state.message_scroll, state.message_rows.get()), (0, 0));
+    }
+
+    /// A trim is bound to its preview, so it needs no reading of the policy.
+    #[test]
+    fn a_confirmed_trim_does_not_wait_for_the_policy() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::History;
+        state.history_scope = "server".into();
+        state.history_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state.history = HistoryPreviewView::from_value(&serde_json::json!({
+            "scope": "server", "cutoff": "2026-01-01T00:00:00Z",
+            "preview_id": "00000000-0000-4000-8000-0000000000a1", "threads": 1, "messages": 1, "attachments": 0, "bytes": 1, "empty": false,
+            "phrase": "TRIM remote 00000000 1",
+        }));
+        assert!(state.history.is_some());
+        assert!(state.history_policy.is_none());
+        state.open_history_trim_confirm();
+        let form = state.coord_form.as_mut().expect("the confirmation");
+        let CoordFormKind::HistoryTrimConfirm { phrase, .. } = &form.kind else {
+            panic!("a trim confirmation was expected");
+        };
+        form.fields[0].value = phrase.clone();
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            KeyAction::Submit(OperatorAction::HistoryTrim { .. })
+        ));
+    }
+
+    /// Where the forms are not drawn, nothing may be changed either.
+    #[test]
+    fn a_window_that_hides_the_view_blocks_changes() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        for (width, height) in [(64, 20), (63, 20), (64, 19), (80, 18), (62, 20)] {
+            let hidden = text(&render(&state, width, height, true)).contains("Resize to 64x20+");
+            assert_eq!(
+                LiveState::is_too_small(width, height),
+                hidden,
+                "{width}x{height}"
+            );
+        }
+        assert!(LiveState::is_too_small(80, 18));
     }
 
     #[test]
@@ -8096,7 +8306,8 @@ mod tests {
             local: LifecycleLocalView::default(),
         });
         assert!(state.history_is_stale());
-        assert!(state.history_mutation_block().is_some());
+        assert!(state.history_trim_mutation_block().is_some());
+        assert!(state.history_policy_mutation_block().is_some());
         // G is a policy mutation: the missing policy read refuses it.
         let action = state.handle_key(KeyCode::Char('g'));
         assert_eq!(action, KeyAction::Continue);
@@ -8134,7 +8345,6 @@ mod tests {
         policy.fetched_at = Instant::now();
         state.history_policy = Some(policy);
         assert!(!state.history_is_stale());
-        assert!(state.history_mutation_block().is_none());
         assert!(state.history_policy_mutation_block().is_none());
         assert!(state.history_trim_mutation_block().is_none());
     }

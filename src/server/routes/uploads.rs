@@ -159,10 +159,11 @@ pub async fn upload_chunk(
     }
 
     let data_dir = data_dir(&runtime.database);
-    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
     if let Err(error) = takes_chunk(&status, offset) {
         return error.into_response();
     }
@@ -176,10 +177,11 @@ pub async fn upload_chunk(
     // Re-read under the lock: another request may have advanced the offset or
     // ended the upload since. Opening the stage of an ended upload would leave
     // a file that no sweep removes.
-    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
     if let Err(error) = takes_chunk(&status, offset) {
         return error.into_response();
     }
@@ -306,10 +308,11 @@ pub async fn complete_upload(
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
 
-    let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {
-        Ok(status) => status,
-        Err(error) => return error.into_response(),
-    };
+    let status =
+        match read_growing(&state, &runtime.readers, context.clone(), upload_id.clone()).await {
+            Ok(status) => status,
+            Err(error) => return error.into_response(),
+        };
     if status.state == "expired" {
         return AuthError::UploadExpired.into_response();
     }
@@ -797,6 +800,23 @@ async fn read_status(
     tokio::task::spawn_blocking(move || {
         let connection = readers.get().map_err(|_| AuthError::Internal)?;
         uploads::status(&connection, &context, &upload_id)
+    })
+    .await
+    .map_err(|_| AuthError::Internal)?
+}
+
+/// The state of an upload whose file is about to change.
+async fn read_growing(
+    state: &AppState,
+    readers: &crate::server::db::Readers,
+    context: AuthContext,
+    upload_id: String,
+) -> Result<uploads::UploadStatus, AuthError> {
+    let now = state.clock().now();
+    let readers = readers.clone();
+    tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        uploads::growing(&connection, &context, &upload_id, now)
     })
     .await
     .map_err(|_| AuthError::Internal)?

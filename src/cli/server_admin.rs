@@ -74,7 +74,12 @@ pub(super) fn route_server(args: &[String]) -> Route {
         "reset" | "people" | "remove" | "key list" | "key revoke" | "approve" => (&[], &[]),
         _ => return unsupported(),
     };
-    let value_flags = [&["config", "organisation"], extra_values].concat();
+    // An approval names its own organisation.
+    let organisation: &[&str] = match command.as_str() {
+        "approve" => &[],
+        _ => &["organisation"],
+    };
+    let value_flags = [&["config"], organisation, extra_values].concat();
     let switch_flags = [&["json"], extra_switches].concat();
     let Ok((positionals, mut values, switches)) =
         parse_command_args(rest, &value_flags, &switch_flags)

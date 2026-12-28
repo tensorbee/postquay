@@ -72,6 +72,12 @@ pub(super) fn route_connect(args: &[String]) -> Route {
 
 pub(super) fn route_here(args: &[String]) -> Route {
     match parse_command_args(args, &["profile", "channel", "agent"], &["local", "yes"]) {
+        // A channel on this computer only belongs to no server.
+        Ok((_, values, switches))
+            if switches.contains("local") && values.contains_key("profile") =>
+        {
+            Route::Failure(ErrorBody::invalid_request())
+        }
         Ok((positionals, mut values, switches)) if positionals.is_empty() => {
             Route::Here(HereOptions {
                 profile: values.remove("profile"),

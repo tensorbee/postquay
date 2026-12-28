@@ -165,8 +165,9 @@ jobs:
               exit 1
             fi
           done
-          # Older pinned releases stay; the stable copy is replaced.
-          rm -rf public/*/stable
+          # Older pinned releases stay; the stable copy is replaced. A key
+          # rotation stays too: a computer that missed it still needs it.
+          find public -path '*/stable/*' -type f ! -name 'rotation.json*' -delete
           cp -R site/. public/
           touch public/.nojekyll
           cd public

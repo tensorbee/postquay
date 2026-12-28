@@ -239,11 +239,17 @@ pub fn events_page(
         }
     }
     let retention_revision = retention_revision(&transaction, channel_id)?;
+    // SQLite finds a thread through `events_by_thread` only when the condition
+    // is this one alone.
+    let in_thread = match thread_id {
+        Some(_) => "json_extract(e.payload, '$.thread_id') = ?3",
+        None => "?3 IS NULL",
+    };
     let mut events: Vec<ChannelEvent> = Vec::new();
     let mut serialized = 0usize;
     {
         let mut statement = transaction
-            .prepare(
+            .prepare(&format!(
                 "SELECT e.seq, e.event_id, e.kind, e.payload, e.created_at,
                         e.actor_account_id, e.actor_device_id, e.actor_agent_id,
                         e.actor_session_id, e.actor_username, e.actor_hostname,
@@ -267,11 +273,10 @@ pub fn events_page(
                  LEFT JOIN message_retirements r ON r.channel_id = e.channel_id
                                     AND e.kind = 'message_published'
                                     AND r.message_id = json_extract(e.payload, '$.message_id')
-                 WHERE e.channel_id = ?1 AND e.seq >= ?2
-                   AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
+                 WHERE e.channel_id = ?1 AND e.seq >= ?2 AND {in_thread}
                  ORDER BY e.seq
-                 LIMIT ?4",
-            )
+                 LIMIT ?4"
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
             .query_map(
@@ -304,11 +309,12 @@ pub fn events_page(
     } else {
         transaction
             .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM events e
-                     WHERE e.channel_id = ?1 AND e.seq > ?2
-                       AND (?3 IS NULL OR json_extract(e.payload, '$.thread_id') = ?3)
-                 )",
+                &format!(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM events e
+                         WHERE e.channel_id = ?1 AND e.seq > ?2 AND {in_thread}
+                     )"
+                ),
                 params![channel_id, last_seq, thread_id],
                 |row| row.get::<_, bool>(0),
             )
@@ -908,6 +914,33 @@ mod tests {
             events_page(&connection, &context, &channel_id, 0, 1, Some("not-a-uuid")).unwrap_err(),
             AuthError::InvalidRequest
         );
+    }
+
+    /// The web application reads many old conversations of a busy channel at
+    /// once, so each must cost the same however long the channel is.
+    #[test]
+    fn a_thread_is_read_without_the_rest_of_the_channel() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let mut connection = migrated_connection();
+        let context = fixture_context(&connection);
+        let (channel_id, agent_id) = channel(&mut connection, &context, HistoryPolicy::Full);
+        let transaction = connection.transaction().unwrap();
+        let first = insert_message_event(&transaction, &channel_id, &agent_id, 2, "first");
+        for seq in 3..5_000 {
+            insert_message_event(&transaction, &channel_id, &agent_id, seq, "");
+        }
+        transaction.commit().unwrap();
+        let steps = std::sync::Arc::new(AtomicI64::new(0));
+        let counter = steps.clone();
+        let count = move || {
+            counter.fetch_add(100, Ordering::Relaxed);
+            false
+        };
+        connection.progress_handler(100, Some(count)).unwrap();
+        let page = events_page(&connection, &context, &channel_id, 0, 1, Some(&first)).unwrap();
+        assert_eq!((page.events.len(), page.has_more), (1, false));
+        let taken = steps.load(Ordering::Relaxed);
+        assert!(taken < 2_000, "one thread took {taken} steps");
     }
 
     #[test]

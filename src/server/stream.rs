@@ -103,7 +103,9 @@ pub struct ReadyChannel {
 /// The process-wide hint broadcaster. It is created once per server and shared
 /// by the writer (which publishes after a commit) and every socket.
 pub struct StreamHub {
-    sender: broadcast::Sender<Hint>,
+    /// One queue per organisation that has a connection open, so a busy one
+    /// cannot push the others behind.
+    senders: Mutex<HashMap<String, broadcast::Sender<Hint>>>,
     open: Arc<Mutex<HashMap<String, usize>>>,
     stopping: watch::Sender<bool>,
 }
@@ -132,9 +134,8 @@ impl Drop for OpenStream {
 
 impl StreamHub {
     pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(HINT_CAPACITY);
         Self {
-            sender,
+            senders: Mutex::default(),
             open: Arc::default(),
             stopping: watch::Sender::new(false),
         }
@@ -169,15 +170,31 @@ impl StreamHub {
         })
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Hint> {
-        self.sender.subscribe()
+    /// The hints of one organisation from now on.
+    pub fn subscribe(&self, org_id: &str) -> broadcast::Receiver<Hint> {
+        let mut senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+        senders
+            .entry(org_id.to_owned())
+            .or_insert_with(|| broadcast::channel(HINT_CAPACITY).0)
+            .subscribe()
+    }
+
+    /// Hand a hint to the connections of its organisation, if it has any.
+    fn send(&self, hint: Hint) {
+        let mut senders = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+        let org_id = hint.org_id.clone();
+        if let Some(sender) = senders.get(&org_id)
+            && sender.send(hint).is_err()
+        {
+            senders.remove(&org_id);
+        }
     }
 
     /// Publish one hint after a message transaction committed. When no socket
     /// is subscribed the hint is dropped; the durable feed still advances and a
     /// client that connects later receives `ready`.
     pub fn publish_hint(&self, org_id: &str, channel_id: &str, head_seq: i64, generation: i64) {
-        let _ = self.sender.send(Hint {
+        self.send(Hint {
             channel_id: channel_id.to_owned(),
             head_seq,
             generation,
@@ -196,7 +213,7 @@ impl StreamHub {
             |row| Ok((row.get(0)?, row.get(1)?)),
         );
         if let Ok((head_seq, generation)) = head {
-            let _ = self.sender.send(Hint {
+            self.send(Hint {
                 channel_id: channel_id.to_owned(),
                 head_seq,
                 generation,
@@ -446,7 +463,7 @@ async fn handle_socket(
 ) {
     // Subscribe before computing `ready`, so a hint published while the read
     // runs is queued rather than lost between the snapshot and the stream.
-    let mut receiver = hub.subscribe();
+    let mut receiver = hub.subscribe(&context.org.org_id);
     let mut stopping = hub.stopping();
 
     // A socket borrows a database reader for each check and keeps none, because
@@ -796,7 +813,8 @@ mod tests {
     #[test]
     fn a_lagging_subscriber_is_lagged_not_buffered() {
         let hub = StreamHub::new();
-        let mut receiver = hub.subscribe();
+        let mut receiver = hub.subscribe("org");
+        let mut other = hub.subscribe("other");
         for seq in 1..=(HINT_CAPACITY as i64 + 2) {
             hub.publish_hint("org", "channel", seq, 1);
         }
@@ -806,6 +824,14 @@ mod tests {
             }
             other => panic!("expected Lagged, got {other:?}"),
         }
+        // Another organisation is not pushed behind by it, and hears its own.
+        assert_eq!(other.try_recv(), Err(broadcast::error::TryRecvError::Empty));
+        hub.publish_hint("other", "channel", 1, 1);
+        assert_eq!(other.try_recv().expect("its own").org_id, "other");
+        // An organisation nobody listens to any more is forgotten.
+        drop(other);
+        hub.publish_hint("other", "channel", 2, 1);
+        assert_eq!(hub.senders.lock().expect("senders").len(), 1);
     }
 
     #[test]

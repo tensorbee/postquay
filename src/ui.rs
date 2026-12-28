@@ -105,7 +105,7 @@ fn card(title: String, color: Color) -> Block<'static> {
 pub fn draw(f: &mut Frame, app: &App, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
+    if crate::tui::LiveState::is_too_small(area.width, area.height) {
         f.render_widget(
             Paragraph::new("Postquay  /  Resize to 64 x 20 or larger").wrap(Wrap { trim: true }),
             area,
@@ -195,7 +195,7 @@ fn reset_cells(f: &mut Frame) {
 pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOptions) {
     let area = f.area();
     f.render_widget(Block::new().bg(BG).fg(TEXT), area);
-    if area.width < crate::tui::SUPPORTED_WIDTH || area.height < crate::tui::SUPPORTED_HEIGHT {
+    if crate::tui::LiveState::is_too_small(area.width, area.height) {
         let lines = vec![
             Line::from(tag("POSTQUAY", MINT)),
             compact_status(state),
@@ -210,8 +210,8 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
             Line::from(
                 format!(
                     "  Mutations stay blocked below {}x{}.",
-                    crate::tui::MIN_WIDTH,
-                    crate::tui::MIN_HEIGHT
+                    crate::tui::SUPPORTED_WIDTH,
+                    crate::tui::SUPPORTED_HEIGHT
                 )
                 .fg(MUTED),
             ),
@@ -566,6 +566,47 @@ fn view_staleness(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>)
     }
 }
 
+/// The rows of a long list to draw, so that the selected one is among them. The
+/// numbers stay those of the whole list, which is what the keys act on.
+fn list_window(selected: usize, len: usize, rows: usize) -> std::ops::Range<usize> {
+    let end = (selected + 1).max(rows).min(len);
+    end.saturating_sub(rows)..end
+}
+
+/// Say which rows of a long list are drawn.
+fn list_heading(title: &str, window: &std::ops::Range<usize>, len: usize) -> Line<'static> {
+    if window.len() == len {
+        return Line::from(title.to_owned().fg(MUTED));
+    }
+    Line::from(format!("{title}  {}-{} of {len}", window.start + 1, window.end).fg(MUTED))
+}
+
+/// Draw a view, scrolled just far enough to show its selected line.
+fn view_card(
+    f: &mut Frame,
+    lines: Vec<Line<'static>>,
+    selected: Option<usize>,
+    title: &str,
+    area: Rect,
+) {
+    let block = card(title.to_owned(), MINT);
+    let inner = block.inner(area);
+    let wrap = Wrap { trim: false };
+    let above = selected.map_or(0, |line| {
+        Paragraph::new(lines[..=line].to_vec())
+            .wrap(wrap)
+            .line_count(inner.width.max(1))
+    });
+    let scroll = above.saturating_sub(inner.height as usize) as u16;
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(wrap)
+            .scroll((scroll, 0)),
+        area,
+    );
+}
+
 fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) -> bool {
     if state.coord_loading {
         lines.push(Line::from("Reading coordination…".fg(MUTED)));
@@ -621,6 +662,7 @@ fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) ->
 
 fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
@@ -642,8 +684,14 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 permissions.join(" · ").fg(MINT)
             },
         ]));
-        lines.push(Line::from("Eligible members".fg(MUTED)));
-        for (index, member) in coord.eligible.iter().take(12).enumerate() {
+        let window = list_window(state.selection, coord.eligible.len(), 12);
+        lines.push(list_heading(
+            "Eligible members",
+            &window,
+            coord.eligible.len(),
+        ));
+        for index in window {
+            let member = &coord.eligible[index];
             let active = index == state.selection;
             let status_color = match member.session_status.as_str() {
                 "active" => MINT,
@@ -666,34 +714,32 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
-        if coord.eligible.len() > 12 {
-            lines.push(Line::from(
-                format!("  +{} more eligible members", coord.eligible.len() - 12).fg(MUTED),
-            ));
-        }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("C · COORDINATOR".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, lines, selected, "C · COORDINATOR", area);
 }
 
 fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
-        lines.push(Line::from("Pending proposals".fg(MUTED)));
+        let window = list_window(state.selection, coord.proposals.len(), 6);
+        lines.push(list_heading(
+            "Pending proposals",
+            &window,
+            coord.proposals.len(),
+        ));
         if coord.proposals.is_empty() {
             lines.push(Line::from("  none".fg(MUTED)));
         }
-        for (index, proposal) in coord.proposals.iter().take(6).enumerate() {
+        for index in window {
+            let proposal = &coord.proposals[index];
             let active = index == state.selection;
             let mut spans = vec![
                 tag(if active { "› " } else { "  " }, MINT),
@@ -717,6 +763,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             let mut line = Line::from(spans);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
@@ -776,29 +823,32 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("H · HANDOVER".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, lines, selected, "H · HANDOVER", area);
 }
 
 fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if loaded {
         let coord = state.coord.as_ref().expect("checked");
-        lines.push(Line::from("Select items to transfer".fg(MUTED)));
-        let mut index = 0usize;
-        for assignment in coord.assignments.iter().take(8) {
-            let selected = state.transfer_selection.contains(&assignment.work_id);
+        // The keys count the work first, then the duties, then the role.
+        let (work, duties) = (coord.assignments.len(), coord.duties.len());
+        let window = list_window(state.selection, work + duties + 1, 12);
+        lines.push(list_heading(
+            "Select items to transfer",
+            &window,
+            work + duties + 1,
+        ));
+        let shown = coord.assignments.iter().enumerate().take(window.end);
+        for (index, assignment) in shown.skip(window.start) {
+            let chosen = state.transfer_selection.contains(&assignment.work_id);
             let active = index == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
-                    if selected { "[x] " } else { "[ ] " },
-                    if selected { MINT } else { MUTED },
+                    if chosen { "[x] " } else { "[ ] " },
+                    if chosen { MINT } else { MUTED },
                 ),
                 tag(
                     fit(&assignment.work_id, 36),
@@ -822,18 +872,19 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
-            index += 1;
         }
-        for duty in coord.duties.iter().take(8) {
-            let selected = state.transfer_selection.contains(&duty.duty_id);
+        for index in window.start.max(work)..window.end.min(work + duties) {
+            let duty = &coord.duties[index - work];
+            let chosen = state.transfer_selection.contains(&duty.duty_id);
             let active = index == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(
-                    if selected { "[x] " } else { "[ ] " },
-                    if selected { MINT } else { MUTED },
+                    if chosen { "[x] " } else { "[ ] " },
+                    if chosen { MINT } else { MUTED },
                 ),
                 tag(
                     format!("duty {}", fit(&duty.name, 24)),
@@ -843,24 +894,27 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
-            index += 1;
         }
-        let role_selected = state.transfer_selection.contains("coordinator");
-        let active = index == state.selection;
-        let mut line = Line::from(vec![
-            tag(if active { "› " } else { "  " }, MINT),
-            tag(
-                if role_selected { "[x] " } else { "[ ] " },
-                if role_selected { MINT } else { MUTED },
-            ),
-            "coordinator role".fg(if active { MINT } else { TEXT }),
-        ]);
-        if active {
-            line = line.bg(ACTIVE);
+        if window.end > work + duties {
+            let role_selected = state.transfer_selection.contains("coordinator");
+            let active = state.selection == work + duties;
+            let mut line = Line::from(vec![
+                tag(if active { "› " } else { "  " }, MINT),
+                tag(
+                    if role_selected { "[x] " } else { "[ ] " },
+                    if role_selected { MINT } else { MUTED },
+                ),
+                "coordinator role".fg(if active { MINT } else { TEXT }),
+            ]);
+            if active {
+                line = line.bg(ACTIVE);
+                selected = Some(lines.len());
+            }
+            lines.push(line);
         }
-        lines.push(line);
         let targets = state.transfer_targets();
         if let Some(target) = targets.get(state.transfer_target) {
             lines.push(Line::from(vec![
@@ -921,12 +975,7 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         }
         view_staleness(state, &mut lines);
     }
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("T · TRANSFER".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, lines, selected, "T · TRANSFER", area);
 }
 
 fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -974,6 +1023,7 @@ fn view_join(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 
 fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
+    let mut selected = None;
     let loaded = view_header(state, &mut lines);
     if let Some(preview) = &state.departure {
         lines.push(Line::from(vec![
@@ -1051,7 +1101,9 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             line = line.bg(ACTIVE);
         }
         lines.push(line);
-        for (index, member) in state.transfer_targets().iter().take(12).enumerate() {
+        let targets = state.transfer_targets();
+        for index in list_window(state.selection.saturating_sub(1), targets.len(), 12) {
+            let member = &targets[index];
             let active = index + 1 == state.selection;
             let mut line = Line::from(vec![
                 tag(if active { "› " } else { "  " }, MINT),
@@ -1064,6 +1116,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ]);
             if active {
                 line = line.bg(ACTIVE);
+                selected = Some(lines.len());
             }
             lines.push(line);
         }
@@ -1072,12 +1125,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ));
     }
     view_staleness(state, &mut lines);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("V · DEPARTURE".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, lines, selected, "V · DEPARTURE", area);
 }
 
 fn view_detach(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1839,6 +1887,7 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut chosen = None;
     let channel = state.selected_channel();
     lines.push(Line::from(vec![
         tag("W · WAKE", MINT),
@@ -1883,6 +1932,9 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ));
             for (index, binding) in block.bindings.iter().enumerate() {
                 let selected = index == state.selection;
+                if selected {
+                    chosen = Some(lines.len());
+                }
                 let marker = if selected { "▸ " } else { "  " };
                 let mode = match (&binding.mode[..], &binding.host) {
                     ("host", Some(host)) => format!("host:{host}"),
@@ -1965,12 +2017,7 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         "D disables the selected binding and cancels its pending wakes · W opens from the channel list."
             .fg(MUTED),
     ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("W · WAKE".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, lines, chosen, "W · WAKE", area);
 }
 
 fn draw_coord_form(f: &mut Frame, form: &crate::tui::CoordForm, area: Rect) {

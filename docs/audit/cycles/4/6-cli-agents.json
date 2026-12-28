@@ -1,0 +1,296 @@
+{
+ "checks_run": [
+  "Static code audit of src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/domain.rs, src/contract.rs, src/client/mod.rs, src/ipc/mod.rs, src/wake.rs, and targeted paths in src/service.rs, src/bindings.rs, src/server/transitions.rs, src/server/routes/channels.rs, src/server/web/mod.rs, src/server/people.rs, src/server/approvals.rs, src/server/error.rs, src/client/http.rs, src/self_update.rs, src/doctor.rs, and src/attachments.rs.",
+  "Static documentation and skill audit of skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml, prompts/README.md, README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/operator-reference.html, docs/guide/index.html, docs/hld/17-keys-and-web-app.md, docs/release/RELEASE_DECISION.md, and docs/release/RELEASE_CANDIDATE.md.",
+  "Static test inspection of unit tests in src/cli.rs, src/cli/onboard.rs, src/skills.rs, src/session.rs, src/domain.rs, src/bindings.rs, src/service.rs and integration test suites tests/cli.rs, tests/session.rs, tests/skills.rs, tests/onboard.rs, tests/guide.rs, tests/doctor.rs, tests/wake.rs, tests/service.rs, and partial inspection of tests/exit_s09.rs, tests/self_update.rs, and tests/native_macos.rs.",
+  "Verification of all 26 earlier CLI/agent findings (PQ-003, PQ-011, PQ-058, PQ-059, CLI-001 through CLI-012, CLI2-001 through CLI2-009, CLI3-001 through CLI3-005) against the current code and review-context/findings.md.",
+  "No build, cargo test, CLI execution, or live TTY/PTY run was executed because the review environment is read-only with no shell or network access."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-003",
+   "note": "Verified fixed: src/skills.rs defines LOCK_WAIT = 30s, retries flock on WouldBlock, and reports retryable write_failed; covered by tests/skills.rs::an_install_waits_for_another_one_to_finish."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-011",
+   "note": "Verified fixed: src/session.rs::Sessions::create evicts the oldest revoked grant when grants.len() >= MAX_SESSIONS; covered by src/session.rs::tests::ended_sessions_do_not_use_up_the_limit."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-058",
+   "note": "Verified fixed: src/cli.rs implements for_a_person(), explain(), asked_for_help(), and command_help(), and src/contract.rs::reject_payload_fields refuses unknown stdin fields without echoing payload content; covered by tests/cli.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed: docs/guide/index.html documents password/passkey sign-in, reset links, and read-only postquay web accurately."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-001",
+   "note": "Verified fixed: src/cli.rs::route blocks device in the has_session match (line 758) and blocks agent rename/assign at lines 776-780 with operator_forbidden; covered by tests/cli.rs::an_agent_session_cannot_change_computers_or_owners."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-002",
+   "note": "Verified fixed: src/bindings.rs::roster() selects m.origin and binding_count in matching order and emits matching JSON fields; covered by src/bindings.rs::tests::only_this_computers_agent_stands_for_a_remote_channel."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-003",
+   "note": "Verified fixed: skills/postquay-coordinator/SKILL.md no longer mentions stale join-preview/action: \"join\"/operation_id; verified by tests/guide.rs::skills_name_only_commands_that_exist."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-004",
+   "note": "Verified fixed: src/skills.rs::managed_roots filters to manifest entries on Selection::Default for preflight, update, and uninstall; covered by tests/skills.rs::update_and_uninstall_leave_another_programs_folder_alone."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-005",
+   "note": "Verified fixed: src/cli.rs::self_update_command returns failure(ErrorBody::confirmation_required()) on Ok(_) if json before printing any preview text."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-006",
+   "note": "Verified fixed: src/cli.rs::service_exit_code delegates directly to domain::exit_code_for(code), matching ErrorBody::exit_code(); covered by tests/cli.rs::every_error_exits_the_same_way_wherever_it_was_found."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-007",
+   "note": "Verified fixed: src/cli/onboard.rs::run_agent passes caller folder into session_launch(..., folder.to_str()) so launched programs start in the caller's cwd; covered by tests/onboard.rs."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-008",
+   "note": "Verified fixed: route_job (src/cli.rs:2606) and route_history status/cancel check !json before Uuid::parse_str(job_id)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-009",
+   "note": "Verified fixed: parse_command_args rejects duplicate flags and --prefixed values; wants_json ignores run and anything after --."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-010",
+   "note": "Verified fixed: src/cli/onboard.rs::checked_profiles only polls STATUS_WAIT on revocation/reauth codes; free_profile matches profiles by origin and organisation_id."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-011",
+   "note": "Verified fixed: src/cli.rs::read_masked_line tracks too_long when non-whitespace arrives at MAX_INVITATION and returns InvalidInput -> input_too_large instead of truncating."
+  },
+  {
+   "depth": "full",
+   "module": "CLI-012",
+   "note": "Verified fixed: docs/agents.md, docs/coordination.md, docs/installation.md, src/cli.rs::help(), and server_admin approval URL parsing (/approve/{approval} in src/server/web/mod.rs) match the implemented surface."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-001",
+   "note": "Verified fixed: src/skills.rs::run defers preflight conflict when .postquay exists, acquires the lock, reloads the manifest, and re-runs preflight under the lock; covered by tests/skills.rs::an_install_waits_for_another_one_to_finish."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-002",
+   "note": "Verified fixed: src/cli/onboard.rs::run_connect resolves free_profile using the exchanged organisation metadata for --key-stdin without --profile; covered by tests/onboard.rs::a_key_connects_to_its_own_organisation."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-003",
+   "note": "Incomplete fix (see CLI4-001): self_update_command, self_rollback_command, uninstall_command, and server_admin::answer refuse prompts in JSON mode, but wake_command (src/cli.rs:3781) still checks !io::stdin().is_terminal() directly and prompts on a TTY even though route_wake mandates --json."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-004",
+   "note": "Verified fixed: asked_for_help handles 1..=3 word commands while ignoring run PROGRAM ..., and wants_json ignores run and --; covered by src/cli.rs::tests::help_is_found_for_commands_of_three_words."
+  },
+  {
+   "depth": "partial",
+   "module": "CLI2-005",
+   "note": "Code verified fixed: src/session.rs::signals and run_to_end install keyboard/forward handlers with SA_RESTART while preserving SIG_IGN, forward SIGTERM/SIGHUP (including early signals) to the child, and src/cli.rs::session_launch revokes the session after run_to_end returns. The cited regression test name a_launcher_outlives_its_program was not located in the test files read (tests/session.rs, tests/cli.rs, tests/onboard.rs)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-006",
+   "note": "Incomplete fix (see CLI4-003): flags_are_clear covers most hand-written parsers and passes src/cli.rs::tests::a_flag_is_given_once_and_never_taken_for_a_value, but route_agent does not call it and still accepts --json as the positional ID for agent thread/receipt."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-007",
+   "note": "Verified fixed: src/cli.rs::read_masked_line uses an RAII RawMode Drop guard to restore terminal state on all exits and returns InvalidInput when input exceeds MAX_INVITATION. No automated PTY test exists for masked input (noted as deliberate in findings.md)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-008",
+   "note": "Verified fixed: skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md, and docs/agents.md match current exit codes, feature flags, and transition commands (confirmed against src/server/transitions.rs)."
+  },
+  {
+   "depth": "full",
+   "module": "CLI2-009",
+   "note": "Verified fixed: src/service.rs::client_read_timeout includes legacy_cutover_activate and all other worker-answered commands (including channel_open via channel_create_remote, channel_leave/preview, history_policy/status, history_preview/retrieve/trim/cancel), verified by src/service.rs::tests::only_worker_answered_commands_use_the_longer_client_budget."
+  },
+  {
+   "depth": "full",
+   "module": "CLI3-001",
+   "note": "Incomplete fix (see CLI4-001): may_ask() fixes channel_join, channel_leave, channel_account_leave, channel_detach, channel_reattach, channel_lifecycle_action, and typed_confirmation, and tests/cli.rs::json_output_never_waits_for_somebody_at_a_terminal verifies those five channel commands on a PTY, but wake_command (src/cli.rs:3781) was missed and still uses !io::stdin().is_terminal()."
+  },
+  {
+   "depth": "full",
+   "module": "CLI3-002",
+   "note": "Incomplete fix (see CLI4-002): route_legacy, route_skills, and parse_message_args now refuse inapplicable/duplicate flags, but channel create --team-open without --profile, here --local --profile NAME, and server approve --organisation NAME still silently ignore the inapplicable/contradictory flag."
+  },
+  {
+   "depth": "full",
+   "module": "CLI3-003",
+   "note": "Verified fixed: src/cli.rs::route_history refuses enable && interval == Some(0) with invalid_request; covered by src/cli.rs::tests::flags_that_mean_nothing_or_contradict_each_other_are_refused."
+  },
+  {
+   "depth": "full",
+   "module": "CLI3-004",
+   "note": "Verified fixed: src/cli/onboard.rs::with_suffix and next_name keep suggestions <= 32 chars, strip trailing hyphens, and never return the same name; covered by src/cli/onboard.rs::tests::names_from_folders_and_organisations_are_always_valid."
+  },
+  {
+   "depth": "full",
+   "module": "CLI3-005",
+   "note": "Verified fixed: docs/guide/index.html and docs/guide/operator-reference.html reflect schema 20 / 55 objects and current shipped feature statuses."
+  },
+  {
+   "depth": "full",
+   "module": "src/main.rs",
+   "note": "Read all 54 lines. Clean entry point delegating to cli::run."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli.rs",
+   "note": "Read all 7,613 lines including routing, command handlers, help, error formatting, confirmation helpers, and unit tests. Found CLI4-001, CLI4-002 (channel create), and CLI4-003."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/onboard.rs",
+   "note": "Read all 867 lines including route_connect, route_here, route_web, run_connect, run_here, run_agent, and unit tests. Found CLI4-002 (here --local --profile)."
+  },
+  {
+   "depth": "full",
+   "module": "src/cli/server_admin.rs",
+   "note": "Read all 660 lines including route_server, database opening, all operator server commands, and answer helper. Found CLI4-002 (server approve --organisation)."
+  },
+  {
+   "depth": "full",
+   "module": "src/skills.rs",
+   "note": "Read all 1,480 lines including plan/install/update/uninstall, manifest locking, symlink/path safety, and unit tests. No remaining defects found."
+  },
+  {
+   "depth": "full",
+   "module": "src/session.rs",
+   "note": "Read all 1,104 lines including capability generation, session store eviction/pruning, fd 3 handles on Linux/macOS, signal forwarding, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/domain.rs",
+   "note": "Read all 1,687 lines including ErrorBody, exit_code_for, Envelope, and unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "src/contract.rs",
+   "note": "Read all 471 lines including stdin payload field allowlists and constants."
+  },
+  {
+   "depth": "full",
+   "module": "src/wake.rs",
+   "note": "Read all 2,190 lines including wake_configure validation, confirmation preview details, and wake runtime/launcher execution."
+  },
+  {
+   "depth": "full",
+   "module": "skills/ and prompts/",
+   "note": "Read skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml, and prompts/README.md in full."
+  },
+  {
+   "depth": "full",
+   "module": "README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/",
+   "note": "Read README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/operator-reference.html, and all non-image text sections of docs/guide/index.html; also read docs/hld/17-keys-and-web-app.md and docs/release/RELEASE_*.md for documented limits."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs and server execution paths",
+   "note": "Traced CLI IPC client wrappers, client_read_timeout, handle_request/dispatch_async, bindings::roster, server::transitions, server::routes::channels, server::web, server::people, server::approvals, and client::http for execution paths originating in the CLI. Did not audit unrelated daemon storage/sync internals outside CLI paths."
+  },
+  {
+   "depth": "full",
+   "module": "tests/cli.rs, tests/session.rs, tests/skills.rs, tests/onboard.rs, tests/guide.rs, tests/doctor.rs, tests/wake.rs, tests/service.rs",
+   "note": "Read all eight test files in full to verify regression coverage and check whether tests can fail on regressions."
+  }
+ ],
+ "findings": [
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/cli.rs:2529 (route_wake) requires `--json` on `wake configure` (`if !json { return Route::Failure(ErrorBody::json_required()); }`). However, src/cli.rs:3781 (wake_command) checks `if !io::stdin().is_terminal()` instead of `if !may_ask()` (`src/cli.rs:3868`), and then at lines 3803-3812 writes an interactive prompt to stderr (`Enable this fixed launcher? [y/N] `) and blocks in `io::stdin().read_line(&mut answer)`. Meanwhile `tests/cli.rs::json_output_never_waits_for_somebody_at_a_terminal` (lines 1798-1853) tests only five `channel` commands and omits `wake configure`. This leaves CLI3-001 and CLI2-003 incomplete.",
+   "id": "CLI4-001",
+   "impact": "Any script, IDE, agent host, or CI wrapper invoking `postquay wake configure --binding UUID --enable ... --json` (without `--yes`) inside a PTY hangs indefinitely waiting for interactive stdin input and emits prompt text on stderr, violating the documented JSON contract in docs/agents.md (\"No prompts or coloured text in JSON mode\") and the invariant enforced by `may_ask()`.",
+   "location": "src/cli.rs:2529, src/cli.rs:3781-3825 (route_wake, wake_command)",
+   "recommendation": "Make `--json` optional on `wake configure` (matching `channel join`, `channel leave`, `channel detach`, `channel reattach`, `self update`, and `uninstall`) and replace `if !io::stdin().is_terminal()` at src/cli.rs:3781 with `if !may_ask()`. That way, interactive operators at a terminal can omit `--json` to confirm the preview prompt, while any caller passing `--json` receives the `confirmation_required` envelope with `details` immediately without blocking on stdin. Update `help()`, `command_help()`, and `docs/agents.md` if `--json` becomes optional for `wake configure`.",
+   "regression_risk": "low",
+   "reproduction": "1. Start the local service and bind a folder to obtain a binding UUID.\n2. Inside a PTY (where `stdin.is_terminal()` is true), run: `postquay wake configure --binding <UUID> --enable --host codex --launcher /bin/sh --json`.\n3. `route_wake` accepts the command (`--json` is required). `wake_command` calls `service::wake_configure(..., confirmed=false)`, receives `confirmation_required`, sees `io::stdin().is_terminal() == true`, prints `Enable this fixed launcher? [y/N] ` to stderr, and blocks indefinitely in `io::stdin().read_line`.",
+   "root_cause": "CLI3-001 introduced `may_ask()` (`io::stdin().is_terminal() && !wants_json(...)`) and updated channel commands and `typed_confirmation`, but missed `wake_command`, which still checks `io::stdin().is_terminal()` directly while `route_wake` simultaneously requires `--json`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Incomplete fix of CLI3-001 / CLI2-003: `wake configure --enable --json` still prompts and blocks on a TTY",
+   "tradeoffs": "If `--json` remains mandatory on `wake configure`, switching to `may_ask()` alone would remove interactive TTY confirmation completely (since `may_ask()` is always false when `--json` is present); making `--json` optional preserves both interactive confirmation and non-blocking JSON automation, consistent with the rest of the CLI.",
+   "verification": "Add a `wake configure --binding <UUID> --enable --host codex --launcher /bin/sh --json` case (against a live service with a valid binding) to `tests/cli.rs::json_output_never_waits_for_somebody_at_a_terminal` and assert it exits 2 with `confirmation_required` and `details` without hanging; add a unit test verifying `wake configure` routes both with and without `--json`."
+  },
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "Three operator commands parse flags that are silently discarded in execution:\n1. `src/cli.rs:1558-1573` (`route_channel`) accepts `--team-open` on `channel create` even when `--profile` is omitted, and `src/cli.rs:3900-3911` (`channel_command`) discards `team_open` in the `None => service_result(service::channel_create(&name, &agent))` branch.\n2. `src/cli/onboard.rs:73-84` (`route_here`) accepts both `--local` and `--profile NAME` together, and `src/cli/onboard.rs:660-662` (`run_here`) skips `choose_profile(options.profile)` whenever `options.local` is true, silently discarding `--profile`.\n3. `src/cli/server_admin.rs:74-78` (`route_server`) unconditionally includes `\"organisation\"` in `value_flags` for all `server` subcommands including `approve`, and `src/cli/server_admin.rs:413-436` (`run`) handles `ServerCommand::Approve` before looking up `options.organisation` (with the comment `// An approval names its own organisation.`) without refusing or validating the flag.\nThis leaves CLI3-002 incomplete.",
+   "id": "CLI4-002",
+   "impact": "Operators get silent unintended behavior instead of a clear refusal: `channel create ... --team-open` without `--profile` silently creates a local-only channel; `here --local --profile eng` silently ignores the named server profile and creates/binds locally; and `server approve <id> --organisation org-a` on a multi-organisation server silently approves an approval belonging to `org-b` despite the explicit `--organisation` flag.",
+   "location": "src/cli.rs:1558-1573, 3900-3911 (route_channel, channel_command); src/cli/onboard.rs:73-84, 660-662 (route_here, run_here); src/cli/server_admin.rs:74-78, 413-436 (route_server, run)",
+   "recommendation": "Refuse all three combinations at routing time:\n1. In `route_channel` `\"create\"`, return `ErrorBody::invalid_request()` (or `unsupported()`) when `switches.contains(\"team-open\") && !values.contains_key(\"profile\")`.\n2. In `onboard::route_here`, return `ErrorBody::invalid_request()` (or `unsupported()`) when `switches.contains(\"local\") && values.contains_key(\"profile\")`.\n3. In `server_admin::route_server`, do not include `\"organisation\"` in `value_flags` for `\"approve\"` (or validate that the loaded approval belongs to the named organisation before approving).",
+   "regression_risk": "low",
+   "reproduction": "1. Run `postquay channel create team --agent web --team-open` (without `--profile`): routes to `ChannelCommand::Create { profile: None, team_open: true }` and creates a local-only channel.\n2. Run `postquay here --local --profile engineering --yes`: routes to `HereOptions { profile: Some(\"engineering\"), local: true, ... }` and binds a local-only channel while ignoring `--profile`.\n3. Run `postquay server approve <approval-id-from-org-b> --organisation org-a`: routes to `ServerOptions { organisation: Some(\"org-a\"), command: Approve { ... } }` and approves org-b's request without checking `options.organisation`.",
+   "root_cause": "CLI3-002 fixed ignored flags in `route_legacy`, `route_skills`, and `parse_message_args`, but left shared flag tables (`route_server`) and cross-flag checks (`route_channel`, `route_here`) unguarded.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Incomplete fix of CLI3-002: contradictory or inapplicable flags silently ignored in `channel create`, `here`, and `server approve`",
+   "tradeoffs": "Refusing `--organisation` on `server approve` is a minor strictness change for any script that blindly passes `--organisation` to every `postquay server` subcommand, though `server approve` already ignores it and `help()` does not advertise `--organisation` for `approve`; validating it against the approval's organisation is an alternative if scripts are expected to pass it.",
+   "verification": "Add unit tests in `src/cli.rs::tests::flags_that_mean_nothing_or_contradict_each_other_are_refused` asserting that `channel create c --agent a --team-open`, `here --local --profile p`, and `server approve <id> --organisation org` return `Route::Failure`, and verify valid combinations (`channel create c --agent a --profile p --team-open`, `here --profile p`, `here --local`, `server approve <id>`) still route."
+  },
+  {
+   "category": "CLI and integration contracts",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "`route_agent` (src/cli.rs:3335-3455) does not call `flags_are_clear`, finds `operation` via `args.iter().find(|arg| arg.as_str() != \"--json\")`, and then matches:\n- `\"thread\" if args.len() == 3 && args[2] == \"--json\" => Route::AgentThread(args[1].clone())` (line 3363)\n- `\"receipt\" if args.len() == 3 && args[2] == \"--json\" => Route::AgentReceipt(args[1].clone())` (line 3364)\nAs a result:\n1. `postquay agent thread --json --json` routes to `Route::AgentThread(\"--json\")` and `postquay agent receipt --json --json` routes to `Route::AgentReceipt(\"--json\")`, forwarding `\"--json\"` as the ID over IPC instead of rejecting the duplicate flag and missing ID.\n2. `postquay agent --json thread --json` finds `operation = \"thread\"` at `args[1]` and then passes `args[1]` (`\"thread\"`) as the `thread_id`.\n3. In the `\"effect\"` and `\"resolve\"` arms (lines 3417-3427 and 3452-3453), any shape mismatch\u2014including `postquay agent effect bogus --stdin --json` or `postquay agent resolve --stdin --extra --json`\u2014returns `ErrorBody::stdin_required()` even though `--stdin` was supplied.\nThis leaves CLI2-006 incomplete for `route_agent`.",
+   "id": "CLI4-003",
+   "impact": "Malformed agent CLI invocations with duplicate `--json` flags bypass client-side argument validation and emit unnecessary IPC requests with `\"--json\"` or `\"thread\"` as resource IDs (returning backend `not_found`/validation errors instead of `unsupported_command`), and typos in `agent effect <verb> --stdin --json` or extra flags on `agent resolve --stdin ... --json` produce the misleading error `stdin_required` (\"this command requires JSON on standard input (--stdin)\"), confusing agent hosts and operators.",
+   "location": "src/cli.rs:3335-3455 (route_agent)",
+   "recommendation": "In `route_agent`:\n1. Require `args.first().map(String::as_str) == Some(operation)` so `--json` cannot precede the verb and duplicate `--json` cannot be accepted as a positional ID; reject duplicate `--json` and reject `--`-prefixed `args[1]` for `thread` and `receipt` (or validate `thread_id` as a UUID as `claim`/`renew`/`release` already do, while rejecting `--`-prefixed values for `receipt`).\n2. For `effect` and `resolve`, return `ErrorBody::stdin_required()` only when `--stdin` is missing from `args` (with a valid subcommand `record`/`resolve` for `effect`), and return `ErrorBody::unsupported_argument()` for unknown `effect` verbs or extra/malformed arguments.",
+   "regression_risk": "low",
+   "reproduction": "1. Call `route(&[\"agent\", \"thread\", \"--json\", \"--json\"], true)` -> returns `Route::AgentThread(\"--json\")` instead of `Route::Failure`.\n2. Call `route(&[\"agent\", \"--json\", \"thread\", \"--json\"], true)` -> returns `Route::AgentThread(\"thread\")` instead of `Route::Failure`.\n3. Call `route(&[\"agent\", \"receipt\", \"--json\", \"--json\"], true)` -> returns `Route::AgentReceipt(\"--json\")` instead of `Route::Failure`.\n4. Call `route(&[\"agent\", \"effect\", \"bogus\", \"--stdin\", \"--json\"], true)` -> returns `Route::Failure(ErrorBody { code: \"stdin_required\", ... })` instead of `unsupported_command`.",
+   "root_cause": "`route_agent` relies on ad-hoc slice-length matching without calling `flags_are_clear`, without verifying that `args[0]` is the verb, and with a catch-all `stdin_required` fallback on `effect` and `resolve`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "Incomplete fix of CLI2-006: `route_agent` accepts `--json` as positional ID for `thread`/`receipt` and misreports unknown `effect`/`resolve` args as `stdin_required`",
+   "tradeoffs": "Rejecting `--`-prefixed operation IDs in `agent receipt` could theoretically affect an external caller that chose an operation ID starting with `--`, though operation IDs are documented as UUIDs/opaque tokens and CLI flags in Postquay already reserve the `--` prefix via `flags_are_clear` and `parse_command_args`.",
+   "verification": "Add unit tests in `src/cli.rs` asserting `agent thread --json --json`, `agent --json thread --json`, `agent receipt --json --json`, `agent effect bogus --stdin --json`, and `agent resolve --stdin --extra --json` all fail with `unsupported_command` (and that `agent effect record --json` and `agent resolve --json` still fail with `stdin_required`)."
+  }
+ ],
+ "limitations": [
+  "The review environment is read-only with no shell or network access, so cargo build, cargo test, live CLI/daemon runs, PTY/TTY confirmation tests, and real coding-agent host runs could not be executed.",
+  "The named regression test `a_launcher_outlives_its_program` cited for CLI2-005 in review-context/findings.md was not located in the integration test files read (tests/session.rs, tests/cli.rs, tests/onboard.rs), although the production signal-handling and session-revocation code in src/session.rs and src/cli.rs was verified in full.",
+  "macOS-only shared-memory handle behavior and live coding-agent host integrations (Codex, Claude Code, Antigravity, OpenCode, OMP) could only be audited statically."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "Strong fail-closed session boundary: approved agent sessions pass capabilities exclusively through a read-only inherited fd 3 (sealed memfd on Linux, unlinked read-only POSIX shm on macOS) and block all operator commands before routing, with signal forwarding and guaranteed session revocation on exit.",
+  "Consistent, unified error/exit-code mapping via domain::exit_code_for shared across CLI and daemon responses, with human-readable explanations on TTYs and strict single-line JSON envelopes for agents and `--json` callers.",
+  "Thorough path, symlink, lock, and manifest-integrity handling in src/skills.rs (plan/install/update/uninstall) with atomic renames, lock-wait retries, and manifest-scoped default targeting that protects unrelated user files.",
+  "Clean onboarding and multi-organisation ergonomics in src/cli/onboard.rs and src/cli/server_admin.rs, with bounded masked invitation input using an RAII RawMode guard, strict stdin field allowlists in src/contract.rs, and accurate up-to-date skills and operator guides aligned with the shipped surface.",
+  "High fix quality across prior review cycles: 23 of 26 earlier CLI/agent findings are cleanly and completely resolved in code and tests, with only three narrow edge gaps remaining (CLI4-001..CLI4-003)."
+ ],
+ "summary": "Completed Cycle 4 specialist review (pass 6-cli-agents) of Postquay's CLI, onboarding, server admin CLI, skills manager, session launcher, skills/prompts assets, and operator/agent documentation. Verified all 26 earlier CLI/agent findings in the current code: 23 are completely fixed (with CLI2-005 code verified though its named test was not located in the read test files), and 3 have narrow remaining gaps reported as CLI4-001 (P2: `wake configure --enable --json` still prompts and blocks on a TTY because `wake_command` checks `io::stdin().is_terminal()` instead of `may_ask()` while `route_wake` requires `--json`), CLI4-002 (P3: contradictory/inapplicable flags still silently ignored in `channel create --team-open` without `--profile`, `here --local --profile`, and `server approve --organisation`), and CLI4-003 (P3: `route_agent` accepts `--json` as positional ID for `thread`/`receipt` and returns `stdin_required` for unknown `effect` verbs or extra `resolve` flags when `--stdin` is present). No P0/P1 release blockers were found in this area."
+}

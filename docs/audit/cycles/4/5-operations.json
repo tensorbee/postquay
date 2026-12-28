@@ -1,0 +1,399 @@
+{
+ "checks_run": [
+  "Static code audit only (read-only sandbox with no shell or network access): no cargo build/test, python3 scripts/verify.py, cargo-deny, npm test/build, sh -n, shellcheck, or live install/update/backup execution was performed.",
+  "Verified all 42 earlier operations and supply-chain finding IDs (PQ-013, PQ-019, PQ-023, PQ-030, PQ-032, PQ-061, PQ-069, PQ-070, PQ-071, PQ-072, PQ-073, PQ-078, PQ-079, PQ-081, OPS-01..12, TEST-01, BUILD-01, OPS2-01..09, OPS3-01..05) directly against current source files and regression tests.",
+  "Fresh end-to-end static review across backup/restore, purge reconciliation, self-update/rollback/uninstall, doctor, login supervisor, legacy bridge/import/cutover, POSIX installer, deployment scripts/units, release tooling, CI workflows, lockfiles, and release documentation."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "PQ-013",
+   "note": "Verified fixed. src/server/purge.rs skips RETIREMENTS in advance_deleting, subtracts RETIREMENTS from live_rows in verify, and deletes message_retirements + inserts channel_tombstones in one Immediate transaction; src/backup.rs::run_deletions reads both inside one unchecked_transaction() snapshot. Regression test a_purge_always_leaves_proof_of_what_was_deleted (src/server/purge.rs:3607-3651) asserts (kept, tombstones) == (1, 0) on every step until Completed flips it to (0, 1)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-019",
+   "note": "Verified fixed. deny.toml defines allowlisted licenses, bans, and documented advisory ignores; .github/workflows/preview.yml runs pinned cargo-deny 0.19.6 with SHA-256 verification in the dependencies job."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Verified fixed. web/vite.config.ts sets apply: 'build' on the fontLicence plugin so vitest (npm test) does not rewrite web/dist/licences.txt."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-030",
+   "note": "Verified fixed. src/backup.rs::merge_deletions validates deletion_owner (org_id/thread_id) and src/server/purge.rs::check_deletion checks org_id and thread_id against channels, channel_tombstones, messages, and message_retirements before deleting. Covered by deletion_records_that_disagree_about_the_owner_are_refused (src/backup.rs) and a_contradictory_deletion_record_deletes_nothing (src/server/purge.rs:4377-4435)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-032",
+   "note": "Verified fixed. src/backup.rs::restore_into clears web_sessions, web_links, passkey_challenges, and approvals, revokes invites and invitations, and consumes lifecycle_tickets, retention_previews, and transition_previews. Covered by restore_applies_revocations_ends_sessions_and_expires_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-061",
+   "note": "Verified fixed. packaging/install.sh:121-123 retries printf once in info() and ignores write failure (|| :). Covered by an_install_finishes_when_its_progress_cannot_be_printed in tests/installer.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-069",
+   "note": "Verified fixed. deploy/README.md and deploy/rollback.md run restore as root with --deletions and chown -R postquay:postquay /var/lib/postquay; deploy/provision.sh creates /var/lib/postquay-backups; src/backup.rs reports an actionable error if the parent directory is unwritable. Covered by tests/test_deploy.py::test_every_documented_restore_can_run."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-070",
+   "note": "Verified fixed. src/self_update.rs::may_migrate checks manifest.local_schema_max > journal_schema(state_dir)? and snapshots after stop_service_and_wait. Covered by an_update_that_may_change_the_journal_copies_it_first in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-071",
+   "note": "Verified fixed. src/service.rs:254-262 compares current_release() and is_superseded() after recover_pending_before_start, drops the lock, and calls self_update::continue_as_current() (exec on Unix). Covered by a_start_that_finishes_an_update_runs_the_new_program in tests/self_update.rs. (Distinct pause-clearing bug during this recovery path is reported as OPS4-01.)"
+  },
+  {
+   "depth": "full",
+   "module": "PQ-072",
+   "note": "Verified fixed. Failed snapshot, activate, and health paths in src/self_update.rs::run_update, finish_replacement, and rollback call restart_prior_service. Covered by a_failed_update_starts_the_previous_service_again and a_rollback_without_its_copy_leaves_the_service_running in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-073",
+   "note": "Verified fixed. STOP_TIMEOUT is 30s and wait_until_stopped (src/self_update.rs:2833-2854) acquires ipc::acquire_lock(state_dir) to prove daemon exit before returning service_still_running. Covered by a_service_that_holds_its_lock_counts_as_running in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-078",
+   "note": "Verified fixed. UpdateState::was_previous allows re-installing the rolled-back release without triggering release_replay, and install.sh::check_release_order mirrors it. Covered by the_updater_knows_what_the_installer_did in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-079",
+   "note": "Verified valid deferral. deny.toml documents RUSTSEC-2026-0724 in zbus 4.4.0 via keyring 3.6.3 / secret-service 4.0.0; src/client/credential.rs:42-88 opens a fresh keyring::Entry per call without reusing a D-Bus connection across privilege boundaries, and keyring 3.x has no zbus 5 release yet."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-081",
+   "note": "Verified fixed. src/doctor.rs::holds_state treats a state directory containing only updates/ as fresh, and src/self_update.rs::write_health creates state_dir with mode 0700. Covered by doctor_accepts_a_computer_that_was_only_updated in tests/doctor.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-01",
+   "note": "Verified fixed. src/doctor.rs:297-305 and updates_check read install.json, updates/pending.json, and updates/state.json from self_update::managed_install_root(). Covered by doctor_reads_the_record_of_the_installed_release in tests/doctor.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-02",
+   "note": "Verified fixed. src/self_update.rs::doctor_check_bounds (lines 2945-2984) reads value.get(\"data\") and enforces ok, protocol_major, schema_version, and no check with status == \"fail\". Covered by the_new_version_must_report_that_it_is_healthy in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-03",
+   "note": "Verified fixed. src/self_update.rs::update (lines 1647-1673) calls release::verify_metadata_bytes_with_rotation before checking whether record.release_version and release_seq are already current. Covered by old_metadata_never_passes_for_being_up_to_date in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-04",
+   "note": "Verified fixed. src/supervisor.rs resolves the login executable via self_update::login_executable (src/self_update.rs:138-143), pointing at <install_root>/current/postquay on Linux and macOS. Covered by a_login_item_follows_the_current_release in src/supervisor.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-05",
+   "note": "Verified fixed. src/legacy/adapter.rs maps standalone status recipients via peer_role(sender_role) (OWNER <-> INFRA). Covered by a_status_from_either_role_goes_to_the_other in src/legacy/adapter.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-06",
+   "note": "Verified fixed. packaging/install.sh handles key-order-independent path_edit in preserve_path_edit, validates --base-url against backslashes/quotes/spaces/control chars, and checks updates/state.json in check_release_order. Covered by tests/installer.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-07",
+   "note": "Verified fixed. src/self_update.rs::rollback and rollback_preview acquire the update lock, call recover_pending_locked, and re-read install.json and UpdateState. Covered by an_interrupted_update_can_be_rolled_back in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-08",
+   "note": "Verified fixed. src/backup.rs::create_set bounds Busy/Locked retries at BUSY_LIMIT (30s) and Lease::renew skips rewrites within LEASE_RENEW_SECONDS (60s). Covered by a_second_backup_refuses_while_a_lease_is_held_and_an_expired_lease_is_cleared."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-09",
+   "note": "Verified fixed. src/server/check.rs compares against SCHEMA_VERSION (18), and deploy/pilot-check.sh default and --help both specify 18."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-10",
+   "note": "Verified fixed. .github/workflows/release.yml and preview.yml pin actions by full commit SHA, manylinux containers by @sha256, rustup-init 1.28.2 with SHA-256 verification, Rust 1.98.1, and SOURCE_DATE_EPOCH; release.yml gates builds on preview.yml (needs: check)."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-11",
+   "note": "Verified fixed. src/server/migrate.rs::validate_objects checks for index events_work_transferred when version >= 18."
+  },
+  {
+   "depth": "full",
+   "module": "OPS-12",
+   "note": "Verified partly fixed and rejection accurate. tungstenite is unified to 0.29.0 in Cargo.lock (removing 0.24.0, thiserror 1.0, and utf-8). Remaining duplicates (rand 0.8.8/0.9.5, security-framework 2.11.1/3.7.0, and optional dbus-secret-service in keyring 3.6.3) are upstream/transitive; Cargo.toml selects async-secret-service so libdbus-sys is not compiled on Linux."
+  },
+  {
+   "depth": "full",
+   "module": "TEST-01",
+   "note": "Verified fixed. scripts/verify.py runs npm test and npm run build and verifies web/dist is unchanged when npm and web/node_modules are available."
+  },
+  {
+   "depth": "full",
+   "module": "BUILD-01",
+   "note": "Verified fixed. release.yml pins actions/containers/rustup-init/Rust, sets SOURCE_DATE_EPOCH, calls preview.yml before build, and docs/release/RELEASE_CANDIDATE.md & RELEASE_DECISION.md include the schema 18/20 banner."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-01",
+   "note": "Verified fixed. Same exec handoff as PQ-071 in src/service.rs:254-262 and src/self_update.rs::continue_as_current, verified by a_start_that_finishes_an_update_runs_the_new_program. (Separate pause-state retention defect reported as OPS4-01.)"
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-02",
+   "note": "Verified fixed. UpdateState::follow_installer syncs state.json from install.json and install.sh::check_release_order consults updates/state.json. Covered by the_updater_knows_what_the_installer_did in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-03",
+   "note": "Verified fixed. src/doctor.rs uses self_update::managed_install_root() for install.json and updates/. Covered by doctor_reads_the_record_of_the_installed_release in tests/doctor.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-04",
+   "note": "Verified fixed. Both rollback() and rollback_preview() recover pending updates before reading install/update state. Covered by an_interrupted_update_can_be_rolled_back in tests/self_update.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-05",
+   "note": "Verified fixed. src/backup.rs bounds busy retries and throttles lease renewals. Covered by backup unit tests."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-06",
+   "note": "Verified fixed. src/self_update.rs::restore_snapshot verifies sha256_file(&temp) == sha256 before renaming over journal.sqlite, and rollback() restarts prior service on error. Covered by only_an_intact_copy_replaces_the_journal and a_rollback_without_its_copy_leaves_the_service_running."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-07",
+   "note": "Verified rejection on paused daemon is accurate: src/service.rs:6470-6488 reports state=\"running\", paused=true for a paused daemon, so uninstall() stops reachable paused daemons. However, uninstall() still skips checking service.lock when IPC fails or returns stopped; that distinct lock-check gap is reported as OPS4-03."
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-08",
+   "note": "Verified fixed. src/legacy/cutover.rs::build_export emits messages parent-first against sent = share_ids | ordered_ids and quarantines unorderable replies as missing_parent. Covered by a_reply_leaves_after_its_parent_or_not_at_all (src/legacy/cutover.rs:2548-2660). (Separate missing legacy_ingest/legacy_publish exclusion bug is reported as OPS4-02.)"
+  },
+  {
+   "depth": "full",
+   "module": "OPS2-09",
+   "note": "Verified fixed. DEFAULT_BASE_URL is https://tensorbee.github.io/postquay across src/self_update.rs and packaging/install.sh; release.yml and preview.yml enforce pinned builds and cargo-deny."
+  },
+  {
+   "depth": "full",
+   "module": "OPS3-01",
+   "note": "Verified fixed. src/self_update.rs::finish_replacement applies trust rotation only after doctor_check passes and apply_pending_rotation skips already-applied rotation_seq. Covered by a_failed_update_with_new_keys_can_be_repeated_and_uninstalled and a_signed_rotation_is_persisted_and_used_for_the_next_release."
+  },
+  {
+   "depth": "full",
+   "module": "OPS3-02",
+   "note": "Verified fixed. src/backup.rs::restore_into calls claims::end_claims_of_closed_sessions and ends coordinator_leases. Covered by restore_applies_revocations_ends_sessions_and_expires_uploads."
+  },
+  {
+   "depth": "full",
+   "module": "OPS3-03",
+   "note": "Verified fixed. packaging/install.sh::do_uninstall runs require_purge_consent, stop_owned_service (with 30s service.lock wait via flock/lockf and refusal under --purge-data when no binary remains), remove_owned_login_unit, and fallback_uninstall. Covered by fallback_uninstall_erases_data_only_when_it_may_and_can and fallback_uninstall_waits_for_the_service_to_end in tests/installer.rs."
+  },
+  {
+   "depth": "full",
+   "module": "OPS3-04",
+   "note": "Verified fixed. src/supervisor.rs::uninstall_for_install and packaging/install.sh::remove_owned_login_unit verify the unit/plist points inside the owning install_root before removal. Covered by only_the_install_that_registered_it_removes_the_login_item and fallback_uninstall_keeps_the_login_item_of_another_install."
+  },
+  {
+   "depth": "full",
+   "module": "OPS3-05",
+   "note": "Verified fixed. deploy/pilot-check.sh default and --help both specify schema 18 matching src/server/check.rs."
+  },
+  {
+   "depth": "full",
+   "module": "src/backup.rs",
+   "note": "Read all 4,165 lines (backup create, restore, deletions export, age encryption wrapper, lease management, tests)."
+  },
+  {
+   "depth": "full",
+   "module": "src/self_update.rs",
+   "note": "Read all 3,734 lines (install record, snapshot, uninstall, update, recovery, rollback, rotation, health checks, tests). Found OPS4-01, OPS4-03, OPS4-04."
+  },
+  {
+   "depth": "full",
+   "module": "src/release.rs",
+   "note": "Read all 992 lines (manifest/signature/rotation/trust-store verification)."
+  },
+  {
+   "depth": "full",
+   "module": "src/doctor.rs",
+   "note": "Read all 1,487 lines (install, state, journal, service, profile/channel/disk/login/updates checks, bundle writer). Found interaction for OPS4-04."
+  },
+  {
+   "depth": "full",
+   "module": "src/supervisor.rs",
+   "note": "Read all 1,061 lines (systemd user unit and macOS launchd plist generation, ownership checks, uninstall)."
+  },
+  {
+   "depth": "full",
+   "module": "src/legacy/",
+   "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, adapter.rs (all 3,064 lines), cutover.rs (all 2,672 lines), and all implementation code of import.rs and inventory.rs (remaining tail lines of import.rs/inventory.rs are unit tests). Found OPS4-02."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/check.rs & src/server/config.rs",
+   "note": "Read both files completely (575 and 697 lines)."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/mod.rs, fs.rs, migrate.rs, purge.rs, uploads.rs",
+   "note": "Read startup/deletion reconciliation/sweep/shutdown in mod.rs (lines 1-800), fs.rs (lines 1-800 of 860), migrate.rs migrations and validate_objects (lines 1-800), purge.rs (all 4,437 lines), and uploads.rs (lines 1-800, 1100-1900 covering active_leases, sweep_plan, apply_sweep, headroom). Remaining lines are unit tests and unrelated route helpers."
+  },
+  {
+   "depth": "partial",
+   "module": "src/service.rs, src/lifecycle.rs, src/ipc/unix.rs, src/client/credential.rs, src/cli.rs",
+   "note": "Read lifecycle.rs and credential.rs completely; read ipc/unix.rs locking/transport (lines 1-300); read service.rs run_foreground/run_daemon/IPC lifecycle handlers (lines 1-450, 801-4000, 5400-6600); read cli.rs routing/handlers for backup, self, doctor, service, uninstall, legacy, help, and tests (lines 1-1600, 1601-4800, 5401-7613). Unread portions are unrelated domain handlers (sync/coordination/tui)."
+  },
+  {
+   "depth": "full",
+   "module": "packaging/ & deploy/",
+   "note": "Read packaging/install.sh (all 1,340 lines) and all files in deploy/ (provision.sh, pilot-check.sh, postquay.service, Caddyfile.template, firewall.nft, server.toml.template, README.md, rollback.md)."
+  },
+  {
+   "depth": "full",
+   "module": "scripts/ & .github/workflows/",
+   "note": "Read scripts/release.py, verify.py, sprint_workflow.py, sync_agent_skills.py, and .github/workflows/release.yml and preview.yml completely. Found OPS4-05."
+  },
+  {
+   "depth": "partial",
+   "module": "Cargo.toml, Cargo.lock, build.rs, deny.toml, web/package.json, web/package-lock.json, web/vite.config.ts",
+   "note": "Read Cargo.toml, build.rs, deny.toml, web/package.json, and web/vite.config.ts completely. Audited security-relevant and duplicate entries in Cargo.lock (lines 600-800, 1001-2400, 2900-3723); skimmed web/package-lock.json header/top packages (lines 1-200 of 4,564) \u2014 full npm vulnerability audit could not run offline."
+  },
+  {
+   "depth": "full",
+   "module": "docs/publishing.md, docs/installation.md, docs/release/, docs/hld/17-keys-and-web-app.md",
+   "note": "Read all files completely; also read docs/system.md (first 46 KB)."
+  },
+  {
+   "depth": "full",
+   "module": "tests/ (operations suites)",
+   "note": "Read tests/self_update.rs, tests/installer.rs, tests/doctor.rs, tests/release.rs, tests/exit_s11.rs, tests/server_purge.rs (lines 801-1886), tests/test_release.py, tests/test_installer.py, tests/test_pipe_install.py, and tests/test_deploy.py."
+  },
+  {
+   "depth": "skimmed",
+   "module": "review-context/",
+   "note": "Read findings.md, evidence.md, baseline.md, and coverage.md completely; skimmed changes.diff (lines 1-800) because all current source files in the area were inspected directly."
+  }
+ ],
+ "findings": [
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/self_update.rs:2022-2034 records pending.prior_service_state = \"running\" and calls service::pause() (persisting paused: true in lifecycle.json via src/service.rs:6489-6498 and src/lifecycle.rs:67-76) before stopping the daemon and swapping current. When postquay service start recovers an interrupted update, src/service.rs:255 calls self_update::recover_pending_before_start(&state), which calls recover_pending_locked(&root, state, /*spawn_service=*/false) (src/self_update.rs:1744). Inside finish_replacement (src/self_update.rs:2265-2267), unpausing is gated on `if spawn_service && prior == \"running\" { let _ = service::resume(); }`, and on health-check failure restart_prior_service (src/self_update.rs:2898) also returns immediately when spawn == false. Because spawn_service is false, paused: true is never cleared. src/service.rs:256-262 then execs current/postquay service start, whose run_daemon (src/service.rs:369) clears manual_stop on explicit_start but intentionally preserves paused across restarts.",
+   "id": "OPS4-01",
+   "impact": "After any crash, power loss, or kill during self update of a running service followed by postquay service start (or supervisor restart), the recovered service boots into state=\"running\", paused=true and rejects sends, replies, and scheduling with service_paused indefinitely until the operator manually discovers the state and runs postquay service resume.",
+   "location": "src/self_update.rs:2265-2267 (finish_replacement), src/self_update.rs:2897-2905 (restart_prior_service), src/service.rs:254-262 (run_foreground)",
+   "recommendation": "When !spawn_service && prior == \"running\" in finish_replacement (both on commit and on health-check rollback) and on snapshot/activate rollback in run_update, clear paused directly in lifecycle.json via crate::lifecycle::Lifecycle::load(state_dir) and set_paused(false) (safe because service start holds service.lock exclusively and no daemon is serving). In src/service.rs::run_foreground, reload lifecycle from disk after recover_pending_before_start in case recovery rolled back and continues in the same process without exec.",
+   "regression_risk": "low",
+   "reproduction": "1. Start an unpaused managed Postquay service (postquay service start; lifecycle.json has paused=false). 2. Run postquay self update --yes against a new release and kill the updater once updates/pending.json reaches phase=\"replaced\" (or snapshot_taken / service_started / health_checked), after service::pause() wrote paused=true to lifecycle.json. 3. Run postquay service start to recover the update. 4. Query postquay service state: state is \"running\" but paused is true, even though prior_service_state was \"running\" and the user never paused the service.",
+   "root_cause": "self_update uses durable service::pause() (which persists paused=true across restarts in lifecycle.json) as a transient update barrier, but finish_replacement and rollback helpers only call service::resume() when spawn_service is true, omitting the !spawn_service path used by service start recovery.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "Interrupted self update recovered by service start leaves service permanently paused",
+   "tradeoffs": "Directly clearing lifecycle.paused under the held service.lock couples self_update recovery to Lifecycle::load/set_paused, but avoids IPC deadlocks against a not-yet-listening daemon while preserving explicit user pauses (where prior_service_state == \"paused\").",
+   "verification": "Add a regression test in tests/self_update.rs starting an unpaused service, killing self update at phase=\"replaced\" (and also simulating a failed health check on recovery), running service start, and asserting postquay service state reports state==\"running\" and paused==false."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/legacy/cutover.rs:1524-1620, build_export calls provenance_rows(connection, &row.channel_id) (which queries only legacy_import_messages, lines 906-912) and skips only messages in provenance (line 1586). Every other message in the channel is pushed to `local` and checked against `if share_ids.contains(&message_id)` (line 1611), pushing QuarantineItem { reason: REASON_ID_COLLISION }. However, messages exchanged while the live legacy adapter was attached are recorded in legacy_ingest (peer messages) and legacy_publish (state = 'published', local messages), NOT in legacy_import_messages: import.rs::existing_messages (src/legacy/import.rs:970-1050) skips them during import-delta, cutover::compare uses evidence_rows (src/legacy/cutover.rs:1068-1155) across all three tables so parity passes, and adapter::messages_on_share (src/legacy/adapter.rs:1286-1300) explicitly unions all three tables.",
+   "id": "OPS4-02",
+   "impact": "On any channel that exchanged messages through the live legacy adapter before cutover, running legacy cutover rollback-export falsely flags every pre-cutover live-ingested and live-published message as an id_collision in quarantine.json and legacy_quarantine, corrupting operator rollback audit/quarantine reports and obscuring real post-cutover export anomalies.",
+   "location": "src/legacy/cutover.rs:1524-1620 (build_export)",
+   "recommendation": "In build_export, replace the provenance_rows-only filter with evidence_rows(connection, &row.channel_id, &row.role_map, &journal)? and skip messages whose evidence matches the verified share scan (evidence_matches), matching compare() and adapter::messages_on_share(). Genuine unmatched ID collisions remain quarantined as id_collision.",
+   "regression_risk": "low",
+   "reproduction": "1. Attach a local channel to a legacy share (postquay legacy attach). 2. Ingest a peer message (creates row in messages + legacy_ingest) and send/publish a local message (creates row in messages + legacy_publish with state='published'). 3. Run cutover plan -> freeze -> import-delta -> parity (passes) -> activate. 4. Run legacy cutover rollback-export --channel NAME --out DIR --json. 5. Inspect DIR/quarantine.json and legacy_quarantine: both pre-cutover share messages appear as id_collision.",
+   "root_cause": "build_export was written against legacy_import_messages alone and was not updated to use the three-source share evidence model (legacy_import_messages, legacy_ingest, published legacy_publish) used by import.rs, adapter::messages_on_share, and cutover::compare.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "legacy cutover rollback-export falsely quarantines all live-ingested and live-published share messages as id_collision",
+   "tradeoffs": "Calling evidence_rows recomputes published_manifest_digest for published rows during export planning, which is already done during parity and bounded to the channel's journal rows; it preserves strict digest verification so a genuine conflicting message with the same ID is still quarantined.",
+   "verification": "Add a unit test in src/legacy/cutover.rs (and/or integration test) seeding messages in legacy_ingest and legacy_publish (state='published') alongside matching entries in ShareScan, running build_export, and asserting zero id_collision quarantine items while a mismatched-digest local message with a share ID is still quarantined as id_collision."
+  },
+  {
+   "category": "reliability-recovery",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/self_update.rs:765-774 only calls stop_service_and_wait(&running) when `service::state()` returns Ok(value) with value[\"data\"][\"state\"] == \"running\". However, src/service.rs:1520-1526 maps ServiceError::Unavailable (e.g., daemon holding service.lock during startup before AcceptLoop binds the socket, during shutdown while flushing WAL after closing the socket, or with a missing socket) to stopped_state_value() (\"state\":\"stopped\"), and maps an unresponsive/busy daemon to Err(ServiceError::ClientTimeout). In all these cases uninstall() skips stop_service_and_wait and immediately unlinks owned binaries and (with --purge-data --yes) calls fs::remove_dir_all(&state) (lines 809-817) while the daemon still holds service.lock. Moreover, packaging/install.sh:1132 delegates install.sh --uninstall directly to current/postquay uninstall, bypassing install.sh's own service.lock wait in stop_owned_service (lines 1058-1068).",
+   "id": "OPS4-03",
+   "impact": "Running postquay uninstall (or install.sh --uninstall), especially with --purge-data --yes, while the local daemon is starting, shutting down, busy/timed out, or missing its IPC socket can delete the executable and recursively remove the state directory out from under a live daemon still writing journal.sqlite, risking SQLite corruption or orphaned processes.",
+   "location": "src/self_update.rs:765-774 (uninstall)",
+   "recommendation": "After requesting an IPC stop when service::state() reports running, resolve state_dir (without creating it) and if state_dir.join(ipc::LOCK_FILE).exists(), unconditionally call wait_until_stopped(&state_dir, STOP_TIMEOUT)? (matching PQ-073 in self update and OPS3-03 in install.sh) before removing any binaries or purging state_dir.",
+   "regression_risk": "low",
+   "reproduction": "1. Hold an exclusive file lock on <POSTQUAY_HOME>/service.lock (simulating a starting, shutting-down, or wedged daemon with no reachable IPC socket). 2. Run current/postquay uninstall --purge-data --yes --json. 3. service::state() returns state=\"stopped\", uninstall skips stop_service_and_wait(), unlinks the managed installation, and calls remove_dir_all(<POSTQUAY_HOME>) while the lock is still held.",
+   "root_cause": "self_update::uninstall trusted IPC reachability (service::state()) as proof that no daemon is running instead of checking the authoritative service.lock used by self_update::wait_until_stopped and install.sh::stop_owned_service.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "postquay uninstall does not check service.lock when IPC is unavailable or times out, allowing binary and data deletion under a live daemon",
+   "tradeoffs": "Checking service.lock adds a fast non-blocking try_lock probe when service.lock exists and blocks up to STOP_TIMEOUT (30s) only if a process genuinely holds the lock; checking file existence first preserves fresh-install behavior without creating state_dir.",
+   "verification": "Add a test in tests/self_update.rs that acquires an exclusive lock on <POSTQUAY_HOME>/service.lock without starting an IPC listener, runs postquay uninstall --purge-data --yes --json, and asserts it fails with service_still_running while leaving install.json, binaries, and state intact."
+  },
+  {
+   "category": "operations-diagnostics",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "packaging/install.sh:881-885 writes \"trust_store\":{\"path\":\".../trust/keys.json\",\"expires_at\":\"<initial manifest expires_at>\"} into install.json (365 days from initial release build). In src/self_update.rs:3294-3325, update_install_record updates version, release_version, release_seq, previous_release, updated_at, and owned_files (including trust/keys.json's SHA-256), but never updates trust_store.expires_at (manifest.expires_at is not even passed into update_install_record). src/doctor.rs:580-605 reads trust_store.expires_at from install.json and warns trust_store_expired once expiry <= now_seconds().",
+   "id": "OPS4-04",
+   "impact": "Every managed installation that stays up to date via postquay self update (including after signed key rotations) permanently emits `install: warn (trust_store_expired) trust store expired` in postquay doctor once 365 days pass from the very first install.sh run, misleading operators and degrading diagnostic trust.",
+   "location": "src/self_update.rs:3294-3325 (update_install_record), src/self_update.rs:2297-2305 (finish_replacement), src/doctor.rs:580-605 (install_check)",
+   "recommendation": "Pass manifest.expires_at to update_install_record and update trust_store.expires_at when committing a verified self update (matching install.sh's semantics), and consider having doctor::install_check also inspect active keys' not_after fields in trust/keys.json so rotated key expiries are accurately reflected.",
+   "regression_risk": "low",
+   "reproduction": "1. Install release 0.1.0 whose manifest expires_at is T1 via install.sh; install.json records trust_store.expires_at = T1. 2. Run postquay self update --yes to release 0.1.1 whose manifest expires_at is T2 > T1 (with or without a key rotation). 3. Inspect install.json: trust_store.expires_at is still T1. Once clock passes T1 (while still well before T2), postquay doctor warns trust_store_expired.",
+   "root_cause": "update_install_record refreshed trust/keys.json's digest in owned_files but omitted updating the trust_store.expires_at field that install.sh sets and doctor.rs checks.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "self update never refreshes trust_store.expires_at in install.json, causing permanent false trust_store_expired warnings in doctor",
+   "tradeoffs": "Updating trust_store.expires_at from the newly verified manifest preserves install.json's schema and requires no migration; on rollback, either retaining the recorded manifest expiry or reading trust/keys.json avoids reverting to a stale expiry.",
+   "verification": "Add a test in tests/self_update.rs updating from a release expiring in 2030 to one expiring in 2099 and asserting install.json's trust_store.expires_at updates to 2099 (and that doctor reports trust store present and unexpired)."
+  },
+  {
+   "category": "supply-chain-ci",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "docs/installation.md:30 states \"The rotation stays on the mirror for computers that still need it; one that the pinned store already has is passed over and changes nothing\", and src/self_update.rs:1563-1575 fetches {target}/stable/rotation.json and rotation.json.sig during self update. However, .github/workflows/release.yml:162-164 executes `rm -rf public/*/stable` followed by `cp -R site/. public/`, while scripts/release.py only writes manifest.json{,.sig}, stable.json{,.sig}, and the archive into site/*/stable/. Any rotation.json and rotation.json.sig placed in public/*/stable/ are deleted on the next tag publish.",
+   "id": "OPS4-05",
+   "impact": "After a signing-key rotation, the very next tag release published by release.yml deletes stable/rotation.json and rotation.json.sig from GitHub Pages. Any existing installation that skipped the intermediate release can no longer discover the key rotation via postquay self update and fails closed with release_unverified (exit 8).",
+   "location": ".github/workflows/release.yml:162-167 (publish job)",
+   "recommendation": "Preserve existing rotation.json and rotation.json.sig across stable refreshes in release.yml (or add an explicit rotation input to scripts/release.py and release.yml so rotation files are included in site/*/stable/ and exercised by the try job before publishing).",
+   "regression_risk": "low",
+   "reproduction": "1. Publish a release signed by a rotated key with public/<target>/stable/rotation.json and rotation.json.sig on gh-pages. 2. Push the next release tag vX.Y.Z to trigger .github/workflows/release.yml. 3. The publish job runs `rm -rf public/*/stable` and `cp -R site/. public/`, removing rotation.json and rotation.json.sig from gh-pages. 4. An older client still pinning the pre-rotation key runs postquay self update and fails with release_unverified (exit 8).",
+   "root_cause": "release.yml wipes the entire public/*/stable directory before copying site/ and neither preserves prior rotation artifacts nor generates them via scripts/release.py.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "release.yml wipes public/*/stable on each publish, deleting rotation.json and breaking self update for lagging clients after key rotation",
+   "tradeoffs": "Preserving rotation.json{,.sig} (or passing a rotation file explicitly) adds minor publish-script logic, and requires ensuring a superseded rotation is replaced rather than left stale when a second rotation occurs.",
+   "verification": "Extend tests/test_release.py (and a workflow/dry-run check) to verify that republishing stable retains or explicitly copies rotation.json and rotation.json.sig and that a client pinned to the pre-rotation key can still update across two subsequent releases."
+  }
+ ],
+ "limitations": [
+  "Read-only static audit without shell or network access: no code compilation, cargo test, python unittest, scripts/verify.py, sh -n, shellcheck, or runtime fault-injection drills could be executed. All test existence and assertion checks were verified by reading test sources and review-context/evidence.md.",
+  "No live vulnerability database query (cargo-deny / npm audit) could be run offline; supply-chain review relied on Cargo.toml, Cargo.lock, deny.toml, web/package.json, skimmed web/package-lock.json, and CI workflow configuration.",
+  "Platform execution on macOS (Intel/Apple Silicon), Linux arm64, and live HTTPS/GitHub Pages deployment remains unverified in this checkout, consistent with the residual gates recorded in docs/release/RELEASE_DECISION.md."
+ ],
+ "release_blockers": [],
+ "strengths": [
+  "All 40 previously fixed operations and supply-chain findings (plus 2 accurately justified deferral/rejections: PQ-079 and OPS-12) were verified in the current code with targeted, fail-capable regression tests; none of the earlier fixes regressed.",
+  "Release verification and supply-chain hygiene are strong: Ed25519 OpenSSH sshsig verification before extraction in both POSIX install.sh and Rust ssh-key verifier, fail-closed trust-store merging, deferred rotation persistence until post-health-check commit, pinned GitHub Actions SHAs, digest-pinned manylinux containers, SHA-256-verified rustup-init 1.28.2 and cargo-deny 0.19.6, and reproducible tar/gzip packaging via SOURCE_DATE_EPOCH.",
+  "Backup/restore and purge reconciliation enforce strong durability and privacy invariants: transactional SQLite online backup with maintenance leases that block blob reclamation, owner-checked deletion reconciliation preventing resurrection of purged channels or retired messages, clearing of sessions/links/challenges/approvals/claims/leases on restore, and content-free diagnostics across doctor, backup, purge, and legacy commands.",
+  "Login supervisor and installer ownership boundaries are cleanly isolated: systemd units and launchd plists follow current/postquay and are only removed by the install root that registered them, while install.sh fallback uninstall verifies file digests, requires explicit purge consent, and waits on service.lock."
+ ],
+ "summary": "Completed specialist pass 5-operations (review cycle 4) across backup/restore, self-update/rollback/uninstall, doctor, login supervisor, legacy bridge/import/cutover, packaging, deployment, scripts, CI workflows, lockfiles, and release docs. Verified all 42 earlier operations/supply-chain findings: 40 are properly fixed with targeted regression tests, and PQ-079 (zbus/keyring deferral) and OPS-12 (upstream transitive duplicates) remain accurately justified (while OPS2-07's rejection is accurate for reachable paused daemons, a separate lock-check gap was identified). Fresh end-to-end review found 5 remaining actionable defects (3 P2, 2 P3) and no P0/P1 release blockers: (1) OPS4-01 (P2): service start recovery of an interrupted self update never clears the durable paused=true flag written by run_update, leaving the recovered service permanently paused; (2) OPS4-02 (P2): legacy::cutover::build_export only excludes legacy_import_messages (ignoring legacy_ingest and published legacy_publish), falsely quarantining all pre-cutover live-bridged share messages as id_collision on rollback-export; (3) OPS4-03 (P2): self_update::uninstall trusts IPC service::state() without checking service.lock, allowing binary and --purge-data removal under a live daemon whose IPC is unreachable or timed out; (4) OPS4-04 (P3): self_update::update_install_record never refreshes trust_store.expires_at in install.json, causing permanent false trust_store_expired warnings in doctor after 365 days; (5) OPS4-05 (P3): release.yml runs rm -rf public/*/stable on each tag publish, deleting rotation.json{,.sig} needed by lagging clients after a key rotation."
+}

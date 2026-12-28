@@ -769,6 +769,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         connection
             .execute_batch(
                 "DROP INDEX events_work_transferred;
+                 DROP INDEX events_by_thread;
                  DROP TABLE passwords;
                  DROP TABLE approvals;
                  DROP TABLE web_links;

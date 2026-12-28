@@ -92,7 +92,7 @@ pub fn requester(thread: &[ThreadMessage]) -> Option<(&str, &str)> {
     Some((root.sender_agent_id.as_str(), root.account_id.as_str()))
 }
 
-fn root_of(thread: &[ThreadMessage]) -> Option<&ThreadMessage> {
+pub fn root_of(thread: &[ThreadMessage]) -> Option<&ThreadMessage> {
     thread.iter().find(|message| message.parent_id.is_none())
 }
 

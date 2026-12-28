@@ -317,3 +317,41 @@ A full review of `f4b879a` by Neon, eight passes. The reports are in [cycles/3](
 | ARCH3-004 | P2 | Each live connection kept a database connection open | architecture | fixed pending review | it borrows one for each check; `quiet_sockets_keep_no_database_open`. Rejected: a limit for the whole server, since accounts are invited and each may have at most 100 |
 | ARCH3-005 | P3 | A send with files read them before it was refused because too many were waiting | architecture | fixed pending review | it is refused first; `a_full_service_refuses_before_it_starts_remote_work` |
 | PQ-081 | P2 | After one update on a computer where the service never ran, every later update failed its health check | own test of OPS3-01 | fixed pending review | a folder that holds only the notes of an update counts as new, and the updater makes it private; `doctor_accepts_a_computer_that_was_only_updated` |
+
+## Cycle 4
+
+A full review of `1cc6297` by Neon, eight passes. The reports are in [cycles/4](cycles/4).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC4-01 | P1 | Same as the second part of SC4-001 | local core | fixed pending review | with SC4-001 |
+| LC4-02 | P1 | Same as SC4-004 | local core | fixed pending review | with SC4-004 |
+| LC4-03 | P2 | A receipt lookup that was refused held a message without consent | local core | fixed pending review | `a_refused_receipt_lookup_settles_nothing_without_consent` |
+| LC4-04 | P3 | A refused detach had already cancelled pending wakes | local core | fixed pending review | they are cancelled after the detach; `a_refused_detach_leaves_pending_wakes_alone` |
+| SC4-001 | P1 | A sign-in that the server ended was not remembered: an open connection did not hold the queue, and a restart forgot the reason | sync client | fixed pending review | `a_revoked_sign_in_holds_its_queue_and_an_expired_one_does_not`, `restore_remembers_that_the_server_ended_a_sign_in` |
+| SC4-002 | P1 | A download did not notice a disabled account and gave up on a busy server | sync client | fixed pending review | `a_download_understands_why_it_was_refused` |
+| SC4-003 | P2 | After a server restore, removals with reused numbers were missed | sync client | fixed pending review | `a_generation_regression_uses_the_generation_reason` |
+| SC4-004 | P2 | A message with files that got no answer was called failed or stayed queued | sync client | fixed pending review | it is uncertain and keeps its files; `a_message_with_files_that_got_no_answer_may_have_arrived`. The stop of the service uses the same code but has no test of its own |
+| 3SM4-01 | P1 | Work that was returned to nobody could be claimed and answered only by its first recipient | server messaging | fixed pending review | every active member may, except the one who asked; `returned_work_is_open_to_everybody_but_its_requester` |
+| 3SM4-02 | P1 | An action left by a crashed agent was not shown and could not be settled until something else marked it | server messaging | fixed pending review | `an_abandoned_action_is_shown_and_settled_before_anyone_marks_it` |
+| 3SM4-03 | P2 | A session that had gone silent could still act | server messaging | fixed pending review | one check for every action, and the client renews after a sleep; `a_session_that_went_silent_no_longer_acts`, `a_session_is_renewed_after_a_sleep_or_a_changed_clock` |
+| 3SM4-04 | P2 | A page that fell behind was not checked before it was told to reload, and one organisation could push out the notices of another | server messaging | fixed pending review | one queue per organisation; `a_page_that_fell_behind_asks_about_its_session_first` |
+| 3SM4-05 | P2 | Bytes of an upload were written before the channel was checked, and an upload in an archived channel could change | server messaging | fixed pending review | `an_upload_in_an_archived_channel_is_left_alone` |
+| OPS4-01 | P2 | A service that finished an interrupted update stayed paused | operations | fixed pending review | `a_start_that_finishes_an_update_runs_the_new_program` |
+| OPS4-02 | P2 | Moving back to the old program exported messages that were already on the share | operations | fixed pending review | the same evidence decides as for the check; `state_machine_parity_rollback_and_read_only_share` |
+| OPS4-03 | P2 | An uninstall did not wait for a service that was starting, ending or stuck | operations | fixed pending review | its lock decides; `uninstall_purge_requires_confirmation` |
+| OPS4-04 | P3 | An update kept the old end date of the signature | operations | fixed pending review | `a_start_that_finishes_an_update_runs_the_new_program` |
+| OPS4-05 | P3 | Publishing a release removed the notice of changed keys | operations | fixed pending review | `DownloadSiteTests` in `tests/test_release.py` |
+| CLI4-001 | P2 | `wake configure` refused to work without `--json` and asked a question with it | CLI and agents | fixed pending review | `local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_text`, with a real terminal |
+| CLI4-002 | P3 | Some flags without an effect were accepted | CLI and agents | fixed pending review | `an_argument_that_has_no_effect_is_refused` |
+| CLI4-003 | P3 | Some agent commands took a flag for an ID or named the wrong mistake | CLI and agents | fixed pending review | same test |
+| WT4-01 | P2 | The terminal app allowed changes in windows from 60x16 to 64x20, where nothing but a resize hint is shown | web and TUI | fixed pending review | one limit for drawing and changing; `a_window_that_hides_the_view_blocks_changes` |
+| WT4-02 | P2 | In the terminal app, a late answer for one channel was shown, or offered for confirmation, in the view of another | web and TUI | fixed pending review | every read and preview is matched to its open view, and Esc forgets all of it; `an_answer_for_another_channel_is_dropped` |
+| WT4-03 | P2 | In a transfer with more than eight items, Space selected another line than the marked one | web and TUI | fixed pending review | one numbering, and the lists scroll to the marked line; `a_long_transfer_list_selects_the_marked_line` |
+| WT4-04 | P3 | A confirmed trim was refused when the policy had not been read | web and TUI | fixed pending review | `a_confirmed_trim_does_not_wait_for_the_policy` |
+| WT4-05 | P3 | Changing the channel kept the reading position of the last one | web and TUI | fixed pending review | `another_channel_starts_at_its_first_message` |
+| ARCH4-001 | P2 | An inbox, or the newest message of an agent, read much of a busy channel for some mixes of agents | architecture | fixed pending review | PQ-083: each message knows its place, and the indexes contain it; `an_inbox_stays_cheap_in_a_busy_channel` with quiet, early, late and busy agents, and the upgrade test of schema 20 |
+| ARCH4-002 | P2 | Each old conversation on the channels page read the whole channel | architecture | fixed pending review | an index by thread; `a_thread_is_read_without_the_rest_of_the_channel`. Not taken over: a limit on requests at the same time, since each is cheap now |
+| ARCH4-003 | P2 | A trim read all actions for each batch and all uploads for each removed file | architecture | fixed pending review | two indexes: 559,200 to 49,200 steps for 50 files, and 73,100 to below 42,000 for a batch among 2,100 messages; `a_batch_of_a_trim_reads_only_its_own_threads`. The proposed partial index was measured and is not used by SQLite, so it is a plain one |
+| ARCH4-004 | P3 | Said that a snapshot is slow because it asks for the files of each message and for each thread | architecture | rejected with evidence | measured in a release build: 2.5 ms for a snapshot of 200 messages from a channel of 4,000, of which the files take 1.4 ms and each thread 0.03 ms |
+| PQ-082 | P2 | A receipt lookup that was refused for another reason marked the message as failed | own check of LC4-03 | fixed pending review | `a_refused_receipt_lookup_settles_nothing_without_consent` |

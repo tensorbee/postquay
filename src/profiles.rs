@@ -106,9 +106,23 @@ pub fn find_by_name(
         .map_err(ProfileError::from)
 }
 
-/// Whether an administrator ended this sign-in, rather than it running out.
+/// Whether an administrator ended this sign-in, rather than it running out. An
+/// open connection hears `membership_lapsed` for the same reasons.
 pub fn is_revoked(last_error: Option<&str>) -> bool {
-    matches!(last_error, Some("device_revoked" | "grant_revoked"))
+    matches!(
+        last_error,
+        Some("device_revoked" | "grant_revoked" | "membership_lapsed")
+    )
+}
+
+/// Whether the server ended this sign-in, so that only a new one helps. A stored
+/// secret says nothing about that. A lost secret or a crash is looked at again.
+fn ended_by_server(row: &ProfileRow) -> bool {
+    row.observed_state == REAUTH_REQUIRED
+        && !matches!(
+            row.last_error.as_deref(),
+            None | Some("credential_not_found" | "worker_panic")
+        )
 }
 
 pub fn find_by_id(
@@ -316,6 +330,7 @@ impl ProfileRuntime {
         let status = store.status();
         for row in signed_in {
             let (observed, last_error): (&str, Option<&str>) = match status {
+                _ if ended_by_server(&row) => (REAUTH_REQUIRED, row.last_error.as_deref()),
                 StoreStatus::Available => match row.credential_ref.as_deref() {
                     Some(reference) => match store.load(reference) {
                         Ok(_) => (OFFLINE, None),
@@ -338,6 +353,7 @@ impl ProfileRuntime {
                 last_error,
                 now,
             )?;
+            let last_error = last_error.map(str::to_owned);
             if observed == LOCKED || observed == REAUTH_REQUIRED {
                 pause_profile_channels(connection, &row.profile_id, observed, now)?;
             }
@@ -355,7 +371,7 @@ impl ProfileRuntime {
                     credential_ref: row.credential_ref,
                     status: observed.to_owned(),
                     last_sync: None,
-                    last_error: last_error.map(str::to_owned),
+                    last_error,
                 },
             );
         }
@@ -628,6 +644,54 @@ mod tests {
         .expect("restore again");
         assert_eq!(again.entries.len(), 1);
         assert_eq!(again.by_id(&row.profile_id).unwrap().status, OFFLINE);
+    }
+
+    /// The secret is still stored, but the server no longer accepts it.
+    #[test]
+    fn restore_remembers_that_the_server_ended_a_sign_in() {
+        for (error, kept) in [
+            ("device_revoked", true),
+            ("invalid_token", true),
+            ("worker_panic", false),
+        ] {
+            let mut journal = journal();
+            let row = upsert_signed_in(journal.connection_mut(), &profile("engineering"))
+                .expect("insert");
+            let store = MemoryStore::new();
+            store
+                .store(&row.credential_ref.clone().unwrap(), "pqr_synthetic")
+                .expect("store secret");
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000);
+            set_observed(
+                journal.connection(),
+                &row.profile_id,
+                SIGNED_IN,
+                REAUTH_REQUIRED,
+                Some(error),
+                now,
+            )
+            .unwrap();
+            let runtime = ProfileRuntime::restore(journal.connection_mut(), &store, now).unwrap();
+            let expected = if kept {
+                (REAUTH_REQUIRED, Some(error))
+            } else {
+                (OFFLINE, None)
+            };
+            let entry = runtime.by_id(&row.profile_id).unwrap();
+            assert_eq!((&*entry.status, entry.last_error.as_deref()), expected);
+            let stored = find_by_id(journal.connection(), &row.profile_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (&*stored.observed_state, stored.last_error.as_deref()),
+                expected
+            );
+            assert_eq!(
+                stored.is_connected(),
+                !kept,
+                "whether a new link is refused"
+            );
+        }
     }
 
     #[test]

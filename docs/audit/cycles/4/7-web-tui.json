@@ -1,0 +1,381 @@
+{
+ "checks_run": [
+  "Static source audit only (read-only, networkless review sandbox): no Cargo build/test, npm test/build, browser run, or terminal PTY execution was permitted or run in this pass.",
+  "Verified earlier review fixes, regression tests, and evidence entries from review-context/findings.md, review-context/evidence.md, review-context/baseline.md, and review-context/coverage.md against the current source tree.",
+  "Calculated WCAG 2.2 AA contrast ratio for web/src/app.css (--color-quiet #696264 on --color-line #e4e4e4 = 4.68:1, passing 4.5:1) and checked DOM heading hierarchy, landmarks, focus management, dialog ARIA attributes, and keyboard semantics across all web/src/ components and pages.",
+  "Cross-checked docs/guide/index.html, docs/guide/operator-reference.html, and tests/guide.rs against src/tui.rs, src/ui.rs, web/src/, and src/server/web/."
+ ],
+ "coverage": [
+  {
+   "depth": "full",
+   "module": "web/src/",
+   "note": "Read all source and test files (main.tsx, app.css, index.html, vite.config.ts, package.json, lib/*, components/*, pages/*, and all 5 *.test.ts(x) suites). Web app architecture, CSRF/multi-tab session isolation, XSS safety, and WCAG 2.2 AA structure are clean."
+  },
+  {
+   "depth": "partial",
+   "module": "web/dist/",
+   "note": "Read web/dist/index.html; did not audit minified app.js/app.css bundles or run npm run build to verify dist parity due to read-only sandbox."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/web/",
+   "note": "Read mod.rs, api.rs, sessions.rs, passkeys.rs, and passwords.rs in full. Verified cookie security, origin/CSRF checks, CSP headers, password/passkey rate limiting, and SSE lifecycle."
+  },
+  {
+   "depth": "full",
+   "module": "src/tui.rs",
+   "note": "Read all 9,477 lines including LiveState, ActionWorker, Worker, and unit tests. Found WT4-01 through WT4-05."
+  },
+  {
+   "depth": "full",
+   "module": "src/ui.rs",
+   "note": "Read all 2,936 lines covering demo and live TUI rendering, popups, help overlay, narrow layouts, and transfer/history/lifecycle views. Found WT4-01 and WT4-03."
+  },
+  {
+   "depth": "full",
+   "module": "src/model.rs & src/terminal.rs",
+   "note": "Read both files in full for demo TUI state, terminal raw-mode/signal/inline handling, and NO_COLOR/plain options."
+  },
+  {
+   "depth": "full",
+   "module": "src/server/routes/uploads.rs, admin.rs, channels.rs & src/server/approvals.rs & src/server/limiter.rs",
+   "note": "Read in full to trace web attachment downloads, admin/channel APIs, approval summaries, and sign-in rate limiting."
+  },
+  {
+   "depth": "partial",
+   "module": "src/server/uploads.rs, stream.rs, db.rs, http.rs, people.rs, sync.rs, mod.rs & src/snapshot.rs",
+   "note": "Read all sections linked from web/TUI paths (recheck_stream, publish_members_changed, web_link, invite_view, Readers pool, StreamHub)."
+  },
+  {
+   "depth": "full",
+   "module": "docs/guide/index.html & docs/guide/operator-reference.html & tests/guide.rs",
+   "note": "Read all prose, tables, and command sections (skipping raw base64 webp payloads) and tests/guide.rs. Verified alignment with current CLI/TUI/web behavior; noted operator-reference.html documents the 64x20 vs 60x16 gap reported in WT4-01."
+  },
+  {
+   "depth": "full",
+   "module": "tests/web.rs & tests/tui_coordination.rs & scripts/verify.py",
+   "note": "Read tests/web.rs (full), tests/tui_coordination.rs (full), and scripts/verify.py (full) to inspect regression coverage and verification gates."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-015",
+   "note": "Verified fixed: src/server/uploads.rs::recheck_stream calls sessions::lookup_hash when web_session is present (passed from src/server/routes/uploads.rs), ending open browser downloads on sign-out; regression test a_stream_recheck_fails_after_the_browser_signs_out exercises both active and revoked sessions."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-020",
+   "note": "Verified fixed: useTitle sets per-page titles, clipboard.ts falls back for plain HTTP (tested in clipboard.test.ts), channels.tsx moves mobile focus on open/back and makes the conversation pane tabIndex={0} scrollable, and --color-quiet (#696264) achieves 4.68:1 contrast on --color-line (#e4e4e4)."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-023",
+   "note": "Verified fixed: web/vite.config.ts sets apply: 'build' on the licence plugin so vitest runs do not mutate web/dist/."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-025",
+   "note": "Verified fixed: src/server/web/passwords.rs tracks password failure counts per (org_id, account_id) and does not clear another candidate's counter on success; covered by unit test."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-027",
+   "note": "Verified fixed: src/server/web/sessions.rs::forget_ways_in deletes pending passkey_challenges and revokes sessions, and finish_registration re-checks registrant/invite state inside the write transaction."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-033",
+   "note": "Verified fixed: web/src/lib/session.ts pins the tab's CSRF token (held), rejects stale requests with identity_changed, and main.tsx remounts SignedIn via key={visit}; covered by session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-036",
+   "note": "Verified fixed: web/src/lib/api.ts::isWithdrawn clears data/messages on not_found/forbidden and Channels unmounts ChannelView when a channel disappears from the channel list; covered by session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-037",
+   "note": "Verified fixed: src/server/web/passwords.rs::find queries all matching accounts across organisations and sign_in_password returns an organisation selector when multiple accounts match."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-038",
+   "note": "Verified fixed: src/server/web/passwords.rs acquires an owned tokio semaphore permit before spawn_blocking and releases it inside the blocking task so cancelled requests cannot exceed concurrency bounds."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-039",
+   "note": "Verified fixed: src/server/web/api.rs::sign_in_start enforces state.sign_in_starts() rate limiter with IPv6 /64 bucketing in src/server/limiter.rs."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-059",
+   "note": "Verified fixed: docs/guide/index.html and operator-reference.html accurately document both password and passkey sign-in."
+  },
+  {
+   "depth": "full",
+   "module": "PQ-060",
+   "note": "Verified fixed: web/src/lib/threads.ts::groupThreads uses a standalone status message's subject when message.message_id === id; covered by threads.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT-01",
+   "note": "Verified fixed for offline/uncertain/pending gates via LiveState::block_for and submit_action (tested by every_change_waits_for_a_settled_view); size gate still has the 60x16 vs 64x20 gap reported under WT4-01."
+  },
+  {
+   "depth": "full",
+   "module": "WT-02",
+   "note": "Verified fixed: src/server/web/api.rs::state reads runtime.public_origin().await and address(&state, &runtime).await; tested by tests/web.rs::the_web_app_knows_an_address_that_was_set_later."
+  },
+  {
+   "depth": "full",
+   "module": "WT-03",
+   "note": "Verified fixed: src/tui.rs::channel_action and open_bind_form carry channel.profile; tested by channel_actions_name_the_profile_of_the_selected_channel."
+  },
+  {
+   "depth": "full",
+   "module": "WT-04",
+   "note": "Verified fixed: LiveView::Departure loads CoordinationRead on open, indexes transfer_targets() offset by 1 for 'no successor', and is tested by live_v_is_departure_and_l_is_detach and tests/tui_coordination.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT-05",
+   "note": "Verified fixed: /web/api/channels/{id}/messages supports thread_id, and useMessages in channels.tsx fetches missing thread roots once via threadsWithoutStart and whole ref; covered by threads.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT-06",
+   "note": "Verified fixed: Readers pool reuses up to 8 idle read-only SQLite connections and StreamHub::open caps concurrent streams per account at MAX_STREAMS_PER_ACCOUNT (100)."
+  },
+  {
+   "depth": "full",
+   "module": "WT-07",
+   "note": "Verified fixed: LiveState::handle_key intercepts all keys while show_roster is true, closing only on Esc or I; tested by the_open_roster_takes_every_key."
+  },
+  {
+   "depth": "full",
+   "module": "WT-08",
+   "note": "Verified fixed: src/ui.rs::live_sidebar accounts for actual per-channel line heights and scrolls the selected channel into view without clipping its metadata line."
+  },
+  {
+   "depth": "full",
+   "module": "WT-09",
+   "note": "Verified fixed: src/ui.rs::draw_popup computes wrapped line count before sizing confirmation modals; tested by a_confirmation_shows_its_phrase_error_and_keys."
+  },
+  {
+   "depth": "full",
+   "module": "WT-10",
+   "note": "Verified fixed: Setup returns to step -1 preserving answers on bad setup code, and People/Computers/Settings clear useAction errors on dialog open/close transitions."
+  },
+  {
+   "depth": "full",
+   "module": "WT-11",
+   "note": "Verified fixed: live.ts initializes connection state as 'Connecting', channels.tsx renders an <h1> in all states, and dialog.tsx omits empty aria-describedby."
+  },
+  {
+   "depth": "full",
+   "module": "WT-12",
+   "note": "Verified fixed: src/server/routes/uploads.rs sets sanitized Content-Disposition: attachment and X-Content-Type-Options: nosniff; tested in tests/server_uploads.rs."
+  },
+  {
+   "depth": "full",
+   "module": "WT-13",
+   "note": "Verified fixed: view_keys for History states 'F removes the previewed text from this computer \u00b7 T trims the server', and Channels Enter switches to Pane::Detail."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-01",
+   "note": "Verified fixed: web/src/lib/session.ts::tracked updates held only on HTTP 204, and api.rs::begin_session returns 200 JSON when not rotating the session; covered by session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-02",
+   "note": "Verified fixed: src/ui.rs::live_detail sizes the summary card from wrapped line count and places truncation notices before bindings; tested by windows_and_the_channel_summary_make_room_for_wrapped_lines."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-03",
+   "note": "Verified fixed: draw_roster, draw_form, and draw_coord_form share draw_popup wrapped height sizing; covered by windows_and_the_channel_summary_make_room_for_wrapped_lines."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-04",
+   "note": "Verified fixed: apply_action for Leave hides the channel immediately without scheduling a follow-up read; tested by a_channel_that_was_left_goes_and_the_notice_stays."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-05 / 4SS2-004",
+   "note": "Verified fixed: src/server/web/mod.rs applies common_headers and Cache-Control: no-store / no-cache directly in the server; tested by tests/web.rs::no_cache_keeps_what_the_web_app_was_told."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-06",
+   "note": "Verified fixed: web/src/lib/session.ts::current prefers __Host-postquay-csrf over postquay-csrf; tested in session.test.ts."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-07",
+   "note": "Verified fixed: Setup::goTo and PasswordSection clear errors on step transition and dialog reopen; covered by pages.test.tsx."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-08",
+   "note": "Verified fixed: useMessages tracks loaded ref and re-runs load(id) from from.current when retrying after a failed initial load; tested in pages.test.tsx."
+  },
+  {
+   "depth": "full",
+   "module": "WT2-09",
+   "note": "Verified fixed: docs/guide/index.html and operator-reference.html reflect current schema versions (server 18, local journal 20)."
+  },
+  {
+   "depth": "full",
+   "module": "4SS2-001",
+   "note": "Verified fixed: src/server/web/passwords.rs::find searches both subject (handle) and username (display name) together so duplicate display names can each sign in."
+  },
+  {
+   "depth": "full",
+   "module": "3SM2-08 / ARCH2-006",
+   "note": "Verified fixed: src/server/web/api.rs::live caches hidden channels per stream (cleared on members_changed or REAUTH_INTERVAL), bounds slow readers via SEND_TIMEOUT, and sleeps until hint/stop/reauth instead of polling every second."
+  },
+  {
+   "depth": "full",
+   "module": "3SM3-08",
+   "note": "Verified fixed: src/server/web/api.rs::deliver selects on stopping.wait_for alongside SEND_TIMEOUT; tested by a_stopping_server_does_not_wait_for_a_slow_browser."
+  },
+  {
+   "depth": "full",
+   "module": "ARCH3-004",
+   "note": "Verified fixed: src/server/web/api.rs::still_visible borrows a pooled reader only for the duration of each recheck/visibility query."
+  },
+  {
+   "depth": "full",
+   "module": "WT3-01",
+   "note": "Verified fixed: open_history_policy_form passes known.remote_channel_id into CoordFormKind::HistoryPolicy; tested by a_server_policy_form_shows_the_exact_phrase_and_updates_an_existing_grant."
+  },
+  {
+   "depth": "full",
+   "module": "WT3-02",
+   "note": "Incomplete fix (see WT4-02): awaits() guards JoinPreview, LifecyclePreview, HistoryPreview, UpdateCheck, and RollbackPreview, but returns true for TransitionPreview, LeavePreview, CoordinationRead, LifecycleStatus, HistoryPolicyStatus, JobStatus, and UpdateStatus."
+  },
+  {
+   "depth": "full",
+   "module": "WT3-03",
+   "note": "Incomplete fix (see WT4-01): update_block() now checks state.too_small, but run() still sets too_small using MIN_WIDTH/MIN_HEIGHT (60x16) while draw_live stops rendering views/forms/confirmations below SUPPORTED_WIDTH/SUPPORTED_HEIGHT (64x20)."
+  },
+  {
+   "depth": "full",
+   "module": "WT3-04",
+   "note": "Verified fixed: src/ui.rs::view_keys for Detach states 'Local only \u00b7 no server call \u00b7 removes the folders set up here'."
+  },
+  {
+   "depth": "full",
+   "module": "WT3-05",
+   "note": "Verified fixed: web/src/pages/channels.tsx renders <Page title=\"Channels\"> with <h1> when channel list load fails; covered by pages.test.tsx."
+  }
+ ],
+ "findings": [
+  {
+   "category": "UI/UX & Operational Safety (TUI)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "src/tui.rs:28-32 defines MIN_WIDTH=60, MIN_HEIGHT=16 and SUPPORTED_WIDTH=64, SUPPORTED_HEIGHT=20. In src/tui.rs:6615, the event loop sets `state.too_small = size.width < MIN_WIDTH || size.height < MIN_HEIGHT;` (60x16). However, src/ui.rs:196-218 (`draw_live`) returns early whenever `area.width < SUPPORTED_WIDTH || area.height < SUPPORTED_HEIGHT` (64x20), rendering ONLY a 5-line resize placeholder (`POSTQUAY`, compact count, `Resize to 64x20+ for the full view`, `Mutations stay blocked below 60x16.`, `Q Detach`) \u2014 hiding the channel list, selected channel name, active subview, forms, typed confirmation prompts, and action notices. The WT3-03 regression test (`a_preview_that_nobody_waits_for_starts_nothing`, src/tui.rs:8045-8052) sets `state.too_small = true` directly rather than deriving it from a terminal size in [60x16, 64x20). docs/guide/operator-reference.html:470-480 explicitly states the gate exists \"because the selected channel or form cannot be displayed\", yet display already stops below 64x20.",
+   "id": "WT4-01",
+   "impact": "In any terminal sized between 60x16 and 64x20 (for example, an 80x18 split tmux/IDE pane or a 62x20 window), the screen shows only the resize notice with no selected channel, form, confirmation phrase, or feedback visible, yet `state.too_small` is `false`. Every live mutation \u2014 starting/stopping channels (S/X), pausing/resuming the daemon (P/U), creating/binding channels, detaching, leaving, trimming history, lifecycle actions, and confirming updates/rollbacks (WT3-03) \u2014 remains unblocked and executes blind.",
+   "location": "src/tui.rs:28-32, src/tui.rs:3084-3091, src/tui.rs:6615 (run), src/ui.rs:196-218 (draw_live), docs/guide/operator-reference.html:470-480",
+   "recommendation": "Align the mutation gate with the rendering threshold so mutations are blocked whenever `draw_live` cannot render the full view and confirmations: compute `state.too_small = size.width < SUPPORTED_WIDTH || size.height < SUPPORTED_HEIGHT` (64x20) via a shared helper `LiveState::is_too_small(width, height)` used by both `run()` and `draw_live()`, update `size_block()` and the placeholder text to 64x20, and update docs/guide/operator-reference.html accordingly.",
+   "regression_risk": "low",
+   "reproduction": "1. Start `postquay tui` in an 80x18 terminal (or open Settings -> Updates / a confirmation dialog at 80x24 and resize the pane to 80x18).\n2. Observe `draw_live` hits `area.height < SUPPORTED_HEIGHT` (18 < 20) and displays only the resize notice (no channels, views, forms, or prompts).\n3. Because `80 >= 60` and `18 >= 16`, `state.too_small` is `false`, so pressing `P`, `S`, `X`, or `Enter` on an already-open `UpdateConfirm`/`LifecycleConfirm` submits the live mutation blind.",
+   "root_cause": "Incomplete fix for WT3-03 (and WT-01): `update_block()` and `mutation_block()` check `state.too_small`, which uses `MIN_WIDTH/MIN_HEIGHT` (60x16), while `ui::draw_live()` stops rendering the interface below `SUPPORTED_WIDTH/SUPPORTED_HEIGHT` (64x20).",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "TUI hides views and confirmation prompts below 64x20 but allows blind mutations down to 60x16 (incomplete WT3-03)",
+   "tradeoffs": "Tightening the mutation gate from 60x16 to 64x20 blocks writes in the 4-column/4-row band where nothing is rendered anyway, eliminating blind mutations with no loss of usable functionality.",
+   "verification": "Add a unit test in src/tui.rs that derives `state.too_small` through the same size helper for `(80, 18)` and `(62, 20)`, renders via `draw_live` to assert the resize placeholder is shown, and verifies `mutation_block()`, `update_block()`, and `handle_key(KeyCode::Enter)` on `UpdateConfirm` all refuse mutations."
+  },
+  {
+   "category": "State Management & Safety (TUI)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:3340-3372, `LiveState::awaits()` only checks `JoinPreview`, `LifecyclePreview`, `HistoryPreview`, `UpdateCheck`, and `RollbackPreview`, and falls through to `_ => true` for every other `OperatorAction`, including `TransitionPreview`, `LeavePreview`, `CoordinationRead`, `LifecycleStatus`, `HistoryPolicyStatus`, `JobStatus`, and `UpdateStatus`. Additionally, `handle_view_key(KeyCode::Esc)` (src/tui.rs:4338-4366) does not clear `coord`, `coord_error`, `coord_loading`, `pending_transfer`, `departure_target`, or `detach`. Because `ActionWorker::start()` (src/tui.rs:6034) uses a 1-slot `sync_channel(1)` and `open_view()` sets `self.view` and target fields (`departure_target`, `lifecycle_target`, `history_target`) before `submit_action()`, an in-flight read or preview from channel A can arrive after pressing `Esc` or after opening the same view on channel B. When `LeavePreview` for channel A arrives while `self.view == LiveView::Departure` for channel B, `apply_action` (src/tui.rs:3417-3420) sets `self.departure = Some(preview_A)` and calls `open_leave_confirm()`, which pins `CoordForm` to `self.departure_target` (channel B) while pairing it with channel A's preview/proposal and switching `selected_channel` to channel A. Similarly, a late `LifecycleStatus` or `CoordinationRead` from channel A populates channel B's open view (or overwrites `\"Closed \u00b7 no changes\"` and schedules `JobStatus` on `Channels`), and a late `HistoryPolicyStatus` for `\"local\"` overwrites `self.history_policy` after switching to `\"server\"`.",
+   "id": "WT4-02",
+   "impact": "Cancelling a view with `Esc` (\"Closed \u00b7 no changes\") or switching channels while a coordination, departure, lifecycle, or history policy read/preview is in flight allows the stale response to overwrite the closed notice, jump the selected channel back, display channel A's status under channel B's target, or open a confirmation modal pairing channel A's departure/transfer preview with channel B's target (or empty channel metadata in TransferConfirm when `coord` was cleared).",
+   "location": "src/tui.rs:3340-3372 (LiveState::awaits), src/tui.rs:3374-3540 (LiveState::apply_action), src/tui.rs:4338-4366 (LiveState::handle_view_key Esc), src/tui.rs:5093-5135 (open_leave_confirm, open_transfer_confirm)",
+   "recommendation": "Extend `LiveState::awaits()` to verify the active view, target channel/profile, and scope for all read and preview actions: `CoordinationRead` (view in Coordinator/Handover/Transfer/Departure and matching a pinned `coord_target`), `TransitionPreview` (view == Transfer and matching `coord_target`), `LeavePreview` (view == Departure and matching `departure_target`), `LifecycleStatus` (view == Lifecycle and matching `lifecycle_target`), `JobStatus` (view == Lifecycle and matching `lifecycle.purge_job`), `HistoryPolicyStatus` (view == History, matching `history_target`, and matching `history_scope`), and `UpdateStatus` (view == Updates). Also clear `coord`, `coord_error`, `coord_loading`, `coord_target`, `pending_transfer`, `departure_target`, and `detach` on `Esc`. Alternatively, tag each in-flight view read/preview with a monotonic view generation counter incremented on every `open_view`, scope switch, and `Esc`.",
+   "regression_risk": "low",
+   "reproduction": "1. Select remote channel `alpha` (`c1`, profile `ops`), press `V` (Departure), wait for coordination read, and press `Enter` to submit `LeavePreview` for `alpha`.\n2. Before `LeavePreview` completes, press `Esc` (view closes with \"Closed \u00b7 no changes\"), press `Down` to select `beta` (`c2`, profile `ops`), and press `V` (sets `view = LiveView::Departure`, `departure_target = (c2, beta, ops)`, and queues `CoordinationRead` for `beta`).\n3. Deliver `alpha`'s `LeavePreview` outcome via `apply_action`: `awaits()` returns `true`, `selected_channel` jumps to `c1`, `self.departure` receives `alpha`'s preview, and `open_leave_confirm` opens a `LeaveConfirm` modal pinned to `channel_name = \"beta\"`, `channel_id = \"c2\"` backed by `alpha`'s `preview_id`.\n4. Similarly, open `Y` on `alpha`, press `Esc`, and deliver `alpha`'s `LifecycleStatus` outcome: `apply_action` overwrites `\"Closed \u00b7 no changes\"`, populates `self.lifecycle`, and queues `JobStatus`.",
+   "root_cause": "Incomplete fix for WT3-02: `awaits()` only matched 5 preview variants and defaulted all other reads/previews to `true`, and `Esc` left coordination/departure target state uncleared.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "LiveState::awaits() omits TransitionPreview, LeavePreview, and view reads, allowing stale/cross-channel responses to corrupt views and open mismatched confirmations (incomplete WT3-02)",
+   "tradeoffs": "Checking a monotonic view/scope token or matching every read/preview in `awaits()` discards stale responses cleanly without altering successful single-channel flows; genuine mutation outcomes (`StartChannel`, `Leave`, `LifecycleAction`, etc.) must remain awaited so their notices and channel-hiding side effects still apply.",
+   "verification": "Extend `a_preview_that_nobody_waits_for_starts_nothing` in src/tui.rs to cover `LeavePreview`, `TransitionPreview`, `CoordinationRead`, `LifecycleStatus`, and `HistoryPolicyStatus` arriving after `Esc` and after switching to another channel/scope, asserting no modal opens, `selected_channel` does not jump, and `\"Closed \u00b7 no changes\"` is preserved."
+  },
+  {
+   "category": "UI/UX & Functional Correctness (TUI)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:845-888 (`CoordinationView::from_value`), `assignments` and `duties` store all items returned by the server without capping at 8. `LiveState::view_list_len()` (src/tui.rs:4442-4445) returns `coord.assignments.len() + coord.duties.len() + 1`, and `LiveState::toggle_transfer_item()` (src/tui.rs:4485-4505) maps `self.selection` against the full `coord.assignments.len()` and `coord.duties.len()`. However, `view_transfer()` in src/ui.rs:815-872 renders only `coord.assignments.iter().take(8)` and `coord.duties.iter().take(8)`, incrementing a local display `index` from 0 across only the rendered items. When `coord.assignments.len() > 8` (say 10), `view_transfer` renders duty 0 at displayed `index = 8` and `coordinator role` at displayed `index = 9`, while `toggle_transfer_item` treats `selection = 8` and `selection = 9` as hidden `assignments[8]` and `assignments[9]`. (The same `.take(N)` without list scrolling also causes `selection` to move offscreen in `view_coordinator` past 12 eligible members and `view_handover` past 6 proposals.)",
+   "id": "WT4-03",
+   "impact": "In any remote channel with more than 8 work assignments (or more than 8 duties), navigating down in the Transfer (`T`) view highlights a duty or \"coordinator role\" on screen, but pressing `Space` silently toggles a different, unshown work assignment instead of the highlighted row; pressing `Enter` then offers to transfer an item the operator never saw selected, and further `Down` presses move the cursor offscreen with no highlight visible.",
+   "location": "src/ui.rs:815-872 (view_transfer), src/tui.rs:4442-4445 (LiveState::view_list_len), src/tui.rs:4485-4505 (LiveState::toggle_transfer_item)",
+   "recommendation": "Unify the item list and index space between `tui.rs` and `ui.rs` (for example, compute a single ordered list of transferable rows or render a scrolling window around `state.selection` using the true global index for every assignment, duty, and the coordinator role, rather than `.take(8)` with a renumbered local counter). Apply the same scrolling window to `view_coordinator` and `view_handover` so `state.selection` is always visible.",
+   "regression_risk": "low",
+   "reproduction": "1. Open Transfer (`T`) on a remote channel whose `CoordinationView` has 10 `assignments` and 1 `duty`.\n2. Press `Down` 8 times (`state.selection == 8`). `view_transfer` renders the `\u203a` highlight on `duty[0]` (`index == 8`).\n3. Press `Space`. `toggle_transfer_item` checks `8 < 10` (`coord.assignments.len()`) and inserts hidden `assignments[8].work_id` into `transfer_selection` instead of `duty[0].duty_id`; the `[ ]` checkbox on the highlighted duty remains unchecked.\n4. Press `Down` once more (`state.selection == 9`): `view_transfer` highlights `coordinator role`, but `Space` toggles hidden `assignments[9].work_id` instead of `\"coordinator\"`.",
+   "root_cause": "`view_transfer` truncates assignments and duties to 8 items with `.take(8)` and compares `state.selection` against the truncated render counter instead of each item's true index in `coord.assignments` / `coord.duties`.",
+   "severity": "P2",
+   "status": "confirmed",
+   "title": "TUI Transfer view truncates assignments/duties at 8, causing Space to toggle hidden items instead of the highlighted row",
+   "tradeoffs": "Using a shared scrolling window preserves bounded terminal height while letting operators see and toggle every assignment, duty, and coordinator role accurately.",
+   "verification": "Add a unit test in src/tui.rs with 10 assignments and 2 duties in `CoordinationView`, step `selection` to the duty and coordinator rows, press `Space`, and assert both the rendered `[x]` highlight and `state.transfer_selection` match the visibly highlighted item."
+  },
+  {
+   "category": "Functional Correctness & UX (TUI)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:4077-4086, `LiveState::history_trim_mutation_block()` explicitly documents \"A trim uses the server preview ticket, so only that read must be fresh\" and checks only `self.mutation_block()` and `self.history_preview_is_stale()`. `preview_history_trim()` (src/tui.rs:4722-4755) uses `history_trim_mutation_block()` before opening `CoordFormKind::HistoryTrimConfirm`. However, `submit_coord_form()` for `CoordFormKind::HistoryTrimConfirm` (src/tui.rs:5526-5532) instead calls `self.history_mutation_block()`, which checks `self.history_is_stale()` = `self.history_preview_is_stale() || self.history_policy_is_stale()` (src/tui.rs:4061-4074). When the user opens History (`Z`, setting `history_policy.scope == \"local\"`) and presses `T`, `preview_history(\"server\")` switches `history_scope = \"server\"`, submits `HistoryPreview` first, and queues `HistoryPolicyStatus` in `pending_action`. When `HistoryPreview` returns, `apply_action` (src/tui.rs:3639) opens `HistoryTrimConfirm` immediately before `HistoryPolicyStatus` completes. If `HistoryPolicyStatus` fails (or returns unusable data), `history_policy` remains `None` or `\"local\"`, so `history_policy_is_stale()` stays `true`. No test in src/tui.rs submits `CoordFormKind::HistoryTrimConfirm`.",
+   "id": "WT4-04",
+   "impact": "Whenever the server standing-policy read has failed, is absent, or still holds the `\"local\"` scope, the operator can open the `HistoryTrimConfirm` modal with a fresh, valid server preview ticket and type the exact `TRIM <name> <id8> <count>` phrase, only for `Enter` to refuse submission with `\"History is STALE \u00b7 press R to re-read before changing.\"` \u2014 trapping them in a modal where `R` is typed literally and blocking one-shot server trims unnecessarily.",
+   "location": "src/tui.rs:5526-5548 (LiveState::submit_coord_form, CoordFormKind::HistoryTrimConfirm), src/tui.rs:4066-4086 (history_mutation_block, history_trim_mutation_block), src/tui.rs:4722-4755 (preview_history_trim)",
+   "recommendation": "Change `CoordFormKind::HistoryTrimConfirm` in `submit_coord_form()` (src/tui.rs:5527) to call `self.history_trim_mutation_block()` so confirmation submission enforces the exact same freshness precondition as opening the modal.",
+   "regression_risk": "low",
+   "reproduction": "1. Open History (`Z`) on a remote channel; local preview and local policy complete (`history_policy.scope == \"local\"`).\n2. Press `T` (or `S` then `T`) to preview server history; the server `HistoryPreview` succeeds with an eligible preview ticket and phrase, while `HistoryPolicyStatus` for `\"server\"` fails or has not populated `history_policy` with scope `\"server\"`.\n3. `HistoryTrimConfirm` opens; type the exact `TRIM` phrase and press `Enter`.\n4. `submit_coord_form` calls `history_mutation_block()`, sees `history_policy_is_stale() == true`, and refuses with `\"History is STALE \u00b7 press R to re-read before changing.\"` instead of submitting `OperatorAction::HistoryTrim`.",
+   "root_cause": "`submit_coord_form()` for `HistoryTrimConfirm` calls `history_mutation_block()` (which requires a fresh standing-policy read for the current scope) instead of `history_trim_mutation_block()` (which requires only a fresh preview ticket).",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "TUI HistoryTrimConfirm submission checks history_mutation_block() instead of history_trim_mutation_block(), falsely rejecting valid server trims when policy status is missing or local",
+   "tradeoffs": "None: server trim depends only on the expiring server preview ticket and snapshot gate, not on the standing-policy status read.",
+   "verification": "Add a unit test in src/tui.rs where `history` has a fresh server preview with `preview_id` and `phrase`, `history_policy` is `None` (or scope `\"local\"`), the operator presses `T`, types the exact trim phrase, and presses `Enter`, asserting `KeyAction::Submit(OperatorAction::HistoryTrim { .. })` is returned (and still blocked when `history` itself is stale >30s)."
+  },
+  {
+   "category": "UI/UX (TUI)",
+   "confidence": "high",
+   "effort": "small",
+   "evidence": "In src/tui.rs:3192-3206, `LiveState::move_channel()` updates `self.selected_channel` and `self.selected_thread` to the newly selected channel's first thread, but never resets `self.message_scroll` or `self.message_rows`. By contrast, `move_thread()` (src/tui.rs:3212-3222), `apply()` when the thread changes (src/tui.rs:3063-3066), and `apply_action()` when switching channels (src/tui.rs:3385-3388) all reset `self.message_scroll = 0; self.message_rows.set(0);`. In `src/ui.rs:2475-2477`, `live_messages` clamps only the local `scroll` variable without resetting `state.message_scroll`.",
+   "id": "WT4-05",
+   "impact": "After scrolling down inside a long thread in channel A (`PageDown` or `End`), pressing `Up`/`Down` to switch to channel B lands the operator partway down (or at the bottom of) channel B's first thread instead of at the top, and switching across a short channel preserves the stale `message_scroll` offset onto the next long channel.",
+   "location": "src/tui.rs:3192-3206 (LiveState::move_channel)",
+   "recommendation": "Reset `self.message_scroll = 0;` and `self.message_rows.set(0);` in `LiveState::move_channel()` whenever `selected_channel` (or `selected_thread`) changes, matching `move_thread()`.",
+   "regression_risk": "low",
+   "reproduction": "1. Open `postquay tui` with two channels, each having a long thread exceeding the viewport height.\n2. Press `End` (or `PageDown` several times) on channel 1 so `state.message_scroll > 0`.\n3. Press `Down` (`move_channel(1)`) to switch to channel 2.\n4. Observe `state.message_scroll` remains at channel 1's offset and channel 2 renders scrolled partway down instead of at line 0.",
+   "root_cause": "`move_channel()` omits the `message_scroll = 0; message_rows.set(0);` reset performed by `move_thread()`, `apply()`, and `apply_action()`.",
+   "severity": "P3",
+   "status": "confirmed",
+   "title": "TUI move_channel() does not reset message_scroll or message_rows when switching channels",
+   "tradeoffs": "None; resetting scroll on channel change is consistent with thread switching and snapshot-driven channel changes.",
+   "verification": "Add a unit test in src/tui.rs that scrolls messages on channel 1 (`End`), calls `handle_key(KeyCode::Down)` to switch to channel 2, and asserts `state.message_scroll == 0` and channel 2's first message is visible at the top."
+  }
+ ],
+ "limitations": [
+  "Read-only, networkless review sandbox: could not compile Rust (`cargo test`), run frontend tests (`npm test`), verify `web/dist/` build parity (`npm run build`), launch a real browser with axe-core/screenshots, or drive `postquay tui` in a live PTY. All findings and fix verifications are based on full static code inspection of the checked-out commit.",
+  "Did not inspect minified `web/dist/app.js` or `web/dist/app.css` bytecode to independently confirm parity with `web/src/` (relying on `scripts/verify.py` and `review-context/evidence.md` for build parity)."
+ ],
+ "release_blockers": [
+  "None (no P0 or P1 defects remain in the web app, server web routes, guides, or TUI). WT4-01, WT4-02, and WT4-03 are P2 TUI safety/usability defects recommended for fix before unconditional release."
+ ],
+ "strengths": [
+  "Web app and server web auth (`web/src/`, `src/server/web/`) are notably solid after cycles 1\u20133: every earlier web security, CSRF, multi-tab session isolation, SSE pooling/shutdown, attachment download header, and WCAG 2.2 AA finding verified cleanly fixed with strong targeted tests (`session.test.ts`, `pages.test.tsx`, `threads.test.ts`, `clipboard.test.ts`, `tests/web.rs`).",
+  "Strict CSP with per-response style nonce, `__Host-` cookie prefixing with fallback preference, constant-time CSRF/setup-code comparison, Argon2id concurrency bounding, per-account password lockout isolation, and content-free SSE hints form a clean browser trust boundary.",
+  "Offline guides (`docs/guide/index.html`, `docs/guide/operator-reference.html`) are self-contained, aligned with current schemas/passwords/passkeys, and guarded against CLI drift by `tests/guide.rs`.",
+  "TUI rendering handles Unicode/NO_COLOR/plain ASCII mode cleanly, escapes terminal/bidi control characters in untrusted fields, pins confirmation forms by immutable channel ID across refreshes, and sizes popups/summaries accurately for wrapped text."
+ ],
+ "summary": "Completed specialist pass 7-web-tui (review cycle 4) covering web/src/, src/server/web/, src/tui.rs, src/ui.rs, and docs/guide/. Every earlier web app, server web auth/SSE, and guide fix verified cleanly in the current source, with no new web defects found. Five concrete TUI defects remain: two incomplete Cycle 3 fixes (WT4-01: blind-mutation gap between the 60x16 too_small gate and 64x20 draw_live cutoff, incomplete WT3-03; WT4-02: LiveState::awaits() omits TransitionPreview, LeavePreview, CoordinationRead, LifecycleStatus, HistoryPolicyStatus, JobStatus, and UpdateStatus, incomplete WT3-02) plus three newly identified TUI bugs (WT4-03: Transfer view truncates assignments/duties at 8 causing cursor/toggle index mismatch on >8 items; WT4-04: HistoryTrimConfirm submission checks history_mutation_block() instead of history_trim_mutation_block(), falsely blocking valid server trims when policy status is missing or local; WT4-05: move_channel() does not reset message_scroll/message_rows). No P0/P1 release blockers were found."
+}

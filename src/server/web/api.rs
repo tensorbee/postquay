@@ -1371,7 +1371,7 @@ async fn live(
     };
     let mut live = Live {
         _open: open,
-        receiver: state.stream().subscribe(),
+        receiver: state.stream().subscribe(&session.context.org.org_id),
         stopping: state.stream().stopping(),
         state,
         session,
@@ -1429,6 +1429,9 @@ async fn next_event(live: &mut Live) -> Option<Event> {
         if live.state.readiness() != Readiness::Ready {
             return None;
         }
+        // Falling behind loses nothing: the page reloads what it shows. What was
+        // missed may be a sign-out or a new channel, so both are read again.
+        let behind = matches!(hint, Ok(Err(RecvError::Lagged(_))));
         let mut channel = match hint {
             Ok(Ok(hint)) if hint.org_id == live.session.context.org.org_id => {
                 if hint.members_changed {
@@ -1436,14 +1439,10 @@ async fn next_event(live: &mut Live) -> Option<Event> {
                 }
                 Some(hint.channel_id)
             }
-            Ok(Ok(_)) | Err(_) => None,
-            // Falling behind loses nothing: the page reloads what it shows.
-            Ok(Err(RecvError::Lagged(_))) => {
-                return Some(Event::default().event("reload").data("{}"));
-            }
+            Ok(Ok(_) | Err(RecvError::Lagged(_))) | Err(_) => None,
             Ok(Err(RecvError::Closed)) => return None,
         };
-        if live.checked.elapsed() >= stream::REAUTH_INTERVAL {
+        if behind || live.checked.elapsed() >= stream::REAUTH_INTERVAL {
             live.hidden.clear();
         } else {
             // Most hints of a busy organisation are about channels this person
@@ -1455,6 +1454,9 @@ async fn next_event(live: &mut Live) -> Option<Event> {
         }
         live.checked = Instant::now();
         let visible = still_visible(live, channel.clone()).await?;
+        if behind {
+            return Some(Event::default().event("reload").data("{}"));
+        }
         if let Some(channel_id) = channel {
             if visible {
                 let data = json!({ "channel_id": channel_id }).to_string();
@@ -1501,5 +1503,49 @@ mod tests {
         assert!(started.elapsed() < stream::SEND_TIMEOUT / 2);
         assert_eq!(events.recv().await, Some(1));
         assert_eq!(events.recv().await, None);
+    }
+
+    /// What a page missed may be the end of its own session. It asks before it
+    /// says anything, and ends when nobody can vouch for the session.
+    #[tokio::test]
+    async fn a_page_that_fell_behind_asks_about_its_session_first() {
+        use crate::server::context::{OrgContext, OrgKind, OrgRole};
+        let context = crate::server::context::AuthContext {
+            account_id: "account".to_owned(),
+            device_id: "device".to_owned(),
+            credential_id: "credential".to_owned(),
+            token_hash: None,
+            expires_at: String::new(),
+            org: OrgContext {
+                org_id: "org".to_owned(),
+                name: "Synthetic".to_owned(),
+                role: OrgRole::Member,
+                kind: OrgKind::Human,
+            },
+        };
+        let state = AppState::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            1,
+            std::sync::Arc::new(crate::server::SystemClock),
+        );
+        state
+            .writer_up()
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.set_ready();
+        assert_eq!(state.readiness(), Readiness::Ready);
+        let mut live = Live {
+            _open: state.stream().open("account").expect("open"),
+            receiver: state.stream().subscribe("org"),
+            stopping: state.stream().stopping(),
+            state: state.clone(),
+            session: WebSession::unknown(context),
+            checked: Instant::now(),
+            hidden: HashSet::from(["channel".to_owned()]),
+        };
+        for seq in 0..=stream::HINT_CAPACITY as i64 {
+            state.stream().publish_hint("org", "channel", seq, 1);
+        }
+        assert!(next_event(&mut live).await.is_none());
+        assert!(live.hidden.is_empty(), "it may see new channels now");
     }
 }

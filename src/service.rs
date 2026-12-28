@@ -261,6 +261,8 @@ fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
         return Ok(());
     }
     let _lock = lock;
+    // Recovery may have ended the pause of the update.
+    let lifecycle = Lifecycle::load(&state)?;
 
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     let auth_http: Arc<dyn AuthHttp> = Arc::new(UreqAuthHttp);
@@ -1241,6 +1243,11 @@ fn daemon_loop(
             _ => stopped(),
         };
         answers.push((entry.deferred.request_id, entry.connection, error));
+    }
+    for mut upload in pending_uploads {
+        if upload.receiver.is_some() {
+            upload.stop_unanswered(journal);
+        }
     }
     waiting.extend(
         pending_attachments
@@ -4321,7 +4328,8 @@ impl PendingUpload {
                     // channel. Nothing was refused, so this is a broken link:
                     // resume from the server offset and keep the spool copy.
                     self.receiver = None;
-                    return self.resume_after_break(journal, files, spool_dir);
+                    return self.stop_unanswered(journal)
+                        || self.resume_after_break(journal, files, spool_dir);
                 }
             }
         }
@@ -4820,6 +4828,9 @@ impl PendingUpload {
             WorkerOutcome::Failed(failure) => {
                 self.handle_failure(journal, files, spool_dir, failure)
             }
+            WorkerOutcome::Panicked => {
+                self.stop_unanswered(journal) || self.resume_after_break(journal, files, spool_dir)
+            }
             _ => {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
                 true
@@ -4922,6 +4933,23 @@ impl PendingUpload {
                 true
             }
         }
+    }
+
+    /// Nobody will answer any more. When the message itself was on its way it
+    /// may have arrived, so only its receipt may settle it (S4-R1).
+    fn stop_unanswered(&mut self, journal: &Journal) -> bool {
+        if !matches!(self.phase, UploadPhase::Publish) {
+            return false;
+        }
+        let _ = messages::mark_unanswered(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
+        );
+        self.end = UploadEnd::Uncertain;
+        self.phase = UploadPhase::Done;
+        true
     }
 
     fn resume_after_break(
@@ -7672,23 +7700,14 @@ fn dispatch_async(
                 {
                     return Err(being_sent());
                 }
-                // F-051: cancellation precedes the detach, which cascades the
-                // wake rows with the bindings. An in-flight launcher is stopped
-                // before its binding row disappears (finding 1).
-                if let Some(resolved) = resolved.as_ref() {
-                    let bindings = crate::wake::pending_bindings_for_channel(
+                // The detach deletes the wake rows with the bindings, so read
+                // which launchers to stop first. A refused detach stops none.
+                let waking = resolved.as_ref().map(|resolved| {
+                    crate::wake::pending_bindings_for_channel(
                         journal.connection(),
                         &resolved.channel_id,
-                    );
-                    let _ = crate::wake::cancel_channel(
-                        journal.connection(),
-                        &resolved.channel_id,
-                        crate::wake::CLASS_CHANNEL_STOPPED,
-                    );
-                    if let Some(supervisor) = wake {
-                        supervisor.cancel(&bindings);
-                    }
-                }
+                    )
+                });
                 let target = resolved.as_ref().and_then(|resolved| {
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
                         .ok()
@@ -7713,6 +7732,9 @@ fn dispatch_async(
                     profile,
                     &options,
                 )?;
+                if let (Some(supervisor), Some(waking)) = (wake, waking) {
+                    supervisor.cancel(&waking);
+                }
                 Ok((data, target, leases))
             })();
             match result {
@@ -12346,12 +12368,8 @@ fn history_retrieve_command(
             Some(seq) => seq,
             None => connection
                 .query_row(
-                    "SELECT MIN(e.sequence) FROM events e
-                     WHERE e.channel_id = ?1 AND e.kind = 'message_published'
-                       AND json_extract(e.payload, '$.message_id') IN (
-                           SELECT +message_id FROM messages
-                           WHERE channel_id = ?1 AND thread_id = ?2
-                       )",
+                    "SELECT MIN(event_sequence) FROM messages
+                     WHERE channel_id = ?1 AND thread_id = ?2",
                     rusqlite::params![resolved.channel_id, thread_id],
                     |row| row.get::<_, Option<i64>>(0),
                 )
@@ -18689,6 +18707,9 @@ fn apply_regression(
     sync_runtime.clear_gap(channel_id);
     sync_runtime.clear_refusal(channel_id);
     sync_runtime.continue_with(channel_id);
+    // The restored server counts its removals from an older number again.
+    sync_runtime.clear_retirement(channel_id);
+    sync_runtime.require_retirement_check(channel_id);
     Ok(())
 }
 
@@ -21923,7 +21944,11 @@ mod tests {
 
     #[test]
     fn a_revoked_sign_in_holds_its_queue_and_an_expired_one_does_not() {
-        for (error, held) in [("device_revoked", 2), ("invalid_token", 0)] {
+        for (error, held) in [
+            ("device_revoked", 2),
+            ("membership_lapsed", 2),
+            ("invalid_token", 0),
+        ] {
             let mut harness = Harness::new();
             let (journal, profile_id, channel_id, agent_id) = queue_environment();
             harness.journal = journal;
@@ -21953,7 +21978,11 @@ mod tests {
     #[test]
     fn signing_in_again_sends_nothing_that_was_queued_before_a_revocation() {
         let workspace = tempfile::tempdir().expect("workspace");
-        for (error, held) in [("device_revoked", 1), ("invalid_token", 0)] {
+        for (error, held) in [
+            ("device_revoked", 1),
+            ("membership_lapsed", 1),
+            ("invalid_token", 0),
+        ] {
             let mut harness = Harness::new();
             harness.remote_capability(workspace.path());
             let (channel_id, agent_id) = harness.remote_agent();
@@ -24023,6 +24052,45 @@ mod tests {
         assert_eq!(fixture.upload.end, UploadEnd::Uncertain);
         assert!(fixture.upload.receiver.is_none());
         assert_eq!(fixture.remote.publishes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_message_with_files_that_got_no_answer_may_have_arrived() {
+        let crash = || WorkerReport {
+            outcome: WorkerOutcome::Panicked,
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        };
+        for way in ["crash", "worker stopped"] {
+            let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+            fixture.upload.phase = UploadPhase::Publish;
+            fixture.upload.current = fixture.upload.entries.len();
+            let (sender, receiver) = mpsc::channel();
+            if way == "crash" {
+                sender.send(crash()).unwrap();
+            }
+            drop(sender);
+            fixture.upload.receiver = Some(receiver);
+            assert!(fixture.poll(), "{way}");
+            assert_eq!(fixture.outbox_state().0, "uncertain", "{way}");
+            assert_eq!(fixture.upload.end, UploadEnd::Uncertain, "{way}");
+            let files: i64 = fixture
+                .journal
+                .connection()
+                .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(files, 1, "{way}: the only copy is kept");
+        }
+        // Before the message itself went out, a crash only interrupts.
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        fixture.upload.phase = UploadPhase::Chunk;
+        assert!(!fixture.upload.handle_report(
+            &mut fixture.journal,
+            &fixture.files,
+            &fixture.spool_dir,
+            crash(),
+        ));
+        assert_eq!(fixture.outbox_state().0, "queued");
     }
 
     #[test]
@@ -29712,6 +29780,38 @@ mod tests {
                 .expect("channel state"),
             "detached"
         );
+    }
+
+    #[test]
+    fn a_refused_detach_leaves_pending_wakes_alone() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let connection = harness.journal.connection();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  wake_requested_at, updated_at)
+                 SELECT ?1, ?2, ?3, binding_id, 'now', 'now', 'now'
+                 FROM bindings WHERE channel_id = ?1",
+                rusqlite::params![&channel_id, Uuid::new_v4().to_string(), &agent_id],
+            )
+            .unwrap();
+        let mut value = request("channel_detach");
+        value["channel"] = json!("remote");
+        value["profile"] = json!("engineering");
+        let refused = harness.dispatch(&value);
+        assert_eq!(refused.error.expect("refused").code, "pending_work");
+        let waiting =
+            crate::wake::pending_bindings_for_channel(harness.journal.connection(), &channel_id);
+        assert_eq!(waiting.len(), 1);
+        value["discard_pending"] = json!(true);
+        let detached = harness.dispatch(&value);
+        assert!(detached.error.is_none(), "{detached:?}");
+        assert_eq!(harness.count("wake_records"), 0);
     }
 
     #[test]

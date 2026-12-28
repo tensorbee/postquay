@@ -952,7 +952,17 @@ impl TokenCache {
 #[derive(Debug, Clone)]
 struct CachedSession {
     session_id: String,
-    last_seen: Instant,
+    /// By the wall clock: the other one stands still while a laptop sleeps.
+    last_seen: SystemTime,
+}
+
+impl CachedSession {
+    /// Whether the server heard this session lately. A clock that was set back
+    /// cannot tell, so the session is renewed.
+    fn is_fresh(&self, now: SystemTime) -> bool {
+        now.duration_since(self.last_seen)
+            .is_ok_and(|age| age < SESSION_RENEW_AFTER)
+    }
 }
 
 /// Shared by the threads of a profile. The server keeps one session per agent
@@ -3574,7 +3584,7 @@ fn find_or_start_session(
     let key = session_key(channel_id, agent_id);
     let existing = sessions.known().get(&key).cloned();
     if let Some(existing) = existing {
-        if existing.last_seen.elapsed() < SESSION_RENEW_AFTER {
+        if existing.is_fresh(SystemTime::now()) {
             return Ok(existing.session_id);
         }
         let session_id = existing.session_id;
@@ -3584,7 +3594,7 @@ fn find_or_start_session(
         match response.status {
             200 => {
                 if let Some(entry) = sessions.known().get_mut(&key) {
-                    entry.last_seen = Instant::now();
+                    entry.last_seen = SystemTime::now();
                 }
                 return Ok(session_id);
             }
@@ -3613,7 +3623,7 @@ fn find_or_start_session(
         key,
         CachedSession {
             session_id: session_id.clone(),
-            last_seen: Instant::now(),
+            last_seen: SystemTime::now(),
         },
     );
     Ok(session_id)
@@ -4210,6 +4220,13 @@ fn download_attachment(
                 }
             },
         );
+        let result = match result {
+            // A busy or restarting server is a broken link too.
+            Ok(meta) if matches!(meta.status, 408 | 429 | 500..=599) => {
+                Err(ClientError::ServiceUnavailable)
+            }
+            result => result,
+        };
         match result {
             Ok(meta) => {
                 if file_error {
@@ -4275,9 +4292,13 @@ fn download_attachment(
                         files.remove(temp);
                         return Err(WorkerFailure::Remote("range_not_satisfiable".to_owned()));
                     }
-                    _ => {
+                    status => {
                         files.remove(temp);
-                        return Err(WorkerFailure::InvalidResponse);
+                        return Err(remote_failure(&HttpResponse {
+                            status,
+                            retry_after: None,
+                            body: meta.error,
+                        }));
                     }
                 }
             }
@@ -4727,14 +4748,15 @@ fn queue_reconcile(
                 }
             }
             Err(failure) => {
+                // Only the lookup was refused, so the message may have arrived.
+                // Without consent nothing but its receipt can settle it.
                 merge_status(&mut status, &failure);
-                match (&failure, held_reason(&failure)) {
-                    (WorkerFailure::Remote(code), None) => outcomes.push(QueueOutcome::Failed {
-                        operation_id,
-                        code: code.clone(),
-                    }),
-                    _ => outcomes.push(blocked.refuse(operation_id, channel_id, &failure)),
-                }
+                let refused = blocked.refuse(operation_id.clone(), channel_id, &failure);
+                outcomes.push(if entry.allow_queue {
+                    refused
+                } else {
+                    QueueOutcome::Retry { operation_id }
+                });
             }
         }
     }
@@ -6662,6 +6684,21 @@ mod tests {
         assert!(result.2, "the receipt settled it");
     }
 
+    /// The time a computer slept counts, and a clock that was set back does not
+    /// make an old session look new.
+    #[test]
+    fn a_session_is_renewed_after_a_sleep_or_a_changed_clock() {
+        let now = SystemTime::now();
+        let session = CachedSession {
+            session_id: "session".to_owned(),
+            last_seen: now,
+        };
+        assert!(session.is_fresh(now + Duration::from_secs(19)));
+        assert!(!session.is_fresh(now + SESSION_RENEW_AFTER));
+        assert!(!session.is_fresh(now + Duration::from_secs(3600)));
+        assert!(!session.is_fresh(now - Duration::from_secs(1)));
+    }
+
     #[test]
     fn the_session_renewal_threshold_stays_inside_the_active_window() {
         assert_eq!(SESSION_RENEW_AFTER, Duration::from_secs(20));
@@ -6781,6 +6818,38 @@ mod tests {
         assert!(sessions.known().is_empty());
     }
 
+    /// The message may have arrived, whatever the server says to the question.
+    #[test]
+    fn a_refused_receipt_lookup_settles_nothing_without_consent() {
+        type Fetch = fn() -> Result<HttpResponse, ClientError>;
+        let cases: [(Fetch, bool); 2] = [
+            (|| Ok(refused_response(403, "membership_revoked")), true),
+            (|| Ok(refused_response(400, "invalid_request")), false),
+        ];
+        for (fetch, holds) in cases {
+            for consent in [false, true] {
+                let remote = ScriptedRemote {
+                    fetch: Some(fetch),
+                    ..ScriptedRemote::default()
+                };
+                let (mut cache, mut sessions) = cached_state();
+                let operation = "00000000-0000-4000-8000-0000000000f1";
+                let entry = queue_entry(operation, consent, Some(replay_request(operation)));
+                let (outcomes, _) = queue_reconcile(
+                    &mut cache,
+                    &mut sessions,
+                    &identity(),
+                    &crate::client::credential::MemoryStore::new(),
+                    &remote,
+                    &[entry],
+                );
+                let held = matches!(&outcomes[..], [QueueOutcome::Held { .. }]);
+                let kept = matches!(&outcomes[..], [QueueOutcome::Retry { .. }]);
+                assert_eq!((held, kept), (holds && consent, !(holds && consent)));
+            }
+        }
+    }
+
     /// Each attempt may wait half a minute for a server that does not answer.
     #[test]
     fn a_queue_asks_an_unreachable_server_only_once() {
@@ -6885,7 +6954,7 @@ mod tests {
     fn ending_a_channel_ends_every_agent_session_and_leaves_other_channels() {
         let remote = ScriptedRemote::default();
         let mut sessions = SessionCache::default();
-        let now = Instant::now();
+        let now = SystemTime::now();
         for (channel, agent, session) in [
             ("chan", "alpha", "00000000-0000-4000-8000-0000000000b1"),
             ("chan", "beta", "00000000-0000-4000-8000-0000000000b2"),
@@ -7559,6 +7628,8 @@ mod tests {
         ignore_range: bool,
         /// The access token ran out: the first request is refused.
         expired: bool,
+        /// The answer to the first request, instead of the file.
+        refusal: Option<(u16, &'static str)>,
     }
 
     impl DownloadRemote {
@@ -7570,6 +7641,7 @@ mod tests {
                 fail_all: false,
                 ignore_range: false,
                 expired: false,
+                refusal: None,
             }
         }
     }
@@ -7619,6 +7691,17 @@ mod tests {
                     status: 401,
                     content_range: None,
                     bytes: 0,
+                    error: Value::Null,
+                });
+            }
+            if let Some((status, code)) = self.refusal
+                && call == 0
+            {
+                return Ok(DownloadMeta {
+                    status,
+                    content_range: None,
+                    bytes: 0,
+                    error: serde_json::json!({"error": {"code": code}}),
                 });
             }
             let mut start = 0usize;
@@ -7648,6 +7731,7 @@ mod tests {
                 status: if start > 0 { 206 } else { 200 },
                 content_range: None,
                 bytes: (end.saturating_sub(start)) as u64,
+                error: Value::Null,
             })
         }
     }
@@ -7675,6 +7759,27 @@ mod tests {
         expected_size: u64,
         expected_sha256: &str,
     ) -> DownloadOutcome {
+        try_download_in(
+            files,
+            remote,
+            temp,
+            final_path,
+            quarantine,
+            expected_size,
+            expected_sha256,
+        )
+        .expect("download")
+    }
+
+    fn try_download_in(
+        files: &crate::file_io::FilePool,
+        remote: &DownloadRemote,
+        temp: &std::path::Path,
+        final_path: &std::path::Path,
+        quarantine: &std::path::Path,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<DownloadOutcome, WorkerFailure> {
         let (events, receiver) = mpsc::channel();
         let identity = WorkerIdentity {
             profile_id: "profile".to_owned(),
@@ -7709,8 +7814,7 @@ mod tests {
             expected_size,
             expected_sha256,
             0,
-        )
-        .expect("download");
+        );
         drop(receiver);
         outcome
     }
@@ -7786,6 +7890,48 @@ mod tests {
         let outcome = run_download(&remote, &temp, &final_path, &quarantine, 8, &expected);
         assert!(matches!(outcome, DownloadOutcome::Verified { .. }));
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn a_download_understands_why_it_was_refused() {
+        let payload = vec![7u8; 100];
+        for (status, code, expected) in [
+            (403, "account_disabled", Some(WorkerFailure::GrantRevoked)),
+            (
+                410,
+                "content_unavailable",
+                Some(WorkerFailure::Remote("content_unavailable".into())),
+            ),
+            // The server is only busy: the second request gets the file.
+            (503, "", None),
+            (429, "rate_limited", None),
+        ] {
+            let (_directory, temp, final_path, quarantine) = download_paths();
+            let files = crate::file_io::FilePool::start(
+                crate::file_io::FILE_THREADS,
+                crate::file_io::FILE_QUEUE,
+                Arc::new(crate::file_io::RealFs),
+            )
+            .expect("file pool");
+            let mut remote = DownloadRemote::new(payload.clone());
+            remote.refusal = Some((status, code));
+            let result = try_download_in(
+                &files,
+                &remote,
+                &temp,
+                &final_path,
+                &quarantine,
+                payload.len() as u64,
+                &digest(&payload),
+            );
+            match expected {
+                Some(failure) => assert_eq!(result.unwrap_err(), failure, "{status}"),
+                None => assert!(
+                    matches!(result, Ok(DownloadOutcome::Verified { .. })),
+                    "{status}: {result:?}"
+                ),
+            }
+        }
     }
 
     #[test]

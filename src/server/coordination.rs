@@ -437,6 +437,7 @@ pub(crate) fn open_session(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<SessionRow, AuthError> {
     let row: Option<(String, String, String, String, String)> = transaction
         .query_row(
@@ -465,6 +466,7 @@ pub(crate) fn open_session(
     {
         return Err(AuthError::NotFound);
     }
+    sessions::require_heard(now, &last_seen)?;
     let agent_active: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM channel_agents
@@ -505,6 +507,7 @@ pub(crate) fn open_session_strict(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<SessionRow, AuthError> {
     let row: Option<(
         String,
@@ -548,6 +551,7 @@ pub(crate) fn open_session_strict(
     if ended_at.is_some() || revoked_at.is_some() {
         return Err(AuthError::SessionClosed);
     }
+    sessions::require_heard(now, &last_seen)?;
     let device_revoked: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id = ?1 AND revoked_at IS NOT NULL)",
@@ -927,6 +931,7 @@ pub fn request(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = request_digest(input);
@@ -1053,6 +1058,7 @@ pub fn release(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = release_digest(input);
@@ -1184,6 +1190,7 @@ pub fn grant(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = grant_digest(input);
@@ -1369,6 +1376,7 @@ pub fn lease(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
     let digest = lease_digest(input);
     if let Some(result_json) = stored_receipt(
@@ -1487,6 +1495,7 @@ pub fn acknowledge(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = acknowledge_digest(input);
@@ -1844,14 +1853,16 @@ pub fn coordination_view_with(
     let mut uncertain_effects = Vec::new();
     {
         let mut statement = connection
-            .prepare(
-                "SELECT effect_id, message_id, phase FROM claim_effects
-                 WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL
-                 ORDER BY created_at, effect_id",
-            )
+            .prepare(&format!(
+                "SELECT effect_id, message_id, 'uncertain' FROM claim_effects
+                     WHERE channel_id = ?1 AND resolution IS NULL
+                       AND (phase = 'uncertain' OR {})
+                     ORDER BY created_at, effect_id",
+                crate::server::claims::abandoned_effect("?2")
+            ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, rfc3339_utc(now)], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,

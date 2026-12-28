@@ -751,16 +751,17 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     // binary is deleted, so uninstall cannot leave a process running from a
     // deleted executable or a login unit pointing at a missing path (finding 4).
     let mut stopped_service = false;
-    // An unreachable service cannot be running from this install: a daemon
-    // refuses an insecure state directory, and a stopped service reports a
-    // stopped state. A reachable running daemon is stopped before deletion.
+    let running = service::state_dir().map_err(|_| ErrorBody::uninstall_conflict())?;
     if let Ok(value) = service::state()
         && value["data"]["state"].as_str() == Some("running")
     {
-        // It still writes its journal while it ends, so wait until it is gone.
-        let running = service::state_dir().map_err(|_| ErrorBody::uninstall_conflict())?;
-        stop_service_and_wait(&running)?;
+        let _ = service::stop();
         stopped_service = true;
+    }
+    // One that starts, ends or is stuck does not answer, and still writes its
+    // journal. Only its lock tells when it is gone.
+    if running.join(crate::ipc::LOCK_FILE).exists() {
+        wait_until_stopped(&running, STOP_TIMEOUT)?;
     }
     let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
         .map_err(|_| ErrorBody::uninstall_conflict())?
@@ -1739,9 +1740,23 @@ pub fn recover_pending_before_start(state: &Path) -> Result<Option<String>, Erro
         Err(error) if error.code == "update_in_progress" => return Ok(None),
         Err(error) => return Err(error),
     };
-    let recovered = recover_pending_locked(&root, state, false)?;
+    // The update paused a running service while it worked. Here that service is
+    // the one that starts, so the pause ends with the update, however it ended.
+    let pause_is_ours = read_pending(&root)?.is_some_and(|pending| {
+        pending.prior_service_state == "running"
+            && !matches!(
+                pending.phase.as_str(),
+                PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK
+            )
+    });
+    let recovered = recover_pending_locked(&root, state, false);
+    if pause_is_ours {
+        crate::lifecycle::Lifecycle::load(state)
+            .and_then(|mut lifecycle| lifecycle.set_paused(false))
+            .map_err(|_| write_failed())?;
+    }
     drop(lock);
-    Ok(recovered)
+    recovered
 }
 
 fn recover_pending_locked(
@@ -2209,7 +2224,7 @@ fn finish_replacement(
         manifest.release_seq,
         &compiled,
         &format!("releases/{}/{}", manifest.version, BIN_NAME),
-        true,
+        Some(&manifest.expires_at),
     )?;
     pending.phase = PHASE_COMMITTED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
@@ -2464,7 +2479,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         &run_version_output(&root.join("current").join(BIN_NAME))
             .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned()),
         &format!("releases/{previous}/{BIN_NAME}"),
-        false,
+        None,
     )?;
     let mut pending = read_pending(&root)?.unwrap_or(PendingUpdate {
         phase: PHASE_REQUESTED.to_owned(),
@@ -2864,7 +2879,7 @@ fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<(), ErrorBody
                 return Err(ErrorBody::new(
                     "service_still_running",
                     true,
-                    "The local service did not stop in time, so the program was not replaced. Run `postquay service stop`, then try again.",
+                    "The local service did not stop in time, so nothing was changed. Run `postquay service stop`, then try again.",
                 ));
             }
         }
@@ -3293,7 +3308,9 @@ fn owned_digest(record: &InstallRecord, relative: &str) -> Option<String> {
 }
 
 /// Update `install.json` atomically. The release binary digest is added to
-/// `owned_files` so `uninstall` still verifies every file it removes.
+/// `owned_files` so `uninstall` still verifies every file it removes. A new
+/// release brings the date until which its signature counts; going back to an
+/// earlier one adds nothing.
 #[allow(clippy::too_many_arguments)]
 fn update_install_record(
     root: &Path,
@@ -3302,7 +3319,7 @@ fn update_install_record(
     release_seq: u64,
     compiled_version: &str,
     relative_binary: &str,
-    add_binary: bool,
+    new_until: Option<&str>,
 ) -> Result<(), ErrorBody> {
     let path = root.join(INSTALL_RECORD);
     let bytes = fs::read(&path).map_err(|_| invalid_record())?;
@@ -3316,7 +3333,10 @@ fn update_install_record(
         "updated_at".into(),
         json!(crate::server::events::rfc3339_utc(SystemTime::now())),
     );
-    if add_binary {
+    if let Some(expires_at) = new_until {
+        if let Some(trust) = object.get_mut("trust_store").and_then(Value::as_object_mut) {
+            trust.insert("expires_at".into(), json!(expires_at));
+        }
         let binary = root.join(relative_binary);
         let digest = release::sha256_file(&binary).map_err(|_| staging_failed())?;
         set_owned(object, relative_binary, &digest);

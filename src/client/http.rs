@@ -34,6 +34,8 @@ pub struct DownloadMeta {
     pub status: u16,
     pub content_range: Option<String>,
     pub bytes: u64,
+    /// What the server said instead of sending the file, if it was readable.
+    pub error: Value,
 }
 
 /// The largest attachment the server will stream for one file. The server caps
@@ -955,6 +957,7 @@ fn bearer_download_with(
             status,
             content_range,
             bytes: 0,
+            error: read_body(response).unwrap_or(Value::Null),
         });
     }
     // Stream in bounded chunks. A response that exceeds the per-file bound is
@@ -980,6 +983,7 @@ fn bearer_download_with(
         status,
         content_range,
         bytes: total,
+        error: Value::Null,
     })
 }
 

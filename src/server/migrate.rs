@@ -706,8 +706,17 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             missing.push("index passwords_by_account".to_owned());
         }
     }
-    if version >= 18 && !object_exists(connection, "index", "events_work_transferred")? {
-        missing.push("index events_work_transferred".to_owned());
+    if version >= 18 {
+        for index in [
+            "events_work_transferred",
+            "events_by_thread",
+            "uploads_by_blob",
+            "claim_effects_by_phase",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
     }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });

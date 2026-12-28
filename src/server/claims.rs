@@ -414,18 +414,27 @@ fn open_session(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<(String, String, i64), AuthError> {
-    let row: Option<(String, String, String, String)> = transaction
+    let row: Option<(String, String, String, String, String)> = transaction
         .query_row(
-            "SELECT agent_id, account_id, device_id, org_id FROM agent_sessions
+            "SELECT agent_id, account_id, device_id, org_id, last_seen FROM agent_sessions
              WHERE session_id = ?1 AND channel_id = ?2
                AND ended_at IS NULL AND revoked_at IS NULL",
             params![session_id, channel_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((agent_id, account_id, device_id, org_id)) = row else {
+    let Some((agent_id, account_id, device_id, org_id, last_seen)) = row else {
         return Err(AuthError::SessionClosed);
     };
     if account_id != context.account_id
@@ -434,6 +443,7 @@ fn open_session(
     {
         return Err(AuthError::SessionClosed);
     }
+    crate::server::sessions::require_heard(now, &last_seen)?;
     let agent_active: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM channel_agents
@@ -506,6 +516,19 @@ pub fn promote_effects_on_lease_end(
     Ok(())
 }
 
+/// SQL: whether a row of `claim_effects` is `intent` or `started` under a lease
+/// that is no longer live. Nobody can finish it, so it reads as `uncertain`.
+/// `now` names the parameter that holds the time.
+pub fn abandoned_effect(now: &str) -> String {
+    format!(
+        "(claim_effects.phase IN ('intent','started')
+          AND EXISTS (SELECT 1 FROM claims c
+                      WHERE c.channel_id = claim_effects.channel_id
+                        AND c.lease_id = claim_effects.lease_id
+                        AND (c.state <> 'active' OR c.expires_at <= {now})))"
+    )
+}
+
 /// Promote `intent` and `started` effects whose backing lease is no longer live
 /// (not `active`, or `active` but past `expires_at`) to `uncertain`. With
 /// `whole_thread` it covers every message in the thread rooted at
@@ -522,21 +545,17 @@ fn promote_abandoned_effects(
 ) -> Result<(), AuthError> {
     connection
         .execute(
-            "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
-             WHERE channel_id = ?2
-               AND phase IN ('intent','started')
-               AND EXISTS (
-                   SELECT 1 FROM messages m
-                   WHERE m.channel_id = claim_effects.channel_id
-                     AND m.message_id = claim_effects.message_id
-                     AND (claim_effects.message_id = ?3 OR (?4 <> 0 AND m.thread_id = ?3))
-               )
-               AND EXISTS (
-                   SELECT 1 FROM claims c
-                   WHERE c.channel_id = claim_effects.channel_id
-                     AND c.lease_id = claim_effects.lease_id
-                     AND (c.state <> 'active' OR c.expires_at <= ?1)
-               )",
+            &format!(
+                "UPDATE claim_effects SET phase = 'uncertain', updated_at = ?1
+                 WHERE channel_id = ?2 AND {}
+                   AND EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.channel_id = claim_effects.channel_id
+                         AND m.message_id = claim_effects.message_id
+                         AND (claim_effects.message_id = ?3 OR (?4 <> 0 AND m.thread_id = ?3))
+                   )",
+                abandoned_effect("?1")
+            ),
             params![
                 now_text,
                 channel_id,
@@ -773,6 +792,7 @@ pub fn claim(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = claim_digest(input);
@@ -819,24 +839,24 @@ pub fn claim(
         return Err(AuthError::NotFound);
     }
 
-    let work_holder = work::holder(&transaction, &channel.channel_id, &thread_id)?.flatten();
-    let entitled = match work_holder {
-        Some(holder) => holder == agent_id,
-        None => match recipient_agent_id {
-            Some(recipient) => recipient == agent_id,
-            None => {
-                let root_sender: Option<String> = transaction
-                    .query_row(
-                        "SELECT sender_agent_id FROM messages
-                         WHERE channel_id = ?1 AND message_id = ?2",
-                        params![channel.channel_id, thread_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| AuthError::Internal)?;
-                root_sender.as_deref() != Some(agent_id.as_str()) && sender_agent_id != agent_id
-            }
-        },
+    let root: Option<(String, Option<String>)> = transaction
+        .query_row(
+            "SELECT sender_agent_id, recipient_agent_id FROM messages
+             WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel.channel_id, thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let (root_sender, root_recipient) = root.unzip();
+    let work_holder = work::holder(&transaction, &channel.channel_id, &thread_id)?;
+    // A question to one agent that went back to the queue is open to everybody
+    // but its requester, like one that was asked of everybody.
+    let returned = work_holder == Some(None) && root_recipient.flatten().is_some();
+    let entitled = match (work_holder.flatten(), recipient_agent_id) {
+        (Some(holder), _) => holder == agent_id,
+        (None, Some(recipient)) if !returned => recipient == agent_id,
+        _ => root_sender.as_deref() != Some(agent_id.as_str()) && sender_agent_id != agent_id,
     };
     if !entitled {
         return Err(AuthError::Forbidden);
@@ -1063,6 +1083,7 @@ pub fn renew(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = renew_digest(input);
@@ -1162,6 +1183,7 @@ pub fn release(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = release_digest(input);
@@ -1264,6 +1286,7 @@ pub fn record_effect(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
 
     let digest = effect_record_digest(input);
@@ -1432,11 +1455,19 @@ pub fn resolve_effect(
         return Ok(outcome);
     }
 
+    // An effect whose lease ran out is uncertain, even if nobody wrote that
+    // down yet: a refused transfer or departure leaves no trace.
     let effect: Option<(String, String, Option<String>, String)> = transaction
         .query_row(
-            "SELECT message_id, phase, resolution, holder_agent_id FROM claim_effects
-             WHERE channel_id = ?1 AND effect_id = ?2",
-            params![channel.channel_id, input.effect_id],
+            &format!(
+                "SELECT message_id,
+                        CASE WHEN {} THEN 'uncertain' ELSE phase END,
+                        resolution, holder_agent_id
+                 FROM claim_effects
+                 WHERE channel_id = ?1 AND effect_id = ?2",
+                abandoned_effect("?3")
+            ),
+            params![channel.channel_id, input.effect_id, now_text],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
@@ -1453,14 +1484,14 @@ pub fn resolve_effect(
     let agents =
         membership::caller_channel_agents(&transaction, &channel.channel_id, &context.account_id)?;
     let live_recorder = agents.contains(&holder_agent_id)
-        && crate::server::sessions::active_session_id(
+        && crate::server::sessions::is_at_work(
             &transaction,
             &channel.channel_id,
             &holder_agent_id,
             &context.device_id,
             &context.account_id,
-        )?
-        .is_some();
+            now,
+        )?;
     let caller_agent = if live_recorder {
         Some(holder_agent_id)
     } else {
@@ -1475,10 +1506,9 @@ pub fn resolve_effect(
     transaction
         .execute(
             "UPDATE claim_effects
-             SET resolution = ?1, resolved_by_agent_id = ?2, resolved_by_account_id = ?3,
-                 resolved_at = ?4, updated_at = ?4
-             WHERE channel_id = ?5 AND effect_id = ?6
-               AND phase = 'uncertain' AND resolution IS NULL",
+             SET phase = 'uncertain', resolution = ?1, resolved_by_agent_id = ?2,
+                 resolved_by_account_id = ?3, resolved_at = ?4, updated_at = ?4
+             WHERE channel_id = ?5 AND effect_id = ?6 AND resolution IS NULL",
             params![
                 input.resolution,
                 caller_agent,
@@ -3005,6 +3035,171 @@ mod tests {
             FixedClock::at(T0 + 20).now(),
         )
         .expect("recipient claims unassigned work");
+    }
+
+    /// A question to somebody who left goes back to the queue. Anybody but the
+    /// one who asked takes it on, acknowledges it and answers it.
+    #[test]
+    fn returned_work_is_open_to_everybody_but_its_requester() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let helper = Uuid::new_v4().to_string();
+        for statement in [
+            "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', '2026-01-01T00:00:00Z')",
+            "INSERT INTO channel_agent_names (channel_id, name, agent_id, retired_at)
+             SELECT ?2, 'helper', ?1, NULL WHERE ?3 = ?3",
+            "INSERT INTO channel_memberships
+             (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+             SELECT ?2, ?1, ?3, device_id, 'member', 1, 'active', '2026-01-01T00:00:00Z'
+             FROM devices WHERE account_id = ?3 AND hostname_label = 'dev-member'",
+        ] {
+            connection
+                .execute(
+                    statement,
+                    params![helper, fixture.channel_id, fixture.member_account],
+                )
+                .expect("helper");
+        }
+        let session = sessions::create_session(
+            &mut connection,
+            &fixture.member,
+            &CreateSessionInput {
+                channel_id: fixture.channel_id.clone(),
+                agent_id: helper,
+                tool_label: None,
+            },
+            FixedClock::at(T0).now(),
+        )
+        .expect("helper session")
+        .session_id;
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let now = FixedClock::at(T0 + 20).now();
+        let input = claim_input(&fixture, &message_id, &session);
+        let refused = claim(&mut connection, &fixture.member, &input, now);
+        assert_eq!(refused.err(), Some(AuthError::Forbidden), "sam has it");
+
+        connection
+            .execute(
+                "UPDATE work_assignments SET holder_agent_id = NULL WHERE work_id = ?1",
+                params![message_id],
+            )
+            .expect("unassign");
+        let own = claim_input(&fixture, &message_id, &fixture.admin_session.session_id);
+        let refused = claim(&mut connection, &fixture.admin, &own, now);
+        assert_eq!(refused.err(), Some(AuthError::Forbidden), "its requester");
+        let granted = claim(&mut connection, &fixture.member, &input, now).expect("claim");
+        for kind in ["ack", "answer"] {
+            let reply = crate::server::messages::PublishInput {
+                channel_id: fixture.channel_id.clone(),
+                message_id: Uuid::new_v4().to_string(),
+                operation_id: Uuid::new_v4().to_string(),
+                generation: 1,
+                session_id: session.clone(),
+                kind: kind.to_owned(),
+                recipient: None,
+                reply_to: Some(message_id.clone()),
+                subject: String::new(),
+                body: "On it".to_owned(),
+                requires_response: None,
+                attachments: Vec::new(),
+                evidence: Vec::new(),
+                lease_id: Some(granted.lease_id.clone()),
+                fencing: Some(granted.fencing),
+            };
+            crate::server::messages::publish(&mut connection, &fixture.member, &reply, now)
+                .expect(kind);
+        }
+    }
+
+    /// A refused departure writes nothing, so an action whose lease ran out may
+    /// still read `started`. It is shown and can be settled all the same.
+    #[test]
+    fn an_abandoned_action_is_shown_and_settled_before_anyone_marks_it() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let input = claim_input(&fixture, &message_id, &fixture.member_session.session_id);
+        let now = FixedClock::at(T0).now();
+        let granted = claim(&mut connection, &fixture.member, &input, now).expect("claim");
+        let effect_id = Uuid::new_v4().to_string();
+        record_phases(
+            &mut connection,
+            &fixture,
+            &granted,
+            &effect_id,
+            &[PHASE_INTENT, PHASE_STARTED],
+            T0 + 10,
+        );
+        let shown = |connection: &Connection, now| {
+            crate::server::coordination::coordination_view(
+                connection,
+                &fixture.admin,
+                &fixture.channel_id,
+                now,
+            )
+            .expect("view")["uncertain_effects"]
+                .as_array()
+                .expect("effects")
+                .len()
+        };
+        let settle = EffectResolveInput {
+            channel_id: fixture.channel_id.clone(),
+            effect_id: effect_id.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+            resolution: RESOLUTION_NOT_STARTED.to_owned(),
+        };
+        let running = FixedClock::at(T0 + 11).now();
+        assert_eq!(shown(&connection, running), 0);
+        let refused = resolve_effect(&mut connection, &fixture.admin, &settle, running);
+        assert_eq!(refused.err(), Some(AuthError::InvalidEffectState));
+
+        let later = FixedClock::at(T0 + 11 + LEASE_SECONDS).now();
+        assert_eq!(shown(&connection, later), 1);
+        resolve_effect(&mut connection, &fixture.admin, &settle, later).expect("settle");
+        assert_eq!(shown(&connection, later), 0);
+        let (phase, open) = effect_state(&connection, &fixture.channel_id, &effect_id);
+        assert_eq!((phase.as_str(), open), (PHASE_UNCERTAIN, false));
+    }
+
+    /// Everybody sees an agent that was silent for long as offline, so its old
+    /// session no longer acts. Its computer opens a new one first.
+    #[test]
+    fn a_session_that_went_silent_no_longer_acts() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let session = &fixture.member_session.session_id;
+        let input = claim_input(&fixture, &message_id, session);
+        let silent = T0 + sessions::STALE_SECONDS as u64;
+        let late = FixedClock::at(silent + 1).now();
+        let refused = claim(&mut connection, &fixture.member, &input, late);
+        assert_eq!(refused.err(), Some(AuthError::SessionClosed));
+        let reply = crate::server::messages::PublishInput {
+            channel_id: fixture.channel_id.clone(),
+            message_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::new_v4().to_string(),
+            generation: 1,
+            session_id: session.clone(),
+            kind: "answer".to_owned(),
+            recipient: None,
+            reply_to: Some(message_id.clone()),
+            subject: String::new(),
+            body: "Done".to_owned(),
+            requires_response: None,
+            attachments: Vec::new(),
+            evidence: Vec::new(),
+            lease_id: None,
+            fencing: None,
+        };
+        let publish = crate::server::messages::publish;
+        let refused = publish(&mut connection, &fixture.member, &reply, late);
+        assert_eq!(refused.err(), Some(AuthError::SessionClosed));
+        let in_time = FixedClock::at(silent).now();
+        let sent = publish(&mut connection, &fixture.member, &reply, in_time).expect("in time");
+        // The answer to a message that did arrive is still given.
+        let again = publish(&mut connection, &fixture.member, &reply, late).expect("replay");
+        assert_eq!(again.seq, sent.seq);
     }
 
     #[test]

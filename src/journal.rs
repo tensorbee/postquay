@@ -516,7 +516,16 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 ];
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
-const V20_INDEXES: &[&str] = &["events_by_message", "outbox_by_operation"];
+const V20_INDEXES: &[&str] = &[
+    "events_by_message",
+    "messages_by_sender",
+    "outbox_by_operation",
+];
+const V20_TRIGGERS: &[&str] = &[
+    "message_after_its_event",
+    "event_after_its_message",
+    "event_leaves_its_message",
+];
 
 fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
     if version < 0 {
@@ -795,9 +804,19 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
         }
     }
     if version >= 20 {
+        missing.extend(missing_columns(
+            connection,
+            "messages",
+            &["event_sequence"],
+        )?);
         for index in V20_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);
+            }
+        }
+        for trigger in V20_TRIGGERS {
+            if !object_exists(connection, "trigger", trigger)? {
+                missing.push(*trigger);
             }
         }
     }
@@ -1908,27 +1927,45 @@ mod tests {
             connection
                 .execute_batch(
                     "PRAGMA foreign_keys = OFF;
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           recipient_agent_id, kind, created_at)
+                     VALUES ('c', '22222222-2222-4222-8222-222222222222',
+                             '22222222-2222-4222-8222-222222222222', 'a', 'b', 'question', 'now');
                      INSERT INTO events (channel_id, sequence, event_id, kind, generation,
                                          created_at, payload)
-                     VALUES ('c', 1, '11111111-1111-4111-8111-111111111111',
+                     VALUES ('c', 7, '11111111-1111-4111-8111-111111111111',
                              'message_published', 1, '2026-01-01T00:00:00Z',
-                             '{\"message_id\":\"m\"}');",
+                             '{\"message_id\":\"22222222-2222-4222-8222-222222222222\"}');",
                 )
                 .unwrap();
         }
         let journal = Journal::open(&path).expect("upgrade");
         assert_eq!(journal.schema_version().unwrap(), 20);
-        let sequence: i64 = journal
-            .connection()
-            .query_row(
-                "SELECT sequence FROM events INDEXED BY events_by_message
-                 WHERE channel_id = 'c' AND kind = 'message_published'
-                   AND json_extract(payload, '$.message_id') = 'm'",
-                [],
-                |row| row.get(0),
+        let connection = journal.connection();
+        let place = || -> Option<i64> {
+            let sql = "SELECT event_sequence FROM messages";
+            connection.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(place(), Some(7));
+        // The place follows the event, whichever of the two is written first.
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TEMP TABLE kept AS SELECT * FROM events;
+                 DELETE FROM events;",
             )
-            .expect("found through the index");
-        assert_eq!(sequence, 1);
+            .unwrap();
+        assert_eq!(place(), None);
+        connection
+            .execute_batch(
+                "INSERT INTO events SELECT * FROM kept;
+                 CREATE TEMP TABLE message AS SELECT * FROM messages;
+                 UPDATE message SET event_sequence = NULL;
+                 DELETE FROM messages;
+                 INSERT INTO messages SELECT * FROM message;",
+            )
+            .unwrap();
+        assert_eq!(place(), Some(7));
         drop(journal);
         cleanup(&path);
     }

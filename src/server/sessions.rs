@@ -596,6 +596,15 @@ pub fn attribution_as(
     })
 }
 
+/// Refuse a session that has been silent for so long that everybody sees it as
+/// offline. Its computer opens a new one before it acts again.
+pub fn require_heard(now: SystemTime, last_seen: &str) -> Result<(), AuthError> {
+    if status(now, last_seen, false, false, false) == SessionStatus::Offline {
+        return Err(AuthError::SessionClosed);
+    }
+    Ok(())
+}
+
 /// The caller's open session for one agent and device, when it exists.
 pub fn active_session_id(
     connection: &Connection,
@@ -615,6 +624,27 @@ pub fn active_session_id(
         )
         .optional()
         .map_err(|_| AuthError::Internal)
+}
+
+/// Whether an agent has an open session on this computer that was heard lately.
+pub fn is_at_work(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    device_id: &str,
+    account_id: &str,
+    now: SystemTime,
+) -> Result<bool, AuthError> {
+    let last_seen: Option<String> = connection
+        .query_row(
+            "SELECT max(last_seen) FROM agent_sessions
+             WHERE channel_id = ?1 AND agent_id = ?2 AND device_id = ?3
+               AND account_id = ?4 AND ended_at IS NULL AND revoked_at IS NULL",
+            params![channel_id, agent_id, device_id, account_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(last_seen.is_some_and(|last_seen| require_heard(now, &last_seen).is_ok()))
 }
 
 /// Edit a device alias. Only the device owner or an organisation administrator

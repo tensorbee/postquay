@@ -33,6 +33,26 @@ def fake_binary(directory: pathlib.Path) -> pathlib.Path:
     return path
 
 
+class DownloadSiteTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the site is published from Linux")
+    def test_a_new_release_keeps_the_key_rotation(self):
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        clean = [line.strip() for line in workflow.splitlines() if "find public" in line]
+        self.assertEqual(len(clean), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            stable = pathlib.Path(temp) / "public" / TARGET / "stable"
+            pinned = stable.parent / "releases" / VERSION
+            for folder in (stable, pinned):
+                folder.mkdir(parents=True)
+                (folder / "manifest.json").write_text("{}")
+            for name in ("rotation.json", "rotation.json.sig", "old.tar.gz"):
+                (stable / name).write_text("{}")
+            subprocess.run(["sh", "-c", clean[0]], cwd=temp, check=True)
+            left = sorted(path.name for path in stable.iterdir())
+            self.assertEqual(left, ["rotation.json", "rotation.json.sig"])
+            self.assertTrue((pinned / "manifest.json").exists())
+
+
 class ReleaseScriptTests(unittest.TestCase):
     def test_archive_is_reproducible_and_fixed(self):
         with tempfile.TemporaryDirectory() as temp:

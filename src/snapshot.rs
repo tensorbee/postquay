@@ -713,20 +713,17 @@ type AttributionRow = (
 );
 
 /// The attribution snapshot of the latest event written by one peer.
-fn latest_attribution(
+pub(crate) fn latest_attribution(
     connection: &Connection,
     channel_id: &str,
     agent_id: &str,
 ) -> Result<(String, String, String, String, Value), ErrorBody> {
     let row: Option<AttributionRow> = connection
         .query_row(
-            &format!(
-                "SELECT m.actor_account_id, m.actor_username, m.actor_hostname,
-                        m.actor_device_id, m.actor_session_id {from}
-                 WHERE m.channel_id = ?1 AND m.sender_agent_id = ?2
-                 ORDER BY e.sequence DESC LIMIT 1",
-                from = messages::FROM_EVENTS
-            ),
+            "SELECT actor_account_id, actor_username, actor_hostname,
+                    actor_device_id, actor_session_id FROM messages
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND event_sequence IS NOT NULL
+             ORDER BY event_sequence DESC LIMIT 1",
             params![channel_id, agent_id],
             |row| {
                 Ok((
@@ -839,21 +836,23 @@ fn threads(connection: &Connection, channel_id: &str, budget: usize) -> Result<T
         .map_err(|_| journal_error())?;
 
     let mut statement = connection
-        .prepare(&format!(
+        .prepare(
             "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.created_at,
                     m.requires_response, length(CAST(m.body AS BLOB)),
                     m.actor_agent_name, m.actor_account_id, m.actor_username,
-                    m.actor_device_id, m.actor_hostname, m.actor_session_id {from}
+                    m.actor_device_id, m.actor_hostname, m.actor_session_id
+             FROM events e
+             CROSS JOIN messages m ON m.channel_id = e.channel_id
+                  AND m.message_id = json_extract(e.payload, '$.message_id')
              JOIN memberships s ON s.channel_id = m.channel_id
                               AND s.agent_id = m.sender_agent_id
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
-             WHERE m.channel_id = ?1
+             WHERE m.channel_id = ?1 AND e.kind = 'message_published'
              ORDER BY e.sequence DESC
              LIMIT ?2",
-            from = messages::FROM_EVENTS
-        ))
+        )
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(

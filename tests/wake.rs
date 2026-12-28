@@ -9,6 +9,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 mod support;
 
 use serde_json::{Value, json};
@@ -421,6 +424,27 @@ fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_t
     assert_eq!(unconfirmed.status.code(), Some(2));
     assert_eq!(
         agent::envelope(&unconfirmed)["error"]["code"].as_str(),
+        Some("confirmation_required")
+    );
+    // A program that asked for JSON is not asked at a terminal either.
+    let mut command = agent::command(
+        &harness.home,
+        &[
+            "wake",
+            "configure",
+            "--binding",
+            &harness.owner_binding,
+            "--enable",
+            "--host",
+            "codex",
+            "--launcher",
+            harness.launcher.to_str().expect("launcher"),
+            "--json",
+        ],
+    );
+    let answer = terminal::at_a_terminal(&mut command);
+    assert_eq!(
+        agent::envelope(&answer)["error"]["code"].as_str(),
         Some("confirmation_required")
     );
     assert_eq!(harness.status()["enabled"].as_bool(), Some(false));

@@ -265,9 +265,9 @@ pub fn publish_with_hints(
     // agent must still be active in the channel with an active membership.
     // An ended session sends nothing new, yet it still gets the receipt of what
     // it sent, and hears first that the channel closed or moved on.
-    let session: Option<(String, String, String, String, bool)> = transaction
+    let session: Option<(String, String, String, String, bool, String)> = transaction
         .query_row(
-            "SELECT agent_id, account_id, device_id, org_id, ended_at IS NOT NULL
+            "SELECT agent_id, account_id, device_id, org_id, ended_at IS NOT NULL, last_seen
              FROM agent_sessions
              WHERE session_id = ?1 AND channel_id = ?2 AND revoked_at IS NULL",
             params![input.session_id, channel.channel_id],
@@ -278,12 +278,14 @@ pub fn publish_with_hints(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((agent_id, session_account, session_device, session_org, ended)) = session else {
+    let Some((agent_id, session_account, session_device, session_org, ended, last_seen)) = session
+    else {
         return Err(AuthError::SessionClosed);
     };
     if session_account != context.account_id
@@ -375,6 +377,7 @@ pub fn publish_with_hints(
     if ended {
         return Err(AuthError::SessionClosed);
     }
+    crate::server::sessions::require_heard(now, &last_seen)?;
 
     let (parent_id, thread_id, recipient_id) = if let Some(parent_id) = &input.reply_to {
         // The parent must be readable and its thread complete. A parent in
@@ -414,15 +417,24 @@ pub fn publish_with_hints(
         // F-036: the current work holder of the thread root may acknowledge and
         // answer in place of the original recipient. A thread without a work row
         // (a standalone status or a pre-008 thread) keeps the F-027 rule.
-        let work_holder =
-            work::holder(&transaction, &channel.channel_id, &parent_thread)?.flatten();
+        let work_holder = work::holder(&transaction, &channel.channel_id, &parent_thread)?;
+        let mut rules = std::borrow::Cow::Borrowed(&thread);
+        // A question to one agent that went back to the queue is answered like
+        // one that was asked of everybody.
+        if work_holder == Some(None)
+            && threads::root_of(&thread).is_some_and(|root| root.recipient_agent_id.is_some())
+        {
+            for message in rules.to_mut() {
+                message.recipient_agent_id = None;
+            }
+        }
         threads::validate_reply(
             &input.kind,
             parent_id,
             &agent_id,
             &context.account_id,
-            &thread,
-            work_holder.as_deref(),
+            &rules,
+            work_holder.flatten().as_deref(),
             &input.subject,
         )
         .map_err(reply_error)?;
@@ -1158,7 +1170,7 @@ mod tests {
         let mut connection = migrated_connection();
         let seeded = fixture(&mut connection);
         let hub = StreamHub::new();
-        let mut receiver = hub.subscribe();
+        let mut receiver = hub.subscribe(&seeded.admin.org.org_id);
         let input = question(&seeded);
         publish_with_hints(
             &mut connection,
@@ -1206,7 +1218,7 @@ mod tests {
             )
             .expect("temp trigger");
         let hub = StreamHub::new();
-        let mut receiver = hub.subscribe();
+        let mut receiver = hub.subscribe(&seeded.admin.org.org_id);
         let error = publish_with_hints(
             &mut connection,
             &seeded.admin,

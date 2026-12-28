@@ -234,6 +234,7 @@ pub fn reserve(
         context,
         &channel.channel_id,
         &input.session_id,
+        now,
     )?;
     if channel.state != ChannelState::Open {
         return Err(AuthError::ChannelNotOpen);
@@ -443,18 +444,27 @@ fn require_session_agent(
     context: &AuthContext,
     channel_id: &str,
     session_id: &str,
+    now: SystemTime,
 ) -> Result<String, AuthError> {
-    let session: Option<(String, String, String, String)> = connection
+    let session: Option<(String, String, String, String, String)> = connection
         .query_row(
-            "SELECT agent_id, account_id, device_id, org_id FROM agent_sessions
+            "SELECT agent_id, account_id, device_id, org_id, last_seen FROM agent_sessions
              WHERE session_id = ?1 AND channel_id = ?2
                AND ended_at IS NULL AND revoked_at IS NULL",
             params![session_id, channel_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((agent_id, session_account, session_device, session_org)) = session else {
+    let Some((agent_id, session_account, session_device, session_org, last_seen)) = session else {
         return Err(AuthError::SessionClosed);
     };
     if session_account != context.account_id
@@ -463,6 +473,7 @@ fn require_session_agent(
     {
         return Err(AuthError::SessionClosed);
     }
+    crate::server::sessions::require_heard(now, &last_seen)?;
     require_active_agent(connection, channel_id, &agent_id, &context.account_id)?;
     Ok(agent_id)
 }
@@ -557,6 +568,24 @@ pub fn status(
         state: row.state,
         expires_at: row.expires_at,
     })
+}
+
+/// The state of an upload that is about to grow or complete. One that may not
+/// do so any more is refused here, before its file is touched.
+pub fn growing(
+    connection: &Connection,
+    context: &AuthContext,
+    upload_id: &str,
+    now: SystemTime,
+) -> Result<UploadStatus, AuthError> {
+    let row = load_owned(connection, context, upload_id)?;
+    if row.state == "reserved" || row.state == "uploading" {
+        require_open_channel(connection, context, &row)?;
+        if row.expires_at <= rfc3339_utc(now) {
+            return Err(AuthError::UploadExpired);
+        }
+    }
+    status(connection, context, upload_id)
 }
 
 /// The channel must still be open, and in the generation the upload began in.
@@ -665,6 +694,7 @@ pub fn discard(
     if row.state == "complete" {
         return Err(AuthError::UploadNotComplete);
     }
+    require_open_channel(&transaction, context, &row)?;
     transaction
         .execute(
             "UPDATE uploads SET state = ?2, blob_id = NULL WHERE upload_id = ?1",
@@ -782,6 +812,12 @@ pub fn cancel(
         "expired" => return Err(AuthError::UploadExpired),
         _ if row.expires_at <= now_text => return Err(AuthError::UploadExpired),
         _ => {}
+    }
+    // Nothing changes in an archived channel. An upload from before a restore
+    // can never finish, so cancelling that one is fine.
+    match require_open_channel(&transaction, context, &row) {
+        Ok(()) | Err(AuthError::StaleGeneration) => {}
+        Err(error) => return Err(error),
     }
     transaction
         .execute(
@@ -2455,6 +2491,40 @@ mod tests {
             .query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(blobs, 1);
+    }
+
+    /// An archived channel keeps its uploads as they are, and nothing touches
+    /// their files.
+    #[test]
+    fn an_upload_in_an_archived_channel_is_left_alone() {
+        let mut fixture = fixture();
+        let mut input = reservation(1, "notes.txt", 4);
+        let id = reserve_for(&mut fixture, &mut input).upload_id;
+        let now = FixedClock::at(0).now();
+        let growing = |fixture: &Fixture, now| {
+            super::growing(&fixture.connection, &fixture.context, &id, now).map(|found| found.state)
+        };
+        assert_eq!(growing(&fixture, now).as_deref(), Ok("reserved"));
+        let late = FixedClock::at(EXPIRY_SECONDS + 1).now();
+        assert_eq!(growing(&fixture, late), Err(AuthError::UploadExpired));
+
+        let set = |fixture: &Fixture, state: &str| {
+            let sql = "UPDATE channels SET state = ?1, generation = 2";
+            fixture.connection.execute(sql, params![state]).unwrap();
+        };
+        set(&fixture, "archived");
+        let closed = || Err(AuthError::ChannelNotOpen);
+        assert_eq!(growing(&fixture, now), closed());
+        let context = fixture.context.clone();
+        let cancelled = cancel(&mut fixture.connection, &context, &id, now);
+        assert_eq!(cancelled.map(|_| String::new()), closed());
+        let discarded = discard(&mut fixture.connection, &context, &id, Discard::Failed);
+        assert_eq!(discarded.map(|()| String::new()), closed());
+
+        // After a restore it can never finish, but it can be cancelled.
+        set(&fixture, "open");
+        assert_eq!(growing(&fixture, now), Err(AuthError::StaleGeneration));
+        cancel(&mut fixture.connection, &context, &id, now).expect("cancel");
     }
 
     #[test]
