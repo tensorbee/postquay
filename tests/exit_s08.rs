@@ -461,8 +461,12 @@ mod acceptance {
     }
 
     fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
-        let (status, _stderr, directory) = server.stop_keep_directory();
+        let (status, log, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
+        // The messages were sent to this process.
+        assert!(!log.is_empty(), "there is a log to look at");
+        assert!(!log.contains("retired body"), "{log}");
+        assert!(!log.contains("queued reply"), "{log}");
         {
             let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
                 .expect("database");

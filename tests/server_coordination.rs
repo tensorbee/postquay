@@ -904,7 +904,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
 }
 
 #[test]
-fn non_members_and_unknown_revisions_get_the_uniform_errors() {
+fn non_members_and_requests_for_a_held_role_get_the_uniform_errors() {
     let world = world();
     let server = &world.server;
     let channel_id = &world.channel_id;
@@ -928,7 +928,7 @@ fn non_members_and_unknown_revisions_get_the_uniform_errors() {
     assert_eq!(status, 404, "{denied}");
     assert_eq!(denied["error"]["code"].as_str(), Some("not_found"));
 
-    // A stale revision is refused and writes nothing.
+    // Whoever asks for a role that is held is told so.
     let (status, requested) = request_role(
         server,
         &world.member_token,

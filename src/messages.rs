@@ -3204,6 +3204,9 @@ pub fn inbox(
         None => 0,
     };
     let head_seq = addressed_head(connection, &context.channel_id, &context.agent_id)?;
+    if (head_seq + 1..ONLY_HERE).contains(&after_seq) {
+        return Err(cursor_of_a_lost_time());
+    }
     // Read one row beyond the response bound so `next_cursor` can advance past a
     // block of resolved threads without claiming the inbox is exhausted.
     let scan = MAX_INBOX + 1;
@@ -3359,6 +3362,16 @@ pub fn inbox(
 /// have an event.
 const ONLY_HERE: i64 = 1 << 62;
 
+/// The cursor names a number that nothing here has reached: the server was
+/// restored to an earlier time and gives it to another message later.
+fn cursor_of_a_lost_time() -> ErrorBody {
+    ErrorBody::new(
+        "cursor_expired",
+        false,
+        "The server was restored since this cursor was made. Read again without a cursor.",
+    )
+}
+
 /// Which messages `m` of a thread agent `?3` may read. `?4` says whether it
 /// takes part in the thread.
 const READABLE: &str = "(?4 OR CASE
@@ -3415,6 +3428,17 @@ pub fn thread(
         .map_err(|_| journal_error())?;
     if count == 0 {
         return Err(unknown_thread());
+    }
+    let head: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(event_sequence), 0) FROM messages
+             WHERE channel_id = ?1 AND thread_id = ?2",
+            params![&context.channel_id, &thread_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if (head + 1..ONLY_HERE).contains(&after_seq) {
+        return Err(cursor_of_a_lost_time());
     }
 
     let mut statement = connection
@@ -4759,6 +4783,12 @@ mod tests {
         let expected =
             [(2, false), (0, true), (1, true)].map(|(at, here)| (sent[at].clone(), here));
         assert_eq!(seen, expected);
+        // A position from before that is no position any more.
+        let lost = encode_cursor(&owner.channel_id, &owner.agent_id, 9);
+        let refused = inbox(connection, &owner, false, 9, Some(&lost)).unwrap_err();
+        assert_eq!(refused.code, "cursor_expired");
+        let refused = thread(connection, &owner, &sent[0], Some(&lost)).unwrap_err();
+        assert_eq!(refused.code, "cursor_expired");
         // Nobody can answer them there.
         let open = inbox(connection, &owner, true, 9, None).unwrap();
         assert_eq!(open["count"], 1);

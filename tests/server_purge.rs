@@ -1371,8 +1371,26 @@ fn a_restart_resumes_deleting_without_a_second_tombstone() {
         1
     );
 
-    // A further restart resumes nothing and never inserts a second tombstone.
+    // A further restart resumes nothing and never writes the proof again.
+    let proof = |server: &TestServer| -> (String, String, i64) {
+        rusqlite::Connection::open(server.database())
+            .expect("database")
+            .query_row(
+                "SELECT purged_at, COALESCE(audit_ref, ''),
+                        (SELECT COUNT(*) FROM lifecycle_audit a
+                         WHERE a.channel_id = t.channel_id AND a.action = 'purge_complete')
+                 FROM channel_tombstones t WHERE t.channel_id = ?1",
+                [&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("proof")
+    };
+    let before = proof(&server);
+    // Its time is in seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     let server = restart_with(server, |_| {});
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(proof(&server), before);
     assert_eq!(
         count_rows(
             &server,

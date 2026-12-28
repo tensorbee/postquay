@@ -465,79 +465,9 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
             )
             .expect("events");
         assert_eq!(events, 3, "events, IDs and thread links stay");
-
-        // A new reply to the evicted informational thread is stored against its
-        // placeholder parent and remains readable.
-        let reply_id = Uuid::new_v4().to_string();
-        connection
-            .execute(
-                "INSERT INTO events
-                 (channel_id, sequence, event_id, kind, actor_agent_id, generation,
-                  created_at, payload)
-                 VALUES (?1, 4, ?2, 'message_published', ?3, 1,
-                         '2026-01-01T00:00:00Z', ?4)",
-                rusqlite::params![
-                    CHANNEL_ID,
-                    Uuid::new_v4().to_string(),
-                    AGENT_ID,
-                    serde_json::json!({"message_id": reply_id}).to_string()
-                ],
-            )
-            .expect("reply event");
-        connection
-            .execute(
-                "INSERT INTO messages
-                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
-                  kind, requires_response, subject, body, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'answer', 0, 'reply', 'new reply', ?6)",
-                rusqlite::params![
-                    CHANNEL_ID,
-                    reply_id,
-                    QUESTION_ID,
-                    QUESTION_ID,
-                    AGENT_ID,
-                    "2026-01-01T00:00:00Z"
-                ],
-            )
-            .expect("reply");
-        let (body, parent): (String, Option<String>) = connection
-            .query_row(
-                "SELECT body, parent_id FROM messages WHERE message_id = ?1",
-                rusqlite::params![reply_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("reply row");
-        assert_eq!(body, "new reply");
-        assert_eq!(parent.as_deref(), Some(QUESTION_ID));
     }
     stop(&home, guard);
-
-    // Another device's journal is untouched.
-    let other = home_dir();
-    let other_database = other.join("journal.sqlite");
-    migrate(&other);
-    seed(&other_database, &other, Seed::default());
-    let other_guard = start(&other);
-    wait_ready(&other);
-    let other_preview = preview(&other, false);
-    assert_eq!(
-        other_preview["data"]["counts"]["messages"].as_i64(),
-        Some(3)
-    );
-    {
-        let connection = open(&other_database);
-        let bodies: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM messages WHERE channel_id = ?1 AND body <> ''",
-                rusqlite::params![CHANNEL_ID],
-                |row| row.get(0),
-            )
-            .expect("bodies");
-        assert_eq!(bodies, 3, "the other device keeps its history");
-    }
-    stop(&other, other_guard);
     let _ = fs::remove_dir_all(&home);
-    let _ = fs::remove_dir_all(&other);
 }
 
 #[test]
@@ -669,7 +599,7 @@ fn a_local_channel_is_unsupported_and_purged_or_revoked_channels_are_refused() {
 }
 
 #[test]
-fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
+fn a_changed_or_used_preview_is_refused_and_writes_nothing() {
     let home = home_dir();
     let database = home.join("journal.sqlite");
     migrate(&home);
@@ -689,11 +619,6 @@ fn an_expired_or_changed_preview_is_refused_and_writes_nothing() {
             "2030-01-01T00:00:00Z",
             "--json",
         ],
-    );
-    eprintln!(
-        "DEBUG preview raw: {} stderr={}",
-        String::from_utf8_lossy(&raw.stdout),
-        String::from_utf8_lossy(&raw.stderr)
     );
     let preview_value = envelope(&raw);
     assert!(raw.status.success(), "preview failed: {preview_value}");

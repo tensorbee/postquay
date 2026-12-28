@@ -626,6 +626,16 @@ impl FilePool {
         self.submit_copy(source, temp, final_path, expected, Some(place))
     }
 
+    /// Every place for copies of imports, until they are dropped.
+    #[cfg(test)]
+    pub fn take_import_places(&self) -> Vec<impl Drop + use<>> {
+        self.import_copies
+            .fetch_add(IMPORT_COPIES, Ordering::SeqCst);
+        (0..IMPORT_COPIES)
+            .map(|_| ImportPlace(Arc::clone(&self.import_copies)))
+            .collect()
+    }
+
     fn submit_copy(
         &self,
         source: &Path,

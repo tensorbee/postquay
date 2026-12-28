@@ -594,7 +594,7 @@ impl ErrorBody {
         Self::new(
             "stdin_required",
             false,
-            "send and reply require JSON on stdin through --stdin.",
+            "This command reads JSON from its standard input. Add --stdin.",
         )
     }
 

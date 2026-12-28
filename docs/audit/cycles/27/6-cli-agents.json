@@ -1,0 +1,198 @@
+{
+  "summary": "The command line and agent integration are sound in what I read. The earlier fixes of this area that still waited for review are in the code; four of them are text or read-in-code only, without a test, as recorded. Two optional P4 findings remain, both about refusal messages that point the wrong way. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "CLI27-001",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "title": "`agent send --stdin` without `--json` is told to add `--stdin`, which it already has",
+      "category": "CLI contract / agent integration",
+      "location": "src/cli.rs:3803-3805 (parse_message_args); src/domain.rs:593-599 (ErrorBody::stdin_required); also src/cli.rs:3611-3613 and 3659-3661",
+      "evidence": "parse_message_args returns stdin_required() for `!stdin || !json`. Its fixed text is 'send and reply require JSON on stdin through --stdin.', which never mentions --json. The same text is returned for `agent resolve --json` and `agent effect record|resolve --json`, where it names two other commands. ErrorBody::json_required ('This command requires --json.') exists and is what other command families answer for a missing --json.",
+      "reproduction": "Read in code, not run: `postquay agent send --stdin < question.json`. The arguments parse with stdin=true and json=false, line 3803 is true, and the refusal is stdin_required with the text above. No earlier guard handles a missing --json. Likewise `postquay agent resolve --json` answers with a sentence about send and reply.",
+      "root_cause": "One refusal covers two different missing options, and its text was written before resolve and effect began to use it.",
+      "impact": "An agent or person who only forgot --json is told to do what was already done. Nothing is sent and nothing is lost; the help and the skill show the right form, so it costs a retry.",
+      "recommendation": "Answer json_required() when --stdin is there and --json is not, and make the stdin_required text neutral, for example 'This command reads JSON from standard input: add --stdin.'",
+      "tradeoffs": "The error code for the --stdin-only case changes from stdin_required to json_required. Both exit 2. Changing only the text to name both options keeps the code.",
+      "verification": "Unit test on route(): `agent send --stdin` and `agent reply --stdin` give json_required (or a text that names --json); `agent resolve --json` gives a text that does not mention send."
+    },
+    {
+      "id": "CLI27-002",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low",
+      "title": "`postquay run` without a program says the command is unsupported",
+      "category": "CLI usability",
+      "location": "src/cli.rs:829-832 and the final arm of route() ([_, ..] => unsupported()); src/cli.rs:685-697",
+      "evidence": "The only arm for `run` needs a program: [first, program, args @ ..]. A bare `run` falls to the last arm and gets 'Unsupported command. Run postquay --help for supported commands.' Other commands that lack their argument or subcommand (bind, session, queue, history, wake, a bare server) return missing_command, which shows a person the help of that command. command_help(\"run\") has text to show (help lines 5799-5800).",
+      "reproduction": "Read in code, not run: in a folder that is set up, type `postquay run` at a terminal. route(['run']) matches no arm before the last one, so Route::Failure(unsupported_command) is printed.",
+      "root_cause": "No arm for `run` alone.",
+      "impact": "`run` is one of the first commands a new user is given. Leaving out the program suggests that the command does not exist, and the hint leads to the whole command list. No data or safety effect.",
+      "recommendation": "Add an arm for a bare `run` that returns ErrorBody::missing_command(), so that the existing code prints the help of `run`.",
+      "tradeoffs": "The code changes from unsupported_command to missing_command for this one case; the exit code stays 2.",
+      "verification": "Unit test: route(['run']) is missing_command, and `run claude` still routes to Route::Run."
+    }
+  ],
+  "strengths": [
+    "One exit-code table serves local errors and answers of the service.",
+    "Tests compare the commands in both guides and both skills with the real help, and a further test shows that a made-up command is noticed.",
+    "The session capability is not passed in arguments or environment, and the private socket answers only descendants of the launcher.",
+    "Skill installation refuses edited, unmanaged and linked targets, and an interrupted install can be repeated.",
+    "Text from servers and other agents is made safe before it reaches a terminal.",
+    "A wake uses a fixed program without a shell and never passes message content; its process group is ended on stop, cancel and time limit."
+  ],
+  "coverage": [
+    {
+      "module": "CLI-001",
+      "depth": "full",
+      "note": "route() refuses `device` and `agent rename|assign` in a session with operator_forbidden. The unit test calls route() with has_session=true and would fail without the guard."
+    },
+    {
+      "module": "CLI-002",
+      "depth": "partial",
+      "note": "Recorded as the same as LC-007. I did not trace the roster fields again."
+    },
+    {
+      "module": "CLI-003",
+      "depth": "full",
+      "note": "The coordinator skill names no join-preview or join action. skills_name_only_commands_that_exist (tests/guide.rs) compares commands and flags in both skills with the help; it does not check JSON fields, which I compared by reading."
+    },
+    {
+      "module": "CLI-004",
+      "depth": "full",
+      "note": "managed_roots() without --host uses only roots in the manifest. Two tests in tests/skills.rs cover another program's folder and a linked root."
+    },
+    {
+      "module": "CLI-005",
+      "depth": "full",
+      "note": "`self update --json` without --yes answers confirmation_required before it prints text. No test of its own, as recorded."
+    },
+    {
+      "module": "CLI-006",
+      "depth": "full",
+      "note": "service_exit_code() uses domain::exit_code_for. The test compares both ways and fixed values."
+    },
+    {
+      "module": "CLI-007",
+      "depth": "full",
+      "note": "run_agent passes the current folder. tests/onboard.rs runs `pwd` from a subfolder and checks the result."
+    },
+    {
+      "module": "CLI-008",
+      "depth": "full",
+      "note": "Malformed UUIDs for job status, history status and history cancel answer invalid_payload. A unit test covers job status."
+    },
+    {
+      "module": "CLI-009",
+      "depth": "full",
+      "note": "Repeated flags and flags used as values are refused; wants_json ignores what belongs to the program of `run` or follows `--`. Tests are present."
+    },
+    {
+      "module": "CLI-010",
+      "depth": "full",
+      "note": "checked_profiles waits only on four refusal codes; profiles match by origin and organisation ID. No test of the wait was found."
+    },
+    {
+      "module": "CLI-011",
+      "depth": "full",
+      "note": "read_masked_line notes input that is too long and returns an error instead of cutting it. No test of its own, as recorded."
+    },
+    {
+      "module": "CLI-012",
+      "depth": "partial",
+      "note": "server approve takes a link or a bare ID. The documents of my area were compared with the code; docs/coordination.md and docs/installation.md were not read."
+    },
+    {
+      "module": "CLI26-001",
+      "depth": "full",
+      "note": "The help, docs/agents.md, docs/system.md and docs/implementation-notes.md now agree with src/client/ws.rs: only a 401 or 403 with an error code of the server counts as a refused sign-in. docs/agents.md also explains reauth_required under exit 5, and exit_code_for maps it to 5. Text only, no test."
+    },
+    {
+      "module": "CLI26-002",
+      "depth": "partial",
+      "note": "A search of the documents, guides, skills and help found no statement that an operation ID can be any text; the guide says a new UUID, and operation_id() in src/messages.rs requires one. findings.md does not name the corrected document, so I could not check that place by itself."
+    },
+    {
+      "module": "Other earlier CLIn-* findings",
+      "depth": "skimmed",
+      "note": "Marked independently verified in findings.md. Not traced one by one again; the code they touch was read in the fresh review."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read once from start to end, with its unit tests."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "src/main.rs, src/session.rs, src/contract.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Production code read; of its unit tests only the beginning."
+    },
+    {
+      "module": "skills/, prompts/",
+      "depth": "full",
+      "note": "Both skills, their agent files and prompts/README.md read."
+    },
+    {
+      "module": "docs/agents.md, docs/guide/",
+      "depth": "full",
+      "note": "Read as text and compared with the code. Pictures and layout were not looked at."
+    },
+    {
+      "module": "README.md",
+      "depth": "partial",
+      "note": "Lines 1-29 seen only as a preview, the rest read."
+    },
+    {
+      "module": "src/domain.rs, src/messages.rs, src/service.rs, src/client/ws.rs",
+      "depth": "partial",
+      "note": "Only the parts that CLI and agent paths lead to."
+    },
+    {
+      "module": "tests/",
+      "depth": "partial",
+      "note": "Read tests/guide.rs from line 60 and the first scenario of tests/onboard.rs; excerpts of tests/skills.rs and tests/cli.rs; names only for tests/session.rs and tests/wake.rs."
+    },
+    {
+      "module": "src/coordinator.rs, src/claims.rs, src/doctor.rs, src/ipc/, src/server/, web app, TUI",
+      "depth": "not_read",
+      "note": "Left to other passes, apart from search hits."
+    }
+  ],
+  "checks_run": [
+    "Read and searched the checkout with shell tools and the file reader; depth is listed under coverage.",
+    "Compared the text of both guides, docs/agents.md, the skills and the help with the argument parsers.",
+    "Traced both findings from route() to the printed error.",
+    "Parsed this report and checked its keys and enum values against schema.json."
+  ],
+  "limitations": [
+    "Nothing was built or run and no test was executed, as the brief requires. Whether a regression test can fail was judged by reading.",
+    "No real coding agent, terminal, server or browser was exercised.",
+    "The brief forbids git. Early in the review one command included `git diff | head -1` inside the checkout; it showed no output that I saw or used, and it changed nothing."
+  ],
+  "release_blockers": []
+}

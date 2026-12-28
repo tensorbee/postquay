@@ -4522,6 +4522,16 @@ fn download_attachment(
         }
     }
 
+    // Nothing arrives of an empty file, so nothing has made it yet.
+    if written == 0 {
+        let made = files
+            .append_cache_blocking(temp, 0, Vec::new())
+            .is_ok_and(|receiver| matches!(receiver.recv(), Ok(Ok(()))));
+        if !made {
+            files.remove(temp);
+            return Err(WorkerFailure::Unavailable);
+        }
+    }
     let receiver = match files.finalize_cache_blocking(
         temp,
         final_path,
@@ -8605,6 +8615,30 @@ mod tests {
             expected_size,
             expected_sha256,
         )
+    }
+
+    #[test]
+    fn an_empty_file_arrives_and_a_missing_one_does_not_pass_for_it() {
+        for (size, arrives) in [(0, true), (9, false)] {
+            let (_directory, temp, final_path, quarantine) = download_paths();
+            let outcome = run_download(
+                &DownloadRemote::new(Vec::new()),
+                &temp,
+                &final_path,
+                &quarantine,
+                size,
+                &digest(b""),
+            );
+            match outcome {
+                DownloadOutcome::Verified { size_bytes, .. } => assert_eq!(size_bytes, 0),
+                DownloadOutcome::Corrupt { error, .. } => {
+                    assert!(!arrives);
+                    assert_eq!(error, crate::attachments::SIZE_MISMATCH);
+                }
+                DownloadOutcome::Failed => panic!("it ended"),
+            }
+            assert_eq!(final_path.exists(), arrives);
+        }
     }
 
     #[test]

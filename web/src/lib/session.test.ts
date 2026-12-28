@@ -146,6 +146,10 @@ test('a change that was cut off is not called a failure', async () => {
   fetched.mockRejectedValue(new TypeError('synthetic'))
   expect(await told('POST')).toContain('may have been done')
   expect(await told('GET')).toBe('The server did not answer. Check your connection.')
+  // The answer began and broke off.
+  fetched.mockResolvedValue({ ok: true, status: 200, json: () => Promise.reject(new TypeError()) })
+  expect(await told('POST')).toContain('may have been done')
+  expect(await told('GET')).toBe('The server did not answer. Check your connection.')
   // The server itself says that nothing was done.
   fetched.mockResolvedValue(reply(500, { error: { code: 'internal_error' } }))
   expect(await told('POST')).not.toContain('may have been done')

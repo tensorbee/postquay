@@ -1,0 +1,59 @@
+{
+ "summary": "src/messages.rs (non-test code) and src/service.rs lines 1-4110 were read in full, and calls were followed into the later handlers that settle sends, queue passes, waits, claims and server regressions. The earlier fixes in this code that were checked hold. One new defect remains: after a server is restored from a backup, an agent that watches with `agent wait --after-seq N`, using the number it had before, is told `timeout` although new questions for it have arrived.",
+ "findings": [
+  {
+   "id": "LC27-01",
+   "title": "After a restore of the server, `agent wait --after-seq` and an old inbox cursor silently pass over new messages",
+   "category": "messaging integrity",
+   "location": "src/service.rs:4395 (PendingWait::poll), src/service.rs:21788 (wait_command), src/messages.rs (cursor_sequence, inbox); caused by src/sync_quarantine.rs quarantine_regression and src/service.rs:20016 apply_regression",
+   "evidence": "quarantine_regression deletes the events above the restored head, and its own comment says that the server reuses those sequence numbers. The trigger event_leaves_its_message (src/schema_020.sql) then clears messages.event_sequence, so messages::addressed_head falls, for example from 120 to 100. PendingWait::poll only tests `head > self.after_seq`, and wait_command takes any non-negative after_seq without comparing it with the head. The inbox cursor is `channel|agent|sequence` and is checked for channel and agent only. Nothing stops the agent from going on: apply_regression neither stops the channel nor revokes sessions, and bindings::validate_session_context compares only the binding, the folder, the agent, the generation and the desired state. The generation is unchanged unless the channel was archived or restored since the backup.",
+   "reproduction": "1. A remote channel runs; the agent reads its inbox and gets head_seq 120. 2. The server is restored from a backup whose head is 100; the channel generation is the same. 3. The client detects the regression, deletes events 101-120 and rebuilds; the session stays valid. 4. Another person sends the agent a question, which the server commits as 101. 5. The agent goes on monitoring as skills/postquay/SKILL.md describes, with `agent wait --after-seq 120`. It gets `reason: timeout` for this message and for every later one up to sequence 120. When 121 arrives, the wait returns only that one. An `agent inbox --cursor` with a cursor made at 120 also leaves out 101-120. Found by reading the code; not run.",
+   "root_cause": "A bare sequence number is used as a lasting position, but a restore makes sequence numbers go back and be used again. The local rebuild handles this for its own cursor and not for the positions that agents hold.",
+   "impact": "An agent that monitors a channel does not notice questions sent after a restore until the numbers pass the old head, and is told that nothing came. No message is lost: `inbox --open` without a cursor lists them. It needs a server restore while an agent session goes on. No security effect.",
+   "recommendation": "Treat an after_seq or an inbox cursor above the current head (and below ONLY_HERE for a cursor) as a position from before a restore: answer at once with a distinct reason or error that says to read the inbox from its start, not with a timeout. Check it on every poll, so that a wait already running during the rebuild ends too. To cover numbers that have already passed the old position, also remember per channel when the last regression happened, or a counter of regressions, and carry it in the cursor and beside head_seq. Say in the skill and in docs/agents.md what the agent has to do then.",
+   "tradeoffs": "The comparison with the head is small and needs no migration, but misses the case where the new head has already passed the old number. A counter covers it and needs a stored value and an addition to the cursor and the wait contract. A caller that passes a made-up number above the head would get the new answer where it now gets a timeout.",
+   "verification": "A service test: store addressed messages up to sequence N, start a wait with after_seq N, call apply_regression with a lower head, insert a new addressed message with a reused number, and check that both the running wait and a new one with after_seq N do not end in `timeout`. The same for an inbox cursor made before the regression.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A send, its event, its receipt and its file rows commit in one transaction, and a repeat is compared by digest before anything is written.",
+  "A send without an answer is never reported as failed: it stays uncertain until its receipt is known, also across a crash, a stop and a hold.",
+  "Discard, resubmit, detach and a repeated send are refused while the message is on its way, and resubmit_commit checks again that the row is still there.",
+  "The service loop bounds commands, answers, uploads, downloads, waits and imports, and keeps places for commands and for other profiles.",
+  "changes_the_server has no default branch, so a new kind of remote work has to be decided."
+ ],
+ "coverage": [
+  {"module": "src/messages.rs", "depth": "full", "note": "Lines 1-4335, all non-test code. Of the tests only about 4700-4860 and 6195-6330 were read."},
+  {"module": "src/service.rs 1-4103", "depth": "full", "note": "Lines 1-4110 were read."},
+  {"module": "src/service.rs after 4103", "depth": "partial", "note": "Only to follow calls: PendingWait, the end of PendingUpload, resume_uploads, late and unanswered results, queue commands, login_complete, send and reply, detach, start_legacy_adapters, parts of the import and cutover steps, the settlement of Publish, Receipt, QueueReconcile, Resubmit, EffectRecord, EffectResolve and leaves, remote_timeout and cut_off, StoreCheck, deliver_staged, heartbeats and renewals, apply_regression, background_queue_reconcile, wait_command, start_attachment. The rest was not read."},
+  {"module": "src/claims.rs", "depth": "partial", "note": "Leases, lapse and effect settlement; not record_grant or the tests."},
+  {"module": "src/sync_quarantine.rs, src/schema_020.sql, src/snapshot.rs, src/sync.rs, src/bindings.rs, src/workers.rs", "depth": "partial", "note": "schema_020.sql in most of its length; of the others only the parts that the followed calls reach (regression, thread listing, session context, failure classes)."},
+  {"module": "src/journal.rs, src/domain.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other parts of this area, except for constants and search results."},
+  {"module": "PQ-005", "depth": "full", "note": "complete_progress names the manifest index, so the other files keep their state."},
+  {"module": "PQ-007", "depth": "full", "note": "validate_local_reply lets a known operation through to publish, which answers with the receipt or a conflict."},
+  {"module": "LC-003", "depth": "partial", "note": "A lost sign-in ends the upload with its progress kept, and resume_uploads waits for a profile that can send."},
+  {"module": "LC-005", "depth": "full", "note": "keep_for_a_late_result and settle_unanswered mark the send uncertain and make a queue pass due."},
+  {"module": "LC-010", "depth": "full", "note": "resume_uploads counts the uploads that run and skips those known, with a limit for each profile."},
+  {"module": "LC-012", "depth": "full", "note": "The end of daemon_loop records what is unknown and answers everyone who waits; calls that arrive later are answered after the accept loop ended."},
+  {"module": "LC23-01", "depth": "full", "note": "background_queue_reconcile, deliver_staged and the resubmit leave alone what is being sent."},
+  {"module": "LC24-01", "depth": "full", "note": "Pages are bounded by count and bytes, and one message always fits, so each page goes on."},
+  {"module": "LC24-02", "depth": "full", "note": "move_to_held leaves a failed row alone; the test holds a late refusal against an expired row."},
+  {"module": "LC24C-03", "depth": "partial", "note": "remote_timeout adds the operation from operation_of; the visible part of its list has no default branch."},
+  {"module": "LC24D-01", "depth": "full", "note": "The uncertain entry is dropped when the server says that the action is settled and no live claim holds it."},
+  {"module": "LC25-01", "depth": "full", "note": "200 rows of each kind, oldest first, with totals and `more`; the test uses 4,000 held rows."},
+  {"module": "LC25D-01", "depth": "partial", "note": "Under a live claim the entry stays and the refusal says so. The server's part was not read."},
+  {"module": "LC26-01", "depth": "full", "note": "Inbox, thread and snapshot list messages without an event last, and the test pages through them. LC27-01 is a different effect of the same restore: positions that agents hold."},
+  {"module": "LC26C-01", "depth": "partial", "note": "A failed start is stored as frozen with its reason and handed to start_when_ready. The retry in the adapter was not read."},
+  {"module": "LC26D-01", "depth": "full", "note": "end_lapsed runs at the start, with every heartbeat and before the decision; set_state also makes open effects uncertain."},
+  {"module": "LC26D-02", "depth": "full", "note": "cut_off names the operation and says that the change may have happened. The test covers the answer, not the stop, as findings.md says."},
+  {"module": "LC26B-01", "depth": "not_read", "note": "In src/retention.rs, which belongs to another part."}
+ ],
+ "checks_run": ["Reading and text search in the checkout only", "The report was parsed as JSON"],
+ "limitations": ["Nothing was built or run, as the brief requires, so LC27-01 is proven from the code and not by a run.", "That the regression tests fail without their fixes was judged by reading a few of them; the others were not opened.", "Earlier findings not named in coverage were not verified in this pass."],
+ "release_blockers": []
+}

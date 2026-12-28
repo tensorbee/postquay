@@ -284,6 +284,13 @@ fn wait_skips_items_at_or_below_after_seq() {
     let value = agent::envelope(&output);
     assert_eq!(value["data"]["reason"].as_str(), Some("timeout"));
     assert!(value["data"]["item"].is_null());
+
+    // A number that nothing has reached is from before the server was restored.
+    let lost = (head + 1).to_string();
+    let output = harness.owner_wait(&["agent", "wait", "--after-seq", &lost, "--json"]);
+    let value = agent::envelope(&output);
+    assert_eq!(value["data"]["reason"].as_str(), Some("position_lost"));
+    assert!(value["data"]["item"].is_null());
 }
 
 #[test]

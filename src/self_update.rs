@@ -546,7 +546,6 @@ fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport,
         copy_journal(&journal_path, &temp_path)?;
         let sha256 = release::sha256_file(&temp_path)?;
         let size_bytes = fs::metadata(&temp_path).map_err(|_| write_failed())?.len();
-        fs::rename(&temp_path, &final_path).map_err(|_| write_failed())?;
         let mut entry = json!({
             "snapshot_id": snapshot_id,
             "schema_version": schema_version,
@@ -554,11 +553,18 @@ fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport,
             "sha256": sha256,
             "created_at": created_at,
         });
-        if for_update {
-            entry["for_update"] = json!(true);
-        }
+        let publish = || fs::rename(&temp_path, &final_path).map_err(|_| write_failed());
         let _index_lock = acquire_index_lock(&directory)?;
-        append_index(&directory, &entry)?;
+        if for_update {
+            // In this order nothing can be left that `remove_old_copies` does
+            // not know. An entry without its file does no harm.
+            entry["for_update"] = json!(true);
+            append_index(&directory, &entry)?;
+            publish()?;
+        } else {
+            publish()?;
+            append_index(&directory, &entry)?;
+        }
         Ok(SnapshotReport {
             snapshot_id,
             schema_version,
@@ -1163,7 +1169,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Long enough for a transfer or a request in flight to end.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every phase of the restart journal. Terminal phases are `committed`,
@@ -4037,10 +4043,29 @@ fn apply_rotation(
     Ok(store.rotation_seq)
 }
 
+/// Remove what a copy that was cut off left. One that is still being made is
+/// younger.
+fn remove_unfinished_copies(directory: &Path, prefix: &str) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let old = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata.modified().is_ok_and(|time| {
+                    time.elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(3600))
+                })
+        });
+        if old && entry.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Remove the copies that updates made, except the one a rollback may still
 /// need. They hold every message there was, also those deleted since.
 fn remove_old_copies(state_dir: &Path, keep: Option<&str>) -> Result<(), ErrorBody> {
     let directory = state_dir.join(SNAPSHOT_DIR);
+    remove_unfinished_copies(&directory, ".journal-");
+    remove_unfinished_copies(state_dir, ".journal.restore-");
     let path = directory.join(SNAPSHOT_INDEX);
     if !path.is_file() {
         return Ok(());
@@ -4745,6 +4770,34 @@ mod tests {
         let files = fs::read_dir(&directory).expect("folder").flatten();
         let copies = files.filter(|file| file.path().extension() == Some("sqlite".as_ref()));
         assert_eq!(copies.count(), 1);
+    }
+
+    /// They hold every message, and no list names them.
+    #[test]
+    fn copies_that_were_cut_off_are_removed() {
+        let state = tempfile::tempdir().expect("state");
+        let directory = state.path().join(SNAPSHOT_DIR);
+        fs::create_dir(&directory).expect("folder");
+        let old = [
+            directory.join(".journal-20-20260101T000000Z-1.sqlite.tmp"),
+            state.path().join(".journal.restore-1"),
+        ];
+        let kept = [
+            directory.join(".journal-20-20260101T000000Z-2.sqlite.tmp"),
+            directory.join("journal-20-20260101T000000Z-3.sqlite"),
+            state.path().join("journal.sqlite"),
+        ];
+        let long_ago = SystemTime::now() - Duration::from_secs(7200);
+        for file in old.iter().chain(&kept) {
+            fs::write(file, "synthetic").expect("copy");
+            if file != &kept[0] {
+                let file = fs::File::options().write(true).open(file).expect("open");
+                file.set_modified(long_ago).expect("time");
+            }
+        }
+        remove_old_copies(state.path(), None).expect("removed");
+        assert_eq!(old.map(|file| file.exists()), [false; 2]);
+        assert_eq!(kept.map(|file| file.exists()), [true; 3]);
     }
 
     /// The service starts with the release that is there, whatever an

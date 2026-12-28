@@ -327,15 +327,11 @@ pub fn snapshot(
     let local_identity = crate::session::Identity::local(state_dir);
     let channel_count: i64 = count(connection, "channels", None)?;
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT c.channel_id, c.name, c.generation, c.desired_state,
                     c.observed_state, c.profile_id, p.name, c.remote_channel_id,
                     p.observed_state, p.account_id, p.device_id,
-                    -- As `sync::first_visible`: the person's own agents first.
-                    COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
-                              WHERE m.channel_id = c.channel_id AND m.origin = 'remote_self'),
-                             (SELECT MIN(m.visible_from_seq) FROM memberships m
-                              WHERE m.channel_id = c.channel_id), 1),
+                    {},
                     COALESCE(s.state, 'idle'), COALESCE(s.last_seq, 0),
                     s.snapshot_head, s.last_error, c.detached_at, c.cache_cleared_at
              FROM channels c
@@ -345,7 +341,8 @@ pub fn snapshot(
              ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
                       c.name, c.channel_id
              LIMIT ?1",
-        )
+            crate::sync::FIRST_VISIBLE
+        ))
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(params![MAX_CHANNELS as i64], |row| {
@@ -1913,6 +1910,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["channels"][0]["visible_from_seq"], 500);
+        let list = crate::bindings::channel_list(journal.connection(), &ProfileRuntime::empty());
+        assert_eq!(list.unwrap()["channels"][0]["visible_from_seq"], 500);
     }
 
     fn insert_channel(connection: &Connection, name: &str) -> (String, String) {

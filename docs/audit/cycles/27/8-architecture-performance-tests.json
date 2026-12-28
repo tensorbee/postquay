@@ -1,0 +1,184 @@
+{
+ "summary": "Two findings, both from fixes of cycle 26. A refused start of a channel whose old share is missing leaves the wait for that share active; when the share returns, its messages are read for a stopped channel and stay undelivered after the next start (P2). A freeze refused by the new scan limit leaves a stopped adapter recorded as running (P4). The other architecture fixes checked here hold. No new performance problem was found in the code that was read; nothing was measured.",
+ "findings": [
+  {
+   "id": "ARCH27-001",
+   "title": "A refused `channel start` leaves the wait for a missing old share running, so messages are read for a stopped channel and then never delivered (LC26C-01 is incomplete)",
+   "category": "reliability / message delivery",
+   "location": "src/service.rs:7952-7965 (channel_start, failed adapter start); src/legacy/adapter.rs:445-464 (start_channel), 580-600 (run, `later`), 713-722 (start_adapter); src/service.rs:9801 (PendingIngest::poll)",
+   "evidence": "At service start a missing share is put in the supervisor's `later` map (service.rs:9484, adapter.rs:626-630). `channel start` then calls runtime.start_channel. For a share that is still missing the answer is `legacy_share_unavailable`. start_channel sends a Stop only for `service_busy`, and handle_command removes the entry from `later` only when the start succeeds, so the wait stays. The service nevertheless sets the channel to `stopped` (service.rs:7953). When the share comes, run() starts the adapter anyway: it takes the role lock, and Event::Resumed sets the attachment to `running` and hands over the pending publications, although the channel is stopped. The first scan puts each peer message in `adapter.seen` (adapter.rs:960) and sends it. PendingIngest::poll finds the channel not running, releases it and returns without legacy.retry (service.rs:9801-9804); its comment relies on 'the message is re-scanned on the next start'. The next `channel start` finds an adapter that is not frozen and returns Ok at once (adapter.rs:720), keeping `seen`, so nothing is scanned again.",
+   "reproduction": "1. Attach an old share and start its channel. 2. Stop the service, move the share away and start the service: the attachment is frozen. 3. Run `channel start NAME`: refused with legacy_share_unavailable, and the channel is now stopped. 4. Let the peer write a message, put the share back and wait more than five seconds: `legacy status` says running while `channel list` says stopped. 5. Run `channel start NAME` again: it succeeds, but the peer's message never appears. A channel stop and start, or a service restart, brings it. The existing test a_share_that_was_missing_at_the_start_is_opened_when_it_comes does steps 1 to 3 and the remount, but looks only at the attachment state. Traced in the code, not run.",
+   "root_cause": "The desired state in the journal and the supervisor's list of shares to open are changed separately. A failed start stops the channel in one and not in the other, and a start of a running adapter assumes that everything it has seen was stored.",
+   "impact": "Messages from the other side are silently missing after an ordinary recovery (try to start, mount the drive, start again), while both commands and the status report success. The bytes stay on the share, so nothing is destroyed. Meanwhile a channel that the person was told is stopped holds the role lock and writes its queued messages to the share.",
+   "recommendation": "Make one decision for a failed start. Either always send Stop to the supervisor when the channel is set to stopped, for every error and not only service_busy; or keep the channel running and frozen while the share is awaited and say so in the answer. Independently, do not lose a message that was read for a channel that is not running: send it back with legacy.retry, or have an explicit start renew `seen` from the journal. The Frozen event (service.rs:9626) should also get the guard that Resumed has, since one that is still queued can mark a channel frozen after its stop.",
+   "tradeoffs": "Dropping the wait means that the person must start the channel again after mounting. Keeping it running and frozen fits docs/legacy-protocol.md (restoring the mount resumes without a command) but changes what a refused start leaves behind.",
+   "verification": "Extend the existing test: write a peer message before the share returns, wait for it to open, run `channel start` again and require the message in the inbox. Also require that the channel state and the attachment state agree after the refused start.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH27-002",
+   "title": "A cutover freeze refused by the new limit of eight share scans has already stopped the adapter, but the channel is still recorded as running (ARCH26-002)",
+   "category": "reliability / state consistency",
+   "location": "src/service.rs:7551-7565 (legacy_cutover_freeze); src/service.rs:9883-9895 (start_scan)",
+   "evidence": "The freeze calls runtime.stop_channel and cancels the wakes, and only then calls start_scan(...)?. Since ARCH26-002 start_scan returns service_busy when eight scans run. That error leaves the closure as a plain failure. PendingCutover::stopped_error, which every later failure of a freeze uses to record the channel as stopped and to tell the caller, is not reached because no PendingCutover exists yet.",
+   "reproduction": "1. Have eight share scans running or stuck; scans of a drive that does not answer keep their place after their command is gone, as the comment at SHARE_SCANS says. 2. Run `legacy cutover freeze` for a running channel on another, healthy share. 3. The answer is the plain service_busy. The adapter is gone, while the channel and its attachment still say running; nothing is read from or written to the share until a new start, a successful freeze or a service restart. Traced in the code, not run.",
+   "root_cause": "The step that can be refused comes after the step that has an effect, and the refusal bypasses the function that records that effect.",
+   "impact": "Live delivery of that channel stops without a sign. It needs eight occupied scans, so it is rare, and repeating the freeze or starting the channel repairs it.",
+   "recommendation": "Reserve the scan place before stopping the channel, and start reading after the stop so that the watermark stays correct. Or apply the same recording as stopped_error when start_scan fails here.",
+   "tradeoffs": "Reserving first needs start_scan split into taking a place and starting. Reusing stopped_error is smaller, but stops the channel for a refusal that could have changed nothing.",
+   "verification": "A service test that occupies all eight places, runs the freeze on a running channel, and requires that either the adapter still runs or the channel is recorded as stopped and the answer says channel_stopped.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread writes each database, and slow file, network and share work is kept off it with bounded queues.",
+  "Background work leaves places for commands, and one silent server cannot take the places of other profiles.",
+  "Places for copies, scans, calls and streams are given back by drop guards, also after a panic.",
+  "The live connection carries no content, checks access again for every hint and closes a slow reader instead of buffering for it."
+ ],
+ "coverage": [
+  {
+   "module": "LC26C-01",
+   "depth": "full",
+   "note": "Incomplete. A missing share is shown as frozen and retried every five seconds, and channel stop and detach end the wait. A refused channel start does not: see ARCH27-001. The regression test checks only the attachment state."
+  },
+  {
+   "module": "ARCH26-001",
+   "depth": "full",
+   "note": "Fixed. PendingIngest::poll uses copy_for_import and shares the two places with imports. The test counts running copies and can fail."
+  },
+  {
+   "module": "ARCH26-002",
+   "depth": "full",
+   "note": "The scan ends when its owner is dropped and at most eight run; the place is given back by a drop guard. The refusal causes ARCH27-002 in the freeze. The limit has no test, as evidence.md says."
+  },
+  {
+   "module": "ARCH26-003 / LC26B-01",
+   "depth": "full",
+   "note": "Fixed. Groups of 500 threads with a savepoint each; a failed commit counts nothing of its group, and files still named by a row are kept. The test counts commits."
+  },
+  {
+   "module": "ARCH25-001",
+   "depth": "full",
+   "note": "Fixed. Two import places, held by a guard until the copy is done."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "full",
+   "note": "Fixed. Waiting jobs are dropped, removals still run, and copies and hashes end at the next piece. Covered by the pool test."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "full",
+   "note": "Fixed. Import and cutover scans end when the connection is gone; the zero-length send does not mistake a half-closed client for a gone one."
+  },
+  {
+   "module": "ARCH23-001",
+   "depth": "full",
+   "note": "Fixed. settle_jobs reads the list again after five seconds and still tries failed jobs once; both the purge and the trim worker use it. The test covers both."
+  },
+  {
+   "module": "LC26D-01",
+   "depth": "partial",
+   "note": "end_lapsed runs at start and with the 30 second heartbeat. The path before a decision was not traced."
+  },
+  {
+   "module": "LC26D-02",
+   "depth": "partial",
+   "note": "cut_off names the operation and says may_have_happened; read, with the stop path of daemon_loop that calls it."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: start, daemon_loop, stop, call threads, old share events, ingest, import, cutover, waits, upload upkeep, sync scheduling, history apply and local policy, timeouts. Not read: most command handlers and resolve_deferred."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Production code in full, and about half of the tests."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Supervisor, scan, verification, publishing and preflight read; the remaining journal functions in part."
+  },
+  {
+   "module": "src/legacy/share.rs",
+   "depth": "partial",
+   "note": "First 215 lines."
+  },
+  {
+   "module": "src/legacy/import.rs, src/legacy/cutover.rs",
+   "depth": "skimmed",
+   "note": "Limits, outline and callers only."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Local preview, trimming and the related tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Registry, worker loop, stream handling, tokens, downloads and the queue pass. Other jobs not read."
+  },
+  {
+   "module": "src/server/mod.rs, src/server/stream.rs, src/server/limiter.rs",
+   "depth": "partial",
+   "note": "Startup, sweep, shutdown, hint hub, socket loop and limiter."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Readers, writer start and stop, and the client queue; not the request dispatch."
+  },
+  {
+   "module": "src/server/purge.rs, src/server/retention.rs",
+   "depth": "partial",
+   "note": "Workers, job listing, policy tick and retirement feed only."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read, not run. Lost sends and late arrivals are reported and not mixed into the timings."
+  },
+  {
+   "module": ".github/workflows/preview.yml",
+   "depth": "partial",
+   "note": "First 150 lines. release.yml not read."
+  },
+  {
+   "module": "web/src",
+   "depth": "skimmed",
+   "note": "Only searched for timers and live connections."
+  },
+  {
+   "module": "src/sync.rs, src/messages.rs, src/journal.rs, src/tui.rs, src/cli.rs, src/client",
+   "depth": "not_read",
+   "note": "Not read in this pass, beyond single lines found by search."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "One test of tests/legacy_adapter.rs read; the other reviewer covers the tests."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source; no build, test, benchmark or product run."
+ ],
+ "limitations": [
+  "Both findings are traced in the code and were not reproduced by running it.",
+  "Performance was not measured, and evidence.md says that this commit was not measured either.",
+  "Large parts of the code were not read; see coverage.",
+  "Early in the pass three long command outputs were stored by the tool under the home directory. Those files were not opened; the ranges were read again in smaller pieces."
+ ],
+ "release_blockers": []
+}

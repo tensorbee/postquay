@@ -81,7 +81,7 @@ export async function api<T = void>(method: string, path: string, body?: unknown
     )
   }
   // The connection broke within the answer.
-  if (value === null) throw new ApiError('offline', OFFLINE)
+  if (value === null) throw new ApiError('offline', method === 'GET' ? OFFLINE : UNKNOWN)
   return value as T
 }
 

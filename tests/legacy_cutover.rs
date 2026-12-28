@@ -35,6 +35,7 @@ const PUBLISHED_LOCAL: &str = "19191919-1919-4191-8191-191919191919";
 const LIVE_PEER: &str = "20202020-2020-4020-8020-202020202020";
 const POST_FREEZE_DELTA: &str = "23232323-2323-4323-8323-232323232323";
 const ORPHAN: &str = "24242424-2424-4424-8424-242424242424";
+const ORPHAN_REPLY: &str = "26262626-2626-4626-8626-262626262626";
 const ABSENT_PARENT: &str = "25252525-2525-4525-8525-252525252525";
 const TRIM_QUESTION: &str = "26262626-2626-4626-8626-262626262626";
 const TRIM_ANSWER: &str = "27272727-2727-4727-8727-272727272727";
@@ -1495,7 +1496,12 @@ fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
         let (value, code) = cutover(&node, action, "mixed");
         assert_eq!(code, Some(0), "{action}: {value}");
     }
-    for (id, parent) in [(DELTA, ANSWER), (ORPHAN, ABSENT_PARENT)] {
+    // One without its parent, and one that answers that.
+    for (id, parent) in [
+        (DELTA, ANSWER),
+        (ORPHAN, ABSENT_PARENT),
+        (ORPHAN_REPLY, ORPHAN),
+    ] {
         write_peer_message(
             &share,
             "INFRA",
@@ -1508,15 +1514,17 @@ fn a_delta_with_an_unresolved_reply_goes_on_to_parity() {
             format!("{BODY_MARKER}-{id}").as_bytes(),
         );
     }
-    write_state(&share, "INFRA", &[ANSWER, DELTA, ORPHAN]);
+    write_state(&share, "INFRA", &[ANSWER, DELTA, ORPHAN, ORPHAN_REPLY]);
     let (imported, code) = cutover(&node, "import-delta", "mixed");
     assert_eq!(code, Some(0), "{imported}");
     assert_eq!(imported["data"]["inserted"].as_i64(), Some(1), "{imported}");
     let unresolved = imported["data"]["unresolved"].as_array().map(Vec::len);
-    assert_eq!(unresolved, Some(1));
+    assert_eq!(unresolved, Some(2));
     assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
     let (parity, code) = cutover(&node, "parity", "mixed");
     assert_eq!(code, Some(0), "{parity}");
+    let share = &parity["data"]["share"];
+    assert_eq!(share["unresolved_replies"].as_i64(), Some(2));
     assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
     let _ = fs::remove_dir_all(&root);
 }

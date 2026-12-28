@@ -1,0 +1,81 @@
+{
+ "summary": "Lines 12930-22013 of src/service.rs were read in full and followed into claims, sync runtime, workers, the HTTP client and the server's claim code. The cycle 26 fixes for this part hold for their stated cases. Two defects remain, both about claims and recorded outside actions: a first intent that the server refuses locks the message although nothing was begun (LC5-02 was fixed only for the case where nothing was sent), and the regular ending of lapsed claims (LC26D-01) ends live claims on a computer whose clock is far ahead. No loss, duplication or misrouting of messages was found in this part.",
+ "findings": [
+  {
+   "id": "LC27D-01",
+   "title": "An action whose intent the server refused locks its message, although it was never recorded or begun (LC5-02 is incomplete)",
+   "category": "Functional correctness and contracts",
+   "location": "src/service.rs:14238-14290 effect_record_command; src/service.rs:17375-17396 resolve_deferred, DeferredKind::EffectRecord; src/claims.rs:160 set_state",
+   "evidence": "effect_record_command inserts a new local row with phase `intent` before it asks the server. It takes the row back (`forget_effect`, with the comment that the server never hears of it) only when `workers.submit` fails; `is_new` is not carried in DeferredKind::EffectRecord. When the server answers `lease_expired`, `lease_superseded` or `session_closed`, the EffectRecord arm calls end_refused_lease, and claims::set_state turns every `intent` of that lease into `uncertain`. src/server/claims.rs record_effect returns LeaseExpired or LeaseSuperseded before it inserts anything, so the server has no such effect. claim_command then refuses every new claim on the message with `effect_uncertain` (claims::uncertain_effect). The refusal shown to the agent says to acquire a fresh claim before acting, and exactly that is refused.",
+   "reproduction": "1. An agent claims a message. The lease lasts 120 seconds and the service renews leases only once after its own start (renewals_due is filled only at src/service.rs:677). 2. It prepares for more than two minutes without `agent renew`. 3. It sends `effect record` with a fresh effect_id and phase `intent`, as the skill says to do before the action. The local lease is still `active`, so the command goes to the server, which answers `lease_expired`. 4. As told, the agent claims the message again: `effect_uncertain`, an unresolved external effect holds this work for review. Nothing was begun and the server knows no such action. Traced in code; not run.",
+   "root_cause": "The local row is written before the server's answer, and a definite refusal of the first record is handled like a refusal of a later phase, when the action may have begun.",
+   "impact": "The message cannot be claimed again from this computer until somebody runs `effect resolve` for an action that never existed. `agent coordination`, where the skill sends the agent to find it, reads the server and does not list it; only the details of the refused claim name it. An automatic agent stops or asks a person. No data is lost and nothing is repeated.",
+   "recommendation": "Carry in DeferredKind::EffectRecord whether this request created the row. When the server refuses such a first `intent` with an error code, call forget_effect before end_refused_lease. Keep today's behaviour for later phases, for an unknown outcome (no answer, timeout, panic), and for a repeated intent whose row existed before.",
+   "tradeoffs": "One more field in the deferred kind. An agent that begins its action in spite of the refused intent would no longer be held here, but the contract is to record the intent first and act only when that succeeded.",
+   "verification": "A unit test like an_action_the_server_does_not_know_can_be_settled that starts from effect_record_command with a new effect, answers `lease_expired`, and expects no blocking effect; the same with phase `started` must still block, and an `Unavailable` answer to a new intent must keep the row.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC27D-02",
+   "title": "On a computer whose clock is more than about ten minutes ahead of the server, every claim is ended within half a minute while it is live (follows from LC26D-01)",
+   "category": "Reliability and recovery",
+   "location": "src/service.rs:1063-1065 and 17493; src/claims.rs:185-203 end_lapsed, LAPSED_AFTER_SECONDS",
+   "evidence": "end_lapsed compares the server's `expires_at` with the local wall clock and allows 600 seconds. Until cycle 26 it ran only at the start of the service; now it runs with every heartbeat (30 seconds) and before a decision. A lease ends 120 seconds after the server's now, so with a local clock more than 720 seconds ahead a claim just granted counts as lapsed. renew_lease_command, release_lease_command and effect_record_command then refuse with `lease_expired` without asking the server (src/service.rs:14055, 14135, 14227), and set_state turns open actions into `uncertain`.",
+   "reproduction": "1. Set the computer's clock 15 minutes ahead of the server. 2. `agent claim` succeeds. 3. Within 30 seconds the loop calls end_lapsed and the local lease becomes `expired`. 4. `agent renew` and `agent effect record` with phase `completed` are refused with `lease_expired`, although the server would accept both. Traced in code; not run. No warning about the clock was found in src/doctor.rs or src/cli.rs.",
+   "root_cause": "The time of one computer is compared with the time of another, with a fixed allowance. Local times of the same lease (`created_at`, `renewed_at`) are stored but not used.",
+   "impact": "Claims cannot be kept on such a computer, and an action completed under one cannot be reported, so it needs a decision by hand. The server still protects the message. It needs an unusual clock error.",
+   "recommendation": "End a lease only when the local clock is also past its last local sign of life, for example the later of `expires_at` and `COALESCE(renewed_at, created_at)`, plus the allowance. Both of the latter come from the local clock.",
+   "tradeoffs": "With a clock that is ahead, a lapsed lease ends here about ten minutes after its last renewal. With a correct clock almost nothing changes.",
+   "verification": "Extend a_lease_whose_time_is_long_over_ends_here: a lease whose `expires_at` lies 15 minutes back but whose `created_at` is now stays active, and it ends once the allowance after `created_at` has passed.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every remote job goes through one resolution function, and the kinds that change the server are listed without a default, so a new kind has to be decided.",
+  "A send without a clear answer becomes uncertain and is settled by its receipt; a pass that broke off, a stop and a late answer all lead to the same path.",
+  "Replay waits for the tombstone probe and the retirement feed of each channel, and an inconclusive answer never counts as a proof.",
+  "Background work is limited in total and for each profile, so one server that hangs leaves places for commands and other servers.",
+  "Pages that arrive after a detach, a repair or a newer deletion are discarded before anything is stored."
+ ],
+ "coverage": [
+  {"module": "src/service.rs lines 12930-22013", "depth": "full", "note": "All non-test code of the assigned range, read in pieces."},
+  {"module": "src/service.rs lines 1-12929", "depth": "partial", "note": "Only what calls led to: start-up 395-520, Room 555-620, the main loop 930-1110 and 1280-1330, give_up, DeferredRemote::poll, 6440-6640. The rest belongs to other passes."},
+  {"module": "src/service.rs tests (from 22014)", "depth": "partial", "note": "Only the tests named by the earlier findings below."},
+  {"module": "src/claims.rs", "depth": "full", "note": "All non-test code; of the tests, the one for lapsed leases."},
+  {"module": "src/sync.rs", "depth": "partial", "note": "The methods of SyncRuntime (445-900). Ingest and quarantine were not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Failure classes, call_with_token, page fetches, stop, effect recording."},
+  {"module": "src/client/http.rs", "depth": "partial", "note": "Handling of refusals and answers of a proxy."},
+  {"module": "src/server/claims.rs", "depth": "partial", "note": "renew, record_effect, resolve_effect and one test, to check what the server stores and refuses."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "State changes of the outbox: mark_accepted, mark_state, mark_refused, mark_unanswered, accept_held."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "set_observed_lifecycle, remote_session_target, running_remote_targets, binding_count."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Not part of this pass, apart from one error constructor in src/domain.rs."},
+  {"module": "LC26D-01", "depth": "full", "note": "The cause is gone: lapsed leases end with the heartbeat (service.rs:1065) and before a decision (17493). The test covers the decision and can fail; the call in the heartbeat has no test. The fix brings LC27D-02."},
+  {"module": "LC26D-02", "depth": "full", "note": "cut_off names the operation and says that the change may have happened, and the stop path uses it (service.rs:1308). The test calls the function, not the stop, as the entry says."},
+  {"module": "LC25D-01", "depth": "full", "note": "The lock stays while the local lease is active, the server allows intent to uncertain, and the refused claim names the action. Both tests can fail."},
+  {"module": "LC24D-01", "depth": "full", "note": "With no live lease, invalid_effect_state drops the uncertain entry; the last loop of an_action_the_server_does_not_know_can_be_settled covers both cases."},
+  {"module": "LC24C-03", "depth": "full", "note": "operation_of lists every kind without a default, and remote_timeout uses it."},
+  {"module": "LC23D-01", "depth": "full", "note": "Holds for actions that were begun. For a first intent that is refused the same path locks too much, see LC27D-01."},
+  {"module": "LC5-02", "depth": "full", "note": "Incomplete: the record is taken back only when the job could not be handed to the worker, see LC27D-01."},
+  {"module": "SC26-001", "depth": "partial", "note": "refusal() turns 401, 403, 404, 409 and 410 without a server code into an error, which call_with_token reports as unavailable. Its tests were not read."},
+  {"module": "SC26-002", "depth": "partial", "note": "The tombstone, events and retirement requests use the same bearer helpers, so a 404 of a proxy no longer reaches apply_tombstone."},
+  {"module": "LC-003", "depth": "partial", "note": "The test expects the upload to rest without a sign-in and to keep its row and file. The upload code itself is outside this range."},
+  {"module": "LC-005", "depth": "full", "note": "settle_unanswered marks the send uncertain and schedules the check, from the deadline and from a stop; the test can fail."},
+  {"module": "LC-008", "depth": "full", "note": "The roster counts bindings with local_channel_id. Still without a test of its own."}
+ ],
+ "checks_run": [
+  "Reading and searching source files only. The report was parsed as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the rules require, so both findings are proven by tracing the code and not by a failing test.",
+  "Earlier findings that are already marked as independently verified were not checked again, except where the code led to them."
+ ],
+ "release_blockers": []
+}

@@ -187,13 +187,19 @@ pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result
 const LAPSED_AFTER_SECONDS: i64 = 600;
 
 /// End the leases whose time is long over. Most belong to work that was
-/// finished, which nobody releases. Their open effects become uncertain.
+/// finished, which nobody releases. Their open effects become uncertain. The end
+/// is a time of the server. Where the clock here is far ahead of it, the last
+/// sign of life, which has a time of this computer, counts instead.
 pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result<(), ErrorBody> {
     let now = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
     for lease in active_leases(connection)? {
-        if crate::release::parse_rfc3339(&lease.expires_at)
+        let alive = lease.renewed_at.as_ref().unwrap_or(&lease.created_at);
+        if [&lease.expires_at, alive]
+            .into_iter()
+            .filter_map(|time| crate::release::parse_rfc3339(time))
+            .max()
             .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
         {
             set_state(connection, &lease.lease_id, EXPIRED)?;
@@ -509,7 +515,17 @@ mod tests {
         .expect("intent");
         let end = crate::release::parse_rfc3339("2026-01-01T00:02:00Z").expect("time") as u64;
         let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-        // The clock of the server may be behind.
+        // The clock here may be far ahead of the server's, which gave the end.
+        let created = |time: &str| {
+            connection
+                .execute("UPDATE claim_leases SET created_at = ?1", [time])
+                .expect("created");
+        };
+        created("2026-01-01T06:00:00Z");
+        end_lapsed(connection, at(end + 6 * 3600)).expect("ahead");
+        assert_eq!(active_leases(connection).expect("leases").len(), 1);
+        created("2026-01-01T00:00:00Z");
+        // Or that of the server a little behind.
         end_lapsed(connection, at(end + 60)).expect("early");
         assert_eq!(active_leases(connection).expect("leases").len(), 1);
         end_lapsed(connection, at(end + 3600)).expect("late");

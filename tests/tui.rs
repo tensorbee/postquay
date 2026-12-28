@@ -2153,6 +2153,19 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
         "the History screen did not open: {:?}",
         tui.text()
     );
+    // No body, subject, attachment name or path is rendered. After the trim
+    // there are none left to render.
+    let without_content = |screen: &str| {
+        for content in [
+            "synthetic question",
+            "synthetic answer",
+            "evidence.bin",
+            "/cache/",
+        ] {
+            assert!(!screen.contains(content), "{screen}");
+        }
+    };
+    without_content(&tui.text());
     tui.send(b"f");
     assert!(
         tui.wait_text("Applied", Duration::from_secs(10)),
@@ -2164,11 +2177,7 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
     assert!(screen.contains("3 messages"), "{screen}");
     assert!(screen.contains("Cache"), "{screen}");
     assert!(screen.contains("F previews local"), "{screen}");
-    // No body, subject, attachment name or path is rendered.
-    assert!(!screen.contains("synthetic question"), "{screen}");
-    assert!(!screen.contains("synthetic answer"), "{screen}");
-    assert!(!screen.contains("evidence.bin"), "{screen}");
-    assert!(!screen.contains("/cache/"), "{screen}");
+    without_content(&screen);
 
     tui.send(b"q");
     assert!(tui.wait_exit(Duration::from_secs(30)).success());

@@ -641,12 +641,45 @@ fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
     let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
     assert_eq!(shown()["state"], "frozen", "{}", shown());
     assert_eq!(shown()["freeze_reason"], "missing_mount");
-    // Asking for it does not end the wait for it.
-    let (refused, code) = start_channel(&node, "cleanroom");
-    assert_ne!(code, Some(0), "{refused}");
     fs::rename(&away, &share).expect("mount");
     wait_for("the share opens", || shown()["state"] == "running");
     assert!(shown()["freeze_reason"].is_null(), "{}", shown());
+
+    // A start that is refused stops the channel. Nothing opens the share for it
+    // later, and no message is lost.
+    let (stopped, code) = run_json(&node.home, &["service", "stop"]);
+    assert_eq!(code, Some(0), "{stopped}");
+    fs::rename(&share, &away).expect("unmount");
+    node._guard = agent::start(&node.home);
+    agent::wait_ready(&node.home);
+    let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
+    assert_eq!(shown()["state"], "frozen", "{}", shown());
+    let (refused, code) = start_channel(&node, "cleanroom");
+    assert_ne!(code, Some(0), "{refused}");
+    assert_eq!(shown()["state"], "idle", "{}", shown());
+    let id = Uuid::new_v4().to_string();
+    let at = "2026-01-02T03:04:05.678Z";
+    write_peer_message(
+        &away,
+        "INFRA",
+        &id,
+        &id,
+        None,
+        "question",
+        at,
+        b"synthetic",
+        &[],
+    );
+    fs::rename(&away, &share).expect("mount");
+    // Longer than it takes to look again.
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(shown()["state"], "idle", "{}", shown());
+    let (started, code) = start_channel(&node, "cleanroom");
+    assert_eq!(code, Some(0), "{started}");
+    let channel = channel_id(&node, "cleanroom");
+    wait_for("the message arrives", || {
+        count(&journal(&node.home), "messages", &channel) == 1
+    });
 }
 
 #[test]

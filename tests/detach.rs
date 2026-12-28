@@ -218,7 +218,7 @@ fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> 
         )
         .expect("membership");
     if remote {
-        let root = scratch::dir(format!("pq-detach-workspace-{}", &channel_id[..8]));
+        let root = scratch::dir(format!("pq-detach-workspace-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).expect("workspace");
         let canonical = fs::canonicalize(&root).expect("canonical");
         connection
@@ -939,26 +939,56 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
 
     let workspace = home.join("workspace");
     fs::create_dir_all(&workspace).expect("workspace");
-    // A channel that was joined, not made here, has no agent on record.
-    open(&home)
-        .execute("UPDATE channels SET remote_agent_name = NULL", [])
-        .expect("joined");
-    // One that was made here may have an agent with another name by now.
-    open(&home)
-        .execute("UPDATE channels SET remote_agent_name = 'former'", [])
-        .expect("renamed since");
     // With no folder named, it is the one where the command is typed.
-    let reattach = ["channel", "reattach", "--profile", "ops"];
-    let output = command(&home)
-        .args([&reattach[..], &["--channel", "pilot", "--yes", "--json"]].concat())
-        .current_dir(&workspace)
-        .output()
-        .expect("run postquay");
-    let reattached: Value = serde_json::from_slice(&output.stdout).expect("an envelope");
-    assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
+    let reattach = |more: &[&str]| -> Value {
+        let given = ["channel", "reattach", "--profile", "ops", "--channel"];
+        let output = command(&home)
+            .args([&given[..], &["pilot", "--yes", "--json"], more].concat())
+            .current_dir(&workspace)
+            .output()
+            .expect("run postquay");
+        serde_json::from_slice(&output.stdout).expect("an envelope")
+    };
+    let detach_again = || {
+        let fields = json!({"channel": "pilot", "profile": "ops"});
+        let detached = raw_request(&home, "channel_detach", fields);
+        assert_eq!(detached["ok"].as_bool(), Some(true), "{detached}");
+    };
     let folder = fs::canonicalize(&workspace).expect("workspace");
-    assert_eq!(reattached["data"]["root"].as_str(), folder.to_str());
-    assert_eq!(reattached["data"]["reattached"].as_bool(), Some(true));
+    // A channel that was joined, not made here, has no agent on record. One that
+    // was made here may have an agent with another name by now.
+    for on_record in [None, Some("former")] {
+        open(&home)
+            .execute("UPDATE channels SET remote_agent_name = ?1", [on_record])
+            .expect("agent on record");
+        let reattached = reattach(&[]);
+        assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
+        assert_eq!(reattached["data"]["root"].as_str(), folder.to_str());
+        assert_eq!(reattached["data"]["reattached"].as_bool(), Some(true));
+        detach_again();
+    }
+    // With two agents of this person nobody can know which one is meant.
+    let second = Uuid::new_v4().to_string();
+    open(&home)
+        .execute(
+            "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1, 'second', ?2)",
+            [&second, TIMESTAMP],
+        )
+        .expect("agent");
+    open(&home)
+        .execute(
+            "INSERT INTO memberships
+             (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, 'second', ?3, 3, 'remote_self')",
+            [CHANNEL_ID, &second, TIMESTAMP],
+        )
+        .expect("membership");
+    let refused = reattach(&[]);
+    assert_eq!(refused["error"]["code"], "ambiguous_binding", "{refused}");
+    let agents = &refused["error"]["details"]["agents"];
+    assert_eq!(*agents, json!(["infra", "second"]));
+    let reattached = reattach(&["--agent", "infra"]);
+    assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
     assert_eq!(count(&home, "bindings", CHANNEL_ID), 1);
     let (desired, observed, detached_at, _) = channel_state(&home, CHANNEL_ID);
     assert_eq!(desired, "stopped");

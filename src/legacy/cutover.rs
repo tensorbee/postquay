@@ -1070,18 +1070,6 @@ fn ids_digest(ids: &BTreeSet<String>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// True when a message is unresolved inside the share: a reply whose parent or
-/// thread root is absent from the verified share set.
-fn unresolved_in_share(message: &PlannedMessage, share_ids: &HashSet<String>) -> bool {
-    if message.thread_id == message.message_id {
-        return false;
-    }
-    match message.parent_id.as_deref() {
-        Some(parent) => !share_ids.contains(parent),
-        None => true,
-    }
-}
-
 /// The set of thread roots with no resolution message, restricted to `ids`.
 fn unresolved_threads(
     ids: &HashSet<String>,
@@ -1227,17 +1215,21 @@ fn evidence_matches(evidence: &Evidence, message: &PlannedMessage) -> bool {
 }
 
 /// The share message IDs that are unresolved inside the verified share: a reply
-/// whose parent or thread root is absent (S10-R9). Sorted and deduplicated.
+/// whose parent or thread root is absent, and what follows such a reply (S10-R9).
+/// It is what the import of the share leaves out. Sorted.
 pub fn unresolved_share_ids(scan: &ShareScan) -> Vec<String> {
-    let share_ids: HashSet<String> = scan.scanned.keys().cloned().collect();
-    let mut ids: Vec<String> = scan
-        .scanned
-        .values()
-        .filter(|message| unresolved_in_share(message, &share_ids))
+    let messages: Vec<&PlannedMessage> = scan.scanned.values().collect();
+    let (_, left, _) = parents_first(messages, HashSet::new(), |message| Place {
+        created_at: &message.created_at,
+        message_id: &message.message_id,
+        parent_id: message.parent_id.as_deref(),
+        thread_id: &message.thread_id,
+    });
+    let mut ids: Vec<String> = left
+        .into_iter()
         .map(|message| message.message_id.clone())
         .collect();
     ids.sort();
-    ids.dedup();
     ids
 }
 
@@ -1256,6 +1248,10 @@ pub fn compare(
     let evidence = evidence_rows(connection, channel_id, role_map, &journal)?;
     let share_ids: HashSet<String> = scan.scanned.keys().cloned().collect();
 
+    // Imported or not: the operator must accept that exact count before
+    // activation (S10-R9).
+    let unresolved_ids = unresolved_share_ids(scan);
+
     let mut matched: Vec<&PlannedMessage> = Vec::new();
     let mut unimported: Vec<&PlannedMessage> = Vec::new();
     let mut unmatched_ids: Vec<String> = Vec::new();
@@ -1265,7 +1261,7 @@ pub fn compare(
             Some(_) => unmatched_ids.push(message.message_id.clone()),
             None => {
                 unimported.push(message);
-                if !unresolved_in_share(message, &share_ids) {
+                if unresolved_ids.binary_search(&message.message_id).is_err() {
                     unmatched_ids.push(message.message_id.clone());
                 }
             }
@@ -1278,9 +1274,7 @@ pub fn compare(
     });
     unmatched_ids.sort();
     let unmatched_share = unmatched_ids.len();
-    // Every unresolved reply in the share, imported or not: the operator must
-    // accept that exact count before activation (S10-R9).
-    let unresolved_share = unresolved_share_ids(scan).len();
+    let unresolved_share = unresolved_ids.len();
     let invalid_names: usize = scan.invalid_names.values().sum();
     let missing_ids: Vec<String> = evidence
         .keys()

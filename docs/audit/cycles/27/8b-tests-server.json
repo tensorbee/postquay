@@ -1,0 +1,184 @@
+{
+ "summary": "The server, exit, web, sync, operational and backup suites are strong: they start the real binary, use synthetic data in disposable homes and check stored rows as well as answers. All earlier TESTA fixes that belong to these files hold in the current code. Two things remain. The documented refusal of a stale coordinator revision is held by no test, although two tests say in their name or comment that they check it. One check after a restart of a finished purge cannot fail. No defect was found in the product code.",
+ "findings": [
+  {
+   "id": "TESTA27-01",
+   "title": "No test holds the refusal of a stale coordinator revision, and two tests claim to",
+   "category": "testing",
+   "location": "tests/server_coordination.rs:931-950 (non_members_and_unknown_revisions_get_the_uniform_errors); src/server/coordination.rs:3308 (a_stale_revision_is_refused_and_a_replay_returns_the_same_values); product checks at src/server/coordination.rs:975, 1095, 1229, 1415",
+   "evidence": "The HTTP test says 'A stale revision is refused and writes nothing', but it sends revision 1 while the role is held at revision 1, so the revision is current, and it expects `coordinator_held`, which the server returns before it compares revisions. It does not check that nothing was written either. The unit test with 'a stale revision is refused' in its name expects only OperationConflict and NotCoordinator. In the test module of src/server/coordination.rs (from line 2348) StaleRevision does not occur. In tests/ the code `stale_revision` is expected only in server_leave.rs:1349 and 1498 and server_transfers.rs:1282, which are leave and transfer bundles, not the four role commands. docs/coordination.md:17 promises that a stale request or release is refused `stale_revision`, and docs/coordination.md:112 lists it as the first acceptance check of F-034.",
+   "reproduction": "By reading, not run: remove the four `if coordinator.revision != input.revision { return Err(AuthError::StaleRevision); }` blocks in request, release, grant and lease. No test in tests/ or in the module sends a wrong revision that reaches them, so none would fail. A case that reaches the check: request at revision 0, release (revision 2, vacant), then request again with a new operation ID and revision 0.",
+   "root_cause": "The test was written for a vacant role but runs against a held one, where the holder check answers first. The unit test lost or never had the assertion that its name states.",
+   "impact": "The comparison is the only guard for request and grant: their UPDATE statements have no revision condition. If it were lost, an agent or admin acting on an old view would take or assign a role that had changed hands and become vacant since, against the documented contract, and every check would stay green. The product code is correct today.",
+   "recommendation": "In the HTTP test, release the role first, then send a request and an admin grant with the old revision and expect 409 `stale_revision` with holder, revision and lease count unchanged. Send a release and a lease renewal by the holder with a wrong revision too. Let the existing held-role case keep its own comment, and make the unit test match its name or rename it.",
+   "tradeoffs": "A few more requests in one existing test; no product change.",
+   "verification": "Take out each of the four comparisons in a scratch copy in turn; the extended test must fail each time.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTA27-02",
+   "title": "The check that a finished purge is not run again after a restart cannot fail",
+   "category": "testing",
+   "location": "tests/server_purge.rs:1374-1391 (a_restart_resumes_deleting_without_a_second_tombstone)",
+   "evidence": "After the last restart the test counts rows of channel_tombstones for the channel and expects 1, with the comment 'never inserts a second tombstone'. channel_id is the primary key of that table (src/server/schema/012_purge.sql:102-103) and the purge writes it with INSERT OR REPLACE (src/server/purge.rs:1365), so a second completion would replace the row and the count would still be 1. The other assertion, that the channel row is absent, is also true after a second run. The count of `purge_complete` audit rows, which would show a second run, is checked only before this restart. The checks also run as soon as the server is ready, without giving the purge worker a turn.",
+   "reproduction": "By reading, not run: let the worker pick up a completed job again at start. The tombstone gets a new purged_at and audit_ref and a second `purge_complete` audit row is written; both assertions after the restart still hold.",
+   "root_cause": "The assertion counts something that the schema already limits to one row.",
+   "impact": "A regression that repeats finished purges, and so rewrites the time and audit reference of the durable proof of deletion, would not be noticed by the test that is named for it. The product was not seen to do this.",
+   "recommendation": "Read purged_at and audit_ref of the tombstone and the number of `purge_complete` rows before the last restart, let the worker have a turn after it, and expect the same values.",
+   "tradeoffs": "A short wait in one test.",
+   "verification": "In a scratch copy, make the worker accept a completed job; the test must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The suites start the real binary with synthetic accounts, one-use invites and disposable directories; flows that need a keychain run in a disposable Secret Service with their own HOME.",
+  "Races start both sides at a barrier where it matters and accept either winner while checking the stored result.",
+  "Refusals are mostly checked together with the unchanged rows, not only by status.",
+  "Upload tests cover a broken link at an exact byte, a wrong digest, a lost stage, a failed commit and revocation during a download.",
+  "The exit tests check the returning device, the backup and the restored server, not only the live server."
+ ],
+ "coverage": [
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Barriers start both sides in claims, coordination, leave and purge; either may win. Three other races use plain threads but also accept either winner."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "server_sync compares the number read before repeats are removed, in the events and the snapshot loops."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "Any text frame before the close fails the stream tests."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "The password test stops the server, requires a non-empty log and searches the log and the files."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "another_organisation_reaches_no_file uses a real file and a real open upload, checks the owner's 200 first and the unchanged offset last."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "partial",
+   "note": "tests/sync.rs seeds a signed-out profile, so no keychain is asked. The other three suites were not looked at."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "The drill leaves out samples taken after the transfer was published and requires at least one."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "full",
+   "note": "tests/support/scratch.rs removes the folders when the test ends; the exit and sync suites use it."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "One server with two organisations and the same person in both; the stored answer is refused in the other one."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "full",
+   "note": "The invitation secret is used by the wrong and the right person first and the log must be non-empty; tests/auth.rs uses its secrets first too."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "The question is claimed first; one active claim before the leave and none after it."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "full",
+   "note": "tests/auth.rs exchanges the key and presents three access tokens; server_tenancy uses the renewed token. Both require a log."
+  },
+  {
+   "module": "tests/server.rs, server_claims.rs, server_coordination.rs, server_deletions.rs, server_membership.rs, server_lifecycle.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/web.rs",
+   "depth": "full",
+   "note": "Read in full. Two tests of a request that waits behind a sign-out rely on a 700 ms sleep; on a very slow machine they could pass without reaching that path. Not reported."
+  },
+  {
+   "module": "tests/server_account_leave.rs, server_leave.rs, server_messages.rs, server_stream.rs, server_sync.rs, server_tenancy.rs, server_retention.rs, server_purge.rs, server_transfers.rs",
+   "depth": "partial",
+   "note": "The tests were read, except for a few lines near the start of one test in server_account_leave.rs and in server_leave.rs; the request helpers at the top were read only in part."
+  },
+  {
+   "module": "tests/server_transitions.rs, server_trim.rs, server_uploads.rs",
+   "depth": "partial",
+   "note": "All tests read; the request helpers at the top only in part."
+  },
+  {
+   "module": "tests/exit_s07.rs, exit_s08.rs, exit_s10.rs, exit_s11.rs",
+   "depth": "full",
+   "note": "Read in full. In exit_s10 the exported bundle holds no message by design, so its manifest loop has nothing to check; tests/legacy_cutover.rs covers a bundle with a message."
+  },
+  {
+   "module": "tests/exit_s09.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/sync.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/operational_drills.rs",
+   "depth": "full",
+   "note": "Read in full. The 250 ms and 60 s targets are recorded, not enforced; docs/implementation-notes.md says so."
+  },
+  {
+   "module": "tests/backup.rs",
+   "depth": "full",
+   "note": "Read in full. The non-empty target case there is refused for its missing manifest, as the test says; the unit test in src/backup.rs:3508 holds the real refusal."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "web/src/**/*.test.*",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/coordination.rs, purge.rs, sync.rs, lifecycle.rs, src/backup.rs, src/supervisor.rs",
+   "depth": "skimmed",
+   "note": "Only the parts that the tests lead to."
+  },
+  {
+   "module": "remaining tests/ and the structure of the program",
+   "depth": "not_read",
+   "note": "Belong to other parts of this pass; only tests/auth.rs and tests/legacy_cutover.rs were looked at for single questions."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only (cat, sed, grep, wc) in the exported checkout.",
+  "The report was parsed and compared with the required fields of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no test, server, browser or terminal. That the named tests would stay green without the checks is concluded from the code, not from a run.",
+  "Behaviour on macOS and timing on slow machines were judged by reading only."
+ ],
+ "release_blockers": []
+}

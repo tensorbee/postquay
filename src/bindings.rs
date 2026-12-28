@@ -1849,20 +1849,20 @@ pub fn adopt_remote_channel(
 /// channel name. The top-level profiles array carries the runtime connection.
 pub fn channel_list(connection: &Connection, runtime: &ProfileRuntime) -> Result<Value, ErrorBody> {
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT c.channel_id, c.name, c.generation, c.desired_state,
                     c.observed_state, c.profile_id, p.name, c.remote_channel_id,
                     p.observed_state,
                     (SELECT COUNT(*) FROM bindings b
                      WHERE b.channel_id = c.channel_id),
-                    COALESCE((SELECT MIN(m.visible_from_seq) FROM memberships m
-                              WHERE m.channel_id = c.channel_id), 1),
+                    {},
                     c.detached_at, c.cache_cleared_at
              FROM channels c
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              ORDER BY (c.profile_id IS NOT NULL), COALESCE(p.name, ''),
                       c.name, c.channel_id",
-        )
+            crate::sync::FIRST_VISIBLE
+        ))
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map([], |row| {

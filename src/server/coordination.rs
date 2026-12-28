@@ -3372,6 +3372,36 @@ mod tests {
             .expect_err("vacant now"),
             AuthError::NotCoordinator
         );
+
+        // The role changed hands and is vacant again, at revision 2. Whoever
+        // still has an old view of it changes nothing.
+        let later = FixedClock::at(T0 + 22).now();
+        let leases = |connection: &Connection| -> i64 {
+            let sql = "SELECT COUNT(*) FROM coordinator_leases";
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("leases")
+        };
+        let before = leases(&connection);
+        for revision in [0, 1] {
+            let again = request_input(&fixture, &fixture.member_session.session_id, revision);
+            let refused = request(&mut connection, &fixture.member, &again, later, None);
+            assert_eq!(refused.expect_err("request"), AuthError::StaleRevision);
+            let given = grant_input(&fixture, revision, &fixture.member_agent);
+            let refused = grant(&mut connection, &fixture.admin, &given, later, None);
+            assert_eq!(refused.expect_err("grant"), AuthError::StaleRevision);
+        }
+        assert_eq!(leases(&connection), before);
+        let again = request_input(&fixture, &fixture.member_session.session_id, 2);
+        let held = request(&mut connection, &fixture.member, &again, later, None).expect("held");
+        let session = &fixture.member_session.session_id;
+        let old = release_input(&fixture, session, 2, &held.lease);
+        let refused = release(&mut connection, &fixture.member, &old, later, None);
+        assert_eq!(refused.expect_err("release"), AuthError::StaleRevision);
+        let old = lease_input(&fixture, session, &fixture.member_agent, 2);
+        let refused = lease(&mut connection, &fixture.member, &old, later, None);
+        assert_eq!(refused.expect_err("lease"), AuthError::StaleRevision);
+        assert_eq!(leases(&connection), before + 1);
     }
 
     #[test]

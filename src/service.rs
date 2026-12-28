@@ -238,13 +238,35 @@ pub fn run() -> Result<(), ServiceError> {
     run_foreground(false)
 }
 
+/// Take the lock of the service. One that was told to stop answers before it has
+/// ended, so it is waited for. One that runs is not.
+fn lock_after_a_stop(state: &Path) -> Result<std::fs::File, ServiceError> {
+    let deadline = Instant::now() + crate::self_update::STOP_TIMEOUT;
+    loop {
+        match ipc::acquire_lock(state) {
+            Err(ipc::Error::AlreadyRunning)
+                if Instant::now() < deadline
+                    && Lifecycle::load(state)
+                        .is_ok_and(|lifecycle| lifecycle.preferences().manual_stop) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            lock => return Ok(lock?),
+        }
+    }
+}
+
 fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
     let path = state_dir()?;
     let state = match ipc::ensure_state_dir(&path, true)? {
         Some(path) => path,
         None => unreachable!("start always creates the state directory"),
     };
-    let lock = ipc::acquire_lock(&state)?;
+    let lock = if explicit_start {
+        lock_after_a_stop(&state)?
+    } else {
+        ipc::acquire_lock(&state)?
+    };
     let lifecycle = Lifecycle::load(&state)?;
 
     if !explicit_start && lifecycle.preferences().manual_stop {
@@ -3466,6 +3488,8 @@ enum DeferredKind {
     EffectRecord {
         effect_id: String,
         operation_id: String,
+        /// This request noted the action here for the first time.
+        first: bool,
     },
     /// One uncertain-effect resolution (F-033).
     EffectResolve {
@@ -4339,7 +4363,9 @@ impl PendingHydration {
 /// while it polls every 250 ms: the session must still be live, the channel
 /// still running at the granted generation with a membership, and the caller's
 /// addressed head must exceed `after_seq`. A stop, revoke or expiry returns its
-/// documented error, never a disguised timeout.
+/// documented error, never a disguised timeout. A head below `after_seq` means
+/// that the server was restored to an earlier time and gives these numbers to
+/// other messages now, so the caller is told to read its inbox again.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 struct PendingWait {
@@ -4392,6 +4418,19 @@ impl PendingWait {
             Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
         };
         let waited_seconds = self.started.elapsed().as_secs();
+        if head < self.after_seq {
+            let context = context_with_session(&self.context, &self.grant, journal);
+            return WaitPoll::Done(Envelope::success(
+                self.request_id.clone(),
+                context,
+                json!({
+                    "reason": "position_lost",
+                    "after_seq": self.after_seq,
+                    "waited_seconds": waited_seconds,
+                    "item": Value::Null,
+                }),
+            ));
+        }
         if head > self.after_seq {
             let item = match messages::addressed_item_above(
                 journal.connection(),
@@ -7547,7 +7586,8 @@ fn dispatch_async(
                     return Err(import_running());
                 }
                 // Stop this device's writer before the watermark is read. The
-                // peer role is untouched (S10-R3).
+                // peer role is untouched (S10-R3). Whatever goes wrong from here
+                // on, the channel is stopped and says so.
                 if let Some(runtime) = legacy {
                     runtime.stop_channel(&resolved.channel_id)?;
                 }
@@ -7562,7 +7602,9 @@ fn dispatch_async(
                         &resolved.channel_id,
                     ));
                 }
-                let (receiver, handle) = start_scan(row.share_root.clone())?;
+                let (receiver, handle) = start_scan(row.share_root.clone()).map_err(|error| {
+                    stopped_for_cutover(journal, &resolved.channel_id, &resolved.name, error)
+                })?;
                 Ok(Box::new(PendingCutover {
                     request_id: request_id.clone(),
                     connection: None,
@@ -7954,7 +7996,7 @@ fn dispatch_async(
                             bindings::set_resolved_state(journal.connection(), resolved, "stopped");
                         let _ = journal.connection().execute(
                             "UPDATE legacy_attachments
-                             SET last_error = ?2,
+                             SET state = 'idle', freeze_reason = NULL, last_error = ?2,
                                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                              WHERE channel_id = ?1",
                             rusqlite::params![channel_id, error.code],
@@ -9623,6 +9665,7 @@ fn apply_legacy_events(
                     rusqlite::params![channel_id, class],
                 );
             }
+            // The channel may have been stopped or moved since, here and below.
             Event::Frozen {
                 channel_id,
                 reason,
@@ -9632,11 +9675,11 @@ fn apply_legacy_events(
                     "UPDATE legacy_attachments
                      SET state = 'frozen', freeze_reason = ?2, last_error = ?3,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
+                     WHERE channel_id = ?1 AND state IN ('running', 'frozen')
+                       AND freeze_reason IS NOT 'cutover'",
                     rusqlite::params![channel_id, reason, code],
                 );
             }
-            // The channel may have been stopped or moved since.
             Event::Resumed { channel_id } => {
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
@@ -9792,14 +9835,15 @@ impl PendingIngest {
         }
         // A stop or detach while the copy ran must not commit into a channel
         // that is no longer an attached, running legacy channel. The bytes are
-        // released and the message is re-scanned on the next start because the
-        // journal dedup map does not contain it.
+        // released, and the message is read again: by the next start, or by this
+        // adapter if it still runs.
         let running =
             crate::wake::channel_running(journal.connection(), &self.channel_id).unwrap_or(false);
         let attached = crate::legacy::adapter::is_attached(journal.connection(), &self.channel_id)
             .unwrap_or(false);
         if !running || !attached {
             self.release(journal, files, spool_dir);
+            legacy.retry(&self.channel_id, vec![self.record.message_id.clone()]);
             return true;
         }
         match crate::legacy::adapter::apply_ingest(
@@ -10407,6 +10451,23 @@ impl PendingImport {
     }
 }
 
+/// Write down that a cutover stopped the channel, and tell the caller.
+fn stopped_for_cutover(
+    journal: &Journal,
+    channel_id: &str,
+    channel: &str,
+    error: ErrorBody,
+) -> ErrorBody {
+    let _ = journal.connection().execute(
+        "UPDATE legacy_attachments
+         SET state = 'idle', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE channel_id = ?1",
+        [channel_id],
+    );
+    let _ = bindings::stop_legacy_channel(journal.connection(), channel);
+    channel_stopped_error(error)
+}
+
 /// A rollback export error after the target was validated and the channel was
 /// stopped. The error says so and how to restart it (S10-R4).
 fn channel_stopped_error(mut error: ErrorBody) -> ErrorBody {
@@ -10487,14 +10548,7 @@ impl PendingCutover {
     fn stopped_error(&self, journal: &Journal, error: ErrorBody) -> ErrorBody {
         match self.action {
             CutoverAction::Freeze => {
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET state = 'idle', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
-                    [&self.channel_id],
-                );
-                let _ = bindings::stop_legacy_channel(journal.connection(), &self.channel);
-                channel_stopped_error(error)
+                stopped_for_cutover(journal, &self.channel_id, &self.channel, error)
             }
             CutoverAction::RollbackExport if self.phase != CutoverPhase::Validate => {
                 channel_stopped_error(error)
@@ -13876,14 +13930,20 @@ fn lease_released() -> ErrorBody {
     )
 }
 
+/// The state of a lease that the server refused with this code because it is over.
+fn ended_lease_state(code: &str) -> Option<&'static str> {
+    match code {
+        "lease_expired" | "session_closed" => Some(crate::claims::EXPIRED),
+        "lease_superseded" => Some(crate::claims::SUPERSEDED),
+        _ => None,
+    }
+}
+
 /// Note that the server no longer accepts a lease.
 fn end_refused_lease(journal: &Journal, lease_id: &str, code: &str) {
-    let state = match code {
-        "lease_expired" | "session_closed" => crate::claims::EXPIRED,
-        "lease_superseded" => crate::claims::SUPERSEDED,
-        _ => return,
-    };
-    let _ = crate::claims::set_state(journal.connection(), lease_id, state);
+    if let Some(state) = ended_lease_state(code) {
+        let _ = crate::claims::set_state(journal.connection(), lease_id, state);
+    }
 }
 
 fn invalid_effect_state() -> ErrorBody {
@@ -14289,6 +14349,7 @@ fn effect_record_command(
             kind: DeferredKind::EffectRecord {
                 effect_id: effect_id.to_owned(),
                 operation_id: operation_id.to_owned(),
+                first: is_new,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -17371,7 +17432,9 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::EffectRecord { effect_id, .. } => {
+        DeferredKind::EffectRecord {
+            effect_id, first, ..
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -17410,6 +17473,12 @@ fn resolve_deferred(
                     if let Ok(Some(effect)) =
                         crate::claims::find_effect(journal.connection(), &effect_id)
                     {
+                        // Under a claim that is over the server notes nothing.
+                        // The action has not begun, and nobody could settle it.
+                        // After another failure it may have been noted.
+                        if first && ended_lease_state(&code).is_some() {
+                            let _ = crate::claims::forget_effect(journal.connection(), &effect_id);
+                        }
                         end_refused_lease(journal, &effect.lease_id, &code);
                     }
                     failure(
@@ -19920,6 +19989,7 @@ fn background_effect_reports(
             kind: DeferredKind::EffectRecord {
                 effect_id: effect.effect_id,
                 operation_id,
+                first: false,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -24357,10 +24427,15 @@ mod tests {
             let done = ingest.results.iter().flatten().count();
             (running, done)
         };
+        // It takes only the places for imports, and waits when there are none.
+        let taken = harness.files.take_import_places();
+        for _ in 0..3 {
+            assert_eq!(turn(), (0, 0));
+        }
+        drop(taken);
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let (running, done) = turn();
-            assert!(running <= 2, "{running} at a time");
+            let (_, done) = turn();
             if done == 8 {
                 break;
             }
@@ -31488,6 +31563,79 @@ mod tests {
         }
     }
 
+    /// The claim had run out before the action was noted. The agent is told to
+    /// claim again, and nothing may stand in the way of that.
+    #[test]
+    fn an_action_that_the_server_did_not_note_blocks_nothing() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let [effect_id, lease_id, message_id] = [(); 3].map(|()| Uuid::new_v4().to_string());
+        let connection = harness.journal.connection();
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        for (first, code, kept) in [
+            (true, "lease_expired", false),
+            // An earlier request may have reached the server, or this one.
+            (false, "lease_expired", true),
+            (true, "internal_error", true),
+        ] {
+            let connection = harness.journal.connection();
+            for table in ["claim_effect_intents", "claim_leases"] {
+                connection
+                    .execute(&format!("DELETE FROM {table}"), [])
+                    .unwrap();
+            }
+            crate::claims::record_grant(
+                connection,
+                &lease_id,
+                &channel_id,
+                &message_id,
+                1,
+                &message_id,
+                &message_id,
+                &message_id,
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+            crate::claims::record_effect(
+                connection,
+                &effect_id,
+                &lease_id,
+                &channel_id,
+                &message_id,
+                crate::claims::PHASE_INTENT,
+                "synthetic",
+            )
+            .unwrap();
+            let answer = harness.finish(
+                DeferredKind::EffectRecord {
+                    effect_id: effect_id.clone(),
+                    operation_id: Uuid::new_v4().to_string(),
+                    first,
+                },
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.into())),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert!(answer.error.is_some());
+            let connection = harness.journal.connection();
+            let effect = crate::claims::find_effect(connection, &effect_id).unwrap();
+            assert_eq!(effect.is_some(), kept, "{code}");
+            let blocked = crate::claims::uncertain_effect(connection, &channel_id, &message_id);
+            assert_eq!(blocked.unwrap().is_some(), !first);
+            let lease = crate::claims::find_lease(connection, &lease_id).unwrap();
+            let over = lease.expect("lease").state == crate::claims::EXPIRED;
+            assert_eq!(over, code == "lease_expired");
+        }
+    }
+
     /// The server refused to record an action or never heard of it. What this
     /// computer holds can still be settled, or the message stays blocked.
     #[test]
@@ -31526,6 +31674,7 @@ mod tests {
                 DeferredKind::EffectRecord {
                     effect_id: effect_id.clone(),
                     operation_id: Uuid::new_v4().to_string(),
+                    first: false,
                 },
                 "nobody",
                 WorkerReport {
@@ -31582,7 +31731,10 @@ mod tests {
             harness
                 .journal
                 .connection()
-                .execute("UPDATE claim_leases SET expires_at = ?1", [end])
+                .execute(
+                    "UPDATE claim_leases SET expires_at = ?1, created_at = ?1",
+                    [end],
+                )
                 .unwrap();
             assert!(blocks(&harness), "{end}");
             let answer = harness.finish(
@@ -31708,6 +31860,7 @@ mod tests {
         let change = details(DeferredKind::EffectRecord {
             effect_id: String::new(),
             operation_id: Uuid::new_v4().to_string(),
+            first: true,
         });
         assert_eq!(change, Some(json!({"may_have_happened": true})));
         assert!(changes_the_server(&DeferredKind::Rename));

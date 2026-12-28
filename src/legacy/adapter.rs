@@ -629,11 +629,9 @@ fn handle_command(
             later.insert(request.channel_id.clone(), (request, next));
         }
         Command::Start { request, reply } => {
-            let channel_id = request.channel_id.clone();
+            // The caller takes a channel that cannot start for stopped.
+            later.remove(&request.channel_id);
             let result = start_adapter(request, adapters);
-            if result.is_ok() {
-                later.remove(&channel_id);
-            }
             let _ = reply.send(result);
         }
         Command::Stop {

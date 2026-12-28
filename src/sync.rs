@@ -2748,16 +2748,20 @@ fn target_where(
         .map_err(|_| journal_error())
 }
 
+/// `first_visible` of the channel `c` of a query. Others are stored with 1, which
+/// says nothing about this account.
+pub(crate) const FIRST_VISIBLE: &str = "COALESCE(
+    (SELECT MIN(m.visible_from_seq) FROM memberships m
+     WHERE m.channel_id = c.channel_id AND m.origin = 'remote_self'),
+    (SELECT MIN(m.visible_from_seq) FROM memberships m
+     WHERE m.channel_id = c.channel_id),
+    1)";
+
 /// Where this computer's copy of a channel begins: at the first message that any
 /// of the account's own agents may read. They can start at different places.
 pub(crate) fn first_visible(connection: &Connection, channel_id: &str) -> rusqlite::Result<i64> {
     connection.query_row(
-        "SELECT COALESCE(
-             (SELECT MIN(visible_from_seq) FROM memberships
-              WHERE channel_id = ?1 AND origin = 'remote_self'),
-             (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
-             1
-         )",
+        &format!("SELECT {FIRST_VISIBLE} FROM (SELECT ?1 AS channel_id) c"),
         params![channel_id],
         |row| row.get(0),
     )
@@ -4873,6 +4877,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1, "the event is not duplicated");
+
+        // A later reply is stored against it, and the thread can be read.
+        let reply_id = "00000000-0000-4000-8000-0000000000e2";
+        let mut reply = remote_message(2, reply_id, message_id, Some(message_id), "new reply");
+        reply.kind = "answer".to_owned();
+        let attribution = reply.attribution.as_ref();
+        insert_message(
+            connection,
+            &channel_id,
+            &own,
+            &reply,
+            attribution,
+            Some(2),
+            1,
+        )
+        .unwrap();
+        let context = crate::bindings::Context {
+            channel_id: channel_id.clone(),
+            channel: "remote".into(),
+            generation: 1,
+            agent_id: own[0].clone(),
+            agent: "infra".into(),
+            binding: "active".into(),
+            desired: "running".into(),
+            root: "/synthetic".into(),
+            profile: None,
+            profile_id: None,
+            remote_channel_id: None,
+            organisation_id: None,
+            connection: None,
+        };
+        let thread = crate::messages::thread(connection, &context, message_id, None).unwrap();
+        let items = thread["messages"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{thread}");
+        assert_eq!(items[1]["parent_id"], message_id);
+        assert_eq!(items[1]["body"], "new reply");
     }
 
     /// A message as the server sends it, with one published file.

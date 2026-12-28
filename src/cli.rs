@@ -826,6 +826,7 @@ fn route(args: &[String], has_session: bool) -> Route {
         [first, rest @ ..] if first == "connect" => onboard::route_connect(rest),
         [first, rest @ ..] if first == "web" => onboard::route_web(rest),
         [first, rest @ ..] if first == "here" => onboard::route_here(rest),
+        [first] if first == "run" => Route::Failure(ErrorBody::missing_command()),
         [first, program, args @ ..] if first == "run" => Route::Run {
             program: program.clone(),
             args: args.to_vec(),
@@ -3637,6 +3638,9 @@ fn route_agent(args: &[String]) -> Route {
         }
         "transition" if exact(args, &["transition", "--stdin", "--json"]) => {
             Route::AgentTransitionApply
+        }
+        "transition" | "transition-preview" if args.len() == 2 => {
+            Route::Failure(ErrorBody::stdin_required())
         }
         "transition" if exact(args, &["transition", "request", "--json"]) => {
             Route::AgentTransition("request".to_owned(), None)
@@ -6758,6 +6762,9 @@ mod tests {
                 "unsupported_command",
             ),
             ("agent resolve --json", "stdin_required"),
+            ("agent transition --json", "stdin_required"),
+            ("agent send --stdin", "json_required"),
+            ("run", "missing_command"),
             ("agent resolve --bogus --json", "unsupported_command"),
             ("agent effect record --bogus --json", "unsupported_command"),
         ] {

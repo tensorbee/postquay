@@ -1881,6 +1881,29 @@ fn restarts_after_abrupt_death_and_replaces_the_endpoint() {
     cleanup(&home);
 }
 
+/// "Stopped" is answered while the process still ends. A script that starts the
+/// service right after that must not be told that another one runs.
+#[test]
+fn a_start_right_after_a_stop_waits_for_the_old_one() {
+    let home = home();
+    let mut guard = start(&home);
+    wait_ready(&home);
+    for _ in 0..4 {
+        assert!(run(&home, &["service", "stop"]).status.success());
+        let next = start(&home);
+        wait_exit(&mut guard);
+        guard = next;
+        wait_ready(&home);
+    }
+    // One that runs is not waited for.
+    let second = run(&home, &["service", "start"]);
+    let error = envelope(&second)["error"]["code"].clone();
+    assert_eq!(error, "service_already_running");
+    assert!(run(&home, &["service", "stop"]).status.success());
+    wait_exit(&mut guard);
+    cleanup(&home);
+}
+
 #[test]
 fn repeated_status_queries_and_restart_keep_serving() {
     let home = home();

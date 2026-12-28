@@ -127,6 +127,15 @@ pub fn validate_origin(origin: &str) -> Result<String, ClientError> {
     if !matches!(url.path(), "" | "/") {
         return Err(ClientError::InvalidOrigin);
     }
+    // The address is written into the script that a computer joins with. The
+    // rules for addresses would allow a quote and other signs of a shell.
+    if let Some(url::Host::Domain(name)) = url.host()
+        && !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+    {
+        return Err(ClientError::InvalidOrigin);
+    }
     match url.scheme() {
         "https" => {}
         "http" => {
@@ -386,6 +395,10 @@ mod tests {
             "https://user:secret@comms.example.test",
             "ftp://comms.example.test",
             "https://",
+            "https://a';id;'.example.test",
+            "https://$(id).example.test",
+            "https://a\"b.example.test",
+            "https://a`id`.example.test",
         ] {
             assert_eq!(
                 validate_origin(origin).unwrap_err(),

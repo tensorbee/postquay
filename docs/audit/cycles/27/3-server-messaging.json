@@ -1,0 +1,339 @@
+{
+ "summary": "No finding. The fixes still pending in this area (3SM22-01, 3SM26-01, 3SM26-02, and the server parts of LC25D-01 and 4SS25-001) remove their causes, and their tests would fail without them. A fresh reading of messages, synchronisation, sessions, claims, coordination, transfers, uploads, live events, writer and migrations found nothing that still needs a change. This rests on reading alone; nothing was run.",
+ "findings": [],
+ "strengths": [
+  "Each change of state runs in one immediate transaction on one writer, with its event and its receipt.",
+  "A repeated request is answered from a receipt that is checked for digest and kind, before later rules can refuse it.",
+  "Live hints carry no content, and a reader that falls behind is closed and catches up from the ordered log.",
+  "Migrations refuse a foreign, newer or incomplete database before they change it."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Production code read: input checks, replay, thread rules, receipts."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code read: pages, visibility, generation and retention revision."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Production code read: creation, heartbeat, replacement of silent sessions, end."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Production code read: rename, assignment, receipts. Every active membership keeps an active agent, so resolving an effect always has an agent to record."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Production code read: leases, fencing, effects, resolution, stored receipts."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Production code read: role, lease, notices, view budget."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Production code read: previews, consent, commit, departure, override. The receipt of 50 items and the scope of an override stay under 4096 bytes by calculation."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Production code read: reservation, chunks, completion, sweep."
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "full",
+   "note": "Production code read: locks, flush, download hand-over."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code read: per-organisation senders, lag, reauthorisation, send timeout."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Production code read: append and head update."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Production code read: refusal before change, one transaction per version, validation."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Read for the rules the server shares."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Connections, reader pool, writer loop up to coordination and transfer requests, shutdown, and most of the client read; a part of the similar try_ methods and some purge dispatch arms not read."
+  },
+  {
+   "module": "src/server/routes/{claims,messages,sessions,channels,coordination,transitions}.rs",
+   "depth": "partial",
+   "note": "Request parsing and handlers read; their unit tests not."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "005, 006, 008, 009, 010 and 018 read; the others not."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Only the helpers this area uses: active member, channel member, agents of the caller, who can take work."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Only the list of computers that may hold a copy."
+  },
+  {
+   "module": "tests",
+   "depth": "partial",
+   "note": "Only the regression tests of the fixes still pending, and the one of 3SM20-01."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "Fixed. The receipt query compares the sending account from the event and falls back to the agent's account. The test asks as the old and as the new holder after a reassignment, and would fail with the old query."
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "full",
+   "note": "Fixed. The route accepts agent_id and the writer checks that the agent is the caller's; an administrator needs no session of the recorder. The server test sends the field, and the end-to-end part in tests/claims.rs forgets the action locally first. Both would fail with the field refused."
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "full",
+   "note": "Fixed. claim refuses with thread_resolved after the replay and the visibility check, so a repeated request keeps its answer and an invisible message stays not found. The HTTP test claims in a resolved thread and would fail without the check."
+  },
+  {
+   "module": "LC25D-01",
+   "depth": "partial",
+   "note": "Server half only: intent to uncertain is allowed, and the test records and settles it while the claim is live. The local half was seen only through its test."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "partial",
+   "note": "One query leaves out platform 'web'. The preview test adds a browser and expects two computers. Only the query and that test were read, not every caller."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "receipt_id in agents.rs is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Checks of open channel and growth are present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "State is checked again under the upload lock. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Closing a session ends its claims. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "The view keeps to a size budget. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Rename and assignment keep a receipt. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "A departed agent cannot be renamed. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "A silent session is closed and replaced. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Long transfers are split into several events. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Reply and claim rules are present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "An action whose lease ran out counts as uncertain, in one shared condition. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "require_heard is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Each organisation has its own sender. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Open-channel check for uploads is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "settle keeps the guard until the file work is done. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Rule present in the claim and reply paths. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Bounded view with omitted counts. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "500 items per event; a long departure receipt names its events and is read back. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "The roster says when it is truncated. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Saturating addition is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "Rule present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "item_to_close is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "in_order is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Rule present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Rule present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Rule present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "newest_open is present. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "finish_writes flushes before the commit. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "hand_over gives a slow download a bounded time. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "One action for each effect ID. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "partial",
+   "note": "Unchecked and checked work are returned in separate events. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "partial",
+   "note": "The unused fields are gone and the digest is compatible. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "partial",
+   "note": "Every holder in a proposal gets the notice. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "partial",
+   "note": "What waits for the caller comes first; the test has 25 newer proposals. The sort still counts consent that lapsed by reassignment, but such a proposal stays second in rank for the new holder, so I do not report it."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "partial",
+   "note": "The receipt that was asked for keeps its place. Code read; its test was not opened."
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "partial",
+   "note": "Every stored answer is checked for its kind. Code read; its test was not opened."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with shell commands; no tests, builds or measurements.",
+  "Parsed this report as JSON and compared its keys with the schema."
+ ],
+ "limitations": [
+  "The brief does not allow building or running the product or its tests, so no fix and no test was seen to pass or fail.",
+  "Earlier 3SM findings without a coverage entry here were not checked one by one.",
+  "For most independently verified findings only the code was read, not the regression test.",
+  "Size limits and behaviour under load were judged from the code, not measured.",
+  "changes.diff, baseline.md and coverage.md in review-context were not opened."
+ ],
+ "release_blockers": []
+}

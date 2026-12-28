@@ -90,7 +90,9 @@ fn private_dir(path: &Path) {
 }
 
 fn home(label: &str) -> PathBuf {
-    let path = private_tempdir().keep().join(label);
+    let folder = support::agent::scratch::dir(format!("pq-tui-home-{}", Uuid::new_v4()));
+    private_dir(&folder);
+    let path = folder.join(label);
     private_dir(&path);
     path
 }
