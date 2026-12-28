@@ -196,8 +196,8 @@ async fn begin_session<S: Into<Option<NewSession>> + Send + 'static>(
         .writer
         .run(move |connection, now| {
             let session: Option<NewSession> = work(connection, now)?.into();
-            if let (Some(_), Some(replaced)) = (&session, replaces) {
-                sessions::sign_out(connection, &replaced, now)?;
+            if let (Some(session), Some(replaced)) = (&session, replaces) {
+                sessions::replace(connection, &replaced, session, now)?;
             }
             Ok(session)
         })

@@ -287,6 +287,46 @@ pub fn sign_out(
     Ok(())
 }
 
+/// End the session that a new one of the same browser replaces.
+pub fn replace(
+    connection: &mut Connection,
+    old: &[u8; 32],
+    new: &NewSession,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let new = hash_secret(&new.session);
+    // Another person's downloads end with their session.
+    internal(connection.execute(
+        "UPDATE web_sessions SET replaced_by = ?1
+         WHERE session_hash = ?2 AND revoked_at IS NULL
+           AND (account_id, org_id) =
+               (SELECT account_id, org_id FROM web_sessions WHERE session_hash = ?1)",
+        params![new.as_slice(), old.as_slice()],
+    ))?;
+    sign_out(connection, old, now)
+}
+
+/// Whether what this session began may go on: it is valid, or the one that
+/// replaced it is.
+pub fn goes_on(
+    connection: &Connection,
+    session_hash: &[u8; 32],
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    let newest = internal(connection.query_row(
+        "WITH RECURSIVE line(session_hash, step) AS (
+             SELECT ?1, 0
+             UNION ALL
+             SELECT s.replaced_by, line.step + 1 FROM line
+             JOIN web_sessions s ON s.session_hash = line.session_hash
+             WHERE s.replaced_by IS NOT NULL AND line.step < 1000)
+         SELECT session_hash FROM line ORDER BY step DESC LIMIT 1",
+        params![session_hash.as_slice()],
+        |row| hash_from(row, 0),
+    ))?;
+    lookup_hash(connection, &newest, now).map(|_| ())
+}
+
 /// Make a random value for a passkey to sign once.
 pub fn new_challenge(
     connection: &mut Connection,
@@ -1323,6 +1363,48 @@ mod tests {
 
     fn joined(connection: &mut Connection, outcome: &SetupOutcome) -> NewSession {
         join_with_password(connection, outcome.code.clone(), "first", at(1)).expect("join")
+    }
+
+    #[test]
+    fn a_download_outlives_a_new_proof_but_not_the_end_of_the_session() {
+        let (mut connection, outcome) = set_up();
+        let first = joined(&mut connection, &outcome);
+        let checked = saved(&connection, &outcome);
+        let hash = |session: &NewSession| hash_secret(&session.session);
+        let mut newest = hash(&first);
+        for step in 2..5 {
+            let next = sign_in_with_password(&mut connection, &checked, at(step)).expect("again");
+            replace(&mut connection, &newest, &next, at(step)).expect("replaced");
+            assert!(lookup_hash(&connection, &newest, at(step)).is_err());
+            newest = hash(&next);
+        }
+        assert!(goes_on(&connection, &hash(&first), at(5)).is_ok());
+        assert!(lookup(&connection, &first.session, at(5)).is_err());
+        sign_out(&mut connection, &newest, at(6)).expect("sign out");
+        assert!(goes_on(&connection, &hash(&first), at(7)).is_err());
+
+        // Somebody else at the same browser does not carry it on.
+        let mine = sign_in_with_password(&mut connection, &checked, at(8)).expect("mine");
+        let theirs = sign_in_with_password(&mut connection, &checked, at(8)).expect("theirs");
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no second account is needed");
+        connection
+            .execute(
+                "UPDATE web_sessions SET account_id = 'another' WHERE session_hash = ?1",
+                params![hash(&theirs).as_slice()],
+            )
+            .expect("another person");
+        replace(&mut connection, &hash(&mine), &theirs, at(9)).expect("replaced");
+        let kept: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT replaced_by FROM web_sessions WHERE session_hash = ?1",
+                params![hash(&mine).as_slice()],
+                |row| row.get(0),
+            )
+            .expect("row");
+        assert!(kept.is_none());
+        assert!(goes_on(&connection, &hash(&mine), at(9)).is_err());
     }
 
     #[test]

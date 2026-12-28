@@ -11,8 +11,10 @@ CREATE INDEX events_by_thread
     WHERE json_extract(payload, '$.thread_id') IS NOT NULL;
 
 -- A trim asks for the uploads of each file it removes, and for the actions
--- nobody has finished yet.
-CREATE INDEX uploads_by_blob ON uploads(channel_id, blob_id) WHERE blob_id IS NOT NULL;
+-- nobody has finished yet. For each file and claim it deletes, SQLite looks for
+-- rows that refer to it, by its ID alone.
+CREATE INDEX uploads_by_blob ON uploads(blob_id, channel_id);
+CREATE INDEX claim_effects_by_lease ON claim_effects(channel_id, lease_id);
 CREATE INDEX claim_effects_by_phase ON claim_effects(channel_id, phase, message_id);
 
 -- A removed file leaves neither its name nor its checksum. Earlier trims kept both.
@@ -30,3 +32,7 @@ CREATE INDEX message_receipts_by_operation ON message_receipts(operation_id);
 CREATE INDEX access_tokens_by_expiry ON access_tokens(expires_at);
 CREATE INDEX refresh_used_by_expiry
     ON refresh_credentials(expires_at) WHERE consumed_at IS NOT NULL OR key_id IS NOT NULL;
+
+-- A browser that proves again who uses it gets a new session. A download that
+-- the one before began goes on under the new one.
+ALTER TABLE web_sessions ADD COLUMN replaced_by BLOB;

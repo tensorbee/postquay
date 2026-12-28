@@ -938,6 +938,10 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
 
     let workspace = home.join("workspace");
     fs::create_dir_all(&workspace).expect("workspace");
+    // A channel that was joined, not made here, has no agent on record.
+    open(&home)
+        .execute("UPDATE channels SET remote_agent_name = NULL", [])
+        .expect("joined");
     let reattached = raw_request(
         &home,
         "channel_reattach",

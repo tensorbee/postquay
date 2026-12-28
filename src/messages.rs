@@ -1315,6 +1315,14 @@ pub struct QueueEntry {
     pub remote_seq: Option<i64>,
 }
 
+impl QueueEntry {
+    /// Its time to be sent is over. Only its receipt still matters.
+    pub fn is_expired(&self) -> bool {
+        let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+        self.expires_at.as_ref().is_some_and(|at| *at <= now)
+    }
+}
+
 /// Every queued or uncertain row for one profile. Reconciliation reads this on
 /// the service thread; the worker only receives the validated payload.
 pub fn reconciliation_entries(
@@ -1587,8 +1595,27 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
 /// Fail every consented queued row whose expiry has passed. Expiry is never
 /// applied to an uncertain row, which stays visible until reconciled. The
 /// stored replay payload is cleared because an expired row is never replayed.
-/// Returns the number of rows that expired.
+/// One that may have arrived becomes uncertain instead: the next queue pass asks
+/// for its receipt and does not send it again. Without all of its files it cannot
+/// have arrived. Returns the number of rows that expired.
 pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox
+             SET state = 'uncertain', result = 'uncertain_outcome',
+                 uncertain_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE state = 'queued' AND may_have_arrived = 1
+               AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+               AND NOT EXISTS(
+                   SELECT 1 FROM upload_progress up
+                   WHERE up.channel_id = outbox.channel_id
+                     AND up.sender_agent_id = outbox.sender_agent_id
+                     AND up.operation_id = outbox.operation_id
+                     AND (up.state <> 'complete' OR up.upload_id IS NULL))",
+            [],
+        )
+        .map_err(|_| journal_error())?;
     connection
         .execute(
             "UPDATE outbox
@@ -1601,6 +1628,30 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
             [],
         )
         .map_err(|_| journal_error())
+}
+
+/// The service starts. How the last one ended is not known, so any message that
+/// waits may have been on its way.
+pub fn doubt_queued(connection: &Connection) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox SET may_have_arrived = 1
+             WHERE state = 'queued' AND may_have_arrived = 0",
+            [],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// The same for one whose queue pass gave no answer.
+pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE outbox SET may_have_arrived = 1 WHERE operation_id = ?1",
+            [operation_id],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
 }
 
 /// Finished operations that still hold upload progress. However the send ended
@@ -1709,11 +1760,13 @@ pub fn hold_draft(
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, reason)?;
     // Only this agent was refused. Another one of the same person may still be
-    // there.
-    if reason == "membership_revoked"
-        && !has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?
-    {
-        mark_membership_revoked(&transaction, &entry.channel_id)?;
+    // there, and then stands for them.
+    if reason == "membership_revoked" {
+        if has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)? {
+            give_up_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
+        } else {
+            mark_membership_revoked(&transaction, &entry.channel_id)?;
+        }
     }
     transaction.commit().map_err(|_| journal_error())?;
     Ok(())
@@ -1751,14 +1804,24 @@ pub fn hold_agent_drafts(
             move_to_held(&transaction, entry, "membership_revoked")?;
         }
     }
-    transaction
+    give_up_agent(&transaction, channel_id, agent_id)?;
+    transaction.commit().map_err(|_| journal_error())
+}
+
+/// This agent left the channel, so it no longer stands for this person here.
+pub fn give_up_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(), ErrorBody> {
+    connection
         .execute(
             "UPDATE memberships SET origin = 'remote_peer'
              WHERE channel_id = ?1 AND agent_id = ?2 AND origin = 'remote_self'",
             params![channel_id, agent_id],
         )
         .map_err(|_| journal_error())?;
-    transaction.commit().map_err(|_| journal_error())
+    Ok(())
 }
 
 /// This person is a member again. What was held stays held for them to decide.
@@ -5639,6 +5702,11 @@ mod tests {
                 hold_draft(journal.connection_mut(), &entry, "membership_revoked").unwrap();
             }
             assert_eq!(barred(&journal), None);
+            let ours = "SET origin = 'remote_self' WHERE origin = 'remote_peer' AND agent_id = ?1";
+            let changed = journal
+                .connection()
+                .execute(&format!("UPDATE memberships {ours}"), [&other]);
+            assert_eq!(changed.unwrap(), 1, "it no longer stood for this person");
             assert!(
                 queue_entry(journal.connection(), &refused)
                     .unwrap()

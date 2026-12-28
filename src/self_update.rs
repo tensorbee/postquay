@@ -949,6 +949,47 @@ fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
     Ok(true)
 }
 
+/// Remove the programs that no rollback can go to any more. One that somebody
+/// changed is not ours and stays.
+fn remove_old_releases(root: &Path, state: &UpdateState) -> Result<(), ErrorBody> {
+    let path = root.join(INSTALL_RECORD);
+    let bytes = fs::read(&path).map_err(|_| invalid_record())?;
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+    let entries = value
+        .get_mut("owned_files")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(invalid_record)?;
+    let mut old = Vec::new();
+    entries.retain(|entry| {
+        let field = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
+        let version = field("path")
+            .strip_prefix("releases/")
+            .and_then(|rest| rest.strip_suffix(&format!("/{BIN_NAME}")))
+            .filter(|version| !version.is_empty() && !version.contains(['/', '\\']));
+        let Some(version) = version else { return true };
+        if version == state.current_version || Some(version) == state.previous_version.as_deref() {
+            return true;
+        }
+        let directory = root.join("releases").join(version);
+        let ours = release::sha256_file(&directory.join(BIN_NAME))
+            .is_ok_and(|digest| digest == field("sha256"));
+        if ours {
+            old.push(directory);
+        }
+        !ours
+    });
+    if old.is_empty() {
+        return Ok(());
+    }
+    // The record first: an uninstall also removes a program it does not name.
+    let bytes = serde_json::to_vec(&value).map_err(|_| write_failed())?;
+    write_atomic(&path, &bytes, 0o600)?;
+    for directory in old {
+        remove_unrecorded_release(&directory);
+    }
+    Ok(())
+}
+
 /// An update that failed or was cut off leaves a program that no record knows.
 /// A folder that holds anything else is not touched.
 fn remove_unrecorded_release(directory: &Path) {
@@ -2566,6 +2607,7 @@ fn finish_replacement(
     let _ = cleanup_staging(root);
     let _ = fs::remove_dir(staging);
     let _ = remove_old_copies(state_dir, pending.snapshot_id.as_deref());
+    let _ = remove_old_releases(root, &next);
     if let Some(failed) = kept {
         return Err(failed);
     }
@@ -2652,10 +2694,7 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
     let schema = journal_schema(&state_dir)?;
     let (queued, held) = journal_counts(&state_dir)?;
     let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
-    let newer_writes = state
-        .journal_fingerprint
-        .as_deref()
-        .is_some_and(|recorded| recorded != fingerprint);
+    let newer_writes = has_newer_writes(&state, schema, &fingerprint);
     Ok(RollbackPreview {
         current_version: state.current_version,
         previous_version: previous,
@@ -2665,6 +2704,17 @@ pub fn rollback_preview() -> Result<RollbackPreview, ErrorBody> {
         newer_writes,
         finished,
     })
+}
+
+/// Whether going back would lose something. When the old journal has to come
+/// back, not to know is a reason against it: an update that was finished later
+/// does not know what was written before that.
+fn has_newer_writes(state: &UpdateState, schema: i64, fingerprint: &str) -> bool {
+    let restores = !(state.previous_schema_min..=state.previous_schema_max).contains(&schema);
+    match state.journal_fingerprint.as_deref() {
+        Some(recorded) => recorded != fingerprint,
+        None => restores,
+    }
 }
 
 /// The release that a rollback was going to when it was cut off. Unlike an
@@ -2733,10 +2783,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     let schema = journal_schema(&state_dir)?;
     let (queued, held) = journal_counts(&state_dir)?;
     let fingerprint = journal_fingerprint(&state_dir).unwrap_or_default();
-    let newer_writes = state
-        .journal_fingerprint
-        .as_deref()
-        .is_some_and(|recorded| recorded != fingerprint);
+    let newer_writes = has_newer_writes(&state, schema, &fingerprint);
     let would_lose_writes = || {
         ErrorBody::rollback_would_lose_writes().with_details(json!({
             "current_release": state.current_version,
@@ -4372,6 +4419,65 @@ mod tests {
             .expect("as before");
         assert!(back(&mut pending, true));
         assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    fn synthetic_state() -> UpdateState {
+        UpdateState {
+            last_release_seq: 4,
+            current_version: "4".to_owned(),
+            current_seq: 4,
+            current_schema_min: 1,
+            current_schema_max: 21,
+            current_protocol_major: 1,
+            previous_version: Some("3".to_owned()),
+            previous_seq: 3,
+            previous_schema_min: 1,
+            previous_schema_max: 20,
+            previous_protocol_major: 1,
+            previous_archive_sha256: None,
+            trust_rotation_seq: 0,
+            snapshot_id: None,
+            journal_fingerprint: None,
+            last_service_state: "running".to_owned(),
+            last_outcome: "committed".to_owned(),
+        }
+    }
+
+    /// An update that a later start finished does not know what was written
+    /// before that.
+    #[test]
+    fn going_back_over_an_unknown_journal_is_refused() {
+        let mut state = synthetic_state();
+        assert!(has_newer_writes(&state, 21, "now"), "nobody knows");
+        assert!(!has_newer_writes(&state, 20, "now"), "nothing is restored");
+        state.journal_fingerprint = Some("now".to_owned());
+        assert!(!has_newer_writes(&state, 21, "now"));
+        assert!(has_newer_writes(&state, 21, "later"));
+    }
+
+    #[test]
+    fn programs_that_no_rollback_needs_are_removed() {
+        let root = tempfile::tempdir().expect("root");
+        let mut owned = vec![json!({"path": "trust/keys.json", "sha256": ""})];
+        for version in ["1", "2", "3", "4"] {
+            let directory = root.path().join("releases").join(version);
+            fs::create_dir_all(&directory).expect("folder");
+            let program = directory.join(BIN_NAME);
+            fs::write(&program, version).expect("program");
+            let sha256 = release::sha256_file(&program).expect("digest");
+            let path = format!("releases/{version}/{BIN_NAME}");
+            owned.push(json!({"path": path, "sha256": sha256}));
+        }
+        // Somebody put another program there.
+        fs::write(root.path().join("releases/2").join(BIN_NAME), "x").expect("changed");
+        let record = root.path().join(INSTALL_RECORD);
+        fs::write(&record, json!({"owned_files": owned}).to_string()).expect("record");
+        remove_old_releases(root.path(), &synthetic_state()).expect("removed");
+        let left = ["1", "2", "3", "4"].map(|v| root.path().join("releases").join(v).exists());
+        assert_eq!(left, [false, true, true, true]);
+        let value: Value =
+            serde_json::from_slice(&fs::read(&record).expect("record")).expect("json");
+        assert_eq!(value["owned_files"].as_array().expect("list").len(), 4);
     }
 
     #[test]

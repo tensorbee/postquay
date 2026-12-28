@@ -711,6 +711,7 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
             "events_work_transferred",
             "events_by_thread",
             "uploads_by_blob",
+            "claim_effects_by_lease",
             "claim_effects_by_phase",
             "message_receipts_by_operation",
             "access_tokens_by_expiry",

@@ -1365,6 +1365,48 @@ mod tests {
             .expect("request")
     }
 
+    /// Someone who follows the documents must not end at a 404.
+    #[test]
+    fn the_documents_name_only_routes_that_exist() {
+        let shape = |path: &str| -> Vec<String> {
+            path.trim_matches('/')
+                .split('/')
+                .map(|part| match part.starts_with('{') && !part.contains('|') {
+                    true => "{}".to_owned(),
+                    false => part.to_owned(),
+                })
+                .collect()
+        };
+        let routes: Vec<_> = ROUTES.iter().map(|route| shape(route.path)).collect();
+        for text in [
+            include_str!("../../README.md"),
+            include_str!("../../docs/digitalocean.md"),
+            include_str!("../../docs/implementation-notes.md"),
+        ] {
+            for (start, _) in text.match_indices("/v1/") {
+                let path: String = text[start..]
+                    .chars()
+                    .filter(|letter| *letter != '\\')
+                    .take_while(|letter| {
+                        letter.is_ascii_alphanumeric() || "/_-{}|".contains(*letter)
+                    })
+                    .collect();
+                let named = shape(path.trim_end_matches('|'));
+                let known = routes.iter().any(|route| {
+                    route.len() == named.len()
+                        && route.iter().zip(&named).all(|(part, name)| {
+                            part == name
+                                || name
+                                    .trim_matches(['{', '}'])
+                                    .split('|')
+                                    .any(|one| one == part.as_str())
+                        })
+                });
+                assert!(known, "{path}");
+            }
+        }
+    }
+
     #[test]
     fn every_route_has_an_auth_class_and_only_health_is_public() {
         assert_eq!(ROUTES.len(), 72);

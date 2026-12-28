@@ -1047,7 +1047,7 @@ pub fn recheck_stream(
     }
     // A browser has a session instead of a token; signing out ends it.
     if let Some(session_hash) = web_session {
-        crate::server::web::sessions::lookup_hash(connection, session_hash, now)?;
+        crate::server::web::sessions::goes_on(connection, session_hash, now)?;
     }
     // The bearer token's own row is rechecked, not just its expiry: a token
     // revoked while the stream is open ends it at the next cadence (S5-R8).
@@ -1396,8 +1396,19 @@ pub fn sweep_plan(
             .prepare(
                 "SELECT b.channel_id, b.blob_id FROM blobs b
                  JOIN channels c ON c.channel_id = b.channel_id
-                 WHERE c.state = 'open'
-                   AND b.created_at <= ?1
+                 WHERE b.created_at <= ?1
+                   -- In an archive only what a trim left behind goes.
+                   AND (c.state = 'open' OR c.state = 'archived' AND NOT EXISTS (
+                       SELECT 1 FROM uploads u
+                       WHERE u.blob_id = b.blob_id AND u.channel_id = b.channel_id
+                         AND NOT EXISTS (
+                             SELECT 1 FROM message_retirements r
+                             WHERE r.channel_id = u.channel_id
+                               AND r.message_id = u.message_id)))
+                   -- A purge counts and removes its files itself.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channel_lifecycle l
+                       WHERE l.channel_id = b.channel_id AND l.phase = 'purging')
                    AND NOT EXISTS (
                        SELECT 1 FROM message_attachments a
                        WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id)
@@ -3176,6 +3187,75 @@ mod tests {
                 params![blob_id, fixture.channel_id, "a".repeat(64), created_at],
             )
             .unwrap();
+    }
+
+    /// The channel was archived while a trim still had files to remove.
+    #[test]
+    fn an_archive_loses_only_the_files_of_deleted_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fixture = fixture();
+        prepare_channel_dirs(directory.path(), &fixture.channel_id).unwrap();
+        let mut files = Vec::new();
+        for (index, named, deleted) in [(1, true, true), (2, true, false), (3, false, true)] {
+            let mut input = reservation(index, "file.txt", 4);
+            input.operation_id = Uuid::new_v4().to_string();
+            input.message_id = Uuid::new_v4().to_string();
+            input.manifest_index = 1;
+            let row = reserve_for(&mut fixture, &mut input);
+            let blob_id = Uuid::new_v4().to_string();
+            let connection = &fixture.connection;
+            connection
+                .execute(
+                    "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                     VALUES (?1, ?2, 4, printf('%064d', 0), '1970-01-01T00:00:00Z')",
+                    params![blob_id, fixture.channel_id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE uploads SET state = ?1, blob_id = ?2, durable_offset = 4,
+                         completed_at = '1970-01-01T00:00:00Z' WHERE upload_id = ?3",
+                    params![
+                        if named { "complete" } else { "expired" },
+                        named.then_some(&blob_id),
+                        row.upload_id
+                    ],
+                )
+                .unwrap();
+            if deleted {
+                connection
+                    .execute(
+                        "INSERT INTO message_retirements
+                         SELECT channel_id, org_id, ?1, ?1, ?1, 1, '1970-01-01T00:00:00Z'
+                         FROM channels WHERE channel_id = ?2",
+                        params![input.message_id, fixture.channel_id],
+                    )
+                    .unwrap();
+            }
+            let path = blob_path(directory.path(), &fixture.channel_id, &blob_id);
+            std::fs::write(&path, b"abcd").unwrap();
+            files.push(path);
+        }
+        let mut left = |state: &str, phase: &str| {
+            let connection = &fixture.connection;
+            connection
+                .execute("UPDATE channels SET state = ?1", [state])
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO channel_lifecycle (channel_id, phase, updated_at)
+                     SELECT channel_id, ?1, '1970-01-01T00:00:00Z' FROM channels WHERE true
+                     ON CONFLICT(channel_id) DO UPDATE SET phase = excluded.phase",
+                    [phase],
+                )
+                .unwrap();
+            let now = FixedClock::at(1_800_000_000).now();
+            sweep(&mut fixture.connection, directory.path(), now).expect("sweep");
+            files.iter().map(|file| file.exists()).collect::<Vec<_>>()
+        };
+        assert_eq!(left("archived", "purging"), [true, true, true]);
+        assert_eq!(left("archived", "archived"), [false, true, false]);
+        assert_eq!(left("open", "open"), [false, false, false]);
     }
 
     #[test]

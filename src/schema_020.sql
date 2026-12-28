@@ -61,3 +61,8 @@ BEGIN
 END;
 
 CREATE INDEX outbox_by_operation ON outbox(operation_id);
+
+-- After a crash nobody knows whether a message that waits to be sent was already
+-- on its way. Such a one is not given up before the server was asked.
+ALTER TABLE outbox ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
+    CHECK(may_have_arrived IN (0, 1));

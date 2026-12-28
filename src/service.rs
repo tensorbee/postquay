@@ -443,6 +443,7 @@ fn run_daemon(
             waited_longer: false,
         });
     }
+    let _ = messages::doubt_queued(journal.connection());
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
     // bounded per profile and never delays startup.
@@ -623,6 +624,7 @@ fn daemon_loop(
     let mut last_heartbeat = Instant::now();
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
+    let mut last_wake_check = Instant::now();
     let mut pending_attachments: Vec<PendingAttach> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_hydrations: Vec<PendingHydration> = Vec::new();
@@ -1020,6 +1022,10 @@ fn daemon_loop(
         {
             last_policy_tick = Instant::now();
             let _ = run_local_policy_due_at(journal, files, SystemTime::now(), &active_imports);
+        }
+        if last_wake_check.elapsed() >= Duration::from_secs(1) {
+            last_wake_check = Instant::now();
+            wake.stop_closed(journal.connection());
         }
         if last_wake_tick.elapsed() >= Duration::from_secs(3600) {
             last_wake_tick = Instant::now();
@@ -6384,6 +6390,17 @@ fn settle_unanswered(
     kind: &DeferredKind,
     replies: &[PendingReply],
 ) {
+    if let DeferredKind::QueueReconcile {
+        profile_id,
+        operation_ids,
+    } = kind
+    {
+        for operation_id in operation_ids {
+            let _ = messages::doubt_operation(journal.connection(), operation_id);
+        }
+        sync_runtime.reconcile_soon(profile_id);
+        return;
+    }
     if !record_unanswered(journal, kind) {
         return;
     }
@@ -7360,6 +7377,12 @@ fn dispatch_async(
                     &resolved.channel_id,
                     crate::wake::CLASS_CHANNEL_STOPPED,
                 );
+                if let Some(supervisor) = wake {
+                    supervisor.cancel(&crate::wake::bindings_of_channel(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    ));
+                }
                 let share_root = row.share_root.clone();
                 let (sender, receiver) = mpsc::channel();
                 let handle = thread::Builder::new()
@@ -13834,6 +13857,12 @@ fn effect_record_command(
             _ => return Err(lease_superseded()),
         }
         let existing = crate::claims::find_effect(journal.connection(), effect_id)?;
+        if existing
+            .as_ref()
+            .is_some_and(|effect| effect.effect_ref != effect_ref)
+        {
+            return Err(invalid_effect_state());
+        }
         let is_new = existing.is_none();
         match phase {
             crate::claims::PHASE_INTENT => {
@@ -20106,8 +20135,8 @@ fn background_sync(
 }
 
 /// Continue a channel that asked for its next page or a repair. The flag is
-/// cleared before the job is submitted, so a failed submit is retried on the
-/// next tick instead of spinning.
+/// cleared before the job is submitted. Nothing else asks for this channel while
+/// the connection holds, so one that could not be submitted is tried again later.
 fn follow_up_sync(
     journal: &Journal,
     profiles: &ProfileRuntime,
@@ -20136,11 +20165,18 @@ fn follow_up_sync(
             continue;
         }
         sync_runtime.clear_retry(&channel_id);
-        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
-            continue;
+        let target = match sync::target(journal.connection(), &channel_id) {
+            Ok(Some(target)) => target,
+            Ok(None) => continue,
+            Err(_) => {
+                sync_runtime.retry_fetch(&channel_id);
+                continue;
+            }
         };
-        if let Some(deferred) = submit_sync(journal, profiles, workers, sync_runtime, &target) {
-            jobs.push(deferred);
+        match submit_sync(journal, profiles, workers, sync_runtime, &target) {
+            Some(deferred) => jobs.push(deferred),
+            // Without a sign-in, the next one fetches every channel.
+            None => sync_runtime.retry_fetch(&channel_id),
         }
     }
     jobs
@@ -20230,6 +20266,13 @@ fn prepare_queue_entries(
         if !progress.is_empty() && (entry.state == "queued" || !progress.iter().all(is_ready)) {
             continue;
         }
+        if entry.is_expired() {
+            let mut prepared_entry = queue_request(entry, progress);
+            prepared_entry.replay = None;
+            prepared_entry.allow_queue = false;
+            prepared.push(prepared_entry);
+            continue;
+        }
         match messages::barrier_for(
             journal.connection(),
             &entry.profile_id,
@@ -20306,10 +20349,17 @@ fn background_purge_checks(
         {
             continue;
         }
-        let Ok(Some(target)) = sync::purge_target(journal.connection(), &channel_id) else {
-            // Nobody is signed in who could ask.
-            sync_runtime.mark_purge_checked(&channel_id);
-            continue;
+        let target = match sync::purge_target(journal.connection(), &channel_id) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                // Nobody is signed in who could ask.
+                sync_runtime.mark_purge_checked(&channel_id);
+                continue;
+            }
+            Err(_) => {
+                sync_runtime.schedule_purge_retry(&channel_id, crate::workers::QUEUE_BACKOFF);
+                continue;
+            }
         };
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
             continue;
@@ -20383,11 +20433,18 @@ fn background_retirement_checks(
         if !sync_runtime.purge_checked(&channel_id) {
             continue;
         }
-        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
-            // Not a running remote target: nothing can replay or ingest from
-            // it, so no feed exists to apply.
-            sync_runtime.mark_retirement_applied(&channel_id);
-            continue;
+        let target = match sync::target(journal.connection(), &channel_id) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                // Not a running remote target: nothing can replay or ingest from
+                // it, so no feed exists to apply.
+                sync_runtime.mark_retirement_applied(&channel_id);
+                continue;
+            }
+            Err(_) => {
+                sync_runtime.schedule_retirement_retry(&channel_id, crate::workers::QUEUE_BACKOFF);
+                continue;
+            }
         };
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &target.profile_id) else {
             continue;
@@ -20683,7 +20740,11 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
                     &entry.sender_agent_id,
                     operation_id,
                     "failed",
-                    Some("not_committed"),
+                    Some(if entry.is_expired() {
+                        "queue_expired"
+                    } else {
+                        "not_committed"
+                    }),
                 )?;
             }
             QueueOutcome::Held {
@@ -25632,6 +25693,87 @@ mod tests {
         assert!(harness.spool_dir.file_path(&spool_id).exists());
         let uploads = messages::pending_upload_operations(harness.journal.connection()).unwrap();
         assert_eq!(uploads.len(), 1, "it is sent later");
+    }
+
+    /// What could not be read says nothing. It is looked at again.
+    #[test]
+    fn a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let rename = |harness: &Harness, from: &str, to: &str| {
+            let sql = format!("PRAGMA legacy_alter_table = ON; ALTER TABLE {from} RENAME TO {to};");
+            let connection = harness.journal.connection();
+            connection.execute_batch(&sql).expect("rename");
+        };
+        rename(&harness, "channels", "unreadable");
+        let journal = &harness.journal;
+        let runtime = &mut harness.sync_runtime;
+        let workers = &mut harness.workers;
+        let profiles = ProfileRuntime::default();
+        runtime.require_purge_check(&channel_id);
+        background_purge_checks(journal, &profiles, workers, runtime, 8);
+        assert!(!runtime.purge_checked(&channel_id));
+        assert!(!runtime.purge_retry_ready(&channel_id), "in a while");
+        runtime.mark_purge_checked(&channel_id);
+        runtime.require_retirement_check(&channel_id);
+        background_retirement_checks(journal, &profiles, workers, runtime, 8);
+        assert!(!runtime.retirement_applied(&channel_id));
+        assert!(!runtime.retirement_retry_ready(&channel_id));
+        runtime.more.insert(channel_id.clone());
+        follow_up_sync(journal, &profiles, workers, runtime, 8);
+        assert!(!runtime.retry_ready(&channel_id), "asked again later");
+        rename(&harness, "unreadable", "channels");
+    }
+
+    /// A crash hides whether the last attempt arrived. Sending it again after its
+    /// time, or giving it up unasked, would both be wrong.
+    #[test]
+    fn an_expired_message_that_may_have_arrived_is_asked_about() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let before = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        messages::doubt_queued(harness.journal.connection()).expect("start");
+        let after = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        // This one was in a queue pass that gave no answer.
+        let lost = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let pass = DeferredKind::QueueReconcile {
+            profile_id: "synthetic".to_owned(),
+            operation_ids: vec![lost.clone()],
+        };
+        settle_unanswered(&harness.journal, &mut harness.sync_runtime, &pass, &[]);
+        let connection = harness.journal.connection();
+        connection
+            .execute("UPDATE outbox SET expires_at = '2026-01-01T00:00:00Z'", [])
+            .expect("a day later");
+        assert_eq!(messages::expire_queued(connection).expect("expire"), 1);
+        let outcome = |harness: &Harness, operation_id: &str| -> (String, Option<String>) {
+            let connection = harness.journal.connection();
+            connection
+                .query_row(
+                    "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                    [operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("row")
+        };
+        let expired = ("failed".to_owned(), Some("queue_expired".to_owned()));
+        assert_eq!(outcome(&harness, &after), expired);
+        assert_eq!(outcome(&harness, &before).0, "uncertain");
+        assert_eq!(outcome(&harness, &lost).0, "uncertain");
+        let entry = messages::queue_entry(connection, &before)
+            .expect("read")
+            .expect("row");
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        assert!(prepared[0].replay.is_none() && !prepared[0].allow_queue);
+        let nothing = QueueOutcome::NotCommitted {
+            operation_id: before.clone(),
+        };
+        apply_queue_outcomes(&mut harness.journal, &[nothing]).expect("applied");
+        assert_eq!(outcome(&harness, &before), expired);
     }
 
     /// Nobody else asks for the next pass while the connection holds.
@@ -31110,6 +31252,33 @@ mod tests {
         }
         assert_eq!(harness.count("claim_effect_intents"), 0);
         assert_eq!(harness.count("outbox"), 0);
+        // While signed in, one ID never stands for a second action.
+        let set = |harness: &Harness, state: &str| {
+            let sql = format!("UPDATE profiles SET {state}");
+            harness.journal.connection().execute(&sql, []).unwrap();
+        };
+        set(
+            &harness,
+            "desired_state = 'signed_in', observed_state = 'connected'",
+        );
+        let connection = harness.journal.connection();
+        crate::claims::record_effect(
+            connection,
+            &effect,
+            &lease,
+            &channel_id,
+            &message,
+            "intent",
+            "other",
+        )
+        .unwrap();
+        let refused = harness.dispatch(&intent).error.expect("refused");
+        assert_eq!(refused.code, "invalid_effect_state");
+        set(
+            &harness,
+            "desired_state = 'signed_out', observed_state = 'logged_out'",
+        );
+        harness.runtime = ProfileRuntime::empty();
         let file = harness.attachment(&capability, &message, 1);
         assert_eq!(file.error.expect("refused").code, "reauth_required");
         assert_eq!(harness.attachment_state(1), "remote");

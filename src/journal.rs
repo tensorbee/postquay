@@ -516,6 +516,7 @@ const V19_QUARANTINE_COLUMNS: &[&str] = &[
 ];
 const V19_INDEXES: &[&str] = &["legacy_cutover_one_open"];
 
+const V20_OUTBOX_COLUMNS: &[&str] = &["may_have_arrived"];
 const V20_INDEXES: &[&str] = &[
     "events_by_message",
     "messages_by_sender",
@@ -809,6 +810,7 @@ fn validate(connection: &Connection, version: i64) -> Result<(), JournalError> {
             "messages",
             &["event_sequence"],
         )?);
+        missing.extend(missing_columns(connection, "outbox", V20_OUTBOX_COLUMNS)?);
         for index in V20_INDEXES {
             if !object_exists(connection, "index", index)? {
                 missing.push(*index);

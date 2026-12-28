@@ -1360,7 +1360,21 @@ fn follow_owners(
     Ok(())
 }
 
-/// An agent changed hands. Only the person it belongs to may bind and use it, and
+/// An agent left, perhaps from another computer. It no longer stands for this
+/// person here.
+fn follow_departure(
+    connection: &Connection,
+    channel_id: &str,
+    payload: &str,
+) -> Result<(), ErrorBody> {
+    let payload = serde_json::from_str::<Value>(payload).unwrap_or_default();
+    match payload["agent_id"].as_str() {
+        Some(agent_id) => crate::messages::give_up_agent(connection, channel_id, agent_id),
+        None => Ok(()),
+    }
+}
+
+/// An agent joined or changed hands. Only the person it belongs to may bind and use it, and
 /// which agents these are is known here from `origin`.
 fn follow_assignment(
     connection: &Connection,
@@ -1670,9 +1684,16 @@ pub fn ingest_events_notifying(
                 ],
             )
             .map_err(|_| journal_error())?;
-        if event.kind == "agent_assigned" {
-            follow_assignment(&transaction, channel_id, &own, &event.payload)?;
-            own = own_agents(&transaction, channel_id)?;
+        match event.kind.as_str() {
+            "agent_assigned" | "member_joined" => {
+                follow_assignment(&transaction, channel_id, &own, &event.payload)?;
+                own = own_agents(&transaction, channel_id)?;
+            }
+            "member_left" => {
+                follow_departure(&transaction, channel_id, &event.payload)?;
+                own = own_agents(&transaction, channel_id)?;
+            }
+            _ => {}
         }
         if let Some(message) = &event.message {
             let inserted = insert_message(
@@ -3741,6 +3762,41 @@ mod tests {
         now.head_seq = 2;
         ingest_events(journal.connection_mut(), &channel_id, DEVICE, &now).unwrap();
         assert_eq!(state(&journal), "archived");
+    }
+
+    /// The person did so on another computer.
+    #[test]
+    fn an_own_agent_that_joins_or_leaves_elsewhere_is_followed() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute("UPDATE profiles SET account_id = 'me'", [])
+            .unwrap();
+        let agent_id = Uuid::new_v4().to_string();
+        let joined = json!({
+            "agent_id": agent_id, "agent": "scout", "account_id": "me", "visible_from_seq": 1,
+        });
+        let left = json!({"agent_id": agent_id, "work_count": 0});
+        for (seq, kind, payload, origin) in [
+            (1, "member_joined", joined, "remote_self"),
+            (2, "member_left", left, "remote_peer"),
+        ] {
+            let event = lifecycle_event(seq, kind, &payload.to_string());
+            let mut page = lifecycle_page(1, event);
+            page.next_after_seq = seq;
+            page.head_seq = seq;
+            ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page).unwrap();
+            let stored: String = journal
+                .connection()
+                .query_row(
+                    "SELECT origin FROM memberships WHERE agent_id = ?1",
+                    [&agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, origin, "{kind}");
+        }
     }
 
     /// The agent of somebody else becomes ours, and later goes back.

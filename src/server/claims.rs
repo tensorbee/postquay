@@ -1342,17 +1342,23 @@ pub fn record_effect(
         return Err(AuthError::LeaseExpired);
     }
 
-    let existing: Option<(String, String, String)> = transaction
+    // Under one ID there is one action. Another one would go unrecorded.
+    let existing: Option<(bool, String, String)> = transaction
         .query_row(
-            "SELECT lease_id, phase, updated_at FROM claim_effects
+            "SELECT lease_id = ?3 AND effect_ref = ?4, phase, updated_at FROM claim_effects
              WHERE channel_id = ?1 AND effect_id = ?2",
-            params![channel.channel_id, input.effect_id],
+            params![
+                channel.channel_id,
+                input.effect_id,
+                claim.lease_id,
+                input.effect_ref
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let recorded_at = if let Some((stored_lease, stored_phase, updated_at)) = existing {
-        if stored_lease != claim.lease_id {
+    let recorded_at = if let Some((same, stored_phase, updated_at)) = existing {
+        if !same {
             return Err(AuthError::InvalidEffectState);
         }
         if stored_phase == input.phase {
@@ -2145,6 +2151,22 @@ mod tests {
             )
         };
         record(&mut connection, PHASE_INTENT, T0 + 10).expect("intent");
+        // Another action needs an ID of its own.
+        let other = EffectRecordInput {
+            channel_id: fixture.channel_id.clone(),
+            lease_id: granted.lease_id.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+            session_id: fixture.member_session.session_id.clone(),
+            fencing: granted.fencing,
+            effect_id: effect_id.clone(),
+            effect_ref: "deploy-5678".to_owned(),
+            phase: PHASE_INTENT.to_owned(),
+        };
+        let now = FixedClock::at(T0 + 10).now();
+        assert_eq!(
+            record_effect(&mut connection, &fixture.member, &other, now).expect_err("another"),
+            AuthError::InvalidEffectState
+        );
         record(&mut connection, PHASE_STARTED, T0 + 11).expect("started");
         assert_eq!(
             record(&mut connection, PHASE_INTENT, T0 + 12).expect_err("backwards"),

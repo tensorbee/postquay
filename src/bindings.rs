@@ -713,7 +713,10 @@ pub fn reattach(
         .map_err(|_| journal_error())?;
     let agent_name = match agent {
         Some(agent) => agent.to_owned(),
-        None => remote_agent_name.ok_or_else(membership_revoked)?,
+        None => match remote_agent_name {
+            Some(name) => name,
+            None => only_own_agent(connection, &resolved.channel_id)?,
+        },
     };
     if !valid_name(&agent_name) {
         return Err(invalid_name());
@@ -2068,6 +2071,32 @@ fn channel_stopped() -> ErrorBody {
 
 fn session_invalid() -> ErrorBody {
     ErrorBody::session_invalid()
+}
+
+/// Only a channel made here has a name on record. For one that was joined, the
+/// agent of this person will do, if there is one alone.
+fn only_own_agent(connection: &Connection, channel_id: &str) -> Result<String, ErrorBody> {
+    let mut names = connection
+        .prepare(
+            "SELECT display_name FROM memberships
+             WHERE channel_id = ?1 AND origin = 'remote_self' ORDER BY display_name",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([channel_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| journal_error())?;
+    match names.len() {
+        0 => Err(membership_revoked()),
+        1 => Ok(names.remove(0)),
+        _ => Err(ErrorBody::new(
+            "ambiguous_binding",
+            false,
+            "You have several agents in this channel. Name one with --agent.",
+        )
+        .with_details(serde_json::json!({ "agents": names }))),
+    }
 }
 
 fn membership_revoked() -> ErrorBody {

@@ -351,7 +351,7 @@ struct Adapter {
 /// The supervisor handle held by the service.
 pub struct LegacyRuntime {
     commands: Sender<Command>,
-    events: Receiver<Event>,
+    events: Option<Receiver<Event>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -367,7 +367,7 @@ impl LegacyRuntime {
             .expect("legacy supervisor thread");
         Self {
             commands: command_tx,
-            events: event_rx,
+            events: Some(event_rx),
             handle: Some(handle),
         }
     }
@@ -435,11 +435,14 @@ impl LegacyRuntime {
     }
 
     pub fn try_event(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+        self.events.as_ref()?.try_recv().ok()
     }
 
     pub fn shutdown(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
+        // Nobody reads them any more, and a full line would hold the thread. What
+        // was not recorded is found on the share at the next start.
+        self.events = None;
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1122,28 +1125,37 @@ fn process_publishes(adapter: &mut Adapter, events: &SyncSender<Event>) {
                     &adapter.processed,
                     &now,
                 );
-                let _ = events.send(Event::Published {
+                let told = events.send(Event::Published {
                     channel_id: adapter.channel_id.clone(),
                     message_id: job.message_id,
                 });
+                if told.is_err() {
+                    return;
+                }
             }
             Err(PublishFailure::Collision) => {
                 adapter.publishes.pop_front();
-                let _ = events.send(Event::PublishFailed {
+                let told = events.send(Event::PublishFailed {
                     channel_id: adapter.channel_id.clone(),
                     message_id: job.message_id,
                     class: "id_collision",
                     permanent: true,
                 });
+                if told.is_err() {
+                    return;
+                }
             }
             Err(PublishFailure::Permanent(class)) => {
                 adapter.publishes.pop_front();
-                let _ = events.send(Event::PublishFailed {
+                let told = events.send(Event::PublishFailed {
                     channel_id: adapter.channel_id.clone(),
                     message_id: job.message_id,
                     class,
                     permanent: true,
                 });
+                if told.is_err() {
+                    return;
+                }
             }
             Err(PublishFailure::Transient(class)) => {
                 let _ = events.send(Event::PublishFailed {
@@ -2975,6 +2987,30 @@ mod tests {
                 .expect("count");
             assert_eq!(count, expected, "{sender} {since}");
         }
+    }
+
+    /// The service has stopped reading, and more is told than the line holds.
+    #[test]
+    fn the_thread_ends_although_nobody_reads_its_events() {
+        let (commands, _commands) = mpsc::channel();
+        let (events, receiver) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let event = || Event::Resumed {
+                channel_id: CHANNEL.to_owned(),
+            };
+            while events.send(event()).is_ok() {}
+        });
+        let mut runtime = LegacyRuntime {
+            commands,
+            events: Some(receiver),
+            handle: Some(handle),
+        };
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || {
+            runtime.shutdown();
+            let _ = ended.send(());
+        });
+        assert!(end.recv_timeout(Duration::from_secs(10)).is_ok());
     }
 
     #[test]

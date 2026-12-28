@@ -1074,8 +1074,6 @@ fn a_rollback_without_its_copy_leaves_the_service_running() {
     let mut state = read_json(&path);
     state["previous_schema_max"] = 1.into();
     state["snapshot_id"] = "gone".into();
-    // Starting again writes to the journal, which is not what this is about.
-    state["journal_fingerprint"] = Value::Null;
     fs::write(&path, state.to_string()).expect("update state");
     let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
     assert_error(&output, "rollback_unavailable", 3);

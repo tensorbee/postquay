@@ -4661,10 +4661,17 @@ mod tests {
         // Each removed file is looked up by its own ID. What is left to remove is
         // asked once, and that reads the files of the channel one time.
         steps.store(0, Ordering::Relaxed);
-        let gone = || (0..25).map(|_| Uuid::new_v4().to_string()).collect();
+        let mut files: Vec<String> = connection
+            .prepare("SELECT blob_id FROM blobs ORDER BY blob_id LIMIT 50")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("files")
+            .collect::<Result<_, _>>()
+            .expect("files");
+        steps.store(0, Ordering::Relaxed);
         let report = TrimFileReport {
-            handled: gone(),
-            deferred: gone(),
+            deferred: files.split_off(25),
+            handled: files,
             ..TrimFileReport::default()
         };
         trim_files_done(&mut connection, &job_id, &report, now).expect("files");

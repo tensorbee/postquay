@@ -1,0 +1,80 @@
+{
+ "summary": "The client side of remote messaging was read in full outside its tests, and the earlier fixes of this area were checked in the current code. They hold, with one gap: a computer learns from an ordinary events page that an agent was assigned to somebody else, but not that one of the person's own agents left or joined. The departed agent stays 'own' there and, being the oldest, is the one that leave, transfer and coordination commands act as, so they are refused until a snapshot is forced. No message loss, duplicate send or unsafe recovery was found. Everything here comes from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "SC12-001",
+   "title": "An own agent that left on another computer keeps standing for the person here, so leave and coordination commands fail",
+   "category": "functional correctness / reliability",
+   "location": "src/sync.rs:1673 (ingest_events_notifying handles only agent_assigned) and 1365 (follow_assignment); src/bindings.rs:1969 (remote_session_target), 1990 (running_remote_targets); src/messages.rs:1704 (hold_draft), 1739 (hold_agent_drafts); src/service.rs:11335 (resolve_leave_channel), 11394 (resolve_operator_channel), 19241 (background_heartbeats)",
+   "evidence": "The server records a departure as a member_left event whose payload names agent_id (src/server/transitions.rs, line 2810) and sets that agent to 'retired'. On the client, ingest_events_notifying changes memberships.origin only for agent_assigned. In apply_events_page, member_left and member_joined only invalidate the coordination cache. hold_agent_drafts sets origin to 'remote_peer', but it runs only on the computer that made the departure. hold_draft proves the same thing from a refused send, yet leaves the origin alone when another own agent exists. The snapshot does correct it (follow_owners), but a computer that follows events without a gap never takes a snapshot. Reconciliation does not help either: remote_ids lists the channel as known, and reconcile() reads no roster for known channels. remote_session_target then returns ORDER BY joined_at LIMIT 1, the older, departed agent. create_session on the server answers NotFound for an agent that is not active. The same gap exists for member_joined: ensure_actor stores an own agent that joined through another computer as 'remote_peer', and bind_resolved then refuses it with unknown_agent. The payload of member_joined carries account_id and visible_from_seq, as agent_assigned does.",
+   "reproduction": "Traced in the code, not run. 1. One person has agents A (older) and B in one channel, and computers X and Y that both follow it. 2. On Y: postquay channel leave --profile P --channel C --yes. It acts for the oldest agent, A. Y marks A as remote_peer. 3. X receives member_left as the next event, without a gap. A stays remote_self in its journal. 4. On X, run channel leave again, or a coordination request or transfer. The command resolves to A, the worker asks for a session for A, and the server answers not_found, although B is an active member. This repeats on every try, also after a restart. While the channel runs, X also asks for a session of A at every heartbeat round and is refused each time. A second way on one computer: the last agent leaves, which goes through hold_channel_drafts and keeps A as remote_self. The person then joins again under a new name in a channel with full history. The events continue without a gap, so A stays the oldest own agent.",
+   "root_cause": "Which agents belong to this person is kept in memberships.origin, but only one of the three events that change it is applied. The fixes of SC9-003, SC11-001 and SC11-002 cover the snapshot, the joining computer and the departing computer, not a computer that hears of the change through events. The test joining_again_lifts_what_leaving_left_behind joins again with the same agent ID, which the server never does: it creates a new agent each time.",
+   "impact": "On the other computer the person cannot leave the channel, or take, hand over or release coordination, for as long as the old row stands, and the answer 'not found' does not say why. There is one useless refused request per heartbeat round. An own agent that joined through another computer cannot be bound here. Messages are not lost, and sends of the remaining agent work. 'postquay sync repair' corrects it, but nothing points there.",
+   "recommendation": "In ingest_events_notifying, handle member_left by setting the named agent's origin from remote_self to remote_peer and refreshing `own`, as after agent_assigned. Handle member_joined through follow_assignment, whose payload fields it shares. Apply the change after the messages of earlier events in the page, as now, so their stages stay right. In hold_draft, make the same change for the refused agent when another own agent exists. When the last own agent leaves, either mark it as well or have adopt_remote_channel demote the retired agent when a different one is added.",
+   "tradeoffs": "A few lines in one place. The last own agent needs care: with none left, remote_ids asks for the roster at every full reconciliation, which is wanted for a person who left, and plan() falls back to the smallest visible_from_seq. Journals that already hold a stale row are corrected only by a snapshot, so one forced snapshot, or an own-agent check of known channels in 'channel list --all', would repair them.",
+   "verification": "A test beside an_assigned_agent_belongs_to_its_new_person: two own agents, ingest member_left for the older one, and expect remote_self only for the other, remote_session_target to return the other, and running_remote_targets to list only it. Then ingest member_joined with the person's account_id and expect remote_self with the given visible_from_seq. In the rejoin test, use a new agent ID and name for the second join.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An unanswered send is settled by its receipt before anything is sent again, with the same operation and message IDs, and a refused repeat is checked against the receipt too.",
+  "Receipt lookups name channel and agent, and the server answers them for the owner of the agent even after that agent left, so a departure does not turn an accepted message into a failed one.",
+  "The cursor moves in the same transaction as the events and messages of a page and never past a gap. Regression, purge and detach are checked before anything is applied.",
+  "All transport failures, including an answer that breaks off, are treated as unknown rather than as a refusal.",
+  "Downloads are hashed before they are moved into the cache, and an interrupted one returns to 'remote' at the next start.",
+  "Only the service thread writes the journal. Workers and the wake supervisor report through channels."
+ ],
+ "coverage": [
+  {"module": "SC11-001", "depth": "full", "note": "adopt_remote_channel, clear_membership_revoked, remote_ids and reattach read. The barrier is lifted and the test can fail. Incomplete for the old agent, which stays 'own': see SC12-001. The test reuses one agent ID, which the server never does."},
+  {"module": "SC11-002", "depth": "full", "note": "Blocked is keyed by channel and agent; hold_draft and hold_agent_drafts spare the other agent. Both tests can fail. Incomplete on other computers: see SC12-001."},
+  {"module": "SC10-001", "depth": "full", "note": "call_with_token and open_stream give up only after a token this thread renewed itself was refused. The test checks both the order of tokens and the limit."},
+  {"module": "SC10-002", "depth": "full", "note": "Token and break counts start again when bytes arrive."},
+  {"module": "SC10-003", "depth": "full", "note": "A read that is dropped is answered as unavailable, not as a lost sign-in."},
+  {"module": "SC9-001", "depth": "full", "note": "StoreCheck and look_for_open_store ask the credential store again; channels are reopened and the queue is scheduled."},
+  {"module": "SC9-002", "depth": "full", "note": "An unreadable roster skips the channel, and channels without an own agent are asked about. Both tests can fail."},
+  {"module": "SC9-003", "depth": "full", "note": "follow_owners applies own_agents on each snapshot page. Holds for snapshots; the events path has the gap in SC12-001."},
+  {"module": "SC9-004", "depth": "full", "note": "is_undone compares the archived generation with that of the page."},
+  {"module": "SC8-001", "depth": "partial", "note": "Client use read in full. On the server only the test a_renewal_whose_answer_was_lost_can_be_repeated was read: it covers repetition, later reuse and the hour limit."},
+  {"module": "SC8-002", "depth": "full", "note": "Attempts start again only when the offset grew or the file is complete."},
+  {"module": "SC8-003", "depth": "full", "note": "A locked store found by the open connection is reported as locked."},
+  {"module": "SC8-004", "depth": "full", "note": "The placeholder of a removed message stays, and the retention revision of the answer is compared."},
+  {"module": "SC7-001", "depth": "full", "note": "A message that may wait survives a lost sign-in."},
+  {"module": "SC6-001 to SC6-006", "depth": "full", "note": "Read in the code: retry_fetch, is_passing, the repeat of a queue pass, IPv6 hosts and wake_once_each. Causes are gone; not every test was read."},
+  {"module": "SC5-001, SC5-003, SC5-006", "depth": "full", "note": "End of a retirement pass, hold after a revocation and the time limit of a queue pass are in place."},
+  {"module": "SC4-001 to SC4-004", "depth": "full", "note": "In place. SC4-004: a message with files that got no answer is uncertain and keeps its files."},
+  {"module": "SC3-004, SC3-005, SC3-006, SC3-008, SC3-009", "depth": "full", "note": "In place. An uncertain send with files is left to its receipt once all files are there."},
+  {"module": "SC2-001, SC2-002, SC2-003, SC2-006", "depth": "full", "note": "In place."},
+  {"module": "LC11-01", "depth": "partial", "note": "The test was read and can fail: it damages the row after the commit and checks the file copy."},
+  {"module": "LC11-02 and ARCH11-003", "depth": "full", "note": "prepare_queue_entries reports 'again' and the pass is scheduled. The test covers both tables."},
+  {"module": "ARCH11-001", "depth": "full", "note": "OncePerSecond limits progress writes. The test covers the clock rule, not its use in the download."},
+  {"module": "ARCH9-001, ARCH10-001, ARCH10-002, LC8-02, LC9-01, LC10-03", "depth": "full", "note": "Checked where they touch this area; in place."},
+  {"module": "src/sync.rs", "depth": "full", "note": "All code outside the tests, except possibly a few lines; tests read where a fix names them."},
+  {"module": "src/workers.rs", "depth": "full", "note": "All code outside the tests; selected tests."},
+  {"module": "src/client/", "depth": "full", "note": "http.rs, ws.rs, credential.rs and mod.rs outside the tests."},
+  {"module": "src/profiles.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/snapshot.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/attachments.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/wake.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/sync_quarantine.rs", "depth": "full", "note": "All code outside the tests."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Daemon loop, uploads, hydration, waits, deferred results, reconciliation, page application, probes and queue pass. Local command handlers mostly not read."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Remote staging, outbox, holds, discard, resubmit and expiry. Local send, inbox and thread code not read."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Remote channels, detach, reattach, purge, lifecycle and session targets."},
+  {"module": "src/file_io.rs", "depth": "partial", "note": "Cache append, finalise, hash and quarantine."},
+  {"module": "src/server/", "depth": "partial", "note": "Only what the client paths needed: events page, message receipts, sessions, redeem, departure event and error shapes."},
+  {"module": "review-context/", "depth": "partial", "note": "findings.md for cycles 8 to 11 and evidence.md read; baseline.md, coverage.md and changes.diff not read."}
+ ],
+ "checks_run": [
+  "Static reading and text search of the exported checkout only.",
+  "The report file was parsed as JSON and its keys were compared with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: no tests, client, server, network, git or docker. Whether the named regression tests pass is not known from this review; 'can fail' is a judgement from reading them.",
+  "The steps of SC12-001 were traced through client and server code, not executed.",
+  "Behaviour on Windows was not considered."
+ ],
+ "release_blockers": []
+}
