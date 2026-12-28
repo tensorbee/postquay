@@ -659,6 +659,27 @@ test('making an administrator after an old sign-in asks who is there', async () 
   await screen.findByText('Confirm it is you')
 })
 
+test('a question over a dialog gives the keyboard back to that dialog', async () => {
+  answers['GET /people'] = () => ({ people: [] })
+  answers['POST /people'] = () => new Refusal(403, 'passkey_required')
+  render(<People me={{ ...me, admin: true }} onChanged={async () => {}} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Add person' }))
+  fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Maya' } })
+  // The button is switched off while it works, so it cannot take the keyboard back.
+  const submit = screen.getByRole('dialog').querySelector<HTMLElement>('[type=submit]')!
+  submit.focus()
+  fireEvent.click(submit)
+  await screen.findByText('Confirm it is you')
+  answers['POST /people'] = () => new Promise(() => {})
+  answers['POST /password/confirm'] = () => ({})
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic words' } })
+  fireEvent.submit(screen.getByLabelText('Password').closest('form')!)
+  await waitFor(() => expect(screen.queryByText('Confirm it is you')).toBeNull())
+  await waitFor(() =>
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true),
+  )
+})
+
 test('two actions that need the same proof both go on after it', async () => {
   answers['GET /people'] = () => ({
     people: ['ravi', 'maya'].map((handle) => ({

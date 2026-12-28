@@ -4,7 +4,7 @@ use super::passkeys::{self, Site};
 use super::passwords::{self, Saved};
 use super::sessions::{self, ChallengePurpose, NewSession, Registrant, WebSession};
 use super::{address, set_cookies};
-use crate::server::context::{AuthContext, OrgKind, OrgRole};
+use crate::server::context::{AuthContext, MembershipState, OrgKind, OrgRole};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
 use crate::server::http::{invite_view, writer_error_response};
@@ -842,8 +842,8 @@ async fn add_person(
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     let returning = people::Returning::parse(body.returning.as_deref())?;
     link_reply(&state, move |connection, now| {
-        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
+            sessions::still_recent(transaction, &session, now)?;
             require_admin(transaction, &context)?;
             let account_id = people::add_person(
                 transaction,
@@ -897,8 +897,8 @@ async fn person_link(
         .filter(|purpose| *purpose != InvitePurpose::Computer)
         .ok_or(AuthError::InvalidPayload)?;
     link_reply(&state, move |connection, now| {
-        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
+            sessions::still_recent(transaction, &session, now)?;
             require_admin(transaction, &context)?;
             let org_id = &context.org.org_id;
             if !people::may_make_link(transaction, org_id, &account_id, purpose)? {
@@ -920,17 +920,40 @@ async fn person_link(
 /// Taking access away needs nothing more. Giving a person more of it is as
 /// lasting as a link or a key.
 async fn change_person(
-    state: State<AppState>,
-    context: Extension<AuthContext>,
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
     Extension(session): Extension<WebSession>,
-    account_id: Path<String>,
-    change: Json<Value>,
-) -> Response {
-    let gives = change["role"] == "admin" || change["state"] == "active";
-    if gives && let Err(error) = sessions::require_recent(&session, SystemTime::now()) {
-        return error.into_response();
+    Path(account_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Reply {
+    let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
+    if uuid::Uuid::parse_str(&account_id).is_err() {
+        return Err(AuthError::InvalidPayload);
     }
-    routes::admin::patch_member(state, context, account_id, Ok(change)).await
+    let (role, change) = routes::admin::parse_patch_member(&body)?;
+    let gives = role == Some(OrgRole::Admin) || change == Some(MembershipState::Active);
+    Ok(write(
+        &state,
+        move |connection, now| {
+            let allowed = |transaction: &Transaction<'_>| {
+                if gives {
+                    sessions::still_recent(transaction, &session, now)?;
+                }
+                Ok(())
+            };
+            tenancy::patch_member_if(
+                connection,
+                &context,
+                &account_id,
+                role,
+                change,
+                now,
+                allowed,
+            )
+        },
+        |member| json_reply(routes::admin::member_json(&member)),
+    )
+    .await)
 }
 
 async fn list_computers(
@@ -979,8 +1002,8 @@ async fn add_computer(
     Extension(session): Extension<WebSession>,
 ) -> Reply {
     link_reply(&state, move |connection, now| {
-        sessions::require_recent(&session, now)?;
         in_transaction(connection, |transaction| {
+            sessions::still_recent(transaction, &session, now)?;
             people::create_invite(
                 transaction,
                 &context.org.org_id,
@@ -1078,8 +1101,8 @@ async fn add_key(
     Ok(write(
         &state,
         move |connection, now| {
-            sessions::require_recent(&session, now)?;
             in_transaction(connection, |transaction| {
+                sessions::still_recent(transaction, &session, now)?;
                 require_admin(transaction, &context)?;
                 if body.account_id != context.account_id
                     && !people::is_workload(transaction, &context.org.org_id, &body.account_id)?

@@ -3815,7 +3815,8 @@ fn wake_command(command: WakeCommand) -> ExitCode {
             if preview.get("ok").and_then(Value::as_bool) == Some(true) {
                 return print_service_value(&preview);
             }
-            if !may_ask() {
+            // Only a request that is fine so far is worth a question.
+            if !may_ask() || preview["error"]["code"] != "confirmation_required" {
                 return print_service_value(&preview);
             }
             let details = preview
@@ -5238,11 +5239,28 @@ fn session_launch(
         eprintln!("{info}");
     }
 
-    let ended = session::run_to_end(&program, &args, capability, folder.unwrap_or(root));
+    let place = folder.unwrap_or(root);
+    let ended = session::run_to_end(&program, &args, capability, place);
     let _ = service::session_ended(session_id);
     match ended {
         Ok(Ok(status)) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
         Err(HandleError::Unsupported) => failure(ErrorBody::unsupported_platform()),
+        // The system gives the same answer for a folder that is gone.
+        Err(HandleError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) && std::path::Path::new(place).is_dir() =>
+        {
+            failure(ErrorBody::new(
+                "session_launch_failed",
+                false,
+                format!(
+                    "{} could not be found or started. Check its name and that your PATH has it.",
+                    shown(&program)
+                ),
+            ))
+        }
         Ok(Err(_)) | Err(HandleError::Io(_)) => failure(ErrorBody::session_launch_failed()),
     }
 }

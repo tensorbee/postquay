@@ -31,14 +31,19 @@ export function Dialog({
   useLayoutEffect(() => {
     if (open) before.current = placeNow()
   }, [open])
-  /** Radix returns only to a button of its own. The page heading is for one that is gone. */
+  /**
+   * Radix returns only to a button of its own. For one that is gone or switched
+   * off, it is the dialog under this one, or else the page heading.
+   */
   const goBack = (event: Event) => {
     event.preventDefault()
     if (before.current instanceof HTMLElement) before.current.focus()
     if (document.activeElement !== before.current) {
-      const heading = document.querySelector('h1')
-      heading?.setAttribute('tabindex', '-1')
-      heading?.focus()
+      const others = [...document.querySelectorAll<HTMLElement>('[role=dialog]')]
+      const under = others.filter((dialog) => dialog !== event.target).pop()
+      const place = under ?? document.querySelector('h1')
+      place?.setAttribute('tabindex', '-1')
+      place?.focus()
     }
   }
   return (

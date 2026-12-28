@@ -443,7 +443,7 @@ A review of `52e7bbe` in all eight areas by Claude subagents. The reports are in
 | C6-OPS-001 | P2 | A failed write of the update journal could keep the service from starting | operations | independently verified | `staged_files_outlive_a_journal_that_cannot_be_written`, `an_update_goes_on_only_over_the_release_it_knows` |
 | C6-OPS-002 | P2 | A backup of a busy server could start again without end | operations | independently verified | `a_backup_ends_while_others_keep_writing` |
 | C6-OPS-003 | P2 | The Linux release build would stop at `git log` | operations | independently verified | `safe.directory` in the workflow. Only a run on GitHub can prove it, and this branch has had none |
-| C6-OPS-004 | P3 | An interrupted update went on over a newer release that the installer had put in place | operations | fixed pending review | `an_update_goes_on_only_over_the_release_it_knows`. Not done: a lock in the install script, because a portable shell has none |
+| C6-OPS-004 | P3 | An interrupted update went on over a newer release that the installer had put in place | operations | independently verified | `an_update_goes_on_only_over_the_release_it_knows`. Not done: a lock in the install script, because a portable shell has none |
 | C6-OPS-005 | P3 | An uninstall left the line for PATH | operations | independently verified | `the_lines_of_the_installer_are_removed_from_every_file` |
 | C6-OPS-006 | P3 | systemd killed the server just as its own time to finish ended | operations | independently verified | 45 s against 30 s and 2 s; `tests/deploy.rs` |
 | C6-OPS-007 | P3 | The instructions for a restore were out of date | operations | independently verified | `deploy/README.md`, `deploy/rollback.md` |
@@ -674,7 +674,7 @@ A review of `7ccaf8b` in all eight areas by Claude subagents. The reports are in
 | LC12-01 | P3 | A message that may have arrived was given up after a day without asking the server | local core | independently verified | it is asked first and never sent late; `an_expired_message_that_may_have_arrived_is_asked_about`. That the start of the service marks them is not tested |
 | LC12-02 | P4 | A failed read counted as a passed check for deleted channels and messages | local core | independently verified | `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` |
 | LC12B-001 | P3 | A busy server and several plain refusals were shown as an unexpected error | local core | independently verified | one table names them all; `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` |
-| LC12B-002 | P3 | Attaching a joined channel again without naming the agent was refused | local core | fixed pending review | the only own agent is used, and with several the error lists them; `tests/detach.rs` |
+| LC12B-002 | P3 | Attaching a joined channel again without naming the agent was refused | local core | independently verified | the only own agent is used, and with several the error lists them; `tests/detach.rs` |
 | SC12-001 | P3 | An own agent that joined or left on another computer was not followed here | sync client | independently verified | `an_own_agent_that_joins_or_leaves_elsewhere_is_followed`, `a_channel_departure_holds_queued_rows_and_keeps_held_progress` |
 | 3SM12-01 | P3 | Removing a file or claim in a trim still read all uploads or actions | server messaging | independently verified | two indexes; `a_batch_of_a_trim_reads_only_its_own_threads` now removes files that exist |
 | 3SM12-02 | P4 | One action ID could stand for a second action, which was then not recorded | server messaging | independently verified | refused on the server and here; `effects_move_forward_only_and_hold_the_work_until_resolved`, `a_signed_out_profile_takes_no_remote_work` |
@@ -696,7 +696,7 @@ A review of `5d7768e` in all eight areas by Claude subagents. The reports are in
 |---|---|---|---|---|---|
 | LC13-01 | P3 | Repeating a stored local send started the recipient's agent again | local core | independently verified | a repetition says `replayed` and wakes nobody; `a_repeated_send_is_no_new_delivery`, `one_message_starts_an_agent_once` |
 | LC13-02 | P4 | Repeating a finished resolution was refused when its evidence was gone | local core | fixed pending review | `a_repeated_resolution_is_answered_without_its_evidence` |
-| LC13-03 | P4 | An operation ID in capital letters was not found by three commands | local core | fixed pending review | `a_message_on_its_way_cannot_be_discarded` covers discard and resubmit; the receipt command has no test of its own |
+| LC13-03 | P4 | An operation ID in capital letters was not found by three commands | local core | independently verified | `a_message_on_its_way_cannot_be_discarded` covers discard and resubmit; the receipt command has no test of its own |
 | LC13B-01 | P3 | A trim that stopped part of the way left files that nothing names, and wrong counts | local core | independently verified | `a_trim_that_stops_tells_what_it_removed`; the two callers have no test of their own |
 | LC13B-02 | P4 | Attaching a channel again failed after its agent was renamed | local core | independently verified | `tests/detach.rs` |
 | SC13-001 | P2 | A person who had left a channel could not join it again from this computer, and was told that all is ready | sync client | fixed pending review | the join is sent to the server; `a_person_who_left_a_channel_can_join_it_again` |
@@ -706,14 +706,14 @@ A review of `5d7768e` in all eight areas by Claude subagents. The reports are in
 | C13-OPS-001 | P3 | A file called `manifest.json` broke the export for the older client | operations | independently verified | such a message is left out with a reason; `a_reply_leaves_after_its_parent_or_not_at_all` |
 | C13-OPS-002 | P3 | There was no way to replace the signing key | operations | fixed pending review | `scripts/release.py rotate` and a section in `docs/publishing.md`; `a_signed_rotation_is_persisted_and_used_for_the_next_release` uses it |
 | C13-OPS-003 | P3 | The deployment page showed an old proxy file and options that are gone | operations | independently verified | removed, with links to the real ones |
-| C13-OPS-004 | P4 | The proxy overwrote how long a browser may keep the app | operations | fixed pending review | only added where the server says nothing; run with Caddy 2.6.2 |
+| C13-OPS-004 | P4 | The proxy overwrote how long a browser may keep the app | operations | independently verified | only added where the server says nothing; run with Caddy 2.6.2 |
 | C13-OPS-005 | P4 | `doctor --bundle NAME` was refused without a folder | operations | independently verified | `bundle_refuses_an_existing_file_and_symlink` |
 | C13-OPS-006 | P4 | Nothing looked for known holes in the web packages | operations | independently verified | `npm audit` for what reaches a browser runs in CI |
 | CLI13-001 | P3 | The document promised that a wake notices a tool started by hand, and two channels could wake two agents in one folder | CLI and agents | independently verified | the document says what happens; `two_bindings_of_one_folder_take_turns` |
 | CLI13-002 | P3 | `legacy attach` and `legacy import` looked for a relative folder in the wrong place | CLI and agents | independently verified | made absolute, and a relative one is refused by the service; `a_relative_share_is_refused` |
 | CLI13-003 | P4 | `channel reattach` without a folder was always refused | CLI and agents | independently verified | it takes the current folder and says so; `tests/detach.rs` |
 | WT13-01 | P3 | The terminal could offer the role to another agent than the marked one | web and TUI | independently verified | `the_role_is_offered_to_the_marked_agent_and_no_other` |
-| WT13-02 | P3 | The keyboard lost its place when some dialogs closed | web and TUI | fixed pending review | a web test |
+| WT13-02 | P3 | The keyboard lost its place when some dialogs closed | web and TUI | independently verified | a web test |
 | WT13-03 | P3 | An update could install another version than the one that was confirmed | web and TUI | independently verified | `an_update_takes_only_the_version_that_was_named` and a terminal test; that `self update` passes on the version it asked about has no test |
 | WT13-04 | P4 | A server that did not answer was shown as a refused request or link | web and TUI | independently verified | a web test |
 | ARCH13-001 | P3 | A command for a shared folder could wait for a thread that waited for the service | architecture | fixed pending review | `a_command_is_answered_although_the_event_line_is_full`, `a_stop_that_was_given_up_stops_nothing_later`, `long_work_makes_room_for_a_command` |
@@ -728,13 +728,36 @@ A review of `63aa924` in all eight areas by Claude subagents. The reports are in
 |---|---|---|---|---|---|
 | LC14-01 | P4 | The receipt of a claim made with an operation ID in capital letters was not found | local core | fixed pending review | all commands use the usual form of the ID; no test of their own |
 | LC14-02 | P4 | Repeating a stored send while offline was refused | local core | fixed pending review | `a_repeated_send_never_goes_out_again_once_it_is_settled`; a repetition with files has no test |
-| LC14B-01 | P4 | An export made an existing folder private without saying so | local core | fixed pending review | only a new folder is made private; `a_quarantined_send_is_exported_and_discarded_with_the_channel` |
-| 4SS14-001 | P4 | A proxy on the same machine was not recognised by a server that listens on `[::]` | server security | fixed pending review | `one_ipv6_network_counts_as_one_source` |
-| C14-OPS-001 | P2 | After the signing key was replaced, computers set up with the new installer could not run `self update` | operations | fixed pending review | a replacement file whose key the computer already trusts is passed over; `a_computer_that_knows_the_new_key_updates_past_its_rotation` |
-| C14-OPS-002 | P4 | `release.py rotate` failed in a relative folder and left an unsigned file there | operations | fixed pending review | signed before anything is written; `test_a_rotation_is_signed_for_every_target` |
+| LC14B-01 | P4 | An export made an existing folder private without saying so | local core | independently verified | only a new folder is made private; `a_quarantined_send_is_exported_and_discarded_with_the_channel` |
+| 4SS14-001 | P4 | A proxy on the same machine was not recognised by a server that listens on `[::]` | server security | independently verified | `one_ipv6_network_counts_as_one_source` |
+| C14-OPS-001 | P2 | After the signing key was replaced, computers set up with the new installer could not run `self update` | operations | independently verified | a replacement file whose key the computer already trusts is passed over; `a_computer_that_knows_the_new_key_updates_past_its_rotation` |
+| C14-OPS-002 | P4 | `release.py rotate` failed in a relative folder and left an unsigned file there | operations | independently verified | signed before anything is written; `test_a_rotation_is_signed_for_every_target` |
 | C14-OPS-003 | P4 | The guide promised older versions that the new installer refuses after a replacement | operations | fixed pending review | the guide says how to install them |
 | CLI14-001 | P4 | Some printed JSON could still control the terminal | CLI and agents | fixed pending review | one function prints all of it; `tests/skills.rs`, `tests/web.rs`. The text form of `postquay server` has no test |
 | CLI14-002 | P4 | A refused wake host was told to use `all`, and two lines of `docs/agents.md` were wrong | CLI and agents | fixed pending review | `configure_validates_host_launcher_and_bounds`; the lines are corrected |
 | WT14-01 | P3 | The keyboard lost its place when the button that opened a dialog was switched off meanwhile | web and TUI | fixed pending review | a web test |
 | WT14-02 | P3 | A channel was called empty while its messages were loading or could not be loaded | web and TUI | fixed pending review | a web test |
 | WT14-03 | P3 | Reading again in the terminal dropped everything chosen for a transfer | web and TUI | fixed pending review | `reading_again_keeps_what_was_chosen_for_a_transfer` |
+
+## Cycle 15
+
+A review of `52d581c` in all eight areas by Claude subagents. The reports are in [cycles/15](cycles/15).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC15-01 | P4 | Sending a message of a local channel again gave a journal error | local core | fixed pending review | `a_message_of_a_local_channel_cannot_be_resubmitted` |
+| LC15-02 | P4 | The second of two overlapping resubmits gave a journal error | local core | fixed pending review | `a_receipt_settles_a_draft_that_another_resubmit_moved` |
+| LC15B-001 | P4 | A folder could be given to a detached channel, which switched its working channel off | local core | fixed pending review | refused with `channel_detached`; `local_channels_and_already_detached_channels_fail_closed`. Reattaching also switches an existing folder on, without a test |
+| SC15-001 | P3 | Rebuilding a channel with several own agents could skip older messages | sync client | fixed pending review | one function finds the start for all four places; `a_rebuild_starts_at_the_earliest_of_the_own_agents` |
+| SC15-002 | P3 | Large rosters made the terminal view fail as a whole | sync client | fixed pending review | at most 50 agents of a channel, then ever shorter lists; `many_colleagues_never_make_the_snapshot_too_large`, `every_list_gives_way_when_the_snapshot_is_too_large` |
+| 3SM15-01 | P3 | When an agent left, work that nobody had checked lost its mark | server messaging | fixed pending review | `work_to_be_checked_stays_so_when_its_new_holder_leaves` |
+| 3SM15-02 | P4 | Applying a transition accepted a lease and a number and never looked at them | server messaging | fixed pending review | both are refused as unknown fields, by the service and the server; no test of its own |
+| 4SS15-001 | P4 | A link or key that waited its turn was made after its sign-in had ended | server security | fixed pending review | the sign-in is read again in the same transaction, also for a change of rights; `a_sign_in_that_ended_while_a_request_waited_gives_nothing` |
+| 4SS15-002 | P4 | Two spellings of one name showed whether that person has a password | server security | fixed pending review | `every_spelling_of_an_unknown_name_is_counted_together` |
+| C15-OPS-001 | P2 | After the signing key was replaced, only `self update --yes` worked; an update that a person confirms was refused | operations | fixed pending review | all three places read the one replacement file beside the stable release; `a_signed_rotation_is_persisted_and_used_for_the_next_release` |
+| C15-OPS-002 | P3 | The installer called a key different when only the comment after it differed | operations | fixed pending review | the type and data are compared; `rerun_merges_the_trust_store_and_never_unrevokes`. The keys built into the installer have no test of their own for this |
+| CLI15-001 | P4 | `wake configure` asked to confirm a request that was already refused | CLI and agents | fixed pending review | `tests/wake.rs` |
+| CLI15-002 | P4 | Giving a folder to another channel left the program of the old one running | CLI and agents | fixed pending review | `a_channel_or_folder_that_ended_in_any_way_stops_its_programs` |
+| CLI15-003 | P4 | `postquay run` did not say that the program was not found | CLI and agents | fixed pending review | `a_new_person_needs_one_link_and_two_commands` |
+| WT15-01 | P3 | After a transfer was offered its items stayed chosen for the next one | web and TUI | fixed pending review | `a_transfer_preview_opens_a_typed_confirmation_and_an_apply_re_reads` |
+| WT15-02 | P4 | A question over a dialog left the keyboard behind that dialog | web and TUI | fixed pending review | a web test |

@@ -333,6 +333,27 @@ pub fn patch_member(
     state: Option<MembershipState>,
     now: SystemTime,
 ) -> Result<MemberRecord, AuthError> {
+    patch_member_if(
+        connection,
+        context,
+        target_account_id,
+        role,
+        state,
+        now,
+        |_| Ok(()),
+    )
+}
+
+/// The same, if `allowed` agrees in the same transaction.
+pub fn patch_member_if(
+    connection: &mut Connection,
+    context: &AuthContext,
+    target_account_id: &str,
+    role: Option<OrgRole>,
+    state: Option<MembershipState>,
+    now: SystemTime,
+    allowed: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), AuthError>,
+) -> Result<MemberRecord, AuthError> {
     if role.is_none() && state.is_none() {
         return Err(AuthError::InvalidPayload);
     }
@@ -340,6 +361,7 @@ pub fn patch_member(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
+    allowed(&transaction)?;
     let concurrently_demoted = require_admin_transaction(&transaction, context)?;
 
     let current: Option<(String, String, String, String)> = transaction

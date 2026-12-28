@@ -154,7 +154,7 @@ pub async fn revoke_device(
     }
 }
 
-fn member_json(member: &MemberRecord) -> Value {
+pub(crate) fn member_json(member: &MemberRecord) -> Value {
     json!({
         "account_id": member.account_id,
         "role": member.role.as_str(),
@@ -221,7 +221,7 @@ fn parse_add_member(value: &Value) -> Result<AddMemberInput, AuthError> {
     Ok(AddMemberInput { role, kind, target })
 }
 
-fn parse_patch_member(
+pub(crate) fn parse_patch_member(
     value: &Value,
 ) -> Result<(Option<OrgRole>, Option<MembershipState>), AuthError> {
     let object = value.as_object().ok_or(AuthError::InvalidPayload)?;

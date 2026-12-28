@@ -47,6 +47,16 @@ pub fn require_recent(session: &WebSession, now: SystemTime) -> Result<(), AuthE
     }
 }
 
+/// The same for a session as it is now. The request may have waited behind other
+/// writes, and the browser may have been signed out meanwhile.
+pub fn still_recent(
+    connection: &Connection,
+    session: &WebSession,
+    now: SystemTime,
+) -> Result<(), AuthError> {
+    require_recent(&lookup_hash(connection, &session.session_hash, now)?, now)
+}
+
 /// One signed-in browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSession {

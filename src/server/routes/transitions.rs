@@ -125,8 +125,6 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
             "successor_agent_id",
             "work_ids",
             "duty_ids",
-            "lease_id",
-            "fencing",
         ],
     )?;
     Ok(ApplyInput {
@@ -136,11 +134,6 @@ fn parse_apply(value: &Value, channel_id: String) -> Result<ApplyInput, AuthErro
         action: text(object, "action")?,
         session_id: optional_text(object, "session_id")?,
         proposal_id: optional_text(object, "proposal_id")?,
-        lease_id: optional_text(object, "lease_id")?,
-        fencing: match object.get("fencing") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(value.as_i64().ok_or(AuthError::InvalidPayload)?),
-        },
         successor_agent_id: optional_text(object, "successor_agent_id")?,
         work_ids: uuid_list(object, "work_ids")?,
         duty_ids: uuid_list(object, "duty_ids")?,

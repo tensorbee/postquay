@@ -219,6 +219,14 @@ fn a_new_person_needs_one_link_and_two_commands() {
     ]));
     assert!(context.contains("\"checkout\""), "{context}");
 
+    let missing = sam.run(&["run", "no-such-program", "--json"]);
+    assert_eq!(error_code(&missing), "session_launch_failed");
+    let told = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        told.contains("no-such-program could not be found"),
+        "{told}"
+    );
+
     // It starts where the person is, not at the top of the project.
     let inner = sam.folder.path().join("inner");
     fs::create_dir(&inner).expect("folder");

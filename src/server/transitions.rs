@@ -172,8 +172,6 @@ pub struct ApplyInput {
     pub action: String,
     pub session_id: Option<String>,
     pub proposal_id: Option<String>,
-    pub lease_id: Option<String>,
-    pub fencing: Option<i64>,
     /// F-037: the successor named by a departure (leave only).
     pub successor_agent_id: Option<String>,
     /// F-037: the transfer scope a departure applies (leave only).
@@ -451,16 +449,7 @@ pub fn validate_apply_input(input: &ApplyInput) -> Result<(), AuthError> {
                 return Err(AuthError::InvalidPayload);
             }
         }
-        ACTION_LEAVE => {
-            if input.lease_id.is_some() || input.fencing.is_some() {
-                return Err(AuthError::InvalidPayload);
-            }
-        }
-        _ => return Err(AuthError::InvalidPayload),
-    }
-    match (input.lease_id.as_deref(), input.fencing) {
-        (None, None) => {}
-        (Some(lease_id), Some(fencing)) if is_uuid(lease_id) && fencing >= 1 => {}
+        ACTION_LEAVE => {}
         _ => return Err(AuthError::InvalidPayload),
     }
     Ok(())
@@ -515,8 +504,10 @@ fn apply_digest(input: &ApplyInput) -> String {
         input.session_id.clone().unwrap_or_default(),
         input.proposal_id.clone().unwrap_or_default(),
         input.successor_agent_id.clone().unwrap_or_default(),
-        input.lease_id.clone().unwrap_or_default(),
-        input.fencing.unwrap_or(0).to_string(),
+        // Two fields that no longer exist. An operation that was recorded
+        // before an upgrade must still be recognised when it is repeated.
+        String::new(),
+        "0".to_owned(),
     ];
     parts.extend(work);
     parts.extend(duty);
@@ -2721,19 +2712,38 @@ fn commit_leave(
         now_text,
         &mut seqs,
     )?;
-    append_transfers(
-        transaction,
-        channel_id,
-        &attribution,
-        agent_id,
-        None,
-        &work_unassign_revisions,
-        &duty_unassign_revisions,
-        role_revision,
-        false,
-        now_text,
-        &mut seqs,
-    )?;
+    // Nobody has checked the work that this agent took over and did not finish.
+    // Whoever takes it next still has to.
+    let mut unchecked = Vec::new();
+    let mut checked = Vec::new();
+    for item in work_unassign_revisions.iter().cloned() {
+        // This return advanced the revision by one.
+        let moved_before = item.revision > crate::server::work::INITIAL_REVISION + 1;
+        if moved_before && reconcile_required_for_work(transaction, channel_id, &item.work_id)? {
+            unchecked.push(item);
+        } else {
+            checked.push(item);
+        }
+    }
+    let no_duties: &[DutyRevisionView] = &[];
+    for (returned, duties, reconcile_required) in [
+        (&unchecked, no_duties, true),
+        (&checked, duty_unassign_revisions.as_slice(), false),
+    ] {
+        append_transfers(
+            transaction,
+            channel_id,
+            &attribution,
+            agent_id,
+            None,
+            returned,
+            duties,
+            role_revision,
+            reconcile_required,
+            now_text,
+            &mut seqs,
+        )?;
+    }
 
     let transfer_events = seqs.len();
     if let Some(disposition) = coordinator_disposition.as_deref()
@@ -4590,8 +4600,6 @@ mod tests {
             action: action.to_owned(),
             session_id: Some(fixture.member_session.session_id.clone()),
             proposal_id: proposal_id.map(str::to_owned),
-            lease_id: None,
-            fencing: None,
             successor_agent_id: None,
             work_ids: Vec::new(),
             duty_ids: Vec::new(),
@@ -6541,6 +6549,46 @@ mod tests {
         );
         let holder = holder_of(&connection, &work_id);
         assert_eq!(holder.as_deref(), Some(fixture.member_agent.as_str()));
+    }
+
+    #[test]
+    fn work_to_be_checked_stays_so_when_its_new_holder_leaves() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let works = [true, false].map(|reconcile| {
+            let id = question(&mut connection, &fixture, Some(&fixture.member_agent));
+            (id, reconcile)
+        });
+        let transaction = connection.transaction().expect("transaction");
+        for (id, reconcile) in &works {
+            append_in_transaction(
+                &transaction,
+                &fixture.channel_id,
+                events::WORK_TRANSFERRED,
+                &json!({
+                    "to_agent_id": fixture.member_agent,
+                    "items": [{"kind": ITEM_WORK, "id": id, "revision": 2}],
+                    "reconcile_required": reconcile,
+                })
+                .to_string(),
+                None,
+                "2026-01-01T00:01:00Z",
+            )
+            .expect("transfer event");
+        }
+        transaction
+            .execute("UPDATE work_assignments SET revision = 2", [])
+            .expect("revision");
+        transaction.commit().expect("commit");
+        duty(&mut connection, &fixture, &fixture.member_agent);
+        let leave = preview_input(&fixture, ACTION_LEAVE, None, vec![], vec![], false, None);
+        let who = (&fixture.member, &fixture.member_session);
+        step(&mut connection, &fixture, who, &leave).expect("leave");
+        for (id, reconcile) in &works {
+            assert_eq!(holder_of(&connection, id), None);
+            let still = reconcile_required_for_work(&connection, &fixture.channel_id, id);
+            assert_eq!(still, Ok(*reconcile));
+        }
     }
 
     #[test]

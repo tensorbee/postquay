@@ -71,6 +71,8 @@ pub struct ChannelView {
     pub binding_count: usize,
     pub bindings_truncated: bool,
     pub bindings: Vec<BindingView>,
+    /// All agents, also those that the list leaves out.
+    pub roster_count: usize,
     pub roster: Vec<RosterView>,
     pub thread_count: usize,
     pub message_count: usize,
@@ -2377,6 +2379,10 @@ impl ChannelView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             bindings,
+            roster_count: value
+                .get("roster_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(roster.len() as u64) as usize,
             roster,
             thread_count: value
                 .get("thread_count")
@@ -3826,6 +3832,10 @@ impl LiveState {
             | OperatorAction::CoordinationGrant { .. }
             | OperatorAction::ProposalRespond { .. } => {
                 if outcome.ok {
+                    // What was offered is not part of the next offer.
+                    if matches!(action, OperatorAction::TransitionApply { .. }) {
+                        self.transfer_selection.clear();
+                    }
                     self.preview = None;
                     self.pending_transfer = None;
                     self.schedule_coordination_read();
@@ -7304,6 +7314,7 @@ mod tests {
             binding_count: bindings.len(),
             bindings_truncated: false,
             bindings,
+            roster_count: 0,
             roster: Vec::new(),
             thread_count: threads.len(),
             message_count,
@@ -10131,6 +10142,7 @@ mod tests {
             "{screen}"
         );
 
+        assert_eq!(state.transfer_selection.len(), 1);
         state.apply_action(
             &OperatorAction::TransitionApply {
                 channel: "remote".into(),
@@ -10145,6 +10157,7 @@ mod tests {
                 data: Some(serde_json::json!({"revision": 3})),
             },
         );
+        assert!(state.transfer_selection.is_empty(), "it was offered");
         assert!(matches!(
             state.pending_action,
             Some(OperatorAction::CoordinationRead { .. })

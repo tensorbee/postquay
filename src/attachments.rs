@@ -543,19 +543,8 @@ pub fn clear_channel_cache_rows(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|_| journal_error())?
     };
-    let visible_from_seq: i64 = transaction
-        .query_row(
-            "SELECT COALESCE(
-                 (SELECT visible_from_seq FROM memberships
-                  WHERE channel_id = ?1 AND origin = 'remote_self'
-                  ORDER BY joined_at, agent_id LIMIT 1),
-                 (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
-                 1
-             )",
-            params![channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
+    let visible_from_seq =
+        crate::sync::first_visible(transaction, channel_id).map_err(|_| journal_error())?;
 
     // Row deletion runs in the caller's short transaction. Claims and effect
     // intents are local cache too, so no row keeps pointing at a deleted

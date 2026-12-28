@@ -1,0 +1,184 @@
+{
+ "summary": "The web app, its server routes and the live terminal view are in good order. Two small gaps remain, both in fixes of cycle 14: ticks for a transfer survive the transfer that was sent (P3), and the keyboard can land behind an open dialog after a confirmation (P4). By reading only; nothing was run.",
+ "findings": [
+  {
+   "id": "WT15-01",
+   "title": "After a transfer was sent its items stay ticked, so the next offer silently includes them (fix of WT14-03 incomplete)",
+   "category": "ui/tui",
+   "location": "src/tui.rs:3825-3833 (apply_action, TransitionApply), src/tui.rs:5079-5095 (keep_transfer), src/ui.rs draw_coord_form TransferConfirm",
+   "evidence": "Until WT14-03 every coordination read cleared transfer_selection. Now keep_transfer retains every ticked item that still exists. A successful TransitionApply clears preview and pending_transfer and schedules a read, but not transfer_selection; the only clear() left is in open_view (4686). The code comment expects items to be gone after a transfer, but an offer only creates a proposal in state 'pending' (server/transitions.rs:3463, 3525) and the holder does not change until the target accepts. Even after that the read lists all assignments of the channel, whoever holds them (server/coordination.rs:1898), and 'coordinator' is always in transfer_items. The server accepts a second offer of the same item: the offer branch of the preview (transitions.rs:3088-3096) and of the apply (3424-3435) check only the holder, not open proposals. The confirmation shows only 'N questions · M duties', not which ones. The regression test ends with a read that has no work left, so it does not cover this.",
+   "reproduction": "From reading, not run: 1. In T, tick work A, choose Bob, Enter, type TRANSFER. The offer is sent and waits for Bob. 2. The view reads again; A is still ticked. 3. Tick work B, press T for Carol, Enter. 4. The confirmation says '2 questions' to Carol; typing TRANSFER offers A to Carol as well while Bob's offer is open. If Bob has accepted A by then, the preview is refused with 'forbidden' until A is unticked by hand; in a list of more than 12 lines A may not be in view.",
+   "root_cause": "The fix treats a read after a finished transfer like any other read, and assumes that what was offered disappears from the list.",
+   "impact": "An item can be offered to a second person by accident; whoever accepts first gets it. Or the next transfer is refused without naming the item that causes it. No security effect: the holder still has to confirm and the target still has to accept.",
+   "recommendation": "Clear transfer_selection when a TransitionApply that was sent from the Transfer view succeeds (is_where_asked is already checked before that point). Keep the retention for all other reads and for a refused transfer.",
+   "tradeoffs": "None of note. Somebody who cancels an offer to send the same items elsewhere ticks them again, as before cycle 14.",
+   "verification": "Extend reading_again_keeps_what_was_chosen_for_a_transfer: tick one item and the role, apply a successful TransitionApply, answer the scheduled read with the same items, and expect an empty selection. A failed one must keep it.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT15-02",
+   "title": "Confirming who you are from inside a dialog puts the keyboard behind that dialog (WT14-01 incomplete)",
+   "category": "accessibility",
+   "location": "web/src/components/ui/dialog.tsx:35-43 (goBack); web/src/components/recent-sign-in.tsx (question); web/src/pages/people.tsx 'Add person'; web/src/pages/computers.tsx 'Create key'",
+   "evidence": "useRecentSignIn closes its question and then repeats the request, so useAction is still busy and the submit button that had the focus is still disabled when goBack runs. focus() on it does nothing, and goBack falls back to document.querySelector('h1'), the page heading. When the question was asked from the Add person or Create key dialog, that dialog is still open and modal, so the heading is behind it and hidden from assistive technology. The focus trap does not correct it: in the bundled Radix FocusScope the unmount event is dispatched before the scope is taken off the stack, so the scope of the outer dialog is still paused at that moment. The web test opens and closes one dialog on a button that is enabled again, so it does not cover a button that is still disabled or a dialog under another.",
+   "reproduction": "From reading the source and the bundle, not run in a browser: sign in more than 10 minutes ago, open People > Add person, type a name, Tab to the 'Add person' button and press Enter. Enter the password and press Continue. The focus goes to the page heading while the Add person dialog is open. If the second request is refused, for example with 'Someone here already has that name.', the focus stays there until the next Tab, which the trap brings back. Pressing Enter in the name field instead is not affected, because the field is not disabled.",
+   "root_cause": "The fallback does not distinguish a button that is gone from one that is only disabled for the moment, and looks for its target in the whole page rather than in the dialog that is still open.",
+   "impact": "A keyboard or screen reader user is briefly outside the open dialog, with no visible focus in it. The next Tab returns, and when the request succeeds the next dialog takes the focus, so nothing is lost for good.",
+   "recommendation": "When the element cannot take the focus, look first for another open dialog (the last [role=dialog] still in the page) and focus that; use the page heading only when there is none.",
+   "tradeoffs": "A few lines in one component.",
+   "verification": "A web test: in People, with POST /people refused by passkey_required, focus and press the submit button, confirm the password while the second POST is held, and expect document.activeElement to be inside the Add person dialog.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The browser session checks origin, CSRF token and strength on every change, and asks for a recent sign-in before anything that gives a lasting way in.",
+  "Pages hold on to the sign-in they were loaded with, so a form does not act for somebody another tab signed in.",
+  "Reading a channel handles deletion between pages, lost access, bursts of hints and hidden tabs.",
+  "Terminal confirmations are pinned to IDs, and late answers are matched to the view that asked."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/main.tsx, components/, lib/, pages/ (without tests)",
+   "depth": "full",
+   "note": "Read apart from the first lines of main.tsx and channels.tsx, which were seen in part."
+  },
+  {
+   "module": "web tests",
+   "depth": "partial",
+   "note": "session.test.ts and about half of pages.test.tsx read; the names of the rest."
+  },
+  {
+   "module": "web/dist",
+   "depth": "partial",
+   "note": "Not rebuilt. Searched for text of the last fixes and for the focus code of the dialog library."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, sessions.rs, passkeys.rs, passwords.rs",
+   "depth": "full",
+   "note": "Product code read; most of their unit tests not."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, results, workers and the main loop read. Most of the parsers of service answers (lines 1080-2850) and most tests not read."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live views, forms and popups read; the demo drawing only in part, its tests not."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "partial",
+   "note": "Text of the web app and terminal sections compared with the code; no difference found that needs a change."
+  },
+  {
+   "module": "src/server/transitions.rs, coordination.rs, sync.rs, limiter.rs, people.rs, routes/admin.rs",
+   "depth": "partial",
+   "note": "Only the paths used by the web app and the transfer view."
+  },
+  {
+   "module": "WT14-01",
+   "depth": "full",
+   "note": "Fixed for a dialog opened from the page: the last focused element is remembered and an existing test covers it. Incomplete for a button that is still disabled when a question closes over another dialog, see WT15-02."
+  },
+  {
+   "module": "WT14-02",
+   "depth": "full",
+   "note": "Fixed. 'ready' is set only after a completed first load, an error hides both texts, and the test covers loading, failure and empty."
+  },
+  {
+   "module": "WT14-03",
+   "depth": "full",
+   "note": "Fixed for reading again: marks, target and place are kept by ID, and a notice tells what is gone. After a sent transfer the ticks also stay, see WT15-01."
+  },
+  {
+   "module": "WT13-01",
+   "depth": "full",
+   "note": "marked_member is used for the grant and tells the own agent apart."
+  },
+  {
+   "module": "WT13-02",
+   "depth": "partial",
+   "note": "The menu entry leads back to its button; with WT14-01."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "full",
+   "note": "UpdateApply carries the version of the check that was confirmed, and execute passes it on."
+  },
+  {
+   "module": "WT13-04",
+   "depth": "full",
+   "note": "Join and Approve tell a refusal from no answer and offer Try again."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "full",
+   "note": "replaced_by is set only for the same account and organisation, and goes_on follows it."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "A failed refresh after an identity change clears the state."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "One shared question; a late answer closes only its own."
+  },
+  {
+   "module": "WT10-01, WT10-02, WT10-03",
+   "depth": "full",
+   "note": "action_refused clears both flags; HistoryApply clears the waiting mark; the passkey button is offered beside the password."
+  },
+  {
+   "module": "WT9-01, WT9-02, WT9-03, WT9-04",
+   "depth": "full",
+   "note": "Seen in action_refused, action_started and the policy form."
+  },
+  {
+   "module": "WT8-01, WT8-03, WT8-04, WT8-06",
+   "depth": "full",
+   "note": "is_where_asked, change_told, the successor list and the step-down question are in place."
+  },
+  {
+   "module": "WT7-01, WT7-02, WT7-04, WT7-06, WT7-07, WT7-08",
+   "depth": "full",
+   "note": "Seen in the current code."
+  },
+  {
+   "module": "WT6-05, WT6-06, WT6-11, WT6-12, WT6-14, WT6-15",
+   "depth": "full",
+   "note": "Seen in the current code."
+  },
+  {
+   "module": "WT5-01, WT5-03, WT5-04, WT5-05, WT5-08, WT5-09",
+   "depth": "full",
+   "note": "Seen in the current code."
+  },
+  {
+   "module": "Other earlier findings on the web app and terminal",
+   "depth": "partial",
+   "note": "Not checked one by one; nothing contradicting their status was met."
+  }
+ ],
+ "checks_run": [
+  "Source reading and text search only. No tests, build, browser or terminal were run."
+ ],
+ "limitations": [
+  "Neither finding was reproduced in a running program.",
+  "No screenshots, axe run, contrast measurement or performance measurement; the results in review-context/evidence.md were not repeated.",
+  "That web/dist matches web/src was not verified by a build.",
+  "Large parts of the unit tests and the parsers in src/tui.rs were not read."
+ ],
+ "release_blockers": []
+}

@@ -451,6 +451,25 @@ fn local_notification_is_the_default_and_the_fixed_launcher_never_sees_message_t
         agent::envelope(&answer)["error"]["code"].as_str(),
         Some("confirmation_required")
     );
+    // Nor does anybody who is there, about something that cannot be done.
+    let mut command = agent::command(
+        &harness.home,
+        &[
+            "wake",
+            "configure",
+            "--binding",
+            &harness.owner_binding,
+            "--enable",
+            "--host",
+            "no-such-host",
+            "--launcher",
+            harness.launcher.to_str().expect("launcher"),
+        ],
+    );
+    let answer = terminal::at_a_terminal(&mut command);
+    let asked = String::from_utf8_lossy(&answer.stderr);
+    assert!(!answer.status.success());
+    assert!(!asked.contains("[y/N]"), "{asked}");
     assert_eq!(harness.status()["enabled"].as_bool(), Some(false));
 
     let malicious = "line one\n$(touch PWNED)\n`touch PWNED2`\n";

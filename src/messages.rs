@@ -2636,8 +2636,8 @@ pub fn resubmit_source(
     }
     let row: Option<(
         String,
-        String,
-        String,
+        Option<String>,
+        Option<String>,
         String,
         String,
         String,
@@ -2707,6 +2707,13 @@ pub fn resubmit_source(
             });
         }
         return Err(unknown_receipt());
+    };
+    let (Some(remote_channel_id), Some(profile_id)) = (remote_channel_id, profile_id) else {
+        return Err(ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "This message belongs to a channel that is only on this computer. There is nothing to send again.",
+        ));
     };
     if state == "uncertain" {
         return Err(ErrorBody::new(
@@ -2886,7 +2893,8 @@ pub fn resubmit_commit(
 /// Record a receipt found during resubmit for a held draft. The message did
 /// commit on the server, so an accepted outbox row is restored and the held
 /// draft leaves in the same transaction. The payload is not copied back: the
-/// accepted row no longer needs a replay copy.
+/// accepted row no longer needs a replay copy. While the server was asked,
+/// another resubmit may have moved the draft to the outbox already.
 pub fn accept_held(
     connection: &mut Connection,
     source: &ResubmitSource,
@@ -2921,7 +2929,10 @@ pub fn accept_held(
               created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE
+             SET state = 'accepted', remote_seq = excluded.remote_seq, result = NULL,
+                 uncertain_since = NULL, payload = NULL, updated_at = excluded.updated_at",
             params![
                 &source.channel_id,
                 &source.sender_agent_id,
@@ -6123,6 +6134,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "accepted");
+    }
+
+    #[test]
+    fn a_receipt_settles_a_draft_that_another_resubmit_moved() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let fields = send_fields(&operation_id, true, "twice");
+        send_remote(journal.connection_mut(), &context, &fields).unwrap();
+        let entry = queue_entry(journal.connection(), &operation_id)
+            .unwrap()
+            .expect("queued row");
+        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        let source = resubmit_source(journal.connection(), &operation_id).unwrap();
+        resubmit_commit(journal.connection_mut(), &source).unwrap();
+        accept_held(journal.connection_mut(), &source, 13).unwrap();
+        let settled: (String, i64, Option<String>) = journal
+            .connection()
+            .query_row("SELECT state, remote_seq, payload FROM outbox", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(settled, ("accepted".to_owned(), 13, None));
+    }
+
+    #[test]
+    fn a_message_of_a_local_channel_cannot_be_resubmitted() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let operation_id = Uuid::new_v4().to_string();
+        let fields = send_fields(&operation_id, true, "local");
+        send_remote(journal.connection_mut(), &context, &fields).unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET profile_id = NULL, remote_channel_id = NULL",
+                [],
+            )
+            .unwrap();
+        let refused = resubmit_source(journal.connection(), &operation_id).err();
+        assert_eq!(refused.expect("refused").code, "not_resubmittable");
     }
 
     #[test]

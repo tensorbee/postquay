@@ -1067,6 +1067,12 @@ fn local_channels_and_already_detached_channels_fail_closed() {
         json!({"channel": "pilot", "profile": "ops"}),
     );
     assert_eq!(again["error"]["code"].as_str(), Some("channel_detached"));
+    let bound = raw_request(
+        &home,
+        "bind",
+        json!({"path": home, "channel": "pilot", "profile": "ops", "agent": "infra"}),
+    );
+    assert_eq!(bound["error"]["code"].as_str(), Some("channel_detached"));
     let not_detached = raw_request(
         &home,
         "channel_reattach",

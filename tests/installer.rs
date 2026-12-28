@@ -1094,6 +1094,17 @@ fn rerun_merges_the_trust_store_and_never_unrevokes() {
         &key,
         "2099-01-01T00:00:00Z",
     );
+    // The same key with another comment is the same key, here and in the store.
+    let words = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().take(2).collect();
+        words.join(" ")
+    };
+    let stored = trust["keys"][0]["public_key"].as_str().expect("key");
+    let stored = stored.to_owned();
+    assert_eq!(stored, words(&stored), "stored without its comment");
+    trust["keys"][0]["public_key"] = Value::from(format!("{stored} from-before"));
+    fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).expect("write trust store");
+    fs::write(&public, format!("{stored} somebody@else\n")).expect("comment");
     let output = run_install_args(&directory, &args);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let merged = read_json(&trust_path);

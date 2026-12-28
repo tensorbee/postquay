@@ -20,6 +20,9 @@ const MAX_BINDINGS_PER_CHANNEL: usize = 10;
 const MAX_ROOT_CHARS: usize = 256;
 const MAX_MESSAGES_PER_CHANNEL: usize = 100;
 const MAX_HELD_DRAFTS: usize = 20;
+const MAX_ROSTER: usize = 50;
+/// What stays of a roster when the snapshot is too large.
+const SHORT_ROSTER: usize = 5;
 const MAX_MESSAGE_BYTES: usize = 192 * 1024;
 const MIN_CHANNEL_BUDGET: usize = 1024;
 const MAX_CHANNEL_BUDGET: usize = 128 * 1024;
@@ -413,6 +416,7 @@ pub fn snapshot(
                 profile_device_id.as_deref(),
             ),
         };
+        let roster_count = count(connection, "memberships", Some(&channel_id))? as usize;
         let roster = roster(
             connection,
             &channel_id,
@@ -450,6 +454,8 @@ pub fn snapshot(
             "message_count": threads.message_count,
             "truncated": threads.truncated,
             "threads": threads.threads,
+            "roster_count": roster_count,
+            "roster_truncated": roster_count > MAX_ROSTER,
             "roster": roster,
             "queue": queue,
             "coordination": coordination_block,
@@ -627,6 +633,7 @@ fn held_drafts(connection: &Connection, channel_id: &str) -> Result<Value, Error
     Ok(Value::Array(drafts))
 }
 
+/// The first agents of a channel, this computer's own before the others.
 fn roster(
     connection: &Connection,
     channel_id: &str,
@@ -637,11 +644,12 @@ fn roster(
     let mut statement = connection
         .prepare(
             "SELECT agent_id, display_name, origin FROM memberships
-             WHERE channel_id = ?1 ORDER BY display_name, agent_id",
+             WHERE channel_id = ?1
+             ORDER BY origin = 'remote_peer', display_name, agent_id LIMIT ?2",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
-        .query_map(params![channel_id], |row| {
+        .query_map(params![channel_id, MAX_ROSTER as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1153,11 +1161,32 @@ fn truncate_bytes(text: &str, limit: usize) -> (String, bool) {
     (out, false)
 }
 
+/// Keep the first items of one list of every channel and say that some are gone.
+fn shorten(value: &mut Value, list: &str, keep: usize) {
+    let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for channel in channels {
+        let Some(items) = channel.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if items.len() > keep {
+            items.truncate(keep);
+            channel[format!("{list}_truncated")] = Value::Bool(true);
+        }
+    }
+}
+
 /// JSON escaping can multiply control characters sixfold. If the serialized
 /// snapshot would exceed the IPC response limit, remove previews in stages and
 /// mark them as truncated so the channel list remains available and truthful.
 fn enforce_wire_budget(value: &mut Value) {
     let limit = crate::ipc::RESPONSE_LIMIT.saturating_sub(WIRE_RESERVE);
+    if value.to_string().len() <= limit {
+        return;
+    }
+    // Names of colleagues matter less than what they wrote.
+    shorten(value, "roster", SHORT_ROSTER);
     if value.to_string().len() <= limit {
         return;
     }
@@ -1279,6 +1308,14 @@ fn enforce_wire_budget(value: &mut Value) {
             object.insert("threads".into(), Value::Array(Vec::new()));
             object.insert("truncated".into(), Value::Bool(true));
         }
+    }
+
+    // The counts of all of these stay.
+    for list in ["roster", "held_drafts", "bindings"] {
+        if value.to_string().len() <= limit {
+            return;
+        }
+        shorten(value, list, 0);
     }
 }
 
@@ -2019,6 +2056,107 @@ mod tests {
                 assert_eq!(binding["root"].as_str(), Some(""));
                 assert_eq!(binding["root_truncated"].as_bool(), Some(true));
             }
+        }
+    }
+
+    fn insert_peers(connection: &Connection, channel_id: &str, name: &str, peers: usize) {
+        for index in 0..peers {
+            let agent_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![agent_id, format!("{name}-{index}")],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO memberships
+                     (channel_id, agent_id, display_name, joined_at, origin)
+                     VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', 'remote_peer')",
+                    params![channel_id, agent_id, format!("{name}-{index}")],
+                )
+                .unwrap();
+        }
+    }
+
+    fn insert_drafts(connection: &Connection, channel_id: &str, agent_id: &str) {
+        for _ in 0..MAX_HELD_DRAFTS {
+            connection
+                .execute(
+                    "INSERT INTO held_drafts
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, payload, reason, held_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '{}', 'stale_generation',
+                             '2026-01-01T00:00:00Z')",
+                    params![
+                        channel_id,
+                        agent_id,
+                        Uuid::new_v4().to_string(),
+                        Uuid::new_v4().to_string()
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn many_colleagues_never_make_the_snapshot_too_large() {
+        let take = |journal: &Journal| {
+            snapshot(
+                journal.connection(),
+                &ProfileRuntime::empty(),
+                std::path::Path::new("/tmp/postquay-snapshot-test"),
+                &CoordinationCache::default(),
+            )
+            .unwrap()
+        };
+        let journal = Journal::open_in_memory().unwrap();
+        let (channel_id, _) = insert_channel(journal.connection(), "zeta");
+        insert_peers(journal.connection(), &channel_id, "a", MAX_ROSTER);
+        let channel = &take(&journal)["channels"][0];
+        let roster = channel["roster"].as_array().unwrap();
+        assert_eq!(roster.len(), MAX_ROSTER);
+        assert_eq!(roster[0]["agent"], "zeta-agent", "the own agent is first");
+        assert_eq!(channel["roster_count"], MAX_ROSTER + 1);
+        assert_eq!(channel["roster_truncated"], true);
+
+        // The most that every list may hold, in every channel.
+        let journal = Journal::open_in_memory().unwrap();
+        let root = "r".repeat(MAX_ROOT_CHARS);
+        journal.connection().execute_batch("BEGIN").unwrap();
+        for index in 0..MAX_CHANNELS {
+            let name = format!("full-{index:03}");
+            let (channel_id, agent_id) = insert_channel(journal.connection(), &name);
+            insert_peers(journal.connection(), &channel_id, &name, MAX_ROSTER);
+            insert_drafts(journal.connection(), &channel_id, &agent_id);
+            for _ in 0..MAX_BINDINGS_PER_CHANNEL {
+                insert_binding(journal.connection(), &channel_id, &agent_id, &root);
+            }
+        }
+        journal.connection().execute_batch("COMMIT").unwrap();
+        let value = take(&journal);
+        assert!(value.to_string().len() < crate::ipc::RESPONSE_LIMIT);
+        let channels = value["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), MAX_CHANNELS);
+        for channel in channels {
+            assert_eq!(channel["roster_count"], MAX_ROSTER + 1);
+            assert_eq!(channel["roster_truncated"], true);
+            assert!(channel["roster"].as_array().unwrap().len() <= SHORT_ROSTER);
+        }
+    }
+
+    /// Whatever a channel holds, what is sent stays below the limit.
+    #[test]
+    fn every_list_gives_way_when_the_snapshot_is_too_large() {
+        for list in ["roster", "held_drafts", "bindings"] {
+            let long = "x".repeat(crate::ipc::RESPONSE_LIMIT);
+            let mut value = json!({"channels": [{"name": "one", (list): [{"agent": long}]}]});
+            enforce_wire_budget(&mut value);
+            let channel = &value["channels"][0];
+            assert_eq!(channel["name"], "one");
+            assert_eq!(channel[list], json!([]), "{list}");
+            assert_eq!(channel[format!("{list}_truncated")], true, "{list}");
         }
     }
 }

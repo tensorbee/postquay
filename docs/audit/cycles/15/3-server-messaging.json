@@ -1,0 +1,598 @@
+{
+ "summary": "The earlier fixes of this area are in place in the current code. Publishing, ordering, replay, claims, leases, transfers, departures, uploads, live events and shutdown were traced and no loss, duplication or authority defect was found. Two small points remain: leaving clears the mark that work must be reconciled, and a transition ignores the lease a caller names. Neither blocks a release.",
+ "findings": [
+  {
+   "id": "3SM15-01",
+   "title": "An agent that leaves clears the 'reconcile before acting' mark on work nobody reconciled",
+   "category": "messaging integrity",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/transitions.rs:2724-2736 (commit_leave), 4067-4087 (reconcile_required_for_work)",
+   "evidence": "commit_leave appends one work_transferred event for everything that returns to the queue and passes the literal `false` as reconcile_required (line 2733). reconcile_required_for_work takes the flag only from the newest work_transferred event naming the work. So the earlier `true` is hidden. account_leave.rs appends no work_transferred event when it returns the same work, so there the mark survives: the two ways of leaving disagree. docs/coordination.md step 3 says the flag is shown per work item so that the successor reconciles before acting.",
+   "reproduction": "Traced in code, not run. 1. An admin overrides an unavailable holder of work W without handover_ref and with reconcile_required=true. 2. Agent B accepts; commit_transfer writes work_transferred with reconcile_required=true, and the coordination view shows W with the flag true. 3. B leaves with action leave and no successor. W becomes unassigned and a second work_transferred event says false. 4. GET coordination now shows W, which anybody but its requester may claim, with reconcile_required=false. With account-leave in step 3 it stays true. No guard was found: only recorded uncertain effects are held separately, and the mark exists for the case where nothing was recorded.",
+   "root_cause": "The return to the queue is recorded as if it were a transfer with a handover note, although it has none and says nothing about the earlier missing checkpoint.",
+   "impact": "The next agent is not warned that the work was taken over without a checkpoint and may repeat an action done outside. Needs an override without handover note followed by a departure, so it is rare.",
+   "recommendation": "When items return to nobody, carry the current flag on: split the returned items by reconcile_required_for_work and append one event for each value, or ignore events with to_agent_id null when the flag is read.",
+   "tradeoffs": "Ignoring events without a target is the smaller change and also repairs existing channels, but the payload of the event would still say false. Splitting adds a lookup for each returned item that has moved before.",
+   "verification": "Test: override with reconcile_required=true, accept, leave without successor, then read the coordination view and expect true for the work. It must fail on the present code. Also check that a later transfer with a handover note reads false."
+  },
+  {
+   "id": "3SM15-02",
+   "title": "Applying a transition accepts a lease and fencing number but never checks them",
+   "category": "functional correctness",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/transitions.rs:414-467 (validate_apply_input), 506-525 (apply_digest), 3244-3823 (apply); src/service.rs:15091-15170",
+   "evidence": "The daemon accepts lease_id and fencing for accept, decline and cancel and forwards them. The server checks their form and that both are present, and puts them into the replay digest. No other use of input.lease_id or input.fencing exists in transitions.rs; apply and commit_transfer never compare them with claims or coordinator_leases. A reply that names a lease is refused with lease_superseded when it is out of date. The fields are not described for this command in docs/agents.md or docs/coordination.md.",
+   "reproduction": "Traced in code, not run. Preview an accept, then apply it with any well-formed lease_id and fencing 1. It commits exactly as without them.",
+   "root_cause": "The fields were added to the request but no check was written, or the check was dropped and the fields were left.",
+   "impact": "A caller that sends its lease to be refused when it is out of date is not protected and is not told. Consent, holder and revisions are still checked, so nobody gains authority by it.",
+   "recommendation": "Remove both fields from the server and daemon parsers so that they are refused as unknown, or check them like a reply does.",
+   "tradeoffs": "Removing them refuses a client that sends them today; no documented client does. Checking them needs a decision on which lease is meant, a claim or the coordinator role.",
+   "verification": "Test that an accept naming an unknown or superseded lease is refused and moves nothing."
+  }
+ ],
+ "strengths": [
+  "Message, event, receipt, evidence and work row commit in one transaction, and the hint is sent only after it",
+  "Transfers and departures check revision, holder, consent, history and open actions again inside the committing transaction",
+  "A lost answer can be settled from the receipt, also after a departure ended the session and for lists too long for the receipt",
+  "The writer queue, hint queues, page sizes and lists are bounded, and a slow consumer is closed instead of waited for",
+  "The schema check covers every named index, and a test proves it by dropping each one"
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "partial",
+   "note": "the create path read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "non-test part read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "non-test part, and the tests from line 6360 to the end read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "non-test part, and the index test read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/routes/messages.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/routes/transitions.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/routes/claims.rs",
+   "depth": "full",
+   "note": "all read; other tests only where named under an id"
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Startup, readers, writer loop and shutdown read; the try_* wrappers only listed"
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "All non-test code read; of the tests only the one on bounds"
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006, 014 and 018 read; of the others only the index statements"
+  },
+  {
+   "module": "src/server/routes/sessions.rs",
+   "depth": "full",
+   "note": "Non-test part"
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "partial",
+   "note": "Handlers read, most parsers not"
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "Lines 1-340"
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Route table, timeouts, limits, body draining and auth handlers; not the tests"
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "archive and restore only"
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "load_input, retire_thread, start of retire_batch and one test; the rest belongs to another pass"
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "reconcile_message_retired only"
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "The live feed only"
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "partial",
+   "note": "remove_member and revoke_account only"
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "Only its file list was seen; the current code was reviewed instead"
+  },
+  {
+   "module": "review-context/baseline.md",
+   "depth": "not_read",
+   "note": "Not needed for a finding"
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "Fix present. archive and restore both call close_open_proposals, which also consumes previews; the leave token binds the generation. The test calls the helper itself, so it would not notice a missing call in lifecycle.rs."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "Fix present. can_take_work joins the organisation membership and approved_sides counts only consent of the present owner. Both named tests check this and could fail."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "Fix present. require_can_answer runs at preview, offer, override, commit and leave. The test covers own questions, hidden history and an answered question."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Fix present. A long leave stores event sequences in the receipt and reads the items back. The test covers 0, 25, 26 and 501 items and compares replay and lookup."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Fix present. whole_result restores revisions and agents from the events; both named tests compare first answer and replay."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "Fix present. Live feed: channel of 4, send timeout, and a set of hidden channels. The slow-reader limit still has no test of its own, as the record says."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Fix present. commit_leave and account_leave both refuse while an effect of the departing agent is open; a test covers the agent's leave."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Fix present. Events split at 500 items; the test counts items per event. The client side was not read."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "Fix present. deliver ends on the stop signal; the unit test would wait for the send timeout without it."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Fix present. The client test covers root, parent and later replacement. The client code itself was not read."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Fix present. Lists end at 500 and exact counts stand beside them, in preview, answer and replay; tested."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "Fix present. item_to_close accepts a vacant or missing item for decline and cancel; the test runs both actions."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Fix present. Requested IDs are sorted before they are compared; stored items are read in order."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "Fix present. error.rs lists at most MAX_NAMED_ITEMS (500). No test for it was looked for."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "Fix present. places_taken counts active agents and pending invitations, with 10,000 for all there ever were. The test retires an agent and joins; the larger limit is not tested there."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "Fix present. work::is_open_to_others allows it when the recipient is retired; the test covers each branch."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "full",
+   "note": "Fix present. The test now names the items in both orders, so one of them is unsorted and fails without the fix."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Fix present. The test drops every named index in turn and expects the schema check to refuse."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "Fix present. uploads_by_blob and claim_effects_by_lease are in migration 018 and the check; the test counts database steps with files present."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Fix present. Reads in the routes seen run on blocking threads and background workers are stopped at shutdown. The purge and trim workers themselves were not read."
+  },
+  {
+   "module": "ARCH2-006",
+   "depth": "full",
+   "note": "Fix present. next_event sleeps until a hint, a stop or the 30 s check."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass. The record says it has no test."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "partial",
+   "note": "Fix seen in the current code and no way around it found. Its regression test was not read in this pass. The record says it has no test."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "skimmed",
+   "note": "Deferral read in the record and not challenged; outside this area, no code checked"
+  },
+  {
+   "module": "PQ-079",
+   "depth": "skimmed",
+   "note": "Deferral read in the record and not challenged; outside this area, no code checked"
+  }
+ ],
+ "checks_run": [
+  "Read the code and tests named in coverage",
+  "Searched with grep for callers, table writes, index use and the lease fields",
+  "Parsed this report as JSON and checked its keys and values against the schema by a small script"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured; the brief forbids it. Both findings come from tracing the code, not from a run",
+  "Test results in evidence.md are the implementer's and were not checked",
+  "For most earlier ids the fix was seen but its test was not read; coverage says which",
+  "Whether a test can fail was judged by reading it, not by removing the fix",
+  "Retention, purge, sign-in and client code were read only where a path of this area leads into them"
+ ],
+ "release_blockers": []
+}

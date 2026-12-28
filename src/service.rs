@@ -15087,8 +15087,6 @@ fn transition_apply_command(
                 "successor_agent_id",
                 "work_ids",
                 "duty_ids",
-                "lease_id",
-                "fencing",
             ],
         )?;
         let preview_id = field(value, "preview_id")?;
@@ -15101,11 +15099,6 @@ fn transition_apply_command(
         let successor = optional_uuid(value, "successor_agent_id")?;
         let work_ids = uuid_array(value, "work_ids")?;
         let duty_ids = uuid_array(value, "duty_ids")?;
-        let lease_id = optional_uuid(value, "lease_id")?;
-        let fencing = match value.get("fencing") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
-        };
         if work_ids.len() + duty_ids.len() > 50 {
             return Err(invalid_request());
         }
@@ -15115,8 +15108,6 @@ fn transition_apply_command(
                     || successor.is_some()
                     || !work_ids.is_empty()
                     || !duty_ids.is_empty()
-                    || lease_id.is_some()
-                    || fencing.is_some()
                 {
                     return Err(invalid_request());
                 }
@@ -15129,17 +15120,8 @@ fn transition_apply_command(
                 {
                     return Err(invalid_request());
                 }
-                if lease_id.is_some() != fencing.is_some()
-                    || fencing.is_some_and(|fencing| fencing < 1)
-                {
-                    return Err(invalid_request());
-                }
             }
-            "leave" => {
-                if lease_id.is_some() || fencing.is_some() {
-                    return Err(invalid_request());
-                }
-            }
+            "leave" => {}
             _ => return Err(invalid_request()),
         }
         let (context, _grant) = authorize_session(sessions, session_token, journal, "transition")?;
@@ -15162,10 +15144,6 @@ fn transition_apply_command(
         }
         if !duty_ids.is_empty() {
             body["duty_ids"] = json!(duty_ids);
-        }
-        if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
-            body["lease_id"] = json!(lease_id);
-            body["fencing"] = json!(fencing);
         }
         let receiver = workers
             .submit(

@@ -1010,17 +1010,28 @@ impl WakeSupervisor {
                 .query_row(
                     "SELECT b.channel_id,
                             c.desired_state = 'running' AND c.observed_state NOT IN
-                                ('membership_revoked', 'archived', 'purged', 'detached')
+                                ('membership_revoked', 'archived', 'purged', 'detached'),
+                            b.enabled
                      FROM bindings b JOIN channels c ON c.channel_id = b.channel_id
                      WHERE b.binding_id = ?1",
                     params![binding_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
                 )
                 .optional();
             match channel {
-                Ok(Some((_, true))) | Err(_) => continue,
-                Ok(Some((channel_id, false))) => {
+                Ok(Some((_, true, true))) | Err(_) => continue,
+                Ok(Some((channel_id, false, _))) => {
                     let _ = cancel_channel(connection, &channel_id, CLASS_CHANNEL_STOPPED);
+                }
+                // The folder now belongs to another channel.
+                Ok(Some((_, true, false))) => {
+                    let _ = cancel_binding(connection, &binding_id, CLASS_BINDING_DISABLED);
                 }
                 Ok(None) => {}
             }
@@ -2568,7 +2579,20 @@ mod tests {
     /// Archived on another computer, for example. Nobody tells the supervisor.
     #[cfg(unix)]
     #[test]
-    fn a_channel_that_ended_in_any_way_stops_its_programs() {
+    fn a_channel_or_folder_that_ended_in_any_way_stops_its_programs() {
+        for (change, class) in [
+            (
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
+                CLASS_CHANNEL_STOPPED,
+            ),
+            ("UPDATE bindings SET enabled = 0", CLASS_BINDING_DISABLED),
+        ] {
+            stops_its_programs(change, class);
+        }
+    }
+
+    #[cfg(unix)]
+    fn stops_its_programs(change: &str, class: &str) {
         let journal = journal();
         let connection = journal.connection();
         let directory = tempfile::tempdir().expect("folder");
@@ -2603,12 +2627,7 @@ mod tests {
         supervisor.stop_closed(connection);
         thread::sleep(SUPERVISOR_POLL * 4);
         assert_eq!(supervisor.busy().len(), 2, "one runs and one waits");
-        connection
-            .execute(
-                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
-                [],
-            )
-            .expect("archive");
+        connection.execute(change, []).expect("change");
         supervisor.stop_closed(connection);
         while !supervisor.busy().is_empty() {
             assert!(Instant::now() < deadline, "still busy");
@@ -2616,12 +2635,13 @@ mod tests {
         }
         let cancelled: i64 = connection
             .query_row(
-                "SELECT count(*) FROM wake_records WHERE wake_outcome = 'cancelled'",
-                [],
+                "SELECT count(*) FROM wake_records
+                 WHERE wake_outcome = 'cancelled' AND failure_class = ?1",
+                [class],
                 |row| row.get(0),
             )
             .expect("records");
-        assert_eq!(cancelled, 2);
+        assert_eq!(cancelled, 2, "{change}");
     }
 
     /// Two agents at once would overwrite each other's work.

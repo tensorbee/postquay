@@ -432,7 +432,7 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
     match state.selected_channel() {
         None => lines.push(Line::from("Select a channel first.".fg(MUTED))),
-        Some(channel) if channel.roster.is_empty() => {
+        Some(channel) if channel.roster.is_empty() && channel.roster_count == 0 => {
             lines.push(Line::from("No agent sessions in this channel.".fg(MUTED)))
         }
         Some(channel) => {
@@ -462,6 +462,12 @@ fn draw_roster(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     spans.push(format!("  seen {}", fit(seen, 24)).fg(MUTED));
                 }
                 lines.push(Line::from(spans));
+            }
+            if channel.roster_count > channel.roster.len() {
+                let more = channel.roster_count - channel.roster.len();
+                lines.push(Line::from(
+                    format!("{more} more: postquay roster --channel NAME").fg(MUTED),
+                ));
             }
         }
     }

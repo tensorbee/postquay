@@ -644,7 +644,17 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
         .expect("run release.py rotate");
     assert!(rotated.status.success(), "{rotated:?}");
 
-    let update = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    // Whoever confirms an update names the version that was shown.
+    let named = ["--version", "0.1.1", "--json"];
+    let check = run_installed(
+        &directory,
+        &[&["self", "update", "--check"][..], &named].concat(),
+    );
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let update = run_installed(
+        &directory,
+        &[&["self", "update", "--yes"][..], &named].concat(),
+    );
     assert_eq!(update.status.code(), Some(0), "{update:?}");
     let root = install_root(&directory);
     let record = read_json(&root.join("install.json"));

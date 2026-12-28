@@ -1717,9 +1717,11 @@ fn is_asked_for(options: &UpdateOptions, manifest: &release::Manifest) -> Result
     }
 }
 
-/// Fetch the optional signed rotation beside a release directory. A missing
-/// rotation is `None`; a rotation without its signature is a download failure.
-fn fetch_rotation(base: &str, dir: &str) -> Result<RotationFiles, ErrorBody> {
+/// Fetch the optional signed rotation. There is one for every version, beside
+/// the stable release. A missing one is `None`; one without its signature is a
+/// download failure.
+fn fetch_rotation(base: &str) -> Result<RotationFiles, ErrorBody> {
+    let dir = release_dir(None)?;
     let rotation = match fetch_bytes(base, &format!("{dir}/rotation.json"), MAX_ROTATION_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.code == "not_found" => return Ok(None),
@@ -1739,11 +1741,11 @@ pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
     let root = managed_install_root().ok_or_else(update_unmanaged)?;
     let record = read_install_record(&root)?;
     let base = base_url(&record)?;
-    let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
+    let (manifest_bytes, signature_bytes, _) = fetch_metadata(&base, options.version.as_deref())?;
     let manifest = parse_manifest_bytes(&manifest_bytes)?;
     is_asked_for(options, &manifest)?;
     let trust = root.join("trust/keys.json");
-    let rotation = fetch_rotation(&base, &dir)?;
+    let rotation = fetch_rotation(&base)?;
     release::verify_metadata_bytes_with_rotation(
         &manifest_bytes,
         &signature_bytes,
@@ -1808,7 +1810,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     }
     is_asked_for(options, &manifest)?;
     let trust = root.join("trust/keys.json");
-    let rotation = fetch_rotation(&base, &dir)?;
+    let rotation = fetch_rotation(&base)?;
     release::verify_metadata_bytes_with_rotation(
         &manifest_bytes,
         &signature_bytes,
@@ -2234,7 +2236,7 @@ fn run_update(
         write_atomic(&staging.join("manifest.json.sig"), signature_bytes, 0o600)?;
     }
 
-    // Optional signed key rotation beside the manifest. It is applied to the
+    // Optional signed key rotation. It is applied to the
     // pinned store only after the release metadata verifies. A resume reads the
     // already-fetched files and never downloads again (S11-R12).
     let rotation_path = staging.join("rotation.json");
@@ -2242,24 +2244,12 @@ fn run_update(
     let rotation = if resume {
         rotation_from_staging(staging)?
     } else {
-        match fetch_bytes(
-            base,
-            &format!("{remote_dir}/rotation.json"),
-            MAX_ROTATION_BYTES,
-        ) {
-            Ok(bytes) => {
-                let signature = fetch_bytes(
-                    base,
-                    &format!("{remote_dir}/rotation.json.sig"),
-                    MAX_SIGNATURE_BYTES,
-                )?;
-                write_atomic(&rotation_path, &bytes, 0o600)?;
-                write_atomic(&rotation_signature_path, &signature, 0o600)?;
-                Some((bytes, signature))
-            }
-            Err(error) if error.code == "not_found" => None,
-            Err(error) => return Err(error),
+        let fetched = fetch_rotation(base)?;
+        if let Some((bytes, signature)) = &fetched {
+            write_atomic(&rotation_path, bytes, 0o600)?;
+            write_atomic(&rotation_signature_path, signature, 0o600)?;
         }
+        fetched
     };
 
     let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);

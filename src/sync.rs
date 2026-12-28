@@ -2682,22 +2682,26 @@ fn target_where(
         .map_err(|_| journal_error())
 }
 
+/// Where this computer's copy of a channel begins: at the first message that any
+/// of the account's own agents may read. They can start at different places.
+pub(crate) fn first_visible(connection: &Connection, channel_id: &str) -> rusqlite::Result<i64> {
+    connection.query_row(
+        "SELECT COALESCE(
+             (SELECT MIN(visible_from_seq) FROM memberships
+              WHERE channel_id = ?1 AND origin = 'remote_self'),
+             (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
+             1
+         )",
+        params![channel_id],
+        |row| row.get(0),
+    )
+}
+
 /// The next request for one target. A missing cursor is initialised at
 /// `visible_from_seq - 1`; `snapshot` uses the persisted head and generation.
 pub fn plan(connection: &Connection, target: &SyncTarget) -> Result<SyncRequest, ErrorBody> {
-    let visible_from_seq: i64 = connection
-        .query_row(
-            "SELECT COALESCE(
-                 (SELECT visible_from_seq FROM memberships
-                  WHERE channel_id = ?1 AND origin = 'remote_self'
-                  ORDER BY joined_at, agent_id LIMIT 1),
-                 (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
-                 1
-             )",
-            params![target.channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
+    let visible_from_seq =
+        first_visible(connection, &target.channel_id).map_err(|_| journal_error())?;
     let cursor = ensure_cursor(
         connection,
         &target.channel_id,
@@ -2851,18 +2855,8 @@ pub fn repair(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    let visible_from_seq: i64 = connection
-        .query_row(
-            "SELECT COALESCE(
-                 (SELECT visible_from_seq FROM memberships
-                  WHERE channel_id = ?1 AND origin = 'remote_self'
-                  ORDER BY joined_at, agent_id LIMIT 1),
-                 1
-             )",
-            params![resolved.channel_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
+    let visible_from_seq =
+        first_visible(connection, &resolved.channel_id).map_err(|_| journal_error())?;
     ensure_cursor(
         connection,
         &resolved.channel_id,
@@ -4194,6 +4188,57 @@ mod tests {
 
     /// Messages that arrive by way of a repair wake their agent like any other.
     /// Those from before it joined do not.
+    #[test]
+    fn a_rebuild_starts_at_the_earliest_of_the_own_agents() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 40);
+        // It joined later on this computer and may read more. A peer that may
+        // read everything changes nothing.
+        for (name, from, origin) in [("scout", 3, "remote_self"), ("peer", 1, "remote_peer")] {
+            let agent_id = Uuid::new_v4().to_string();
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, ?2, '2026-01-02T00:00:00Z')",
+                    params![agent_id, name],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO memberships
+                     (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+                     VALUES (?1, ?2, ?3, '2026-01-02T00:00:00Z', ?4, ?5)",
+                    params![channel_id, agent_id, name, from, origin],
+                )
+                .unwrap();
+        }
+        assert_eq!(first_visible(journal.connection(), &channel_id), Ok(3));
+        let last_seq = |journal: &Journal| -> i64 {
+            journal
+                .connection()
+                .query_row("SELECT last_seq FROM sync_cursors", [], |row| row.get(0))
+                .unwrap()
+        };
+        repair(journal.connection(), "remote", Some("ops")).unwrap();
+        assert_eq!(last_seq(&journal), 2, "repair");
+        let transaction = journal.connection_mut().transaction().unwrap();
+        crate::attachments::clear_channel_cache_rows(&transaction, &channel_id).unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(last_seq(&journal), 2, "a cleared cache");
+        crate::sync_quarantine::quarantine_regression(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            60,
+            1,
+            crate::sync_quarantine::SERVER_REGRESSION,
+        )
+        .unwrap();
+        assert_eq!(last_seq(&journal), 2, "a restored server");
+    }
+
     #[test]
     fn a_repair_wakes_an_agent_for_what_it_missed() {
         let mut journal = Journal::open_in_memory().unwrap();

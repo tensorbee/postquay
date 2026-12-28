@@ -156,6 +156,11 @@ trust_objects() {
 {/g' | sed '/^$/d' || true
 }
 
+# The type and the data of a public key, without the comment after them.
+key_words() {
+  awk 'NR == 1 { print $1 " " $2 }'
+}
+
 store_key_public() {
   file=$1
   id=$2
@@ -164,7 +169,7 @@ store_key_public() {
       if (match($0, /"public_key":"[^"]*"/)) {
         print substr($0, RSTART + 14, RLENGTH - 15)
       }
-    }'
+    }' | key_words
 }
 
 store_has_key() {
@@ -519,7 +524,7 @@ validate_trust() {
   fi
   revoked=$(store_revoked_ids "$existing")
   if [ -n "$TRUST_KEY" ]; then
-    candidate_public=$(head -n 1 "$TRUST_KEY")
+    candidate_public=$(key_words < "$TRUST_KEY")
     if printf '%s\n' "$revoked" | grep -Fxq "$key_id"; then
       fail release_unverified 8 "the release signing key is revoked in the pinned trust store"
     fi
@@ -538,7 +543,7 @@ validate_trust() {
         ''|'#'*) continue ;;
       esac
       id=$(printf '%s\n' "$line" | awk '{print $1}')
-      key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
+      key=$(printf '%s\n' "${line#* }" | key_words)
       [ -n "$id" ] || continue
       [ -n "$key" ] || continue
       if printf '%s\n' "$revoked" | grep -Fxq "$id"; then
@@ -633,7 +638,7 @@ write_trust_store() {
     done < "$TMP_DIR/existing_keys"
   fi
   if [ -n "$TRUST_KEY" ]; then
-    public=$(head -n 1 "$TRUST_KEY")
+    public=$(key_words < "$TRUST_KEY")
     if [ "$replace" -eq 1 ] || ! store_has_key "$existing" "$key_id" 2>/dev/null; then
       append_key "$key_id" "$public"
     fi
@@ -644,7 +649,7 @@ write_trust_store() {
         ''|'#'*) continue ;;
       esac
       id=$(printf '%s\n' "$line" | awk '{print $1}')
-      key=$(printf '%s\n' "$line" | awk '{$1=""; sub(/^ /,""); print}')
+      key=$(printf '%s\n' "${line#* }" | key_words)
       [ -n "$id" ] || continue
       [ -n "$key" ] || continue
       if [ "$replace" -eq 0 ] && store_has_key "$existing" "$id" 2>/dev/null; then

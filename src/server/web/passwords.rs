@@ -212,8 +212,7 @@ impl Gate {
         };
         let mut saved = saved;
         let people: Vec<String> = if saved.is_empty() {
-            let name: String = typed.trim().chars().take(64).collect();
-            let mut nobody = vec![format!("name:{}", name.to_lowercase())];
+            let mut nobody = vec![nobody_key(typed)];
             nobody.retain(|name| {
                 let blocked = self.nobody.is_blocked(name);
                 paused |= blocked;
@@ -274,6 +273,22 @@ impl Gate {
             }
         }
         Ok(found)
+    }
+}
+
+/// What the guesses at a name that nobody has are counted under. Spellings that
+/// would mean the same person if there were one are counted together, or the
+/// limit would tell which names exist.
+fn nobody_key(typed: &str) -> String {
+    let typed: String = typed.trim().chars().take(64).collect();
+    // A name without ASCII letters or digits has no short form.
+    if typed
+        .chars()
+        .any(|character| character.is_ascii_alphanumeric())
+    {
+        format!("name:{}", people::handle_for(&typed))
+    } else {
+        format!("name:{}", typed.to_lowercase())
     }
 }
 
@@ -536,6 +551,16 @@ mod tests {
             false
         });
         assert_eq!(blocked.await.err(), Some(AuthError::TooManyAttempts));
+    }
+
+    /// As it is for a person who exists: their short and full name are one person.
+    #[test]
+    fn every_spelling_of_an_unknown_name_is_counted_together() {
+        for typed in ["Sam Lee", " sam-lee ", "SAM_LEE", "sam.lee."] {
+            assert_eq!(nobody_key(typed), "name:sam-lee", "{typed}");
+        }
+        assert_eq!(nobody_key("ЖЕНЯ"), nobody_key("женя"));
+        assert_ne!(nobody_key("Женя"), nobody_key("Саша"));
     }
 
     /// The slow work cannot be stopped, so a client that hangs up must not free

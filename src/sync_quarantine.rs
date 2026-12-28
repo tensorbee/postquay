@@ -43,23 +43,6 @@ fn journal_error() -> ErrorBody {
     )
 }
 
-fn visible_from_seq(
-    transaction: &rusqlite::Transaction<'_>,
-    channel_id: &str,
-) -> rusqlite::Result<i64> {
-    transaction.query_row(
-        "SELECT COALESCE(
-             (SELECT visible_from_seq FROM memberships
-              WHERE channel_id = ?1 AND origin = 'remote_self'
-              ORDER BY joined_at, agent_id LIMIT 1),
-             (SELECT MIN(visible_from_seq) FROM memberships WHERE channel_id = ?1),
-             1
-         )",
-        params![channel_id],
-        |row| row.get(0),
-    )
-}
-
 /// Move every queued, uncertain and held row into `sync_quarantine`, delete
 /// local events above `server_head` and rewind the cursor for a snapshot
 /// rebuild. The channel's generation is lowered to the restored server's value
@@ -90,7 +73,8 @@ pub fn quarantine_regression(
             params![channel_id, server_head],
         )
         .map_err(|_| journal_error())?;
-    let visible = visible_from_seq(&transaction, channel_id).map_err(|_| journal_error())?;
+    let visible =
+        crate::sync::first_visible(&transaction, channel_id).map_err(|_| journal_error())?;
     // Rewind to the member's first visible sequence, but never above the
     // restored head: a member who joined after the restored snapshot would
     // otherwise immediately re-trigger a regression against a head they can

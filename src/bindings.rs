@@ -744,7 +744,15 @@ pub fn reattach(
         .optional()
         .map_err(|_| journal_error())?;
     let binding_id = match existing {
-        Some(binding_id) => binding_id,
+        Some(binding_id) => {
+            transaction
+                .execute(
+                    "UPDATE bindings SET enabled = 1 WHERE binding_id = ?1",
+                    params![&binding_id],
+                )
+                .map_err(|_| journal_error())?;
+            binding_id
+        }
         None => {
             let binding_id = Uuid::new_v4().to_string();
             transaction
@@ -941,6 +949,10 @@ pub fn bind_resolved(
 
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     let channel_id = resolved.channel_id;
+    // A folder of a detached channel would belong to nothing that runs.
+    if channel_detached(&transaction, &channel_id)? {
+        return Err(ErrorBody::channel_detached());
+    }
     let agent_id = if resolved.profile_id.is_some() {
         // A remote channel's membership is created by the server (create or
         // redeem). Binding an unknown agent must fail instead of inventing one.

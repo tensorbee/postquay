@@ -555,6 +555,80 @@ fn a_link_or_key_needs_a_recent_sign_in() {
     }
 }
 
+/// A request that waited behind other writes acts for the session as it is then.
+#[test]
+fn a_sign_in_that_ended_while_a_request_waited_gives_nothing() {
+    let server = start();
+    let code = invite(server.address, "sam", None);
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": code, "password": "a synthetic pass phrase"}),
+    );
+    let browser = password_browser(&server, &joined);
+    operator(server.address, &["invite", "ravi"]);
+    let people = browser.get("/web/api/people").body;
+    let ravi = people["people"]
+        .as_array()
+        .expect("people")
+        .iter()
+        .find(|person| person["handle"] == "ravi")
+        .expect("ravi")["account_id"]
+        .as_str()
+        .expect("account")
+        .to_owned();
+    let person = format!("/web/api/people/{ravi}");
+    let link = format!("{person}/link");
+    let asks = [
+        ("POST", "/web/api/computers", json!({})),
+        (
+            "POST",
+            "/web/api/keys",
+            json!({"account_id": ravi, "label": "ci", "days": 30}),
+        ),
+        (
+            "POST",
+            "/web/api/people",
+            json!({"name": "maya", "admin": false}),
+        ),
+        ("POST", link.as_str(), json!({"purpose": "passkey"})),
+        ("PATCH", person.as_str(), json!({"role": "admin"})),
+    ];
+    let mut database = rusqlite::Connection::open(server.database()).expect("database");
+    database
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("wait for the server");
+    for (method, path, body) in &asks {
+        // No write of the server can start before this one ends.
+        let held = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("hold");
+        let answer = std::thread::scope(|scope| {
+            let asked = scope.spawn(|| browser.change(method, path, body.clone()));
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            held.execute(
+                "UPDATE web_sessions SET created_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .expect("an old sign-in");
+            held.commit().expect("release");
+            asked.join().expect("answer")
+        });
+        assert_eq!(
+            code_of(&answer),
+            Some("passkey_required"),
+            "{path} {}",
+            answer.body
+        );
+        database
+            .execute(
+                "UPDATE web_sessions SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                [],
+            )
+            .expect("a new sign-in");
+    }
+}
+
 /// The whole life of a password: chosen from a link, used to sign in and change
 /// things, changed, and replaced by an administrator's link.
 #[test]
