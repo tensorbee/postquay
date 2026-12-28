@@ -1183,7 +1183,8 @@ mod acceptance {
         });
         wait_lag_zero(home.path(), Duration::from_secs(20));
 
-        // Move the server generation ahead of the local value. The first
+        // Move the server generation ahead of the local value, as an archive and
+        // a restore do that this computer did not see. The first
         // snapshot page sends no generation and pins the new one, so the
         // repair completes instead of looping on 409.
         {
@@ -1217,7 +1218,7 @@ mod acceptance {
         );
         assert_eq!(repaired["data"]["state"].as_str(), Some("snapshot"));
 
-        // The first snapshot page commits, then the second request is held.
+        // The first snapshot page commits, and stops the channel.
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (last_seq, head, pinned_generation, state, last_error) = cursor_detail(home.path());
@@ -1238,6 +1239,28 @@ mod acceptance {
         let (first_last_seq, pinned_head, pinned_generation, _, _) = cursor_detail(home.path());
         let pinned_head = pinned_head.expect("pinned head");
         let pinned_generation = pinned_generation.expect("pinned generation");
+
+        // It was reopened, so it waits until somebody starts it here. The rebuild
+        // then goes on, and the request for its second page is held.
+        let desired = || -> String {
+            rusqlite::Connection::open(home.path().join("journal.sqlite"))
+                .expect("open journal")
+                .query_row(
+                    "SELECT desired_state FROM channels WHERE name = 'remote'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("desired state")
+        };
+        assert_eq!(desired(), "stopped");
+        ok(
+            home.path(),
+            &["channel", "start", "remote", "--profile", "eng"],
+        );
+        let second = format!("/snapshot?after_seq={first_last_seq}&");
+        wait_until(Duration::from_secs(30), "the second page request", || {
+            proxy.requests().iter().any(|line| line.contains(&second))
+        });
 
         // A message appended above the pinned head must arrive through the
         // tail replay after the snapshot completes.
@@ -1264,6 +1287,7 @@ mod acceptance {
             },
         );
         assert_eq!(inbox_count(home.path()), 13, "one inbox row per message");
+        assert_eq!(desired(), "running", "it stops once for one restore");
         wait_lag_zero(home.path(), Duration::from_secs(20));
         let (body, marker) = message_body(home.path(), &evicted);
         assert_eq!(body, "", "a repair never re-downloads an evicted body");

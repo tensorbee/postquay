@@ -872,7 +872,7 @@ pub fn pending_upload_operations(
                    WHERE up.channel_id = o.channel_id
                      AND up.sender_agent_id = o.sender_agent_id
                      AND up.operation_id = o.operation_id)
-             ORDER BY o.created_at, o.operation_id",
+             ORDER BY o.rowid",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -1369,7 +1369,8 @@ impl QueueEntry {
     }
 }
 
-/// Every queued or uncertain row for one profile. Reconciliation reads this on
+/// Every queued or uncertain row for one profile, in the order they were queued.
+/// `created_at` has whole seconds and follows the clock, so it cannot tell. Reconciliation reads this on
 /// the service thread; the worker only receives the validated payload.
 pub fn reconciliation_entries(
     connection: &Connection,
@@ -1384,7 +1385,7 @@ pub fn reconciliation_entries(
              FROM outbox o
              JOIN channels c ON c.channel_id = o.channel_id
              WHERE c.profile_id = ?1 AND o.state IN ('queued','uncertain')
-             ORDER BY o.created_at, o.operation_id",
+             ORDER BY o.rowid",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -2246,7 +2247,7 @@ pub fn channel_queue_entries(
              FROM outbox o
              JOIN channels c ON c.channel_id = o.channel_id
              WHERE o.channel_id = ?1 AND o.state IN ('queued','uncertain')
-             ORDER BY o.created_at, o.operation_id",
+             ORDER BY o.rowid",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -2301,7 +2302,7 @@ pub fn queue_values(
                         o.state, o.queued_at, o.expires_at, o.uncertain_since,
                         o.remote_seq,
                         row_number() OVER (PARTITION BY o.state
-                                           ORDER BY o.created_at, o.operation_id) AS place
+                                           ORDER BY o.rowid) AS place
                  FROM outbox o
                  JOIN channels c ON c.channel_id = o.channel_id
                  LEFT JOIN profiles p ON p.profile_id = c.profile_id
@@ -5828,6 +5829,43 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "held drafts are never replayed by reconciliation"
+        );
+    }
+
+    /// Several in one second, and a clock that was set back in between.
+    #[test]
+    fn the_queue_keeps_the_order_of_the_sends() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, profile_id) = remote_fixture(&mut journal);
+        let sent: Vec<String> = (0..12)
+            .map(|index| {
+                // Falling, so that no order by ID can pass.
+                let operation_id = format!("{:08x}-0000-4000-8000-000000000000", 0xffff - index);
+                let fields = send_fields(&operation_id, true, "synthetic");
+                send_remote(journal.connection_mut(), &context, &fields).unwrap();
+                operation_id
+            })
+            .collect();
+        let connection = journal.connection();
+        connection
+            .execute(
+                "UPDATE outbox SET created_at = '2020-01-01T00:00:00Z' WHERE operation_id = ?1",
+                [&sent[7]],
+            )
+            .unwrap();
+        let ids = |entries: Vec<QueueEntry>| -> Vec<String> {
+            entries
+                .into_iter()
+                .map(|entry| entry.operation_id)
+                .collect()
+        };
+        assert_eq!(
+            ids(reconciliation_entries(connection, &profile_id).unwrap()),
+            sent
+        );
+        assert_eq!(
+            ids(channel_queue_entries(connection, &context.channel_id).unwrap()),
+            sent
         );
     }
 

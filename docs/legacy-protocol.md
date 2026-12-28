@@ -313,7 +313,8 @@ only; they never carry a body, subject, name or path.
 A `legacy detach` closes any non-terminal cutover `rolled_back` with no export:
 `rollback_reason='detached_before_freeze'` for `planned`/`frozen` and
 `detached_after_activation` for `delta_imported`/`parity_ok`/`active`. On daemon
-start every non-terminal cutover keeps the adapter frozen (`cutover`), and an
+start every cutover from its freeze on keeps the adapter frozen (`cutover`), one
+that is only planned leaves it running, and an
 `active` one keeps the attachment retired, so a crash between freeze and
 activation cannot resume publishing and a crash after activation cannot restart
 the adapter.

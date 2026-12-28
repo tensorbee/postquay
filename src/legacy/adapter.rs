@@ -2004,28 +2004,32 @@ pub fn publish_failed(
     Ok(())
 }
 
-/// The pending publish jobs for one channel, with spool paths. Used at start
-/// and after a freeze resumes so no committed message is lost from the share.
+/// The pending publish jobs for one channel, with spool paths. All of them at
+/// start and after a freeze resumes, so no committed message is lost from the
+/// share, or `only` the one that was just committed.
 pub fn pending_publish_jobs(
     connection: &Connection,
     channel_id: &str,
     spool_root: &Path,
+    only: Option<&str>,
 ) -> Result<Vec<PublishJob>, ErrorBody> {
     let Some(att) = attachment(connection, channel_id)? else {
         return Ok(Vec::new());
     };
+    let one = if only.is_some() { "=" } else { "IS NOT" };
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT p.message_id, m.thread_id, m.parent_id, m.kind, m.subject, m.body,
                     m.requires_response, m.created_at, m.sender_agent_id, m.recipient_agent_id
              FROM legacy_publish p
              JOIN messages m ON m.channel_id = p.channel_id AND m.message_id = p.message_id
-             WHERE p.channel_id = ?1 AND p.state IN ('pending','held')
-             ORDER BY p.created_at, p.message_id",
-        )
+             WHERE p.channel_id = ?1 AND p.message_id {one} ?2
+               AND p.state IN ('pending','held')
+             ORDER BY p.rowid"
+        ))
         .map_err(|_| crate::bindings::journal_error())?;
     let rows = statement
-        .query_map(params![channel_id], |row| {
+        .query_map(params![channel_id, only], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -3498,7 +3502,12 @@ mod tests {
         let transaction = journal.connection_mut().transaction().expect("tx");
         enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
         transaction.commit().expect("commit");
-        let jobs = pending_publish_jobs(journal.connection(), CHANNEL, temp.path()).expect("jobs");
+        let jobs = |only| {
+            pending_publish_jobs(journal.connection(), CHANNEL, temp.path(), only).expect("jobs")
+        };
+        assert_eq!(jobs(Some(MESSAGE)).len(), 1);
+        assert_eq!(jobs(Some(CHANNEL)).len(), 0, "another message");
+        let jobs = jobs(None);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].sender_role, "OWNER");
         assert_eq!(jobs[0].recipient_role, "INFRA");

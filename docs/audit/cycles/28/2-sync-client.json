@@ -1,0 +1,79 @@
+{
+  "summary": "The three fixes that belong to this area and were still pending review (SC26-001, SC26-002, SC27-001) hold in the current code, and their tests can fail by reading. The fresh review found two defects. Messages queued while offline within the same second are sent in the order of their random operation IDs, not in the order they were given; a follow-up can then be refused as thread_resolved and lose its text (P2). A channel rebuilt from a snapshot after an archive and restore keeps running, although every other path stops it until a deliberate start (P4). Everything here comes from reading code; nothing was built or run.",
+  "findings": [
+    {
+      "id": "SC28-001",
+      "title": "Messages queued within the same second are sent in random order, and one of them can be lost",
+      "category": "Messaging integrity and durability",
+      "location": "src/messages.rs: stage_remote (INSERT INTO outbox, about line 748), reconciliation_entries (line 1387), pending_upload_operations (line 875); replay loop in src/workers.rs queue_pass (line 4873)",
+      "evidence": "stage_remote writes outbox.created_at with strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), which has whole seconds. reconciliation_entries reads the queue with ORDER BY o.created_at, o.operation_id, and the operation ID is a random UUID (or whatever the agent chose). Nothing later restores the order: background_queue_reconcile sorts only by the time of an unanswered attempt (a stable sort, None for all new rows), prepare_queue_entries keeps the given order, and queue_pass posts the rows one after the other in it. While a profile is offline, deliver_staged answers a consented send from the local journal without a network call, so several sends in one second are normal. The server gives the sequence in the order of arrival. threads::derive_for takes the last status of a thread as its state, and validate_reply refuses any reply to a resolved thread with thread_resolved. queue_pass turns that refusal into QueueOutcome::Failed, and messages::mark_state(..., 'failed') sets payload = NULL.",
+      "reproduction": "1. Sign in, start a remote channel and take the server away, so the profile is offline. 2. As the agent that asked a question, within one second send a reply of kind status or clarification with allow_queue and then resolve the same thread with allow_queue. 3. Bring the server back. In about half of the cases the resolution has the smaller operation ID and is posted first. The reply is then refused with thread_resolved, its row becomes failed and its text is deleted. With two status replies, first `blocked` and then another marker, the same swap leaves the thread shown as blocked for everybody. By reading; not run.",
+      "root_cause": "The queue has no field that records the order in which messages were given. A time with whole seconds stands in for it, and ties are broken by a random ID.",
+      "impact": "Colleagues read an agent's messages in the wrong order for good, the derived state of a thread can be wrong, and a message whose sender was told that it is queued can be refused and lose its content only because of the order.",
+      "recommendation": "Order by the insertion order: outbox is an ordinary rowid table, so `ORDER BY o.created_at, o.rowid` in reconciliation_entries, pending_upload_operations and channel_queue_entries is enough for rows of the same second. A clock that is set back would still reorder rows; ordering by o.rowid alone avoids that too, if a resubmitted row may go to the end, as it does now through its new created_at.",
+      "tradeoffs": "None for the first form. A row that got no answer is still tried after the others on purpose, and messages with files still go through the upload path, so this does not promise a strict order across those cases.",
+      "verification": "A test that stages two consented sends with chosen operation IDs, the first one with the larger ID, in the same second (or sets both created_at to the same value) and checks the order of reconciliation_entries. It fails with the present ORDER BY.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC28-002",
+      "title": "A channel rebuilt from a snapshot keeps running after it was archived and restored",
+      "category": "Functional correctness and contracts",
+      "location": "src/sync.rs: ingest_snapshot, final page (about lines 2027 to 2062); compare ingest_events_notifying (lines 1864 to 1905)",
+      "evidence": "Only archive, restore and purge raise the generation on the server (src/server/lifecycle.rs 735 and 905, src/server/purge.rs 626). In ingest_events_notifying a raised generation or a channel_restored event sets desired_state and observed_state to stopped when the known generation is lower. In ingest_snapshot a final page with phase `open` changes the state only WHERE observed_state = 'archived'. A channel that this computer still records as running stays running and only its generation is raised. The archive and restore events lie at or below the snapshot head, so the replay of the tail never reads them. The comment there says that the binding stays stopped and only an explicit `channel start` resumes it, and docs/removal.md point 4 says that a restore requires a deliberate resume. The test a_snapshot_reporting_open_clears_an_observed_archive_without_starting begins with observed_state = 'archived', so it does not cover this. The generation in a stream hint is stored in hint_generations but not read anywhere outside a test.",
+      "reproduction": "1. A remote channel runs on computer A; A goes offline. 2. An administrator archives the channel and restores it. 3. On A, still offline, run `postquay sync repair --channel NAME`, which sets the cursor to snapshot. 4. A connects: the snapshot has phase open and a higher generation. The channel stays running, while without step 3 it would be stopped. The same happens when both changes fall between two pages of a repair: the 409 starts a new snapshot. By reading; not run.",
+      "root_cause": "The snapshot path recognises a restore only by a locally observed archive, not by the raised generation as the events path does.",
+      "impact": "The deliberate resume after a restore is skipped on this computer: agents go on sending with the new generation, and an enabled host wake can start agents. Older queued messages are still held, so nothing old is delivered. The trigger is narrow, because the server does not produce 410 cursor_expired in this release.",
+      "recommendation": "Read the known generation at the start of the transaction and, when page.generation is higher, stop the channel as the events path does. Do this on every page, not only on the last one: an earlier page already raises channels.generation, so the last page would no longer see a difference.",
+      "tradeoffs": "The computer that restored the channel has recorded the new generation already and is not stopped, as in the events path.",
+      "verification": "A test like a_snapshot_reporting_open_clears_an_observed_archive_without_starting with desired_state and observed_state = 'running' and a lower generation, once with one page and once with two pages; both must end stopped.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "A refusal counts only with an error code of the server, in one place that the JSON requests share, and downloads and the live connection apply the same rule.",
+    "A send whose outcome is unknown is settled by its receipt before anything is posted again, also after a crash (may_have_arrived), an expiry and a panic of a worker.",
+    "Replay and ingest wait for the purge probe and the retirement feed, and an inconclusive answer never counts as a clean one.",
+    "Downloads are checked by size and digest before a file gets its final name, and resume from the last written byte.",
+    "Each passing failure of a fetch has a delay and a next attempt, and one silent profile leaves places for the others."
+  ],
+  "coverage": [
+    {"module": "SC26-001", "depth": "full", "note": "Cause gone: refusal() returns InvalidResponse for a 401, 403, 404, 409 or 410 without error.code, call_with_token makes it Unavailable, and renewals go the same way. the_error_page_of_a_proxy_keeps_its_status expects an error for exactly these answers and would get an answer with a status without the rule. Every AuthError of the server carries a code."},
+    {"module": "SC26-002", "depth": "full", "note": "Cause gone by the same rule for channel fetches, tombstone probes and receipts; downloads use it in bearer_download_with and are tried again. The same test covers the 404 cases for JSON requests; the use in downloads has no case in that test."},
+    {"module": "SC27-001", "depth": "full", "note": "Cause gone: download_attachment creates the empty temp file when nothing was written, and finalize_cache still checks size and digest. The test covers size 0 and a missing body of 9 bytes; without the fix hash_file finds no file and the first case fails."},
+    {"module": "SC25-001", "depth": "full", "note": "Present: a code-less 401 or 403 on the live connection is a transport failure. The test tries both, with and without a code."},
+    {"module": "SC25-002", "depth": "partial", "note": "Present: the terminal snapshot uses the shared FIRST_VISIBLE expression. The test itself was not read."},
+    {"module": "SC24-001", "depth": "partial", "note": "Present in rehydrate_thread: only stored messages count. The test itself was not read."},
+    {"module": "Earlier SC findings (cycles 5 to 20)", "depth": "partial", "note": "The code of SC5-001, SC5-003, SC5-006, SC6-001, SC8-002, SC9-001, SC9-004, SC10-001, SC10-002, SC12-001, SC13-002, SC16-001, SC17-001, SC17-002, SC17-003, SC18-002 and SC20-001 was met while reading and is in place. Their tests were not checked one by one."},
+    {"module": "src/sync.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/workers.rs", "depth": "full", "note": "All code outside the tests, and the tests of the pending fixes."},
+    {"module": "src/client/http.rs, ws.rs, mod.rs, credential.rs", "depth": "full", "note": "All code outside the tests; of mod.rs the part from line 50."},
+    {"module": "src/profiles.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/snapshot.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/attachments.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/wake.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/sync_quarantine.rs", "depth": "full", "note": "All code outside the tests."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "The outbox, upload progress, hold and expiry functions and resubmit_commit; not the local inbox and thread code."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Scheduling, uploads, downloads, worker status, sync and queue results, publish, receipt and resubmit. Not the coordination, lifecycle and local-only commands."},
+    {"module": "src/server", "depth": "skimmed", "note": "Only what the client depends on: error codes and statuses, the events page, the download route, session errors and what raises a generation."}
+  ],
+  "checks_run": [
+    "Reading and searching the exported source with sed, grep and a file reader",
+    "Parsing this report as JSON and checking its keys against schema.json"
+  ],
+  "limitations": [
+    "Nothing was built or run, as the brief asks: no test, no server, no network. Both findings are proven by reading only.",
+    "Whether a regression test can fail was judged by reading the test and the code, not by taking the fix out.",
+    "The staging of attachments (start_attachment) and the history commands were not read in full.",
+    "The change list (review-context/changes.diff) was not read; the review is of the current code."
+  ],
+  "release_blockers": []
+}

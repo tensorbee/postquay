@@ -3093,6 +3093,33 @@ mod tests {
     }
 
     #[test]
+    fn a_nearly_full_disk_takes_no_new_upload() {
+        let mut fixture = fixture();
+        let mut input = reservation(1, "notes.txt", 10);
+        input.session_id = fixture.session_id.clone();
+        let mut at = |available| {
+            let result = reserve(
+                &mut fixture.connection,
+                &fixture.context,
+                &fixture.channel_id,
+                &input,
+                FixedClock::at(0).now(),
+                Some(Headroom {
+                    available,
+                    total: 100,
+                }),
+            );
+            let rows: i64 = fixture
+                .connection
+                .query_row("SELECT count(*) FROM uploads", [], |row| row.get(0))
+                .expect("count");
+            (result.map(|_| ()), rows)
+        };
+        assert_eq!(at(14), (Err(AuthError::InsufficientStorage), 0));
+        assert_eq!(at(30), (Ok(()), 1));
+    }
+
+    #[test]
     fn the_headroom_thresholds_refuse_bulk_at_eighty_five_percent() {
         assert!(!headroom_refuses(Headroom {
             available: 30,

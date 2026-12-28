@@ -1,0 +1,185 @@
+{
+ "summary": "No finding. The earlier fixes of this area hold in the current code, and the fresh pass over backup, self-update, doctor, the legacy share modules, the supervisor, the server check, packaging, deployment, scripts and workflows gave nothing proven that still needs a change. The review was by reading only.",
+ "findings": [],
+ "strengths": [
+  "The cutover and the import order replies with the same function, so they cannot disagree on what waits for a missing parent.",
+  "Refused or late channel starts are ended explicitly, and messages read too late are read again.",
+  "Manifests are verified over the exact signed bytes, before target, schema and replay checks.",
+  "An interrupted update is resumed from a phase journal and goes on only over the release it knows."
+ ],
+ "coverage": [
+  {
+   "module": "C27-OPS-001",
+   "depth": "full",
+   "note": "cutover::unresolved_share_ids and import::build_plan both use parents_first; compare and activation_unresolved use the same list. The test has an orphan, a reply to it and a new message in one delta, and asserts two unresolved and parity_ok, so it fails under the old rule."
+  },
+  {
+   "module": "C27-OPS-002",
+   "depth": "full",
+   "note": "Old .journal-* and .journal.restore-* files are removed after an hour; an update copy is listed before it is published. The test checks removal and keeping. The order has no test, as recorded."
+  },
+  {
+   "module": "C26-OPS-001",
+   "depth": "full",
+   "note": "Both ways to uninstall remove unfinished program files and the installer cleans up its own. Both named tests plant such files and assert that they are gone."
+  },
+  {
+   "module": "C25-OPS-002",
+   "depth": "full",
+   "note": "Covered by the same code and tests as C26-OPS-001; a foreign file in updates stays."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "The workflow refuses to publish an older release_seq; a repeat of the same files goes on. Read only."
+  },
+  {
+   "module": "ARCH27-001",
+   "depth": "full",
+   "note": "A refused start removes the waiting start and records idle; a message settled after the stop is given back for a new reading. The test covers the refused start; the second reading has no test, as recorded."
+  },
+  {
+   "module": "LC27C-01",
+   "depth": "full",
+   "note": "Same as ARCH27-001."
+  },
+  {
+   "module": "ARCH27-002",
+   "depth": "full",
+   "note": "The freeze step passes a refused start_scan through stopped_for_cutover, which records the stop and tells the caller. No test, as recorded."
+  },
+  {
+   "module": "LC27C-02",
+   "depth": "full",
+   "note": "Same as ARCH27-002."
+  },
+  {
+   "module": "LC26C-01",
+   "depth": "full",
+   "note": "A failed start at service start is recorded as frozen and tried every five seconds; the test moves the share away and back."
+  },
+  {
+   "module": "ARCH26-002",
+   "depth": "full",
+   "note": "A dropped ShareScanning ends the reader; at most eight run, and the place is given back also when the thread cannot start. The limit has no test, as recorded."
+  },
+  {
+   "module": "ARCH25-003",
+   "depth": "full",
+   "note": "Import and cutover steps end while they only read when their client is gone; the test polls both."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "partial",
+   "note": "The stop flag in file_io.rs was seen, not the whole file pool."
+  },
+  {
+   "module": "PQ-087",
+   "depth": "full",
+   "note": "Only an explicit start waits, only while manual_stop is recorded, for at most 30 seconds. The test repeats stop and start and checks that a running service is still refused at once."
+  },
+  {
+   "module": "PQ-079, ARCH-01 (deferred)",
+   "depth": "partial",
+   "note": "The recorded reasons are acceptable; the advisory itself was not looked up."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "Production code read; its tests were not all read."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Production code read; tests in part."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Read to about line 720; the small parsing helpers after it were not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Production code read except about 60 lines."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/legacy/",
+   "depth": "full",
+   "note": "Production code read; tests only where a fix names one."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the legacy, cutover and import handlers and the start lock."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read. It takes no update lock, which is a recorded limit (C6-OPS-004)."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "Scripts, unit, firewall and templates read; README from line 40."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "partial",
+   "note": "release.yml and preview.yml read."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py and verify.py read; host_pilot.py only searched for process and file calls; sync_agent_skills.py and sprint_workflow.py not read."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "Cargo.lock",
+   "depth": "skimmed",
+   "note": "All 376 external packages come from crates.io and there are 376 checksums."
+  },
+  {
+   "module": "web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Checked by script for registry and integrity. Of the entries without them, the six seen are nested under @tailwindcss/oxide-wasm32-wasi. fsevents is the only one with an install script."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "partial",
+   "note": "publishing.md, RELEASE_DECISION.md and RELEASE_CANDIDATE.md read."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "Current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, grep, cat and wc",
+  "Counted sources and checksums in Cargo.lock with grep",
+  "Parsed web/package-lock.json with Python to check registry, integrity and install scripts",
+  "Parsed this report as JSON"
+ ],
+ "limitations": [
+  "Nothing was built, tested or run: no cargo, npm, installer, workflow, deployment script, systemd, launchd, Caddy or nftables.",
+  "No network: advisories, published releases and action versions were not checked.",
+  "That the regression tests can fail was judged by reading, not by undoing a fix.",
+  "Timing and crash behaviour were traced in the code, not observed."
+ ],
+ "release_blockers": []
+}

@@ -356,7 +356,7 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Detach => "Detach: Enter confirm   Esc close",
         crate::tui::LiveView::Lifecycle => "Lifecycle: A archive   O restore   P purge   R re-read",
         crate::tui::LiveView::History => {
-            "History: L local  S server  F apply  T trim  G policy  C cancel"
+            "History: L local S server  F apply  T trim  G policy  C cancel"
         }
         crate::tui::LiveView::Wake => "Wake: D disable   R re-read   Esc close",
         crate::tui::LiveView::Updates => {
@@ -375,7 +375,7 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         Line::from("View".fg(MUTED)),
         Line::from(view_line.fg(TEXT)),
         Line::from("Confirm".fg(MUTED)),
-        Line::from(" TRANSFER   JOIN   LEAVE   DETACH   DISABLE   UPDATE   ROLLBACK".fg(TEXT)),
+        Line::from(" TRANSFER  JOIN  LEAVE  DETACH  DISABLE  UPDATE  ROLLBACK".fg(TEXT)),
         Line::from(" ACCEPT   DECLINE   CANCEL   POLICY <name> <id8> <days>".fg(TEXT)),
         Line::from(" ARCHIVE <name> <id8>   RESTORE <name> <id8>".fg(TEXT)),
         Line::from(" PURGE <name> <id8>   TRIM <name> <id8> <count>".fg(TEXT)),
@@ -1702,14 +1702,14 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(Line::from(vec![
             "Policy  ".fg(MUTED),
             format!(
-                "{} · {} · older than {}d · {} · max {} threads · {}",
+                "{} · {} · older than {} · {} · max {} threads · {}",
                 policy.scope,
                 if policy.enabled {
                     "enabled"
                 } else {
                     "disabled"
                 },
-                policy.older_than_seconds.max(0) / 86_400,
+                crate::retention::age_text(policy.older_than_seconds),
                 interval,
                 policy.max_batch_threads,
                 size_label(policy.max_batch_bytes.max(0) as u64)

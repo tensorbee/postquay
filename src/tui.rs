@@ -5392,7 +5392,7 @@ impl LiveState {
         let (enabled, older, interval, threads) = match policy {
             Some(policy) => (
                 policy.enabled,
-                format!("{}d", (policy.older_than_seconds.max(86_400) / 86_400)),
+                crate::retention::age_text(policy.older_than_seconds.max(86_400)),
                 match policy.interval_seconds {
                     86_400 => "daily".to_owned(),
                     604_800 => "weekly".to_owned(),
@@ -6248,8 +6248,13 @@ impl LiveState {
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 };
-                if older_than_seconds < 86_400 || older_than_seconds % 86_400 != 0 {
-                    form.error = "Older than must be a whole number of days.".to_owned();
+                let whole = older_than_seconds % 86_400 == 0;
+                if older_than_seconds < 86_400 || (scope == "server" && !whole) {
+                    form.error = if scope == "server" {
+                        "Older than must be a whole number of days.".to_owned()
+                    } else {
+                        "Older than must be at least one day.".to_owned()
+                    };
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
@@ -9281,7 +9286,7 @@ mod tests {
             "scope": "local",
             "channel": "remote",
             "enabled": false,
-            "older_than_seconds": 7_776_000,
+            "older_than_seconds": 129_600,
             "interval_seconds": 604_800,
             "max_batch_threads": 100,
             "max_batch_bytes": 536_870_912,
@@ -9291,12 +9296,18 @@ mod tests {
         .expect("policy");
         policy.fetched_at = Instant::now();
         state.history_policy = Some(policy);
+        assert!(text(&render(&state, 120, 40, true)).contains("older than 36h"));
         assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
         let pinned = state.coord_form.as_ref().expect("form").channel_id.clone();
         match state.handle_key(KeyCode::Enter) {
             KeyAction::Submit(OperatorAction::HistoryPolicy {
-                channel, profile, ..
+                channel,
+                profile,
+                older_than_seconds,
+                ..
             }) => {
+                // An age that is not a number of days stays as it is.
+                assert_eq!(older_than_seconds, Some(129_600));
                 assert_eq!(channel, pinned);
                 assert_ne!(channel, state.snapshot.as_ref().unwrap().channels[0].name);
                 assert!(profile.is_none());
@@ -11045,6 +11056,27 @@ mod tests {
                 "help missing {needle:?}:\n{screen}"
             );
         }
+        // The last line is there in the smallest window, whatever the view.
+        for view in [
+            LiveView::Channels,
+            LiveView::Coordinator,
+            LiveView::Handover,
+            LiveView::Transfer,
+            LiveView::Join,
+            LiveView::Departure,
+            LiveView::Detach,
+            LiveView::Lifecycle,
+            LiveView::History,
+            LiveView::Wake,
+            LiveView::Updates,
+        ] {
+            state.view = view;
+            let screen = text(&render(&state, 64, 20, true));
+            for line in ["path or token is shown", "inside a form"] {
+                assert!(screen.contains(line), "{view:?} {line}: {screen}");
+            }
+        }
+        state.view = LiveView::Channels;
         assert!(
             !screen.contains("synthetic body"),
             "the help overlay rendered content:\n{screen}"

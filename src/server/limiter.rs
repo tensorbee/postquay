@@ -103,7 +103,8 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
 }
 
 /// The client's address. A proxy on this machine (Caddy) reports the real one
-/// as the last `X-Forwarded-For` entry; any other peer is taken as it is, so a
+/// as the last `X-Forwarded-For` entry, in a line of its own or after what the
+/// client sent; any other peer is taken as it is, so a
 /// remote client cannot choose its own address. An IPv6 customer owns a whole
 /// /64 network, so that counts as one address.
 pub fn source(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
@@ -123,7 +124,9 @@ fn address(extensions: &Extensions, headers: &HeaderMap) -> IpAddr {
         return peer;
     }
     headers
-        .get("x-forwarded-for")
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.rsplit(',').next())
         .and_then(|value| value.trim().parse().ok())
@@ -173,6 +176,10 @@ mod tests {
         headers.insert("x-forwarded-for", "10.0.0.9, 192.0.2.1".parse().unwrap());
         let mut extensions = Extensions::new();
         extensions.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        assert_eq!(source(&extensions, &headers), ONE);
+        // Some proxies add a line and leave the one of the client.
+        headers.insert("x-forwarded-for", "10.0.0.9".parse().unwrap());
+        headers.append("x-forwarded-for", "192.0.2.1".parse().unwrap());
         assert_eq!(source(&extensions, &headers), ONE);
         extensions.insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 2], 9))));
         assert_eq!(source(&extensions, &headers), TWO);

@@ -528,7 +528,7 @@ fn run_daemon(
     // F-055: a batch left `running` by a crash is abandoned before serving so a
     // resumed import skips the already-committed IDs and never duplicates one.
     let _ = crate::legacy::import::abandon_running_batches(journal.connection());
-    // F-056: keep the writer frozen for every non-terminal cutover and the
+    // F-056: keep the writer frozen for every cutover from its freeze on and the
     // attachment retired after activation, so a crash cannot resume publishing.
     let _ = crate::legacy::cutover::reconcile_startup(journal.connection());
     // One dedicated supervisor thread owns every fixed launcher spawn.
@@ -5741,7 +5741,7 @@ fn files_unread() -> ErrorBody {
     ErrorBody::new(
         "service_busy",
         true,
-        "The files could not be read in time. Nothing was changed. Try again.",
+        "The files could not be read now. Nothing was changed. Try again.",
     )
 }
 
@@ -5757,7 +5757,7 @@ struct PendingChecksums {
     connection: Option<Connection>,
     /// Each file, and its answer once the file pool has taken it.
     waiting: Vec<(PathBuf, Option<ChecksumAnswer>)>,
-    done: HashMap<PathBuf, Option<(u64, String)>>,
+    done: HashMap<PathBuf, Result<(u64, String), FileFailure>>,
 }
 
 impl PendingChecksums {
@@ -5782,9 +5782,9 @@ impl PendingChecksums {
                 return true;
             };
             let result = match started.try_recv() {
-                Ok(result) => result.ok(),
+                Ok(result) => result,
                 Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Disconnected) => Err(FileFailure::Io),
             };
             done.insert(path.clone(), result);
             false
@@ -5823,7 +5823,12 @@ fn attachment_to_check(
     } else {
         return None;
     };
-    path.exists().then_some(path)
+    (!is_gone(&path)).then_some(path)
+}
+
+/// A file that cannot be looked at now may still be there.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
 }
 
 /// The local files a resolution names as evidence.
@@ -5851,15 +5856,20 @@ fn evidence_to_check(
             .ok()
             .flatten()?;
             let path = spool.file_path(row.spool_id.as_deref()?);
-            (row.origin == "local" && path.exists()).then_some(path)
+            (row.origin == "local" && !is_gone(&path)).then_some(path)
         })
         .collect()
 }
 
-/// The checksum the file pool made for this command, or `None` when the file
-/// could not be read.
-fn checksum(sync_runtime: &SyncRuntime, path: &Path) -> Option<(u64, String)> {
-    sync_runtime.checksums.get(path).cloned().flatten()
+/// The checksum the file pool made for this command, or `None` when the file is
+/// gone. One that could not be read may be intact, so that says nothing about it.
+fn checksum(sync_runtime: &SyncRuntime, path: &Path) -> Result<Option<(u64, String)>, ErrorBody> {
+    match sync_runtime.checksums.get(path) {
+        Some(Ok(found)) => Ok(Some(found.clone())),
+        // One that was gone before was not read at all.
+        Some(Err(FileFailure::Changed)) | None => Ok(None),
+        Some(Err(_)) => Err(files_unread()),
+    }
 }
 
 /// An operation ID as it is stored. A person may type it in capital letters.
@@ -5938,7 +5948,7 @@ fn check_resolution_evidence(
                     .as_deref()
                     .ok_or_else(attachments::evidence_unverified)?;
                 let path = spool.file_path(spool_id);
-                match checksum(sync_runtime, &path) {
+                match checksum(sync_runtime, &path)? {
                     Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
                         attachments::mark_verified(
                             journal.connection(),
@@ -6104,7 +6114,7 @@ fn start_hydration(
             );
             return reply(attachments::attachment_not_verified());
         };
-        if !path.exists() {
+        if is_gone(&path) {
             let _ = attachments::mark_corrupt(
                 journal.connection(),
                 &context.channel_id,
@@ -6115,7 +6125,11 @@ fn start_hydration(
             );
             return reply(attachments::attachment_not_verified());
         }
-        match checksum(sync_runtime, &path) {
+        let found = match checksum(sync_runtime, &path) {
+            Ok(found) => found,
+            Err(error) => return reply(error),
+        };
+        match found {
             Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {
                 let _ = attachments::mark_verified(
                     journal.connection(),
@@ -6191,7 +6205,7 @@ fn start_hydration(
                 );
                 return reply(attachments::attachment_not_verified());
             };
-            if !path.exists() {
+            if is_gone(&path) {
                 let _ = attachments::mark_corrupt(
                     journal.connection(),
                     &context.channel_id,
@@ -6205,7 +6219,11 @@ fn start_hydration(
             // Re-hash the cached file on the file pool. A file that changed
             // since verification is quarantined/recorded and refused, never
             // returned as verified (S5-R3, S5-R5).
-            match checksum(sync_runtime, &path) {
+            let found = match checksum(sync_runtime, &path) {
+                Ok(found) => found,
+                Err(error) => return reply(error),
+            };
+            match found {
                 Some((size, sha256)) if size == row.size_bytes && sha256 == row.sha256 => {}
                 Some((size, _)) => {
                     // A cache file that changed after verification is corrupt
@@ -7729,6 +7747,9 @@ fn dispatch_async(
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
                 let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
+                    return Err(import_running());
+                }
                 let Some(row) = crate::legacy::cutover::open_cutover(
                     journal.connection(),
                     &resolved.channel_id,
@@ -7796,6 +7817,9 @@ fn dispatch_async(
                 };
                 let channel = field(value, "channel")?;
                 let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
+                    return Err(import_running());
+                }
                 let Some(row) = crate::legacy::cutover::open_cutover(
                     journal.connection(),
                     &resolved.channel_id,
@@ -8017,6 +8041,7 @@ fn dispatch_async(
                         journal.connection(),
                         channel_id,
                         spool_dir.root(),
+                        None,
                     ) {
                         runtime.reconcile(channel_id, jobs);
                     }
@@ -9444,9 +9469,20 @@ fn legacy_publish_after_commit(
     if !crate::legacy::adapter::is_attached(journal.connection(), channel_id).unwrap_or(false) {
         return;
     }
-    if let Ok(jobs) =
-        crate::legacy::adapter::pending_publish_jobs(journal.connection(), channel_id, spool.root())
-    {
+    // What waits already is with the adapter, or comes with its next start.
+    let Some(message_id) = envelope
+        .data
+        .as_ref()
+        .and_then(|data| data["message_id"].as_str())
+    else {
+        return;
+    };
+    if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
+        journal.connection(),
+        channel_id,
+        spool.root(),
+        Some(message_id),
+    ) {
         legacy.reconcile(channel_id, jobs);
     }
 }
@@ -9507,6 +9543,7 @@ fn start_legacy_adapters(
                     journal.connection(),
                     &row.channel_id,
                     spool_root,
+                    None,
                 ) {
                     legacy.reconcile(&row.channel_id, jobs);
                 }
@@ -9694,6 +9731,7 @@ fn apply_legacy_events(
                     journal.connection(),
                     &channel_id,
                     spool_dir.root(),
+                    None,
                 ) {
                     legacy.reconcile(&channel_id, jobs);
                 }
@@ -32227,8 +32265,42 @@ mod tests {
         );
         assert_eq!(harness.count("messages"), 2, "no resolution was written");
 
-        // Restoring the bytes lets the same evidence commit.
+        // One that cannot be read now may be intact, so it is not marked. A folder
+        // can be opened and not read, like a file on a bad disk.
         std::fs::write(&path, b"evidence bytes").expect("restore spool");
+        let state = |harness: &Harness| -> String {
+            let connection = harness.journal.connection();
+            connection
+                .query_row(
+                    "SELECT verification_state FROM message_attachments",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("state")
+        };
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE message_attachments SET verification_state = 'verified', error = NULL",
+                [],
+            )
+            .expect("verified");
+        let aside = path.with_extension("aside");
+        std::fs::rename(&path, &aside).expect("aside");
+        std::fs::create_dir(&path).expect("folder");
+        let evidence = json!([{"message_id": root_id, "file_id": 1}]);
+        let refused = harness.resolve(&capability, &answer_id, evidence.clone());
+        assert!(refused.error.expect("refused").retryable);
+        assert_eq!(state(&harness), "verified");
+        // One that is gone is.
+        std::fs::remove_dir(&path).expect("no folder");
+        let refused = harness.resolve(&capability, &answer_id, evidence);
+        assert_eq!(refused.error.expect("refused").code, "evidence_unverified");
+        assert_eq!(state(&harness), "corrupt");
+
+        // Restoring the bytes lets the same evidence commit.
+        std::fs::rename(&aside, &path).expect("restore spool");
         let resolved = harness.resolve(
             &capability,
             &answer_id,

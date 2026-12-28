@@ -793,72 +793,79 @@ fn history_apply_and_retrieve_validate_their_exact_spellings() {
     let thread = Uuid::new_v4().to_string();
     let preview = Uuid::new_v4().to_string();
 
-    for args in [
-        &["history", "apply", "--preview", preview.as_str()][..],
-        &["history", "apply", "--json"][..],
-        &["history", "apply", "--preview", "not-a-uuid", "--json"][..],
-        &[
-            "history",
-            "apply",
-            "--preview",
-            preview.as_str(),
-            "--yes",
-            "--json",
-        ][..],
+    for (expected, args) in [
+        (
+            "json_required",
+            &["history", "apply", "--preview", preview.as_str()][..],
+        ),
+        ("invalid_request", &["history", "apply", "--json"][..]),
+        (
+            "invalid_request",
+            &["history", "apply", "--preview", "not-a-uuid", "--json"][..],
+        ),
+        (
+            "unsupported_command",
+            &[
+                "history",
+                "apply",
+                "--preview",
+                preview.as_str(),
+                "--yes",
+                "--json",
+            ][..],
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let code = envelope(&output)["error"]["code"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
-            "{args:?} gave {code}"
-        );
+        assert_eq!(envelope(&output)["error"]["code"], expected, "{args:?}");
     }
 
-    for args in [
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            thread.as_str(),
-        ][..],
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            thread.as_str(),
-            "--json",
-            "--before",
-            "2026-01-01T00:00:00Z",
-        ][..],
-        &["history", "retrieve", "--channel", "pilot", "--json"][..],
-        &[
-            "history",
-            "retrieve",
-            "--channel",
-            "pilot",
-            "--thread",
-            "not-a-uuid",
-            "--json",
-        ][..],
+    for (expected, args) in [
+        (
+            "json_required",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                thread.as_str(),
+            ][..],
+        ),
+        (
+            "unsupported_command",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                thread.as_str(),
+                "--json",
+                "--before",
+                "2026-01-01T00:00:00Z",
+            ][..],
+        ),
+        (
+            "invalid_request",
+            &["history", "retrieve", "--channel", "pilot", "--json"][..],
+        ),
+        (
+            "invalid_request",
+            &[
+                "history",
+                "retrieve",
+                "--channel",
+                "pilot",
+                "--thread",
+                "not-a-uuid",
+                "--json",
+            ][..],
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let code = envelope(&output)["error"]["code"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            code == "json_required" || code == "invalid_request" || code == "unsupported_command",
-            "{args:?} gave {code}"
-        );
+        assert_eq!(envelope(&output)["error"]["code"], expected, "{args:?}");
     }
 
     // Valid spellings reach IPC; without a daemon the service is unavailable.

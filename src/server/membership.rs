@@ -2468,6 +2468,25 @@ mod tests {
             agent_name: "late".to_owned(),
         };
         let channel_id = &open.channel.channel_id;
+        // All who ever were here keep their names, so they have a limit too.
+        connection
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                 INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 SELECT printf('%08x-0000-4000-8000-000000000000', i), ?1, ?2, 'retired',
+                        '2026-01-01T00:00:00Z' FROM n",
+                params![channel_id, fixture.admin.account_id, MAX_AGENTS_EVER],
+            )
+            .expect("retired agents");
+        let member = &fixture.member;
+        let refused = join_channel(&mut connection, member, channel_id, &late, now(1_200));
+        assert_eq!(refused.expect_err("full"), AuthError::ChannelFull);
+        connection
+            .execute(
+                "DELETE FROM channel_agents WHERE agent_id LIKE '%-0000-4000-8000-000000000000'",
+                [],
+            )
+            .expect("fewer");
         join_channel(
             &mut connection,
             &fixture.member,

@@ -170,8 +170,14 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// Whether a service runs that will take a command. One that was told to stop
+/// refuses everything for a moment, or closes the connection.
 fn service_answers() -> bool {
-    !matches!(service::snapshot(), Err(service::ServiceError::Unavailable))
+    match service::snapshot() {
+        Ok(answer) => error_code(&answer) != "service_unavailable",
+        Err(service::ServiceError::Unavailable | service::ServiceError::Io(_)) => false,
+        Err(_) => true,
+    }
 }
 
 /// Make sure the local service is running, starting it in the background if
@@ -189,13 +195,20 @@ fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
     }
     let program =
         std::env::current_exe().map_err(|_| service_failure(service::ServiceError::Unavailable))?;
-    service::background_start(&program)
+    let mut started = service::background_start(&program)
         .spawn()
         .map_err(|_| service_failure(service::ServiceError::Unavailable))?;
-    let deadline = Instant::now() + SERVICE_START_WAIT;
+    // It may first wait for the service that was stopped just before.
+    let mut deadline = Instant::now() + crate::self_update::STOP_TIMEOUT + SERVICE_START_WAIT;
+    let mut ended = false;
     while Instant::now() < deadline {
         if service_answers() {
             return Ok(());
+        }
+        // Another one was faster, a new release took over, or it cannot start.
+        if !ended && matches!(started.try_wait(), Ok(Some(_))) {
+            ended = true;
+            deadline = Instant::now() + SERVICE_START_WAIT;
         }
         std::thread::sleep(Duration::from_millis(100));
     }

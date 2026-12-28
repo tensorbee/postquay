@@ -22,16 +22,17 @@ F-046 implements the authorised server trim on server schema 014. `trim_jobs` is
 
 ## Preview and commit
 
-In the terminal, select History then Free space here or Trim server history. Always show the scope, immutable channel ID, cutoff, retained reasons, candidate thread and message counts, unique reclaimable bytes, estimated delay, active backup retention and disconnected devices. An empty preview is a no-op. The following commands describe the proposed operator surface.
+In the terminal, select History then Free space here or Trim server history. Always show the scope, immutable channel ID, cutoff, retained reasons, candidate thread and message counts, unique reclaimable bytes, estimated delay, active backup retention and disconnected devices. An empty preview is a no-op. The commands are:
 
 ```console
-postquay history preview --channel CHANNEL_ID --scope local --older-than 90d
-postquay history preview --channel CHANNEL_ID --scope server --before 2026-01-01T00:00:00Z
-postquay history apply --preview PREVIEW_ID
+postquay history preview --channel CHANNEL_ID --scope local --older-than 90d --json
+postquay history preview --profile NAME --channel CHANNEL_ID --scope server \
+    --before 2026-01-01T00:00:00Z --json
+postquay history apply --preview PREVIEW_ID --json
 postquay history apply --profile NAME --channel CHANNEL_ID --preview PREVIEW_ID \
-    --confirm "TRIM NAME ID8 COUNT"
-postquay history status JOB_ID
-postquay history cancel JOB_ID
+    --confirm "TRIM NAME ID8 COUNT" --json
+postquay history status JOB_ID --json
+postquay history cancel JOB_ID --json
 ```
 
 Bind the preview to actor, scope, device where applicable, channel generation, policy revision, high-water sequence, eligible IDs, cutoff and expiry. A server action requires fresh authentication and explicit confirmation naming the channel and count. Keep this outside the agent API. A scheduled server job needs a separate, revocable standing policy with a minimum age and maximum batch size. Pause on unexpected volume or an expired grant. Never queue a server deletion offline.

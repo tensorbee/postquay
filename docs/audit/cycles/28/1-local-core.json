@@ -1,0 +1,207 @@
+{
+ "summary": "No finding still needs a change in src/messages.rs (non-test code) and src/service.rs lines 1-4127. The earlier fixes that concern this code were checked in the current source and hold. By reading alone: nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "Messages, events, outbox, attachment and publication rows of a local send commit in one transaction.",
+  "A send in doubt is only settled by its receipt, and the mark follows it through expiry, hold, quarantine and resubmit.",
+  "The service thread is the only journal writer; pending work, uploads, waits and background work each have a limit, with places kept for commands and for other profiles.",
+  "At shutdown unanswered sends become uncertain and each waiting caller gets an answer.",
+  "New kinds of remote work must be classified, because the matches have no default arm."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Non-test code, lines 1-4358, read completely. Of its tests only messages_that_are_only_here_are_listed_last and the start of the next one were read; other names were only located."
+  },
+  {
+   "module": "src/service.rs lines 1-4127",
+   "depth": "full",
+   "note": "Read completely: errors, start and stop, run_daemon, daemon_loop, shutdown, the threads that read and answer, client functions and budgets, DeferredKind, PendingAttach."
+  },
+  {
+   "module": "src/service.rs lines 4128-22084",
+   "depth": "partial",
+   "note": "Only to follow calls: PendingWait and the end of hydration, most of PendingUpload, resume_uploads, late and cut-off results, send and reply dispatch, deliver_staged, submit_publish, effect recording and settling, Publish/Receipt/QueueReconcile results, queue pass, lease renewals, effect reports, heartbeats, wait_command. The rest was not read."
+  },
+  {
+   "module": "src/service.rs tests",
+   "depth": "partial",
+   "note": "Only the tests named in the entries below."
+  },
+  {
+   "module": "src/claims.rs",
+   "depth": "partial",
+   "note": "end_lapsed, renew, forget_effect, held_by_active_lease, drop_uncertain_effect and the test of end_lapsed."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "release, reclaim, the start of sweep, pending_ids, unreferenced_staged in part."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "The event_sequence triggers, needed for the order of inbox and thread."
+  },
+  {
+   "module": "src/lifecycle.rs",
+   "depth": "partial",
+   "note": "Lines 1-190, for the wait after a stop."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "Only the places that stop the service, hold its lock or wait for it."
+  },
+  {
+   "module": "src/journal.rs, src/bindings.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Not part of this pass; only single lines were seen in searches."
+  },
+  {
+   "module": "LC27-01",
+   "depth": "full",
+   "note": "PendingWait answers position_lost when the addressed head is below after_seq; inbox and thread refuse such a cursor with cursor_expired. tests/agent_wait.rs and messages_that_are_only_here_are_listed_last assert both and would fail without it. The stated limit is accurate."
+  },
+  {
+   "module": "LC27B-01",
+   "depth": "partial",
+   "note": "One expression, sync::FIRST_VISIBLE, is used by sync, snapshot and bindings. Its test was not read."
+  },
+  {
+   "module": "LC27D-01",
+   "depth": "full",
+   "note": "forget_effect runs only for the first note and only for a code that ends the lease, and deletes only phase intent. The test covers the three cases."
+  },
+  {
+   "module": "LC27D-02",
+   "depth": "full",
+   "note": "end_lapsed takes the later of the server's end and the local time of the grant or renewal, plus 600 s; a lease lasts 120 s, so a clock far ahead no longer ends a live one. The test has that case."
+  },
+  {
+   "module": "LC26D-01",
+   "depth": "full",
+   "note": "end_lapsed runs at start, with each heartbeat and before the decision about a refused resolution. The heartbeat call itself has no test that I saw."
+  },
+  {
+   "module": "LC26-01",
+   "depth": "full",
+   "note": "Messages without an event come after the others by row, marked only_here, and --open leaves them out; paging across the border is covered by the test."
+  },
+  {
+   "module": "LC26D-02",
+   "depth": "partial",
+   "note": "cut_off names the operation and adds may_have_happened for every kind that changes the server; used in the shutdown path. The test was only located."
+  },
+  {
+   "module": "PQ-087",
+   "depth": "full",
+   "note": "Only an explicit start waits, at most 30 s, and only while manual_stop is stored; a running service clears it, so a second start is refused at once. The test asserts both. Interaction with update and uninstall, which hold the same lock, was followed and found sound."
+  },
+  {
+   "module": "LC25-01",
+   "depth": "full",
+   "note": "queue_values limits each kind to 200 and expired to 50, with totals and more."
+  },
+  {
+   "module": "LC25D-01",
+   "depth": "full",
+   "note": "A refused decision keeps the entry while the lease is active here and drops it only otherwise."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "thread pages by count and by size, always returns at least one message and continues after the last one included."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "full",
+   "note": "move_to_held leaves a row that already failed alone."
+  },
+  {
+   "module": "LC24C-03",
+   "depth": "partial",
+   "note": "operation_of and changes_the_server have no default arm. The test was only located."
+  },
+  {
+   "module": "LC23-01",
+   "depth": "full",
+   "note": "deliver_staged and the queue pass both skip what is in being_sent, which is recomputed before each use."
+  },
+  {
+   "module": "LC22-01",
+   "depth": "full",
+   "note": "may_have_arrived covers outbox, held_drafts and sync_quarantine, and is read before the row is deleted."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "doubt_operation and mark_unanswered turn an expired row into an uncertain one."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "mark_refused keeps a send in doubt uncertain, also in the upload path."
+  },
+  {
+   "module": "LC17-01",
+   "depth": "full",
+   "note": "The refusal being_sent is in deliver_staged; an uncertain send is only looked up."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "full",
+   "note": "expire_queued makes a row uncertain when it may have arrived and all its files are there, before it fails the others."
+  },
+  {
+   "module": "LC11-01",
+   "depth": "full",
+   "note": "The remote path gives up its list of copies after the commit. In the local path the foreign key ON DELETE RESTRICT on message_attachments.spool_id prevents the same loss."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "full",
+   "note": "resubmit_commit keeps the operation ID and the message ID."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "full",
+   "note": "accept_held settles a draft that is in the outbox already through ON CONFLICT."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "full",
+   "note": "receipt answers held or quarantined, a repeat answers send_held after comparing the digest."
+  },
+  {
+   "module": "LC3-06",
+   "depth": "full",
+   "note": "operation_in_use checks outbox, held_drafts and sync_quarantine, for remote and local sends."
+  },
+  {
+   "module": "PQ-005",
+   "depth": "full",
+   "note": "complete_progress changes one manifest entry only."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "full",
+   "note": "validate_local_reply returns early for a known operation, and publish answers with its receipt or a conflict."
+  }
+ ],
+ "checks_run": [
+  "Read the source and tests with sed and grep only",
+  "Checked that this report parses as JSON and has the required keys"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured. That the regression tests can fail was judged from their text, and several were only located, as noted in coverage.",
+  "Earlier findings of the local core that are not listed in coverage were not verified by this pass.",
+  "review-context/changes.diff was not read or searched; findings.md was read as rows, partly cut to their first few hundred characters.",
+  "Races between threads were judged from the order of the code, not provoked.",
+  "While reading findings.md, output that was too long was saved by the tool under the user's home directory. Those files were not opened.",
+  "A listing of the report folder showed names of earlier reports. None was opened.",
+  "One command created and at once removed an empty file /tmp/.unused, which the rules do not allow."
+ ],
+ "release_blockers": []
+}

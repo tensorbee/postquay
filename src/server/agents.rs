@@ -403,6 +403,7 @@ pub fn assign(
         .query_row(
             "SELECT d.device_id FROM devices d
              WHERE d.account_id = ?1 AND d.revoked_at IS NULL
+               AND COALESCE(d.platform, '') <> 'web'
                AND EXISTS (SELECT 1 FROM device_org_grants g
                            WHERE g.device_id = d.device_id
                              AND g.org_id = ?2 AND g.account_id = ?1
@@ -953,6 +954,24 @@ mod tests {
     fn assign_transfers_access_and_ends_sessions() {
         let mut connection = migrated_connection();
         let fixture = fixture(&mut connection);
+        // A browser runs no agent.
+        connection
+            .execute(
+                "UPDATE devices SET platform = 'web' WHERE account_id = ?1",
+                [&fixture.second_account],
+            )
+            .expect("browser");
+        let input = AssignAgentInput {
+            account_id: fixture.second_account.clone(),
+            operation_id: Uuid::new_v4().to_string(),
+        };
+        let (channel, agent) = (&fixture.channel_id, &fixture.member_agent);
+        let now = FixedClock::at(T0).now();
+        let refused = assign(&mut connection, &fixture.admin, channel, agent, &input, now);
+        assert_eq!(refused.unwrap_err(), AuthError::NoEligibleDevice);
+        connection
+            .execute("UPDATE devices SET platform = NULL", [])
+            .expect("computer");
         // Open a session for the member's agent.
         let session = crate::server::sessions::create_session(
             &mut connection,

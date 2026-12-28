@@ -374,6 +374,17 @@ pub fn parse_age_seconds(text: &str) -> Option<u64> {
     Some(seconds)
 }
 
+/// The shortest exact text that `parse_age_seconds` reads as this age.
+pub fn age_text(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    for (unit, name) in [(86_400, 'd'), (3_600, 'h'), (60, 'm')] {
+        if seconds % unit == 0 {
+            return format!("{}{name}", seconds / unit);
+        }
+    }
+    format!("{seconds}s")
+}
+
 /// Format a UTC instant in the host's local time. The preview reports both so
 /// an operator does not mistake a UTC boundary for a local one. Platforms that
 /// cannot expose a local zone return `None`; the caller then shows UTC only.

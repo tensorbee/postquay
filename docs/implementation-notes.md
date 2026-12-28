@@ -95,10 +95,10 @@ Snapshots are bounded before materializing history: up to 100 channels, 10 bindi
 ### Project-local skills (F-050)
 
 ```console
-postquay skills plan --host all --project .
-postquay skills install --host codex --project .
-postquay skills update --host codex --project .
-postquay skills uninstall --host codex --project .
+postquay skills plan --host all --project . --json
+postquay skills install --host codex --project . --json
+postquay skills update --host codex --project . --json
+postquay skills uninstall --host codex --project . --json
 ```
 
 `postquay skills plan|install|update|uninstall` writes the bundled `postquay` and `postquay-coordinator` skills into one project's host discovery roots: `.agents/skills` for Codex, Antigravity and OpenCode (one shared copy), `.claude/skills` for Claude Code and `.omp/skills` for OMP. It never installs into a user-global host directory, needs no daemon and writes no journal, so it works with the service stopped. `--host` is `codex`, `antigravity`, `opencode`, `claude-code`, `omp` or `all`; without it, `plan` and `install` use the roots already present in the project (`host_required`, exit 2, when there is none), while `update` and `uninstall` use the roots recorded in the manifest. Ownership is recorded in `.postquay/skills.json` (owner-only, mode 0600 on Unix) with a SHA-256 per file and the bundle version `0.1.0+<12 hex>`; no marker is written inside `SKILL.md`. `plan` writes nothing, not even `.postquay`, and reports target paths, per-file state (`missing`, `unchanged`, `update_available`, `modified`, `unmanaged`) and a bounded diff for a changed managed file. An edited or unmanaged target refuses `skill_conflict` (exit 6) and the whole run writes nothing until `--force` overwrites and adopts it; `uninstall` removes only files whose digest still matches, preserves an edited or unmanaged file, and keeps a shared root while another host is still registered. A missing or corrupt manifest refuses `skill_unmanaged` (exit 2). Writes are temp-file-plus-rename; a symlinked or reparse-point root or target, an absolute or `..` target and a `--project` containing `..` are refused `invalid_project` (exit 2) before any write, and all four commands are refused inside an approved agent session with `operator_forbidden` (exit 5). The tests use disposable temp projects only and never install into this repository (S9-R4); native macOS and Windows path acceptance is deferred to F-065 and the code is cross-checked with strict Clippy on both targets.

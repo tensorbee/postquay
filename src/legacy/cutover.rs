@@ -613,8 +613,8 @@ pub fn close_on_detach(connection: &Connection, channel_id: &str) -> Result<usiz
     Ok(1)
 }
 
-/// Keep this device's writer frozen for every non-terminal cutover at daemon
-/// start. A crash between freeze and activation therefore cannot resume
+/// Keep this device's writer frozen for every cutover from its freeze on at
+/// daemon start. One that is only planned has stopped nothing. A crash between freeze and activation therefore cannot resume
 /// publishing, and a crash after activation cannot restart the adapter.
 pub fn reconcile_startup(connection: &Connection) -> Result<usize, ErrorBody> {
     let mut statement = connection
@@ -643,6 +643,17 @@ pub fn reconcile_startup(connection: &Connection) -> Result<usize, ErrorBody> {
                      SET state = 'retired', freeze_reason = NULL, last_error = NULL,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1",
+                    params![channel_id],
+                )
+                .map_err(|_| journal_error())?;
+        } else if state == STATE_PLANNED {
+            // An earlier version froze it here.
+            connection
+                .execute(
+                    "UPDATE legacy_attachments
+                     SET state = 'idle', freeze_reason = NULL,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE channel_id = ?1 AND freeze_reason = 'cutover'",
                     params![channel_id],
                 )
                 .map_err(|_| journal_error())?;

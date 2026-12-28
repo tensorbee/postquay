@@ -1,0 +1,190 @@
+{
+ "summary": "The server security area is sound. The four earlier fixes that were waiting for review hold, and their tests can fail. Two small new findings (P4): an agent can be handed to a person who has only a browser, and the address limits trust the wrong header line behind a proxy that adds its own.",
+ "findings": [
+  {
+   "id": "4SS28-001",
+   "title": "An agent can be handed to a person who has only a web browser",
+   "category": "identity and authorization",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/agents.rs, assign(), the query for `target_device` (about line 398); compare src/server/lifecycle.rs computers() and src/server/web/api.rs list_people()",
+   "evidence": "assign() takes the most recently seen unrevoked device of the target account with an active organisation grant and refuses `no_eligible_device` if there is none. It does not look at devices.platform. A password or passkey sign-in creates exactly such a row: web/sessions.rs resolves a device with platform 'web' and calls tenancy::ensure_device_grant. The other places that mean a computer exclude it: lifecycle.rs computers() and has_computer in web/api.rs both use COALESCE(d.platform,'') <> 'web'.",
+   "reproduction": "By reading, not run. 1. Invite B and let B only choose a password in the browser, never connecting a computer; People shows 'no computer connected'. 2. As organisation administrator call POST /v1/channels/{id}/agents/{agent}/assign (`postquay agent assign`) with B's account_id. 3. The answer is 200 instead of 409 no_eligible_device. channel_memberships.device_id now names the 'Web browser' device. The same row is also chosen over a real computer whenever the browser was seen last.",
+   "root_cause": "The device query of assign() is older than browser devices and did not get the platform condition that the fix of 4SS25-001 gave to the lists of computers.",
+   "impact": "The guard that should stop this handover does not. The old holder's sessions, role lease and claims end and the agent belongs to somebody who has nothing it can run on. Assigning it back in a from_join channel sets visible_from_seq to the current head + 1, so the earlier holder no longer reads the older messages through it. The coordination view shows 'Web browser' as the computer of the agent until it opens a session. No access is gained by anyone the administrator did not name.",
+   "recommendation": "Add AND COALESCE(d.platform, '') <> 'web' to the target_device query.",
+   "tradeoffs": "An administrator can no longer hand an agent to a person before that person connects a computer. That is what the documents already say.",
+   "verification": "Extend the no_eligible_device unit test in agents.rs with an account whose only granted device has platform 'web' (expect NoEligibleDevice and an unchanged membership), and one with a computer plus a browser seen later (expect the computer)."
+  },
+  {
+   "id": "4SS28-002",
+   "title": "Behind a proxy that adds its own X-Forwarded-For line, a client chooses the address it is counted under",
+   "category": "trust boundaries",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/limiter.rs, address() (about line 125)",
+   "evidence": "address() reads headers.get(\"x-forwarded-for\"), which is the first header line only, and takes the last entry of that line. The comment of source() promises that a remote client cannot choose its own address. A proxy may add a second line instead of extending the first; HAProxy's `option forwardfor` does. The client's own line is then the first one and is believed. The supplied Caddyfile is safe, because Caddy does not pass on what an untrusted client sent. The operator guide allows for another proxy and names no condition for this header.",
+   "reproduction": "By reading, not run. Send a request from a loopback peer with two header lines, X-Forwarded-For: 10.0.0.9 (from the client) and then X-Forwarded-For: 192.0.2.1 (from the proxy). source() gives 10.0.0.9. A client that changes its line for each request is never counted twice under one address.",
+   "root_cause": "Several lines of one header are not treated as one list.",
+   "impact": "Only with such a proxy on the same machine: the limits per address on wrong codes, keys and sign-in starts can be avoided, or used up in the name of another address. The limit of wrong passwords per person does not depend on the address, and codes and keys are too long to guess, so this removes a second line of defence and opens no account.",
+   "recommendation": "Use the last line: headers.get_all(\"x-forwarded-for\").iter().next_back(), then its last entry as now.",
+   "tradeoffs": "None known; one line gives the same result as before.",
+   "verification": "Extend only_a_local_proxy_can_name_the_source with an appended second line and expect the address of the second."
+  }
+ ],
+ "strengths": [
+  "Changes check membership, role and device again inside the transaction that writes, and browser changes check the session there too.",
+  "Trim and purge bind preview, phrase and approval to the exact set, check the operator's rights before each batch, and announce what was deleted even when a job ends early.",
+  "Tokens, codes and keys are stored only as hashes, and other organisations get one uniform 404.",
+  "The web app renders messages as plain text under a strict content policy and keeps each page bound to the sign-in it was loaded with."
+ ],
+ "coverage": [
+  {
+   "module": "4SS23-001",
+   "depth": "full",
+   "note": "Verified in code: purge.rs step() returns Held for requested, revoking, draining, inventory and deleting, also for a failed job that would resume there. pending_jobs skips held jobs except at start or on a request. The unit test asserts Held, the stored phase and the resumption, and the restart test in tests/server_purge.rs waits for waiting_on legal_hold; both would fail without the hold."
+  },
+  {
+   "module": "4SS24-001",
+   "depth": "full",
+   "note": "sweep_plan leaves out stage files of an unfinished purge and blobs of a purging channel, and remove_unrecorded_blobs skips a channel with an unfinished purge. docs/retention.md does say that files of already retired messages still go under a hold."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "Verified: retention.rs devices(), the lifecycle preview and status all use lifecycle::computers(), which excludes platform 'web'. tests/server_retention.rs adds a granted browser and expects 2 devices, so it can fail. A different query with the same gap is 4SS28-001."
+  },
+  {
+   "module": "4SS26-001",
+   "depth": "full",
+   "note": "Verified: parse_exchange refuses 'web' in any case and with spaces, resolve_device keeps browsers and computers apart, and PATCH of a device changes only its label. The test sends 'web' and ' Web ' and then an ordinary exchange."
+  },
+  {
+   "module": "4SS27-001",
+   "depth": "full",
+   "note": "Verified: validate_origin limits a domain to letters, digits, '.', '-' and '_', and the join script checks origin and code again. The test holds quote, command substitution, double quote and backtick cases."
+  },
+  {
+   "module": "Other 4SS2 to 4SS23 ids already independently verified",
+   "depth": "partial",
+   "note": "For many of them the fix was seen in the current code while reading (among others 4SS2-003, 4SS2-004, 4SS3-001, 4SS3-002, 4SS6-006, 4SS7-004, 4SS8-001, 4SS8-003, 4SS9-002, 4SS9-003, 4SS10-001 to 003, 4SS11-001 to 003, 4SS13-001, 4SS14-001, 4SS15-001, 4SS16-002, 4SS17-001, 4SS17-002, 4SS18-001, 4SS18-002, 4SS20-002, 4SS21-001, 4SS22-001, 4SS23-002). Their tests were not read again."
+  },
+  {
+   "module": "src/server/{people,tenancy,membership,invitations,approvals,limiter,http,lifecycle,account_leave,mod}.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "full",
+   "note": "Non-test code, and the legal hold test."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Non-test code (lines 1 to 4321)."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "Non-test code of tokens, extractor, config and mod."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "Non-test code of mod, sessions, api, passwords and passkeys."
+  },
+  {
+   "module": "src/server/routes/{admin,org,invitations,uploads,channels,lifecycle,sessions,messages}.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/{stream,context}.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "web/src sign-in, session, api, approvals, channels, people, computers, settings",
+   "depth": "full",
+   "note": "Message text is rendered as React text; no raw HTML, no links built from message content, and `next` accepts only own paths."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Codes, statuses and most descriptions; the end of the description table and the response bodies were not read."
+  },
+  {
+   "module": "src/server/routes/retention.rs",
+   "depth": "partial",
+   "note": "All but the end of the trim parser and the trim and cancel handlers."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "partial",
+   "note": "Event and snapshot pages, visibility and markers of deleted messages; the constants at the top were not read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, quota, session check, download, stream recheck, leases and sweep; chunk, completion and publishing were not read in this pass."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "partial",
+   "note": "Session creation, heartbeat, end, attribution and device label."
+  },
+  {
+   "module": "src/server/{agents,roster}.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/routes/{claims,coordination,transitions}.rs",
+   "depth": "skimmed",
+   "note": "Only searched for handlers and allowed fields."
+  },
+  {
+   "module": "src/server/{coordination,claims,messages}.rs",
+   "depth": "skimmed",
+   "note": "Only the receipt lookups, the list of eligible agents and calls from this area."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile, server.toml and firewall templates; deny.toml. The scripts were not read."
+  },
+  {
+   "module": "src/server/schema files 012 to 017",
+   "depth": "not_read",
+   "note": "Triggers were judged from the code that depends on them and the documents."
+  },
+  {
+   "module": "web/src/components/ui and the web test files",
+   "depth": "not_read",
+   "note": ""
+  }
+ ],
+ "checks_run": [
+  "Static reading and text search of the checkout only",
+  "The report was parsed as JSON and its fields were compared with the schema by a short script"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, browser, network, git or docker. The results in review-context/evidence.md were not checked.",
+  "Both findings follow from reading the code. The behaviour of HAProxy in 4SS28-002 comes from general knowledge, not from a test.",
+  "Parts listed as partial, skimmed or not_read may hold problems this pass could not see.",
+  "One slip against the rules of the brief: an empty scratch file, /tmp/.x, was created and deleted at once in the same command. Nothing else was written besides this report."
+ ],
+ "release_blockers": []
+}

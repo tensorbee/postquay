@@ -1188,6 +1188,11 @@ fn run_drill() {
         .find(|check| check["name"].as_str() == Some("disk_headroom"))
         .expect("disk_headroom check");
     assert_eq!(disk_headroom["ok"].as_bool(), Some(true));
+    let limits = "alert at 70%, bulk uploads refused with insufficient_storage at 85%";
+    assert!(
+        disk_headroom.to_string().contains(limits),
+        "{disk_headroom}"
+    );
     let disk_limit = json!({
         "alert_percent": 70,
         "refuse_percent": 85,

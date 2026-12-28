@@ -348,7 +348,7 @@ pub struct SyncRuntime {
     /// The same for imports and cutovers from the old message folder.
     pub imports_full: bool,
     /// Checksums the file pool made for the command being answered now.
-    pub checksums: HashMap<std::path::PathBuf, Option<(u64, String)>>,
+    pub checksums: HashMap<std::path::PathBuf, Result<(u64, String), crate::file_io::FileFailure>>,
     /// Channels that must be probed for a purge tombstone before any queue
     /// replay (F-042, S7-R8). Filled at start, reconnect and re-login.
     pub purge_due: std::collections::HashSet<String>,
@@ -2020,6 +2020,24 @@ pub fn ingest_snapshot(
             ],
         )
         .map_err(|_| journal_error())?;
+    // Only an archive, a restore or a removal raises the generation. The events
+    // of it lie before the snapshot, so stop here, on whichever page shows it.
+    let raised = transaction
+        .execute(
+            "UPDATE channels
+             SET desired_state = 'stopped', observed_state = 'stopped',
+                 last_error = NULL, updated_at = ?2
+             WHERE channel_id = ?1 AND generation < ?3",
+            params![channel_id, now_text(), page.generation],
+        )
+        .map_err(|_| journal_error())?;
+    if raised > 0 {
+        crate::messages::hold_older_generation_in_transaction(
+            &transaction,
+            channel_id,
+            page.generation,
+        )?;
+    }
     // The final page carries the channel's lifecycle phase. A device that
     // rebuilt from a snapshot never saw the archive event, so the phase must
     // stop the channel and hold the older-generation work here (F-040).
@@ -4492,6 +4510,47 @@ mod tests {
         assert_eq!(desired, "stopped", "a snapshot never starts the binding");
         assert_eq!(observed, "stopped", "the observed archive is cleared");
         assert_eq!(generation, 4);
+    }
+
+    /// The archive and the restore lie before the snapshot, so no event tells.
+    #[test]
+    fn a_snapshot_with_a_newer_generation_stops_a_running_channel() {
+        for (generation, has_more, expected) in [
+            (1, false, "running"),
+            (3, false, "stopped"),
+            (3, true, "stopped"),
+        ] {
+            let mut journal = Journal::open_in_memory().unwrap();
+            let channel_id = remote_channel(journal.connection_mut(), 1);
+            ingest_snapshot(
+                journal.connection_mut(),
+                &channel_id,
+                DEVICE,
+                &SnapshotPage {
+                    channel_id: channel_id.clone(),
+                    phase: "open".to_owned(),
+                    generation,
+                    snapshot_head: 6,
+                    visible_from_seq: 1,
+                    messages: Vec::new(),
+                    next_after_seq: 3,
+                    has_more,
+                    retention_revision: 0,
+                    own_agents: None,
+                },
+                true,
+            )
+            .unwrap();
+            let state: (String, i64) = journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state, generation FROM channels",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, (expected.to_owned(), generation), "{has_more}");
+        }
     }
 
     #[test]

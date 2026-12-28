@@ -874,6 +874,26 @@ fn state_machine_parity_rollback_and_read_only_share() {
     assert_eq!(publish_state(&node.home, &channel, LOCAL), "held");
     assert_share_unchanged(&share, &before, "import-delta");
 
+    // It waits for an import that still runs, and so does the activation.
+    let batches = |state: &str| {
+        journal(&node.home)
+            .execute(
+                "UPDATE legacy_import_batches SET state = ?2 WHERE rowid = (
+                     SELECT max(rowid) FROM legacy_import_batches WHERE channel_id = ?1)",
+                rusqlite::params![channel, state],
+            )
+            .expect("batch")
+    };
+    for step in ["parity", "activate"] {
+        assert_eq!(batches("running"), 1);
+        let (refused, _) = cutover(&node, step, "cutover");
+        assert_eq!(
+            refused["error"]["code"], "service_busy",
+            "{step}: {refused}"
+        );
+        assert_eq!(batches("complete"), 1);
+    }
+
     // parity compares content-free fields only and CASes to parity_ok.
     let before = snapshot(&share);
     let (parity, code) = cutover(&node, "parity", "cutover");
@@ -1091,6 +1111,28 @@ fn parity_mismatch_crash_resume_detach_and_export_refusals() {
     let planned_channel = channel_id(&node, "planned");
     let (planned, code) = cutover(&node, "plan", "planned");
     assert_eq!(code, Some(0), "{planned}");
+    // A plan stops nothing, also not after a restart. An earlier version did.
+    let running = |node: &Node| {
+        wait_for("running adapter", || {
+            attachment_state(&node.home, &planned_channel) == ("running".to_owned(), None)
+        });
+    };
+    let (started, code) = start_channel(&node, "planned");
+    assert_eq!(code, Some(0), "{started}");
+    running(&node);
+    node.guard.take();
+    journal(&node.home)
+        .execute(
+            "UPDATE legacy_attachments SET state = 'frozen', freeze_reason = 'cutover'
+             WHERE channel_id = ?1",
+            rusqlite::params![planned_channel],
+        )
+        .expect("as an earlier version left it");
+    node.restart();
+    running(&node);
+    node.restart();
+    running(&node);
+    assert_eq!(cutover_state(&node.home, &planned_channel), "planned");
     let (detached, code) = run_json(
         &node,
         &["legacy", "detach", "--channel", "planned", "--json"],

@@ -624,7 +624,7 @@ fn export_pending(
             .prepare(
                 "SELECT operation_id, message_id, staged_files, payload FROM outbox
                  WHERE channel_id = ?1 AND state IN ('queued','uncertain')
-                 ORDER BY created_at, operation_id",
+                 ORDER BY rowid",
             )
             .map_err(|_| journal_error())?;
         let iter = statement
@@ -953,6 +953,8 @@ pub fn apply_purged(
 /// archive and `stopped` after a restore. Both keep the binding but stop the
 /// channel so no queued work replays against the old generation; the caller
 /// holds older queued rows separately. A local channel never reaches here.
+/// An administrator may do this in a channel they have left. That they left it
+/// stays on record, because it protects their local history.
 pub fn set_observed_lifecycle(
     connection: &mut Connection,
     channel_id: &str,
@@ -973,7 +975,9 @@ pub fn set_observed_lifecycle(
         .execute(
             "UPDATE channels
              SET desired_state = 'stopped', observed_state = ?2,
-                 generation = MAX(generation, ?3), last_error = NULL,
+                 generation = MAX(generation, ?3),
+                 last_error = CASE WHEN 'membership_revoked' IN (observed_state, last_error)
+                                   THEN 'membership_revoked' END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id, observed_state, generation],
@@ -2424,6 +2428,42 @@ mod tests {
         };
         assert_eq!(name(&new), "pilot");
         assert!(crate::names::is_purged_local_name(&name(&old)));
+    }
+
+    #[test]
+    fn an_archive_does_not_forget_that_the_person_left() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(&mut journal);
+        for (observed, error, expected) in [
+            ("membership_revoked", None, Some("membership_revoked")),
+            (
+                "detached",
+                Some("membership_revoked"),
+                Some("membership_revoked"),
+            ),
+            ("running", Some("remote_unavailable"), None),
+            ("running", None, None),
+        ] {
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET observed_state = ?1, last_error = ?2",
+                    params![observed, error],
+                )
+                .unwrap();
+            for state in ["archived", "stopped"] {
+                set_observed_lifecycle(journal.connection_mut(), &channel_id, state, 1).unwrap();
+                let shown: (String, Option<String>) = journal
+                    .connection()
+                    .query_row(
+                        "SELECT observed_state, last_error FROM channels",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!((shown.0.as_str(), shown.1.as_deref()), (state, expected));
+            }
+        }
     }
 
     #[test]

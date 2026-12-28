@@ -15,7 +15,7 @@ project (S9-R4).
 
 - A signed-in local profile: `postquay profile list --json` shows it with
   `observed_state: connected`.
-- A running local service: `postquay service status --json` answers
+- A running local service: `postquay service status` answers
   `state: running`. The harness never starts or stops it.
 - A registered test channel with two agents: `postquay channel list --all
   --json` shows it `desired: running`, and `postquay roster --profile pilot

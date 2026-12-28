@@ -1,0 +1,270 @@
+{
+ "summary": "The storage, binding, retention, spool, file and local IPC code is sound. The earlier fixes of this area that were checked are in place. One new P4: a lifecycle action by an organisation administrator who had left the channel erases the record that they left, and with it the guard on local history.",
+ "findings": [
+  {
+   "id": "LC28B-01",
+   "title": "Archiving or restoring a channel that the administrator has left forgets that they left it",
+   "category": "functional correctness / state transitions",
+   "location": "src/bindings.rs:956 set_observed_lifecycle; called from src/service.rs:18195, 18204, 18224 (DeferredKind::LifecycleAction)",
+   "evidence": "set_observed_lifecycle runs `UPDATE channels SET desired_state='stopped', observed_state=?2, generation=MAX(..), last_error=NULL` without looking at the previous state. That removes both places where a lost membership is recorded (observed_state and last_error = 'membership_revoked'). The way there is open: resolve_lifecycle_channel (src/service.rs:11733) refuses only local and purged channels, and the server's require_channel_admin (src/server/membership.rs:1650) accepts an organisation administrator who is not a member. Every guard reads only these two fields: history_membership_revoked (src/service.rs:13189, used by history preview and apply and by run_local_policy_due_at), reattach, left_remote_channel, remote_ids and for_folder in src/bindings.rs. detach keeps the marker on purpose because it 'cannot be rediscovered offline', and LC22B-01 fixed the same loss for the purge marker. mark_archived_in_transaction (src/messages.rs) also clears last_error, but I did not establish a way to it for a channel that was left.",
+   "reproduction": "By reading, not run. 1. An organisation administrator joins a channel on this computer, receives history and leaves it; the row says membership_revoked. `history preview --scope local` is refused with membership_revoked. 2. As organisation administrator they run `channel preview --action archive` and `channel archive` with ticket, phrase and approval; the server accepts. 3. The row is now observed_state='archived', last_error=NULL. 4. The same `history preview --scope local` and `history apply` are accepted, and a local retention policy that is due and was not paused before trims instead of pausing. `channel reattach` of a detached channel is accepted too. After a restore the row is a plain 'stopped' channel.",
+   "root_cause": "The function records the lifecycle phase as if it were the only thing the two columns hold. It assumes that whoever archives a channel is a member of it.",
+   "impact": "The guard that keeps local history of a channel the person has left is gone. A local trim, by hand or by a policy, can then remove text that they may not be able to fetch again while they are not a member (the server's answer to such a fetch was not checked). Also `here`, reattach and the reconciliation treat the channel as joined. It heals when the server is next asked about the channel: a 404 of the tombstone probe marks it again (apply_tombstone, src/service.rs:20241). But the action also sets desired_state='stopped', and running_targets skips stopped channels, so without waiting messages that normally happens only after a start. Rare: it needs an organisation administrator who left the channel. No effect on the server and no access is gained.",
+   "recommendation": "Keep the marker in the same statement: `last_error = CASE WHEN last_error = 'membership_revoked' OR observed_state = 'membership_revoked' THEN 'membership_revoked' ELSE NULL END`. All guards named above accept last_error alone. Joining again already clears it through clear_membership_revoked.",
+   "tradeoffs": "The channel shows as archived with last_error membership_revoked, which is what is true. None otherwise.",
+   "verification": "Unit test beside joining_again_lifts_what_leaving_left_behind: set membership_revoked, call set_observed_lifecycle with 'archived' and then 'stopped', and check that left_remote_channel still finds the channel, remote_ids does not list it and reattach of a detached one is refused. It fails on the present code.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Each migration and its version commit in one transaction, and a journal is validated before and after",
+  "Files are deleted only after the rows that name them are committed, and the start removes what a crash left",
+  "Trims, detach, purge and quarantine settle their rows in one transaction",
+  "File work is bounded and never holds the journal; a full queue refuses instead of blocking the service",
+  "The local socket checks the owner of the peer on both sides and bounds the whole request in time and size"
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full; tests: about a third read, the rest by name"
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full, with schema files 1, 3, 6 to 15, 17 to 20; of the tests the 19 to 20 upgrade and one failed-migration test read, the rest by name. Schema files 2, 4 and 5 not read; of 16 only the foreign keys"
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full; most tests read"
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full; tests partly read, the rest by name"
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full; tests by name only"
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "All non-test code read in full; tests partly read; exit codes compared with docs/agents.md"
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read with its tests"
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read with its tests"
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "All non-test code and most tests read; the tests of the client fallback directory by name"
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read with its tests; not compiled or run, and Windows is not supported in this release"
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the callers of this area: local history preview, apply and policy runs, channel create, lifecycle results, attachment downloads, tombstones, startup"
+  },
+  {
+   "module": "src/messages.rs, src/sync.rs, src/sync_quarantine.rs, src/attachments.rs, src/legacy/, src/server/",
+   "depth": "partial",
+   "note": "Only functions reached by a call from the area"
+  },
+  {
+   "module": "LC-002",
+   "depth": "partial",
+   "note": "Channel cache files are removed only when cache_cleared is true. No test of its own, as stated"
+  },
+  {
+   "module": "LC-006",
+   "depth": "partial",
+   "note": "start_hydration checks downloads_full and both cache folders before mark_hydrating. No test of its own, as stated"
+  },
+  {
+   "module": "LC-007",
+   "depth": "partial",
+   "note": "Columns and names agree in roster; the test checks origin and binding_count"
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "The deferred roster carries local_channel_id and counts bindings with it"
+  },
+  {
+   "module": "LC-009",
+   "depth": "partial",
+   "note": "Export and discard both include sync_quarantine; the test calls both"
+  },
+  {
+   "module": "LC-011",
+   "depth": "partial",
+   "note": "Both sides try /tmp and then the private folder of the user in the same order; the test takes the name and compares both sides"
+  },
+  {
+   "module": "PQ-014",
+   "depth": "partial",
+   "note": "local_only_history covers every message not on the attached share; the test has all three cases"
+  },
+  {
+   "module": "PQ-016",
+   "depth": "partial",
+   "note": "Reads wait in slices of 100 ms under one total time limit; the test scripts missed wake-ups"
+  },
+  {
+   "module": "PQ-066",
+   "depth": "partial",
+   "note": "Waiting replies are found by reply_to in outbox and held_drafts"
+  },
+  {
+   "module": "LC2-07",
+   "depth": "partial",
+   "note": "set_resolved_state keeps archived, provisioning, purged and, on a stop, membership_revoked; see LC28B-01 for a different way to lose the last one"
+  },
+  {
+   "module": "LC10-04",
+   "depth": "partial",
+   "note": "Each export file and its folder are synced before the rows are deleted"
+  },
+  {
+   "module": "LC11-03",
+   "depth": "partial",
+   "note": "The parents of new export folders are synced"
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative export path"
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "partial",
+   "note": "The start removes every pending copy; nothing owns one then"
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "partial",
+   "note": "SERVER_ERRORS names the codes; the test reads them from the server source and compares retryable with exit code 4"
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "partial",
+   "note": "only_own_agent picks a single own agent and lists several"
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "partial",
+   "note": "The rows removed before a stop are counted and their files removed; both callers use finish_local_trim"
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "partial",
+   "note": "The stored agent name is used only while it is an own agent"
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "partial",
+   "note": "The mode 0700 applies only to folders that are created; the test checks both"
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "partial",
+   "note": "bind_resolved refuses a detached channel inside its transaction"
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "partial",
+   "note": "adopt_remote_channel frees the name before it inserts a new member; the test checks both names"
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "partial",
+   "note": "staged_files is emptied by a local trim, by a server retirement and by schema 20"
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "partial",
+   "note": "Policy set, run and pause each write the change and its record in one transaction"
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "partial",
+   "note": "operation_conflict keeps the provisioning row and says how to go on"
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "abandon_interrupted_trims runs at the start and before an import"
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "partial",
+   "note": "detach accepts a detached channel with remove_cache"
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "partial",
+   "note": "share_in_use excludes a retired share in preview, apply, policy set and policy run"
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "partial",
+   "note": "messages_on_share compares the share of each message"
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "partial",
+   "note": "detach and stop keep the purged state and its reason; lifecycle commands refuse a purged channel"
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "partial",
+   "note": "may_have_arrived is counted before the rows are deleted and is in each export"
+  },
+  {
+   "module": "LC24B-01",
+   "depth": "partial",
+   "note": "remote_pending treats attachment and the override preview as reads"
+  },
+  {
+   "module": "LC26B-01",
+   "depth": "partial",
+   "note": "Up to 500 savepoints in one transaction; a refused thread is undone alone, and a failed commit counts nothing of its group"
+  },
+  {
+   "module": "LC27B-01",
+   "depth": "partial",
+   "note": "channel_list uses the shared expression FIRST_VISIBLE; the expression itself was not reviewed"
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, schema files and documents. Nothing was built or run"
+ ],
+ "limitations": [
+  "No test, benchmark or fault injection was run; the finding and the checks of earlier fixes come from reading the code",
+  "Whether each regression test fails without its fix was judged by reading, for the tests that were read",
+  "Most tests of file_io.rs, journal.rs and spool.rs were seen by name only",
+  "changes.diff was not read as a whole",
+  "Schema files 2, 4 and 5 were not read, and 16 only in part",
+  "Earlier findings without an entry in coverage were not verified here, among them LC-001, LC-003, LC-004, LC-005, LC-010, LC-012 and those that lie in service.rs and messages.rs",
+  "The entries for earlier findings rest on the code; where a note does not mention a test, its test was not judged"
+ ],
+ "release_blockers": []
+}

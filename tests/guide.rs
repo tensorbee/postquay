@@ -327,11 +327,28 @@ fn command_lines(html: &str) -> Vec<String> {
     lines
 }
 
+/// Whether the help shows `--json` outside brackets, so it cannot be left out.
+fn needs_json(signature: &Signature) -> bool {
+    let mut depth = 0;
+    signature.raw.split_whitespace().any(|word| {
+        let outside = depth == 0;
+        depth += word.matches(['[', '(']).count();
+        depth -= word.matches([']', ')']).count().min(depth);
+        outside && word == "--json"
+    })
+}
+
 fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
     let sigs = signatures(help);
     let mut matched = Vec::new();
     for line in command_lines(html) {
-        let tokens = shell_tokens(&line);
+        let mut tokens = shell_tokens(&line);
+        // `runuser -u NAME -- postquay ...` runs it as another account.
+        if tokens.first().is_some_and(|word| word == "runuser")
+            && let Some(end) = tokens.iter().position(|word| word == "--")
+        {
+            tokens.drain(..=end);
+        }
         if tokens.first().map(String::as_str) != Some("postquay") {
             continue;
         }
@@ -366,6 +383,7 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
             }
             prefix_seen = true;
             if flags.is_subset(&signature.flags)
+                && (flags.contains("--json") || !needs_json(signature))
                 && best.is_none_or(|current| signature.path.len() > current.path.len())
             {
                 best = Some(signature);
@@ -376,7 +394,7 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
             Some(signature) => matched.push(signature.path.clone()),
             None if prefix_seen => {
                 panic!(
-                    "guide command `{line}` uses an unknown flag; known flags are {:?}",
+                    "guide command `{line}` uses an unknown flag or lacks --json; known flags are {:?}",
                     sigs.iter()
                         .filter(|signature| signature
                             .path
@@ -480,6 +498,9 @@ fn a_command_that_does_not_exist_is_noticed() {
         "postquay agent bogus --json",
         "postquay web bogus",
         "postquay agent claim \\\n  SYNTHETIC --json\npostquay agent bogus --json",
+        "runuser -u postquay -- postquay server set-up",
+        // It exists, and it is refused without --json.
+        "postquay agent claim SYNTHETIC",
     ] {
         let html = block(command);
         let checked = std::panic::catch_unwind(|| command_paths(&html, &help));
@@ -615,6 +636,36 @@ fn installer_snippets_are_posix_sh() {
 
 /// An agent follows its skill to the letter, so a command or flag that does not
 /// exist stops it.
+/// The commands somebody copies from the other documents.
+#[test]
+fn documents_show_only_commands_that_work() {
+    let help = help_text();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![root.join("README.md")];
+    for entry in fs::read_dir(root.join("docs")).expect("docs") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|kind| kind == "md") {
+            files.push(path);
+        }
+    }
+    let mut checked = 0;
+    for path in files {
+        let text = fs::read_to_string(&path).expect("document");
+        for block in text.split("```").skip(1).step_by(2) {
+            // The first line names the language. One without is a drawing.
+            let Some(("console" | "sh", block)) = block.split_once('\n') else {
+                continue;
+            };
+            let block = block
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            checked += command_paths(&format!("<pre class=\"cmd\">{block}</pre>"), &help).len();
+        }
+    }
+    assert!(checked >= 20, "{checked}");
+}
+
 #[test]
 fn skills_name_only_commands_that_exist() {
     let help = help_text();
@@ -630,6 +681,13 @@ fn skills_name_only_commands_that_exist() {
             .filter_map(|code| code.strip_prefix("postquay "))
             .collect();
         assert!(commands.len() >= 3, "{name}");
+        if name == "postquay-coordinator" {
+            // Nobody holds the role of a new channel, so there is nobody to ask.
+            for needed in ["request", "release"] {
+                let needed = format!("agent transition {needed} --json");
+                assert!(commands.contains(&needed.as_str()), "{needed}");
+            }
+        }
         for command in commands {
             let used = parse_signature(command);
             let known = signatures

@@ -307,7 +307,7 @@ impl FileOps for RealFs {
         expected_size: u64,
         expected_sha256: &str,
     ) -> Result<CacheOutcome, FileFailure> {
-        let (size, sha256) = self.hash_file(temp)?;
+        let (size, sha256) = self.hash_file(temp).map_err(|_| FileFailure::Io)?;
         let outcome = if size != expected_size {
             CacheOutcome::SizeMismatch
         } else if sha256 != expected_sha256 {
@@ -333,7 +333,11 @@ impl FileOps for RealFs {
     }
 
     fn hash_file(&self, path: &Path) -> Result<(u64, String), FileFailure> {
-        let mut input = File::open(path).map_err(|_| FileFailure::Io)?;
+        // As in `read_chunk`: after any other error the file may be intact.
+        let mut input = File::open(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FileFailure::Changed,
+            _ => FileFailure::Io,
+        })?;
         let mut buffer = vec![0u8; COPY_CHUNK];
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -1639,7 +1643,10 @@ mod tests {
                 .expect("hash job")
                 .recv()
                 .expect("hash"),
-            Err(FileFailure::Io)
+            Err(FileFailure::Changed)
         );
+        // A folder can be opened and not read, like a file on a bad disk.
+        let unread = pool.hash_file(directory.path()).expect("hash job");
+        assert_eq!(unread.recv().expect("hash"), Err(FileFailure::Io));
     }
 }

@@ -291,6 +291,12 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
     let node = node();
     create_channel(&node, "cleanroom", "owner");
     create_channel(&node, "other", "owner");
+    let not_ours = || {
+        let mut entries = entry_set(&share);
+        entries.retain(|(path, _)| !path.starts_with("OWNER"));
+        entries
+    };
+    let before = not_ours();
 
     let (attached, code) = attach(
         &node,
@@ -379,11 +385,7 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
     // Detach never deletes share content and never writes to the peer role.
     assert!(share.join("OWNER").is_dir());
     assert!(share.join("INFRA").is_dir());
-    assert!(!share.join("INFRA").read_dir().expect("peer").any(|entry| {
-        entry
-            .map(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
-            .unwrap_or(false)
-    }));
+    assert_eq!(not_ours(), before);
 
     let (stopped, code) = run_json(
         &node.home,
