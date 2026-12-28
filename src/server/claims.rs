@@ -852,7 +852,17 @@ pub fn claim(
     let work_holder = work::holder(&transaction, &channel.channel_id, &thread_id)?;
     // A question to one agent that went back to the queue is open to everybody
     // but its requester, like one that was asked of everybody.
-    let returned = work_holder == Some(None) && root_recipient.flatten().is_some();
+    let returned = work_holder == Some(None)
+        && match (&recipient_agent_id, &root_sender) {
+            (Some(recipient), Some(requester)) => work::is_open_to_others(
+                &transaction,
+                &channel.channel_id,
+                recipient,
+                requester,
+                root_recipient.flatten().is_some(),
+            )?,
+            _ => false,
+        };
     let entitled = match (work_holder.flatten(), recipient_agent_id) {
         (Some(holder), _) => holder == agent_id,
         (None, Some(recipient)) if !returned => recipient == agent_id,
@@ -3035,6 +3045,30 @@ mod tests {
             FixedClock::at(T0 + 20).now(),
         )
         .expect("recipient claims unassigned work");
+    }
+
+    /// Work on a question to everybody can be given to one agent. What was added
+    /// for that agent is open to the others once it is gone, not before.
+    #[test]
+    fn what_was_added_for_an_agent_that_left_is_open_to_others() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let requester = "requester";
+        let open = |recipient: &str, one: bool| {
+            crate::server::work::is_open_to_others(
+                &connection,
+                &fixture.channel_id,
+                recipient,
+                requester,
+                one,
+            )
+            .expect("read")
+        };
+        let gone = Uuid::new_v4().to_string();
+        assert!(open(&gone, false));
+        assert!(!open(&fixture.member_agent, false), "still here");
+        assert!(open(&fixture.member_agent, true), "it went back");
+        assert!(!open(requester, true), "it is the requester's");
     }
 
     /// A question to somebody who left goes back to the queue. Anybody but the

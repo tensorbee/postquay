@@ -1,0 +1,474 @@
+{
+ "summary": "Five findings: one P2 and four P3. The earlier fixes checked in this area are present, but three of cycle 6 are incomplete: a paused cleanup policy is made active again by its own old job (4SS7-001, P2), a policy update does not hold back an earlier job (4SS7-002), and the file sweep keeps names and checksums (4SS7-003). Two are new: a computer link survives account recovery, and agents that left use up a channel's places. No way to read or change another organisation's data was found in the code read. Everything comes from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "4SS7-001",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "A cleanup policy paused by a restore or a failure becomes active again when its old job ends or is cancelled",
+   "category": "data deletion",
+   "location": "src/server/retention.rs: record_policy_job_outcome (3924-3952), verify_trim (2338), trim_cancel (1682-1702), pending_trim_jobs (2741-2757); src/backup.rs: 1374-1392; src/server/mod.rs: 588-598",
+   "evidence": "The fix of 4SS6-002 is incomplete. After a restore, src/backup.rs sets pause_reason = 'restored' on the policy and marks pending trim_items as skipped, but leaves an unfinished or failed trim job in place. The server wakes the trim worker at start, and pending_trim_jobs(include_failed = true) returns that job. With no pending items it goes through reclaiming and verifying to 'completed'. verify_trim then calls record_policy_job_outcome(.., \"completed\", .., None, ..), which writes pause_reason = NULL where last_job_id is that job. trim_cancel does the same with \"cancelled\" and None, and since the fix of 4SS6-001 it also accepts a failed job. A second gap: the restore only marks policies whose pause_reason IS NULL, so a policy that was already paused as run_failed or operator_revoked is not marked 'restored', and its own failed job clears that pause the same way. src/server/schema/015_retention_policy.sql says 'a paused policy never resumes without an administrator update or a new grant', and src/backup.rs says 'Nothing is deleted before an administrator says so again'. The test a_restored_policy_waits_for_an_administrator uses a policy without a job, so it cannot catch this.",
+   "reproduction": "From the code, not run. Restore: 1) A policy job is unfinished or failed when a backup is made. 2) An administrator later revokes the policy. 3) The backup is restored; the policy is shown as paused, 'restored'. 4) The server starts, the worker finishes the job without deleting anything more, and the pause is gone. 5) At next_due_at, which may already have passed, the hourly scheduler starts a new job and deletes conversations. Without a restore: 1) A policy job fails and the policy is paused as run_failed. 2) An administrator cancels the failed job to stop the deletion. 3) The pause is cleared, and the next due run selects the same conversations and deletes them.",
+   "root_cause": "The result of a job and the permission of the policy share one column update. Passing None means 'this outcome is no reason to pause', but the SQL applies it as 'remove any pause'.",
+   "impact": "Conversations can be deleted for everyone, permanently, under a policy that had been revoked before the restore, or after an administrator cancelled the cleanup. It needs a policy with an unfinished or failed job, and an enabled policy that has not expired.",
+   "recommendation": "Let a job outcome only add a pause: pause_reason = COALESCE(?4, pause_reason). policy_run starts a job only for a policy that is not paused, so a normal run keeps working; only 'update' and 'grant' clear a pause. In the restore, set 'restored' on every enabled, unrevoked policy, whatever pause it had.",
+   "tradeoffs": "A policy paused as run_failed stays paused after its retry succeeds, until an administrator updates it. That is what schema 015 describes.",
+   "verification": "Add tests: restore a copy with a policy and its job in 'retiring' and in 'failed', run the worker to the end and expect pause_reason = 'restored' and policy_run to skip; fail a policy job, cancel it, and expect the pause to stay; fail a policy job, let the retry complete, and expect the same."
+  },
+  {
+   "id": "4SS7-002",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Raising a policy's minimum age does not stop its earlier job from deleting newer conversations",
+   "category": "data deletion",
+   "location": "src/server/retention.rs: retire_batch (2009-2023), policy_change \"update\" (3633-3687)",
+   "evidence": "The fix of 4SS6-001 skips the remaining items of a policy job only when the policy is missing, disabled, revoked, or has granted_at later than the job. An 'update' keeps granted_at (&existing.granted_at) and does not touch trim_jobs or trim_items. A running or failed job therefore keeps the cutoff of the old, shorter minimum age. The test a_job_removes_nothing_more_once_its_policy_has_ended covers a revocation, a new grant and a removed row, not an update.",
+   "reproduction": "From the code, not run. 1) A policy with a minimum age of 30 days starts a job over several batches, and the job fails part way. 2) An administrator changes the minimum age to 365 days with 'update'. 3) The worker retries the failed job at its next wake-up or at the next server start. 4) The rest of the conversations between 30 and 365 days old are deleted.",
+   "root_cause": "The check compares when the permission was given, not what it now permits.",
+   "impact": "Conversations that the current policy protects are deleted permanently. It needs an update while a job is running or failed; the administrator can also cancel the job separately, so this is less likely than 4SS6-001 was.",
+   "recommendation": "In the same condition, also require that the job's cutoff is not later than the job's creation time minus the policy's current min_age_seconds. Alternatively, let 'update' skip the pending items of the channel's unfinished policy jobs in its own transaction.",
+   "tradeoffs": "Skipping on every update is simpler, but also stops a job when only the interval changes; the next run then picks up the rest. Do not compare with updated_at: job outcomes change it too.",
+   "verification": "Extend the existing test with an update from 30 to 365 days and expect the pending item to be skipped; an update that lowers the age must leave the job running."
+  },
+  {
+   "id": "4SS7-003",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "The hourly file sweep keeps the name and checksum of a file from a deleted message",
+   "category": "privacy",
+   "location": "src/server/uploads.rs: sweep plan (about 1400-1437); src/server/retention.rs: reclaimable_blobs (2131-2158), trim_cancel; src/server/schema/018_transfer_index.sql",
+   "evidence": "The fix of 4SS6-005 clears uploads.name and uploads.sha256 when the trim or a restore removes the file, and schema 018 cleared old rows once. The maintenance sweep also removes files that no message refers to. It runs UPDATE uploads SET state = 'expired', blob_id = NULL and leaves name and sha256. Its comment says the blobs row, which also holds the checksum, stays. After that, reclaimable_blobs finds nothing, because it joins on uploads.blob_id = blobs.blob_id. No later trim clears the row.",
+   "reproduction": "From the code, not run. 1) A trim retires messages with files, which deletes their message_attachments rows. 2) It is cancelled, or fails, before it removed those files. 3) The hourly sweep finds files older than 24 hours without an attachment row in an open channel, expires their uploads and deletes the files. 4) uploads still holds the original file name and checksum, and blobs the checksum.",
+   "root_cause": "Two routines remove files of deleted messages, and only one was changed.",
+   "impact": "File names and checksums of deleted messages stay in the database and in every new backup until the channel is purged. No route that shows them to other members was found.",
+   "recommendation": "In the sweep, also set name = 'deleted' and the zero checksum for uploads whose message is in message_retirements. Remove the blobs row through the trim path, or state why it must stay. Add the same one-time cleanup for rows already left behind.",
+   "tradeoffs": "Limit the change to retired messages. An upload that was never published can be reserved again, and that compares its name and checksum. The blobs row is protected by a delete trigger, so removing it needs an allowed job phase.",
+   "verification": "Retire a message with a file, cancel the job before reclaiming, run the sweep after 24 hours and expect that neither the name nor the checksum is found in uploads."
+  },
+  {
+   "id": "4SS7-004",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "An unused link to connect a computer survives a password change and a sign-in reset",
+   "category": "authentication",
+   "location": "src/server/web/sessions.rs: forget_ways_in (450), end_browsers (470), change_password (610); src/server/people.rs: end_other_join_links (566-570); src/server/web/api.rs: add_computer (922)",
+   "evidence": "A signed-in browser can create an invite with purpose 'computer' that is valid for 24 hours. forget_ways_in deletes passkeys, passwords and challenges and ends browsers; end_browsers only updates web_sessions. end_other_join_links revokes only purpose = 'person'. A search for every UPDATE of invites found no other place that revokes a computer link when the password changes or the sign-in is reset. Only making another computer link, removing the member, or a restore does.",
+   "reproduction": "From the code, not run. 1) Somebody who knows a person's password signs in and creates a computer link. 2) The person changes the password, or an administrator resets the sign-in and the person uses the reset link. The browsers are signed out. 3) Within 24 hours of step 1 the link is used with postquay connect. 4) A new computer is connected as that person with a refresh credential that is renewed by use.",
+   "root_cause": "A link is treated as separate from the sign-in that created it. The list of things to end on recovery does not include it.",
+   "impact": "Recovering an account does not fully shut out somebody who had access. The new computer can read and write as the person until it is disconnected. It appears under Computers only once connected; before that, only the activity list shows that a link was made.",
+   "recommendation": "Revoke unused invites with purpose 'computer' of the person in both forget_ways_in and the password change, in the same transaction.",
+   "tradeoffs": "A link the person made just before changing the password stops working and has to be made again. Computers that are already connected stay connected, as the page says.",
+   "verification": "Create a computer link, change the password, and expect redemption to be refused; repeat with a reset link, for both a password and a passkey."
+  },
+  {
+   "id": "4SS7-005",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Agents that left a channel count towards its limit of 100 for ever",
+   "category": "availability",
+   "location": "src/server/membership.rs: places_taken (1709-1718), used at 680, 960 and 1108; src/server/account_leave.rs",
+   "evidence": "places_taken counts all rows of channel_agents for the channel, whatever their state. Leaving sets the state to 'retired' and keeps the row; only purging the channel deletes it. Agent names are not reused. The documented limit is 100 agents per channel, and the refusal says the channel reached the maximum number of agents. Nothing found frees a place.",
+   "reproduction": "From the code, not run. 1) A member of the organisation joins a channel that is open to the team under a new name and leaves again. 2) After enough repetitions, active, left and invited agents together make 100. 3) Every later join and invitation is refused as channel_full, although few agents are in the channel. Ordinary turnover in a long-lived channel ends in the same place.",
+   "root_cause": "The count was written for rows, while the limit is meant for agents in the channel.",
+   "impact": "One ordinary member can permanently close a team channel to new agents. Existing agents keep working and nothing is exposed. The only way out is a new channel.",
+   "recommendation": "Count only channel_agents with state = 'active', plus pending invitations. If the total number of rows also needs a bound, give it a separate, much higher limit.",
+   "tradeoffs": "Without any bound on past agents, repeated joining adds rows without limit, so a second bound or a limit on the rate is worth having. Confidence is medium because counting past agents may have been intended, though no document says so.",
+   "verification": "Fill a channel to 100, let one agent leave, and expect a join to succeed and the next one to be refused."
+  }
+ ],
+ "strengths": [
+  "Permissions are checked again inside the transaction that makes the change, not only when the request arrives.",
+  "Open sockets and downloads check the token, the device and the memberships again while they run.",
+  "Deletions need a preview, a typed phrase and an approval by the person in a browser, and each approval is tied to the exact request.",
+  "Secrets are stored only as hashes and compared in constant time, and the Caddy template leaves addresses, tokens and cookies out of its log.",
+  "The browser code shows message text only as text: no raw HTML, and the page after sign-in can only be one of the app's own.",
+  "A page keeps the token of the sign-in it was loaded with, so it cannot act for somebody who signed in from another tab."
+ ],
+ "coverage": [
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Fix present but incomplete. A failed job can be cancelled, and a revoked, replaced or removed policy skips the rest; tests read and able to fail. See 4SS7-001 (cancelling clears the pause) and 4SS7-002 (update)."
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "full",
+   "note": "Fix present but incomplete. The restore pauses policies and skips pending items, but the old job clears the pause: 4SS7-001. The test has no job and cannot catch it."
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Fix present. Unknown names use a separate limiter and blocked entries are evicted last; tests read."
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "Fix present. The server default minimum age is 7_776_000 seconds, equal to the local one and to schema 015."
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "full",
+   "note": "Fix present for the trim, the restore and old rows, but not for the sweep: 4SS7-003."
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "full",
+   "note": "Fix present. Only an active membership is replayed; after leaving, the used invitation is refused."
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "Fix present. The feed carries the lowest needed sequence together with the retention revision."
+  },
+  {
+   "module": "PQ-013",
+   "depth": "full",
+   "note": "Fix present. The retirement records go in the transaction that writes the tombstone (purge.rs, verify). Test not read again."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "Fix present as seen from the callers: an open download checks its authorisation again every 16 MiB or 30 seconds."
+  },
+  {
+   "module": "PQ-025",
+   "depth": "full",
+   "note": "Fix present in web/passwords.rs; tests read."
+  },
+  {
+   "module": "PQ-027",
+   "depth": "full",
+   "note": "Fix present. The person is looked up again in the transaction that registers the sign-in."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "Fix present. Administrator checks are made inside the writing transactions."
+  },
+  {
+   "module": "PQ-029",
+   "depth": "full",
+   "note": "Fix present. A resumed job takes the current revision."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "full",
+   "note": "Fix present. check_deletion compares organisation and thread before any record deletes something."
+  },
+  {
+   "module": "PQ-031",
+   "depth": "full",
+   "note": "Fix present. The expiry of the grant comes from the approved summary."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "full",
+   "note": "Fix present for sessions, links, approvals, invites, invitations and tickets. The policy part is 4SS7-001."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "Fix present in web/src/lib/session.ts and api.ts: a page sends only the token it was loaded with. Tests not read again."
+  },
+  {
+   "module": "PQ-034",
+   "depth": "full",
+   "note": "Fix present."
+  },
+  {
+   "module": "PQ-035",
+   "depth": "full",
+   "note": "Fix present. An invitation holds its name and its place; what is counted besides is 4SS7-005."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "Fix present. not_found and forbidden clear both the loaded data and the messages."
+  },
+  {
+   "module": "PQ-037",
+   "depth": "full",
+   "note": "Fix present in web/passwords.rs; tests read."
+  },
+  {
+   "module": "PQ-038",
+   "depth": "full",
+   "note": "Fix present in web/passwords.rs; tests read."
+  },
+  {
+   "module": "PQ-039",
+   "depth": "full",
+   "note": "Fix present. Passkey sign-in starts are limited, and IPv6 addresses count per /64."
+  },
+  {
+   "module": "PQ-040",
+   "depth": "full",
+   "note": "Fix present. A cancel of a purge job is answered only for people who may see it."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "Fix present. Restoring a channel closes its open proposals."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "Fix present in membership.rs (whether an agent may be given work). Callers in coordination and transitions were not followed."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "Fix present. An internal fault closes the socket with 1011, not 1008."
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "full",
+   "note": "Fix present."
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "full",
+   "note": "Fix present. A job that ends early announces what it already deleted."
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "full",
+   "note": "Fix present. Settled refreshes and sign-outs are answered on a reader."
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "full",
+   "note": "Fix present. no-store and the common headers are set by one layer."
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "full",
+   "note": "Fix present, see 4SS2-003."
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "full",
+   "note": "Fix present. The administrator membership is read first."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "full",
+   "note": "Fix present. Only a 204 to a request that changes the sign-in adopts a new token. Test not read again."
+  },
+  {
+   "module": "WT2-05",
+   "depth": "full",
+   "note": "Fix present, see 4SS2-004."
+  },
+  {
+   "module": "WT2-06",
+   "depth": "full",
+   "note": "Fix present on the server and in session.ts: the __Host- cookie wins."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "full",
+   "note": "Fix present. The page is keyed by person and organisation. Test not read again."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "Fix present. Pages of different revisions are read again. Test not read again."
+  },
+  {
+   "module": "WT5-09",
+   "depth": "full",
+   "note": "Fix present. isJob separates started deletions from finished actions."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "full",
+   "note": "Fix present. A restored revision continues from the time."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "Fix present. Claims and leases end on a restore."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "full",
+   "note": "Production code; of the tests, those of the cycle 6 fixes and the last part of the file."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "full",
+   "note": "Production code; tests only where a fix named them."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Production code; tests only where a fix named them."
+  },
+  {
+   "module": "src/server/approvals.rs",
+   "depth": "full",
+   "note": "Production code; tests only where a fix named them."
+  },
+  {
+   "module": "src/server/people.rs",
+   "depth": "full",
+   "note": "Production code; tests only where a fix named them."
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "full",
+   "note": "Production code; tests only where a fix named them."
+  },
+  {
+   "module": "src/server/limiter.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/server/invitations.rs",
+   "depth": "full",
+   "note": "Code and tests."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "All except a middle part of the mapping of routes."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Nearly all; a short piece around the end of archive and the start of restore may have been missed."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "Requests, approval, job steps, verification and restore. The file worker and tests were not read."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "full",
+   "note": "Production code; tests of config.rs too."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "Production code of api, sessions, passkeys and mod; passwords with its tests."
+  },
+  {
+   "module": "src/server/routes/",
+   "depth": "partial",
+   "note": "admin, org, sessions, lifecycle, messages, invitations read, retention mostly; uploads searched only. channels, claims, coordination and transitions not read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "partial",
+   "note": "Reservation, sweep and clean-up; the rest searched only."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start of the background workers."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "What a restore resets, and its tests."
+  },
+  {
+   "module": "src/server/schema/",
+   "depth": "partial",
+   "note": "007 partly; 014, 015 and 018."
+  },
+  {
+   "module": "src/server/agents.rs, sessions.rs, db.rs, claims.rs, coordination.rs, transitions.rs",
+   "depth": "not_read",
+   "note": "Outside what was followed."
+  },
+  {
+   "module": "src/retention.rs",
+   "depth": "not_read",
+   "note": "Local cleanup."
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "main.tsx, lib/api, session, live, router, passkeys, approvals, pages welcome, approve and settings; channels.tsx and password.tsx partly. people.tsx, computers.tsx, threads.ts and tests not read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "partial",
+   "note": "Caddyfile.template only."
+  },
+  {
+   "module": "deny.toml",
+   "depth": "full",
+   "note": "The licence and advisory rules; the claims about advisories were not checked."
+  },
+  {
+   "module": "Cargo.toml, web/package.json",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "docs/hld/17-keys-and-web-app.md in full; docs/retention.md and docs/system.md in part."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "The current code was read instead."
+  }
+ ],
+ "checks_run": [
+  "Read the files listed under coverage with sed, cat and head.",
+  "Searched for every statement that changes invites, uploads, blobs, trim_jobs and retention_policies, and every use of pause_reason and places_taken.",
+  "Searched web/src for raw HTML, eval, window.open and links.",
+  "Read the regression tests of 4SS6-001, 4SS6-002, 4SS6-003 and 4SS6-005 to judge whether they can fail.",
+  "Parsed this report and compared its fields with schema.json."
+ ],
+ "limitations": [
+  "No build, test, server, browser, cargo audit, cargo deny or npm audit was run, as the brief requires. The reproductions follow from the code.",
+  "Files and parts marked partial or not_read may hold problems this report does not mention.",
+  "Earlier findings of this area that are not listed in coverage were not checked again in this cycle, among them PQ-026, PQ-044, 4SS3-001, WT-02 and WT-12.",
+  "Dependency versions and the advisories named in deny.toml were not checked."
+ ],
+ "release_blockers": []
+}

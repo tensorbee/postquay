@@ -80,7 +80,8 @@ fn the_caddyfile_template_keeps_streaming_and_redacts_access_logs() {
         "format filter",
         "wrap json",
         "request>uri delete",
-        "request>headers>Authorization delete",
+        "request>headers delete",
+        "log default",
         "output file /var/log/caddy/postquay-access.log",
     ] {
         assert!(

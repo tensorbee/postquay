@@ -49,8 +49,10 @@ export function useLive(onChange: (channelId?: string) => void): Connection {
       source = undefined
     }
     const shownOrHidden = () => {
-      if (document.hidden) close()
-      else if (!source) open()
+      if (document.hidden) {
+        close()
+        setConnection('Connecting')
+      } else if (!source) open()
     }
     if (!document.hidden) open()
     document.addEventListener('visibilitychange', shownOrHidden)

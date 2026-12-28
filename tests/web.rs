@@ -687,6 +687,45 @@ fn the_web_app_knows_an_address_that_was_set_later() {
     assert_eq!(set["address"], "https://chat.example.test");
 }
 
+/// The configuration wins, so another address is refused instead of dropped.
+#[test]
+fn setup_refuses_an_address_that_the_configuration_overrides() {
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let text = config_text(directory.path(), "127.0.0.1:0", &[]);
+    let text: String = text
+        .lines()
+        .filter(|line| !line.starts_with("public_origin"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let text = format!("public_origin = \"https://a.example.test\"\n{text}");
+    std::fs::write(&config, text).expect("write config");
+    let setup = |address: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["server", "setup", "--config"])
+            .arg(&config)
+            .args([
+                "--organisation",
+                "Synthetic",
+                "--name",
+                "sam",
+                "--address",
+                address,
+            ])
+            .arg("--json")
+            .output()
+            .expect("run setup");
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let refused = setup("https://b.example.test");
+    assert!(
+        refused.contains("invalid_request") && refused.contains("public_origin"),
+        "{refused}"
+    );
+    let done = setup("https://a.example.test/");
+    assert!(done.contains("https://a.example.test/join/"), "{done}");
+}
+
 /// An open page hears about the channels its person can see, and no others.
 #[test]
 fn an_open_page_only_hears_about_visible_channels() {

@@ -1338,6 +1338,39 @@ fn purged_name(
     }
 }
 
+/// A server has only one channel of a name, and a channel keeps its name until
+/// it is deleted. So when another one has it now, the one stored here is gone
+/// from the server, even if this computer has not heard of that because the
+/// channel was stopped. It keeps its history under the name a deleted channel
+/// gets, and is asked about when it is started.
+fn free_the_name(
+    transaction: &rusqlite::Transaction<'_>,
+    profile_id: &str,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    let gone: Option<String> = transaction
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND name = ?2 AND remote_channel_id IS NOT NULL",
+            params![profile_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    if let Some(channel_id) = gone {
+        let freed = purged_name(transaction, name, &channel_id, Some(profile_id))?;
+        transaction
+            .execute(
+                "UPDATE channels SET name = ?2,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE channel_id = ?1",
+                params![channel_id, freed],
+            )
+            .map_err(|_| journal_error())?;
+    }
+    Ok(())
+}
+
 /// Insert the local provisioning row before the remote create request. The
 /// operation ID is persisted first so a retry after a lost response replays the
 /// same server operation. A retry for the same name and profile reuses the
@@ -1612,6 +1645,7 @@ pub fn adopt_remote_channel(
     let channel_id = match existing {
         Some(channel_id) => channel_id,
         None => {
+            free_the_name(&transaction, profile_id, name)?;
             let channel_id = Uuid::new_v4().to_string();
             transaction
                 .execute(
@@ -2067,6 +2101,33 @@ mod tests {
             )
             .unwrap();
         peer.to_owned()
+    }
+
+    /// The server gave the name of a deleted channel to a new one while this
+    /// computer had the old one stopped and heard nothing of it.
+    #[test]
+    fn a_new_channel_takes_the_name_of_a_deleted_one() {
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no profile is needed");
+        let mut adopt = |remote: &str| {
+            adopt_remote_channel(connection, "p1", remote, "pilot", 1, 1, None).expect("adopted")
+        };
+        let old = adopt("r1");
+        let new = adopt("r2");
+        assert_ne!(old, new);
+        assert_eq!(adopt("r1"), old, "its history is still here");
+        let name = |id: &str| -> String {
+            let sql = "SELECT name FROM channels WHERE channel_id = ?1";
+            journal
+                .connection()
+                .query_row(sql, [id], |row| row.get(0))
+                .expect("name")
+        };
+        assert_eq!(name(&new), "pilot");
+        assert!(crate::names::is_purged_local_name(&name(&old)));
     }
 
     #[test]

@@ -6724,7 +6724,27 @@ mod tests {
 
     #[test]
     fn the_order_in_which_items_are_named_does_not_matter() {
-        let ids = ["b", "a", "c"].map(str::to_owned);
-        assert_eq!(in_order(&ids), ["a", "b", "c"]);
+        for descending in [false, true] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            let mut work: Vec<String> = (0..2)
+                .map(|_| question(&mut connection, &fixture, Some(&fixture.member_agent)))
+                .collect();
+            work.sort();
+            if descending {
+                work.reverse();
+            }
+            let named = work.iter().map(String::as_str).collect();
+            let leave = preview_input(&fixture, ACTION_LEAVE, None, named, vec![], false, None);
+            let now = FixedClock::at(T0 + 21).now();
+            let shown =
+                make_preview(&mut connection, &fixture.member, &leave, now, None).expect("preview");
+            let input = ApplyInput {
+                work_ids: work,
+                ..apply_input(&fixture, ACTION_LEAVE, &shown.preview_id, None)
+            };
+            let left = apply(&mut connection, &fixture.member, &input, now, None);
+            assert!(left.is_ok(), "{descending}: {left:?}");
+        }
     }
 }

@@ -1422,7 +1422,8 @@ pub fn sweep_plan(
     // A reclaimed blob must not stay referenceable. Move its completed uploads
     // to `expired` in the same writer transaction, so a publish either commits a
     // reference before this plan (and the blob is not selected) or is refused
-    // 410 afterwards. The `blobs` row is immutable and stays.
+    // 410 afterwards. The `blobs` row is immutable and stays: only a trim or a
+    // purge may delete one. It has no name, only a checksum and a size.
     if !block_blobs {
         for (channel_id, blob_id) in &blob_candidates {
             transaction
@@ -1430,6 +1431,19 @@ pub fn sweep_plan(
                     "UPDATE uploads SET state = 'expired', blob_id = NULL
                      WHERE channel_id = ?1 AND blob_id = ?2 AND state = 'complete'",
                     params![channel_id, blob_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+        if !blob_candidates.is_empty() {
+            // A trim that ended early left these files of deleted messages.
+            transaction
+                .execute(
+                    "UPDATE uploads SET name = 'deleted', sha256 = printf('%064d', 0)
+                     WHERE state = 'expired' AND name <> 'deleted' AND EXISTS(
+                         SELECT 1 FROM message_retirements r
+                         WHERE r.channel_id = uploads.channel_id
+                           AND r.message_id = uploads.message_id)",
+                    [],
                 )
                 .map_err(|_| AuthError::Internal)?;
         }
@@ -3340,9 +3354,32 @@ mod tests {
             "four completed uploads fill the channel bound"
         );
 
+        // The message of the first one was deleted, by a trim that did not get
+        // as far as its files.
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id, retention_revision,
+                  retired_at)
+                 SELECT channel_id, org_id, ?2, ?2, ?2, 1, '2026-01-01T00:00:00Z'
+                 FROM channels WHERE channel_id = ?1",
+                params![&fixture.channel_id, &completed[0].0.message_id],
+            )
+            .unwrap();
         let now = FixedClock::at(1_800_000_000).now();
         let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
         assert_eq!(plan.blob_candidates.len(), 4);
+        let named: i64 = fixture
+            .connection
+            .query_row(
+                "SELECT count(*) FROM uploads WHERE name <> 'deleted'
+                 AND sha256 <> printf('%064d', 0)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(named, 3, "a deleted message leaves no file name");
         for (_, finished) in &completed {
             let (state, blob_id): (String, Option<String>) = fixture
                 .connection

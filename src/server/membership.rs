@@ -27,6 +27,8 @@ use uuid::Uuid;
 /// Simple operator bounds: channels per organisation and agents per channel.
 pub const MAX_CHANNELS_PER_ORG: i64 = 200;
 pub const MAX_AGENTS_PER_CHANNEL: i64 = 100;
+/// So many agents may have been in one channel, those that left included.
+const MAX_AGENTS_EVER: i64 = 10_000;
 /// Display names are bounded Unicode and are never a path.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
 /// One bounded events page. Cursors and streaming are F-024.
@@ -1706,15 +1708,25 @@ fn pending_reservation_exists(
 }
 
 /// Agents in the channel, and unused invitations that each hold a place for one.
+/// Whoever left has made room, but their names are kept, so those have a limit
+/// of their own.
 fn places_taken(connection: &Connection, channel_id: &str) -> Result<i64, AuthError> {
-    connection
+    let (active, ever): (i64, i64) = connection
         .query_row(
-            "SELECT (SELECT count(*) FROM channel_agents WHERE channel_id = ?1)
-                  + (SELECT count(*) FROM invitations WHERE channel_id = ?1 AND state = 'pending')",
+            "SELECT count(*) FILTER (WHERE state = 'active')
+                  + (SELECT count(*) FROM invitations WHERE channel_id = ?1 AND state = 'pending'),
+                    count(*)
+             FROM channel_agents WHERE channel_id = ?1",
             params![channel_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| AuthError::Internal)
+        .map_err(|_| AuthError::Internal)?;
+    // More than any limit, also for the caller that already holds a place.
+    Ok(if ever >= MAX_AGENTS_EVER {
+        i64::MAX
+    } else {
+        active
+    })
 }
 
 fn channel_agent_name(
@@ -2442,6 +2454,27 @@ mod tests {
             .expect_err("full"),
             AuthError::ChannelFull
         );
+        // Whoever leaves makes room.
+        connection
+            .execute(
+                "UPDATE channel_agents SET state = 'retired' WHERE agent_id = (
+                     SELECT agent_id FROM channel_agent_names
+                     WHERE channel_id = ?1 AND name = 'filler-1')",
+                params![open.channel.channel_id],
+            )
+            .expect("left");
+        let late = JoinChannelInput {
+            agent_name: "late".to_owned(),
+        };
+        let channel_id = &open.channel.channel_id;
+        join_channel(
+            &mut connection,
+            &fixture.member,
+            channel_id,
+            &late,
+            now(1_200),
+        )
+        .expect("there is room again");
 
         // Fill the organisation with synthetic channels.
         for index in 1..MAX_CHANNELS_PER_ORG {

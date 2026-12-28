@@ -3932,7 +3932,7 @@ fn explain(envelope: &serde_json::Value) -> String {
         shown(text("code"))
     )];
     if let Some(operation) = error["operation_id"].as_str() {
-        lines.push(format!("Operation: {operation}"));
+        lines.push(format!("Operation: {}", shown(operation)));
     }
     if let Some(details) = error["details"].as_object() {
         // The approval address has a message of its own.
@@ -4624,14 +4624,14 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
     let successor_name = data
         .get("target_agent_id")
         .and_then(Value::as_str)
-        .unwrap_or("unassigned");
+        .map_or_else(|| "unassigned".to_owned(), shown);
     let coordinator = match data.get("coordinator").and_then(Value::as_object) {
         Some(coordinator) => format!(
             "{} (revision {})",
             coordinator
                 .get("disposition")
                 .and_then(Value::as_str)
-                .unwrap_or("vacant"),
+                .map_or_else(|| "vacant".to_owned(), shown),
             coordinator
                 .get("revision")
                 .and_then(Value::as_i64)
@@ -4643,7 +4643,7 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
         "Leave {channel} as agent {} on profile {profile}; successor {successor_name}.",
         data.get("agent_id")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
+            .map_or_else(|| "unknown".to_owned(), shown)
     );
     eprintln!(
         "Held work {}; duties {}; returned to unassigned {}; coordinator {coordinator}.",
@@ -4681,7 +4681,7 @@ fn channel_leave(profile: &str, channel: &str, successor: Option<&str>, yes: boo
     {
         for warning in warnings {
             if let Some(warning) = warning.as_str() {
-                eprintln!("Warning: {warning}");
+                eprintln!("Warning: {}", shown(warning));
             }
         }
     }
@@ -5381,7 +5381,16 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::Io(_) => {
             ErrorBody::new("io_error", false, "Local service I/O failed.")
         }
-        service::ServiceError::ClientTimeout(command) => ErrorBody::remote_pending(&command),
+        service::ServiceError::ClientTimeout {
+            command,
+            operation_id,
+        } => {
+            let error = ErrorBody::remote_pending(&command);
+            match operation_id {
+                Some(operation_id) => error.with_operation_id(operation_id),
+                None => error,
+            }
+        }
         service::ServiceError::Unavailable => ErrorBody::new(
             "service_unavailable",
             true,
@@ -5778,7 +5787,7 @@ All commands:
                                 reclaimable bytes, every named exclusion reason,
                                 disconnected devices and the active backup
                                 retention (unknown). Local scope reads the local
-                                journal and stays within the 2 s budget; server
+                                journal and answers within 10 s; server
                                 scope needs a profile and a human
                                 administrator role and returns a one-use
                                 ticket with the phrase TRIM NAME ID8 COUNT. It
@@ -5834,11 +5843,15 @@ All commands:
                                 one is changed with --enable and takes neither
                                 --expires-in nor --confirm. Both scopes default
                                 off and a local rule is never promoted to server
-                                scope. Local scope stays within the 2 s budget
+                                scope. Local scope answers within 10 s
                                 and reads the local journal; server scope is
                                 deferred to the worker and needs a profile, a
                                 human channel or organisation administrator, a
-                                approval and the exact POLICY phrase. A
+                                approval and --confirm with the exact phrase
+                                `POLICY NAME ID DAYS`, or `POLICY NAME ID REVOKE`
+                                with --disable. NAME is the channel, ID the first
+                                8 characters of its number on the server and
+                                DAYS the age as a number of days. A
                                 server policy records its grantor, expiry, next
                                 due and last content-free outcome; a volume spike,
                                 an expired grant or a revoked grantor pauses it
@@ -6987,24 +7000,47 @@ mod tests {
 
     #[test]
     fn a_client_timeout_explains_background_completion_and_how_to_check() {
-        let create = service_error_body(service::ServiceError::ClientTimeout(
-            "channel_create_remote".into(),
-        ));
+        let late = |command: &str| {
+            service_error_body(service::ServiceError::ClientTimeout {
+                command: command.into(),
+                operation_id: Some("op-1".into()),
+            })
+        };
+        let claim = late("claim");
+        assert_eq!(claim.operation_id.as_deref(), Some("op-1"));
+        for change in [
+            "claim",
+            "send",
+            "channel_leave",
+            "bind",
+            "queue_discard",
+            "something_new",
+        ] {
+            let error = late(change);
+            assert!(error.description.contains("may still"), "{change}");
+            assert_eq!(
+                error.details.unwrap()["may_have_happened"],
+                true,
+                "{change}"
+            );
+        }
+        for read in ["profile_list", "status", "history_preview", "inbox"] {
+            assert!(late(read).details.is_none(), "{read}");
+        }
+        let create = late("channel_create_remote");
         assert_eq!(create.code, "remote_unavailable");
         assert_eq!(create.exit_code(), 4);
         assert!(create.description.contains("complete in the background"));
         assert!(create.description.contains("postquay channel list --all"));
 
-        let logout = service_error_body(service::ServiceError::ClientTimeout(
-            "profile_logout".into(),
-        ));
+        let logout = late("profile_logout");
         assert_eq!(logout.code, "remote_unavailable");
         assert_eq!(logout.exit_code(), 4);
         assert!(logout.description.contains("complete in the background"));
         assert!(logout.description.contains("postquay profile list --all"));
 
         // A remote read has nothing to finish in the background.
-        let list = service_error_body(service::ServiceError::ClientTimeout("channel_list".into()));
+        let list = late("channel_list");
         assert_eq!(list.code, "remote_unavailable");
         assert_eq!(list.exit_code(), 4);
         assert!(!list.description.contains("complete in the background"));

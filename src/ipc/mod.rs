@@ -105,6 +105,10 @@ mod unsupported {
     impl Connection {
         pub fn keep(&mut self, _value: Box<dyn Send>) {}
 
+        pub fn is_gone(&self) -> bool {
+            true
+        }
+
         pub fn send(&mut self, _data: &[u8]) -> Result<()> {
             Err(Error::InvalidState("local IPC is unsupported".into()))
         }

@@ -133,6 +133,7 @@ pub fn managed_install_root() -> Option<PathBuf> {
 /// The path a login item should start. A managed install keeps its releases side
 /// by side and moves the `current` link, so the item must follow that link and
 /// not the release that happened to create it.
+#[cfg(any(unix, test))]
 pub fn login_executable(exe: &Path) -> PathBuf {
     install_root_for_exe(exe)
         .map(|root| root.join("current").join(BIN_NAME))
@@ -726,9 +727,11 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     let bin_removal = symlink_under(&bin_link, &root)?;
     let path_edit = record.path_edit.clone().filter(|edit| edit.added);
     if let Some(edit) = &path_edit {
-        match fs::symlink_metadata(&edit.file) {
+        // It may be a link, for people who keep these files elsewhere. The
+        // installer follows it too.
+        match fs::metadata(&edit.file) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                if !metadata.is_file() {
                     return Err(ErrorBody::uninstall_conflict());
                 }
             }
@@ -865,7 +868,7 @@ fn remove_path_blocks(edit: &PathEdit) -> Result<bool, ErrorBody> {
     let mut files = vec![edit.file.clone()];
     for name in [".profile", ".zshrc"] {
         let file = edit.file.with_file_name(name);
-        if file != edit.file && fs::symlink_metadata(&file).is_ok_and(|found| found.is_file()) {
+        if file != edit.file && fs::metadata(&file).is_ok_and(|found| found.is_file()) {
             files.push(file);
         }
     }
@@ -883,13 +886,14 @@ fn remove_path_blocks(edit: &PathEdit) -> Result<bool, ErrorBody> {
 }
 
 fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
-    let metadata = match fs::symlink_metadata(&edit.file) {
-        Ok(metadata) => metadata,
+    let file = match fs::canonicalize(&edit.file) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(ErrorBody::uninstall_conflict()),
     };
+    let metadata = fs::metadata(&file).map_err(|_| ErrorBody::uninstall_conflict())?;
     let mode = file_mode(&metadata);
-    let bytes = fs::read(&edit.file).map_err(|_| ErrorBody::uninstall_conflict())?;
+    let bytes = fs::read(&file).map_err(|_| ErrorBody::uninstall_conflict())?;
     let text = String::from_utf8(bytes).map_err(|_| ErrorBody::uninstall_conflict())?;
     let start_marker = format!("# >>> {} >>>", edit.marker);
     let end_marker = format!("# <<< {} <<<", edit.marker);
@@ -908,7 +912,7 @@ fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
     if text.ends_with('\n') {
         updated.push('\n');
     }
-    write_atomic(&edit.file, updated.as_bytes(), mode)?;
+    write_atomic(&file, updated.as_bytes(), mode)?;
     Ok(true)
 }
 
@@ -1823,6 +1827,9 @@ fn recover_pending_locked(
             Ok(Some(format!("previous update phase {}", pending.phase)))
         }
         PHASE_REQUESTED | PHASE_LOCKED => {
+            if pending.prior_service_state != "unknown" {
+                finish_rollback(root, state_dir, &pending, spawn_service)?;
+            }
             // Nothing was staged yet; discard the journal and any staging left
             // behind before the first verified phase.
             let _ = fs::remove_file(root.join(UPDATE_PENDING));
@@ -1872,15 +1879,25 @@ fn recover_pending_locked(
             let state = read_update_state(root, &record)?;
             let staging_name = pending.staging.clone().ok_or_else(staging_failed)?;
             let staging = root.join(UPDATE_DIR).join(&staging_name);
-            let manifest_bytes =
-                fs::read(staging.join("manifest.json")).map_err(|_| staging_failed())?;
-            let manifest = parse_manifest_bytes(&manifest_bytes)?;
-            let result = resume_replaced_update(
+            // The program in use was verified before it was put there. When its
+            // files no longer are, because they expired or were damaged, nothing
+            // is recorded from them. The next update does it again, and the
+            // service starts meanwhile.
+            let Ok(manifest) = verify_replaced_update(root, &staging) else {
+                end_pending(root, &mut pending);
+                return Ok(Some(format!(
+                    "gave up recording an update to {}: its downloaded files can no longer be verified",
+                    pending.to_version
+                )));
+            };
+            let result = finish_replacement(
                 root,
                 state_dir,
                 &record,
                 &state,
                 &manifest,
+                &[],
+                &[],
                 &staging,
                 &mut pending,
                 spawn_service,
@@ -1898,6 +1915,85 @@ fn recover_pending_locked(
         }
         _ => Err(invalid_record()),
     }
+}
+
+/// A rollback was cut off. Its journal has the phase `requested`, which every
+/// release drops without harm, and unlike an update it knows by then what the
+/// service was doing. Whatever program is in use now is written down as such.
+fn finish_rollback(
+    root: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+    spawn_service: bool,
+) -> Result<(), ErrorBody> {
+    let record = read_install_record(root)?;
+    let state = read_update_state(root, &record)?;
+    if let Some(active) = active_release(root)
+        && active != state.current_version
+        && (active == pending.from_version || active == pending.to_version)
+        && state.previous_version.as_ref() == Some(&active)
+    {
+        record_rollback(
+            root,
+            state_dir,
+            &record,
+            &state,
+            &active,
+            &pending.prior_service_state,
+        )?;
+    }
+    let prior = &pending.prior_service_state;
+    let _ = restart_prior_service(prior, prior == "paused", spawn_service);
+    Ok(())
+}
+
+/// Write down that the previous release is the current one, and the other way
+/// around.
+fn record_rollback(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    state: &UpdateState,
+    previous: &str,
+    prior_state: &str,
+) -> Result<UpdateState, ErrorBody> {
+    let mut next = state.clone();
+    next.previous_version = Some(state.current_version.clone());
+    next.previous_seq = state.current_seq;
+    next.previous_schema_min = state.current_schema_min;
+    next.previous_schema_max = state.current_schema_max;
+    next.previous_protocol_major = state.current_protocol_major;
+    next.previous_archive_sha256 = owned_digest(
+        record,
+        &format!("releases/{}/{BIN_NAME}", state.current_version),
+    );
+    next.current_version = previous.to_owned();
+    next.current_seq = state.previous_seq;
+    next.current_schema_min = state.previous_schema_min;
+    next.current_schema_max = state.previous_schema_max;
+    next.current_protocol_major = state.previous_protocol_major;
+    // Rollback never lowers the replay floor.
+    next.last_release_seq = state.last_release_seq;
+    next.journal_fingerprint = Some(journal_fingerprint(state_dir).unwrap_or_default());
+    next.last_service_state = prior_state.to_owned();
+    next.last_outcome = "rolled_back".to_owned();
+    record_release(root, &next)?;
+    Ok(next)
+}
+
+/// Write the release in use to both records.
+fn record_release(root: &Path, state: &UpdateState) -> Result<(), ErrorBody> {
+    write_update_state(root, state)?;
+    update_install_record(
+        root,
+        state.previous_version.as_deref().unwrap_or_default(),
+        &state.current_version,
+        state.current_seq,
+        &run_version_output(&root.join("current").join(BIN_NAME))
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned()),
+        &format!("releases/{}/{BIN_NAME}", state.current_version),
+        None,
+    )
 }
 
 /// Why an interrupted update must not go on, if there is a reason. The release
@@ -1954,21 +2050,11 @@ fn active_release(root: &Path) -> Option<String> {
     Some(target.file_name()?.to_str()?.to_owned())
 }
 
-/// Resume a `replaced` or later phase from the staged metadata and archive. The
-/// binary is already active; re-verify the staged bytes, then finish the health
-/// check and commit or roll back.
-#[allow(clippy::too_many_arguments)]
-fn resume_replaced_update(
-    root: &Path,
-    state_dir: &Path,
-    record: &InstallRecord,
-    state: &UpdateState,
-    manifest: &release::Manifest,
-    staging: &Path,
-    pending: &mut PendingUpdate,
-    spawn_service: bool,
-) -> Result<UpdateReport, ErrorBody> {
+/// Verify the staged files of a program that is already in use once more.
+fn verify_replaced_update(root: &Path, staging: &Path) -> Result<release::Manifest, ErrorBody> {
     let manifest_path = staging.join("manifest.json");
+    let manifest_bytes = fs::read(&manifest_path).map_err(|_| staging_failed())?;
+    let manifest = parse_manifest_bytes(&manifest_bytes)?;
     let signature_path = staging.join("manifest.json.sig");
     let archive_name = format!("postquay-{}-{}.tar.gz", manifest.version, manifest.target);
     let archive_path = staging.join(&archive_name);
@@ -1987,19 +2073,7 @@ fn resume_replaced_update(
         verify.rotation_signature = Some(staging.join("rotation.json.sig"));
     }
     release::verify_release(&verify)?;
-
-    finish_replacement(
-        root,
-        state_dir,
-        record,
-        state,
-        manifest,
-        &[],
-        &[],
-        staging,
-        pending,
-        spawn_service,
-    )
+    Ok(manifest)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2144,18 +2218,19 @@ fn run_update(
 
     // The new program changes the journal when it knows a newer schema, and the
     // old one cannot read the result. Copy it now that nothing writes to it.
-    if may_migrate(state_dir, manifest)? {
-        match snapshot(None) {
-            Ok(report) => pending.snapshot_id = Some(report.snapshot_id),
-            Err(error) => {
-                drop(held);
-                let _ = restart_prior_service(&prior, paused, spawn_service);
-                return Err(error);
-            }
+    let copied = (|| {
+        if may_migrate(state_dir, manifest)? {
+            pending.snapshot_id = Some(snapshot(None)?.snapshot_id);
+            pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
+            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+            write_pending(root, pending)?;
         }
-        pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
-        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-        write_pending(root, pending)?;
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        drop(held);
+        let _ = restart_prior_service(&prior, paused, spawn_service);
+        return Err(error);
     }
 
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
@@ -2502,120 +2577,15 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     } else {
         prior
     };
-    let mut snapshot_restored = false;
-    let lock_held;
-    if schema > state.previous_schema_max || schema < state.previous_schema_min {
-        let snapshot_id = state
-            .snapshot_id
-            .as_deref()
-            .ok_or_else(ErrorBody::rollback_unavailable)?;
-        lock_held = stop_for_rollback(&state_dir, &prior_state)?;
-        // The service could still take messages after the first look. Now it is
-        // gone and cannot come back, so this one counts.
-        let restored = if journal_fingerprint(&state_dir).unwrap_or_default() == fingerprint {
-            restore_snapshot(&state_dir, snapshot_id)
-        } else {
-            Err(would_lose_writes())
-        };
-        if let Err(error) = restored {
-            // The journal is as it was, so the current program can go on.
-            drop(lock_held);
-            let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
-            return Err(error);
-        }
-        snapshot_restored = true;
-    } else {
-        lock_held = stop_for_rollback(&state_dir, &prior_state)?;
-    }
-
-    let activated = activate_release(&root, &previous, &previous_binary);
-    drop(lock_held);
-    if let Err(error) = activated {
-        let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
-        return Err(ErrorBody::rollback_failed().with_details(json!({
-            "reason": error.description,
-            "previous_release": previous,
-        })));
-    }
-
-    let health = (|| -> Result<(), ErrorBody> {
-        run_version(&root.join("current").join(BIN_NAME))?;
-        check_schema_bounds(
-            &state_dir,
-            state.previous_schema_min,
-            state.previous_schema_max,
-        )?;
-        if prior_state == "running" || prior_state == "paused" {
-            spawn_daemon(&root.join("current").join(BIN_NAME))?;
-            wait_service_running()?;
-        }
-        doctor_check_bounds(
-            &root.join("current").join(BIN_NAME),
-            state.previous_schema_min,
-            state.previous_schema_max,
-        )?;
-        Ok(())
-    })();
-    if let Err(error) = health {
-        // Best effort: keep the current release active again.
-        let held = stop_service_and_hold(&state_dir).ok().flatten();
-        let _ = activate_release(
-            &root,
-            &state.current_version,
-            &root
-                .join("releases")
-                .join(&state.current_version)
-                .join(BIN_NAME),
-        );
-        drop(held);
-        let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
-        return Err(ErrorBody::rollback_failed().with_details(json!({
-            "reason": error.description,
-            "previous_release": previous,
-            "restored_current": state.current_version,
-        })));
-    }
-    if prior_state == "running" {
-        let _ = service::resume();
-    }
-
-    let mut next = state.clone();
-    next.previous_version = Some(state.current_version.clone());
-    next.previous_seq = state.current_seq;
-    next.previous_schema_min = state.current_schema_min;
-    next.previous_schema_max = state.current_schema_max;
-    next.previous_protocol_major = state.current_protocol_major;
-    next.previous_archive_sha256 = owned_digest(
-        &record,
-        &format!("releases/{}/{BIN_NAME}", state.current_version),
-    );
-    next.current_version = previous.clone();
-    next.current_seq = state.previous_seq;
-    next.current_schema_min = state.previous_schema_min;
-    next.current_schema_max = state.previous_schema_max;
-    next.current_protocol_major = state.previous_protocol_major;
-    // Rollback never lowers the replay floor.
-    next.last_release_seq = state.last_release_seq;
-    next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
-    next.last_service_state = prior_state.clone();
-    next.last_outcome = "rolled_back".to_owned();
-    write_update_state(&root, &next)?;
-    update_install_record(
-        &root,
-        &state.current_version,
-        &previous,
-        state.previous_seq,
-        &run_version_output(&root.join("current").join(BIN_NAME))
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned()),
-        &format!("releases/{previous}/{BIN_NAME}"),
-        None,
-    )?;
-    let mut pending = read_pending(&root)?.unwrap_or(PendingUpdate {
+    // Written before anything changes. If this is cut off, the next start or
+    // command brings the records in line with the program that is in use then.
+    let now = crate::server::events::rfc3339_utc(SystemTime::now());
+    let mut pending = PendingUpdate {
         phase: PHASE_REQUESTED.to_owned(),
         from_version: state.current_version.clone(),
         to_version: previous.clone(),
         target: record.target.clone(),
-        archive_sha256: String::new(),
+        archive_sha256: expected,
         archive_size: 0,
         local_schema_min: state.previous_schema_min,
         local_schema_max: state.previous_schema_max,
@@ -2625,9 +2595,104 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         prior_channel_states: Vec::new(),
         staging: None,
         trust_rotation_seq: Some(state.trust_rotation_seq),
-        started_at: crate::server::events::rfc3339_utc(SystemTime::now()),
-        updated_at: crate::server::events::rfc3339_utc(SystemTime::now()),
-    });
+        started_at: now.clone(),
+        updated_at: now,
+    };
+    write_pending(&root, &pending)?;
+    let switched = (|| {
+        let mut snapshot_restored = false;
+        let lock_held;
+        if schema > state.previous_schema_max || schema < state.previous_schema_min {
+            let snapshot_id = state
+                .snapshot_id
+                .as_deref()
+                .ok_or_else(ErrorBody::rollback_unavailable)?;
+            lock_held = stop_for_rollback(&state_dir, &prior_state)?;
+            // The service could still take messages after the first look. Now it is
+            // gone and cannot come back, so this one counts.
+            let restored = if journal_fingerprint(&state_dir).unwrap_or_default() == fingerprint {
+                restore_snapshot(&state_dir, snapshot_id)
+            } else {
+                Err(would_lose_writes())
+            };
+            if let Err(error) = restored {
+                // The journal is as it was, so the current program can go on.
+                drop(lock_held);
+                let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+                return Err(error);
+            }
+            snapshot_restored = true;
+        } else {
+            lock_held = stop_for_rollback(&state_dir, &prior_state)?;
+        }
+
+        let activated = activate_release(&root, &previous, &previous_binary);
+        drop(lock_held);
+        if let Err(error) = activated {
+            let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            return Err(ErrorBody::rollback_failed().with_details(json!({
+                "reason": error.description,
+                "previous_release": previous,
+            })));
+        }
+
+        let mut next = state.clone();
+        let health = (|| -> Result<(), ErrorBody> {
+            // At once, because from here on this is the program that starts.
+            next = record_rollback(&root, &state_dir, &record, &state, &previous, &prior_state)?;
+            run_version(&root.join("current").join(BIN_NAME))?;
+            check_schema_bounds(
+                &state_dir,
+                state.previous_schema_min,
+                state.previous_schema_max,
+            )?;
+            if prior_state == "running" || prior_state == "paused" {
+                spawn_daemon(&root.join("current").join(BIN_NAME))?;
+                wait_service_running()?;
+            }
+            doctor_check_bounds(
+                &root.join("current").join(BIN_NAME),
+                state.previous_schema_min,
+                state.previous_schema_max,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = health {
+            // Best effort: keep the current release active again.
+            let held = stop_service_and_hold(&state_dir).ok().flatten();
+            let _ = activate_release(
+                &root,
+                &state.current_version,
+                &root
+                    .join("releases")
+                    .join(&state.current_version)
+                    .join(BIN_NAME),
+            );
+            let _ = record_release(&root, &state);
+            drop(held);
+            let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            return Err(ErrorBody::rollback_failed().with_details(json!({
+                "reason": error.description,
+                "previous_release": previous,
+                "restored_current": state.current_version,
+            })));
+        }
+        if prior_state == "running" {
+            let _ = service::resume();
+        }
+
+        // Once more, now that the service wrote to the journal.
+        next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
+        write_update_state(&root, &next)?;
+        Ok(snapshot_restored)
+    })();
+    let snapshot_restored = match switched {
+        Ok(restored) => restored,
+        Err(error) => {
+            end_pending(&root, &mut pending);
+            return Err(error);
+        }
+    };
     pending.phase = PHASE_ROLLED_BACK.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     write_pending(&root, &pending)?;
@@ -4089,6 +4154,10 @@ mod tests {
             let text = format!("mine\n{start}\nexport PATH=synthetic\n{end}\nalso mine\n");
             fs::write(home.path().join(name), text).expect("profile");
         }
+        // Many people keep these files elsewhere and link to them.
+        let kept = home.path().join("dotfiles");
+        fs::rename(home.path().join(".zshrc"), &kept).expect("move");
+        symlink(&kept, home.path().join(".zshrc")).expect("link");
         let edit = PathEdit {
             file: home.path().join(".profile"),
             marker: "postquay-installer".to_owned(),
@@ -4099,6 +4168,7 @@ mod tests {
             let left = fs::read_to_string(home.path().join(name)).expect("profile");
             assert_eq!(left, "mine\nalso mine\n");
         }
+        assert!(home.path().join(".zshrc").is_symlink());
         assert!(!remove_path_blocks(&edit).expect("nothing left"));
     }
 }

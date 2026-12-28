@@ -2016,7 +2016,10 @@ fn retire_batch(
                      SELECT 1 FROM trim_jobs j
                      JOIN retention_policies p ON p.channel_id = j.channel_id
                      WHERE j.job_id = ?1 AND p.enabled = 1 AND p.revoked_at IS NULL
-                       AND p.granted_at <= j.created_at)",
+                       AND p.granted_at <= j.created_at
+                       -- Nor does it go on with what a longer age now protects.
+                       AND unixepoch(j.cutoff)
+                           <= unixepoch(j.created_at) - p.min_age_seconds)",
                 params![&job.job_id],
             )
             .map_err(|_| AuthError::Internal)?;
@@ -3935,7 +3938,9 @@ fn record_policy_job_outcome(
     transaction
         .execute(
             "UPDATE retention_policies
-             SET last_outcome = ?2, last_report_json = ?3, pause_reason = ?4,
+             SET last_outcome = ?2, last_report_json = ?3,
+                 -- Only an administrator ends a pause, not a job that is through.
+                 pause_reason = COALESCE(?4, pause_reason),
                  updated_at = ?5
              WHERE channel_id = ?1 AND last_job_id = ?6",
             params![
@@ -6571,6 +6576,8 @@ mod tests {
             "UPDATE retention_policies SET enabled = 0, revoked_at = granted_at",
             "UPDATE retention_policies SET granted_at = '2099-01-01T00:00:00.000Z'",
             "DELETE FROM retention_policies",
+            // A longer age protects what the job had found.
+            "UPDATE retention_policies SET min_age_seconds = 3000000000",
         ] {
             let (mut connection, channel_id, org_id, context, now) = fixture();
             granted_policy(&mut connection, &channel_id, &context, now);
@@ -6607,6 +6614,26 @@ mod tests {
                 })
                 .expect("item");
             assert_eq!(reason, "skipped policy_ended", "{change}");
+            // Nor does the end of its job let a paused policy go on.
+            connection
+                .execute(
+                    "UPDATE retention_policies SET last_job_id = ?1, pause_reason = 'restored'",
+                    params![job_id],
+                )
+                .expect("pause");
+            let transaction = connection.transaction().expect("transaction");
+            let job = load_trim_job(&transaction, &job_id).expect("job");
+            record_policy_job_outcome(&transaction, &job, "completed", "{}", None, &now_text)
+                .expect("outcome");
+            let ended: i64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM retention_policies WHERE pause_reason IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("policy");
+            assert_eq!(ended, 0, "{change}");
+            transaction.commit().expect("commit");
         }
     }
 

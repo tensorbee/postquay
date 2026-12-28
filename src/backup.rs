@@ -1378,7 +1378,7 @@ fn restore_into(
                 .execute(
                     "UPDATE retention_policies
                      SET pause_reason = 'restored', last_outcome = 'paused', updated_at = ?1
-                     WHERE enabled = 1 AND revoked_at IS NULL AND pause_reason IS NULL",
+                     WHERE enabled = 1 AND revoked_at IS NULL",
                     params![now_text],
                 )
                 .map_err(|_| BackupError::restore_failed())?;
@@ -4291,6 +4291,15 @@ mod tests {
                     fixture.org_id,
                     "2026-01-01T00:00:00.000Z"
                 ],
+            )
+            .unwrap();
+        // Also one that waited for something else: that could be dealt with
+        // before the restore is noticed.
+        Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE retention_policies SET pause_reason = 'volume_spike'",
+                [],
             )
             .unwrap();
         let (_, set, _) = create_set(&fixture);

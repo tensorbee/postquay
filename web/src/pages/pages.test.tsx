@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import axe from 'axe-core'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { Me, ServerState } from '@/lib/api'
@@ -353,11 +353,57 @@ test('a page that nobody sees gives its connection back', async () => {
   await waitFor(() => expect(Feed.last).not.toBe(before))
   const first = Feed.last
   const closed = vi.spyOn(first, 'close')
+  act(() => first.onopen?.())
+  await screen.findByText('Live')
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
   fireEvent(document, new Event('visibilitychange'))
   expect(closed).toHaveBeenCalled()
   hidden.mockReturnValue(false)
   fireEvent(document, new Event('visibilitychange'))
   expect(Feed.last).not.toBe(first)
+  expect(screen.queryByText('Live')).toBeNull()
   hidden.mockRestore()
+})
+
+test('a passkey that could not be removed is named after its dialog was closed', async () => {
+  const passkey = { passkey_id: 'p1', label: 'Old phone', created_at: '2026-01-01T00:00:00Z' }
+  answers['GET /passkeys'] = () => ({ passkeys: [passkey] })
+  answers['GET /activity'] = () => ({ activity: [] })
+  let refuse = () => {}
+  answers['DELETE /passkeys/p1'] = () =>
+    new Promise((done) => (refuse = () => done(new Refusal(403, 'forbidden'))))
+  render(<Settings me={me} state={state} onChanged={async () => {}} />)
+  await screen.findByText('Old phone')
+  press('Remove Old phone')
+  press('Remove')
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  refuse()
+  await screen.findByText(/Remove Old phone: You are not allowed/)
+})
+
+test('a new key is shown although its dialog was closed', async () => {
+  const key = {
+    key_id: 'k1',
+    label: 'nightly',
+    person: 'Alex',
+    last_used_at: null,
+    expires_at: '2027-01-01T00:00:00Z',
+  }
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['GET /people'] = () => ({ people: [] })
+  let made = () => {}
+  answers['POST /keys'] = () =>
+    new Promise((done) => (made = () => done({ ...key, key: 'synthetic-key' })))
+  render(<Computers me={{ ...me, admin: true }} />)
+  await screen.findByText('Script keys')
+  press('Create key')
+  fireEvent.change(screen.getByLabelText('What is it for?'), { target: { value: 'nightly' } })
+  fireEvent.submit(screen.getByRole('dialog').querySelector('form')!)
+  await waitFor(() => expect(asked).toContain('POST /keys'))
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  made()
+  await screen.findByText('Copy the key now')
 })

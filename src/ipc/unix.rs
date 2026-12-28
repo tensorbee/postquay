@@ -22,6 +22,12 @@ const MAX_SOCKET_PATH: usize = 107;
 /// the whole message already received. Looking again always finds it.
 const READ_SLICE: Duration = Duration::from_millis(100);
 
+#[cfg(target_os = "linux")]
+const NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+/// The standard library has already turned the signal off for its sockets here.
+#[cfg(not(target_os = "linux"))]
+const NO_SIGNAL: libc::c_int = 0;
+
 pub struct Connection {
     stream: UnixStream,
     read_timeout: Duration,
@@ -68,6 +74,26 @@ impl Connection {
     /// Keep something for as long as this connection is open.
     pub fn keep(&mut self, value: Box<dyn Send>) {
         self.kept = Some(value);
+    }
+
+    /// Whether the other side has closed its end entirely. A client that only
+    /// finished its request still listens. Sending nothing tells them apart.
+    pub fn is_gone(&self) -> bool {
+        // SAFETY: the descriptor is open as long as `self`, and no byte is read
+        // from the pointer.
+        let sent = unsafe {
+            libc::send(
+                self.stream.as_raw_fd(),
+                [].as_ptr(),
+                0,
+                libc::MSG_DONTWAIT | NO_SIGNAL,
+            )
+        };
+        sent < 0
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPIPE | libc::ENOTCONN | libc::ECONNRESET)
+            )
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -453,6 +479,22 @@ fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_that_left_is_told_from_one_that_still_listens() {
+        let (server, client) = UnixStream::pair().expect("pair");
+        let server = Connection {
+            stream: server,
+            read_timeout: IO_TIMEOUT,
+            accepted: true,
+            kept: None,
+        };
+        assert!(!server.is_gone());
+        client.shutdown(Shutdown::Write).expect("request sent");
+        assert!(!server.is_gone(), "it waits for the answer");
+        drop(client);
+        assert!(server.is_gone());
+    }
 
     #[test]
     fn reads_the_kernel_reported_peer_owner_on_a_real_connection() {

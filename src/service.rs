@@ -60,7 +60,11 @@ pub enum ServiceError {
     PeerRejected,
     /// The client stopped waiting for a command the daemon defers to a profile
     /// worker. The worker may still finish the remote operation.
-    ClientTimeout(String),
+    ClientTimeout {
+        command: String,
+        /// The one the caller needs to ask what became of it.
+        operation_id: Option<String>,
+    },
     Protocol(String),
     /// An interrupted self-update could not be recovered before the daemon
     /// opened the journal (F-062).
@@ -88,7 +92,7 @@ impl fmt::Display for ServiceError {
             Self::Supervisor(error) => write!(formatter, "local service install error: {error}"),
             Self::Unavailable => write!(formatter, "the local service is not running"),
             Self::PeerRejected => write!(formatter, "the local peer is not the current user"),
-            Self::ClientTimeout(command) => write!(
+            Self::ClientTimeout { command, .. } => write!(
                 formatter,
                 "the local service did not answer {command} before the remote timeout"
             ),
@@ -913,29 +917,7 @@ fn daemon_loop(
                 index += 1;
             } else if Instant::now() >= pending[index].deadline {
                 let entry = pending.remove(index);
-                match &entry.deferred.kind {
-                    DeferredKind::Sync { channel_id, .. } => {
-                        // A timed-out catch-up job releases the single-flight
-                        // slot and is tried again from the persisted cursor.
-                        sync_runtime.finish(channel_id);
-                        sync_runtime.retry_fetch(channel_id);
-                    }
-                    DeferredKind::Tombstone { channel_id, .. } => {
-                        // A timed-out probe is inconclusive; keep it due.
-                        sync_runtime.finish_purge_probe(channel_id);
-                        sync_runtime.purge_due.insert(channel_id.clone());
-                    }
-                    DeferredKind::Retirements { channel_id, .. } => {
-                        // A timed-out feed fetch is inconclusive; replay and
-                        // ingest stay gated until it answers (F-047).
-                        sync_runtime.finish_retirement_fetch(channel_id);
-                        sync_runtime.schedule_retirement_retry(
-                            channel_id,
-                            std::time::Duration::from_secs(30),
-                        );
-                    }
-                    kind => settle_unanswered(journal, sync_runtime, kind, &entry.deferred.replies),
-                }
+                give_up(journal, sync_runtime, &entry.deferred);
                 if let Some(connection) = entry.connection {
                     let error = remote_timeout(&entry.deferred.kind);
                     let envelope = failure(entry.deferred.request_id.clone(), error);
@@ -1215,6 +1197,9 @@ fn daemon_loop(
                                     deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
                                     waited_longer: false,
                                 });
+                            } else {
+                                // Its channel must not wait for this for ever.
+                                give_up(journal, sync_runtime, &deferred);
                             }
                         }
                         if stop {
@@ -1255,6 +1240,20 @@ fn daemon_loop(
         if upload.receiver.is_some() {
             upload.stop_unanswered(journal);
         }
+    }
+    // Read already, but not begun.
+    for call in connection_rx.try_iter() {
+        let error = ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The service was stopped before it began this. Nothing was changed.",
+        );
+        let request_id = call
+            .request
+            .ok()
+            .and_then(|request| request["request_id"].as_str().map(str::to_owned))
+            .unwrap_or_else(domain::request_id);
+        answers.push((request_id, Some(call.connection), error));
     }
     waiting.extend(
         pending_attachments
@@ -1298,6 +1297,31 @@ fn daemon_loop(
         answer(connection, failure(request_id, error));
     }
     accept_failure.map_or(Ok(()), |error| Err(error.into()))
+}
+
+/// A job of the service itself ends without an answer. Whatever it blocked is
+/// tried again later.
+fn give_up(journal: &Journal, sync_runtime: &mut SyncRuntime, deferred: &DeferredRemote) {
+    match &deferred.kind {
+        DeferredKind::Sync { channel_id, .. } => {
+            // Release the single-flight slot; the persisted cursor says where
+            // to go on.
+            sync_runtime.finish(channel_id);
+            sync_runtime.retry_fetch(channel_id);
+        }
+        DeferredKind::Tombstone { channel_id, .. } => {
+            // Inconclusive; keep it due.
+            sync_runtime.finish_purge_probe(channel_id);
+            sync_runtime.purge_due.insert(channel_id.clone());
+        }
+        DeferredKind::Retirements { channel_id, .. } => {
+            // Inconclusive; replay and ingest stay gated until it answers
+            // (F-047).
+            sync_runtime.finish_retirement_fetch(channel_id);
+            sync_runtime.schedule_retirement_retry(channel_id, std::time::Duration::from_secs(30));
+        }
+        kind => settle_unanswered(journal, sync_runtime, kind, &deferred.replies),
+    }
 }
 
 /// One local command: what it asks, and where its answer goes.
@@ -3059,6 +3083,10 @@ fn request_at_with(
     object.insert("version".into(), json!(PROTOCOL_VERSION));
     object.insert("request_id".into(), json!(request_id.clone()));
     object.insert("command".into(), json!(command));
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let request = Value::Object(object);
     let text = request.to_string();
     if text.len() > REQUEST_LIMIT {
@@ -3072,7 +3100,10 @@ fn request_at_with(
         // The daemon may still finish this remote operation on its worker, so
         // the CLI reports a background outcome instead of a bare I/O error.
         Err(ipc::Error::Io(error)) if ipc::is_timeout(&error) => {
-            return Err(ServiceError::ClientTimeout(command.to_owned()));
+            return Err(ServiceError::ClientTimeout {
+                command: command.to_owned(),
+                operation_id,
+            });
         }
         Err(error) => return Err(error.into()),
     };
@@ -4175,6 +4206,10 @@ impl PendingWait {
             return WaitPoll::Pending;
         }
         self.next_check = now + WAIT_POLL_INTERVAL;
+        // Nobody is left to hear the answer, so the place goes to another one.
+        if self.connection.as_ref().is_some_and(Connection::is_gone) {
+            return WaitPoll::Done(failure(self.request_id.clone(), service_busy()));
+        }
         if let Err(error) = sessions.check(&self.session_id) {
             return WaitPoll::Done(failure(self.request_id.clone(), error));
         }
@@ -4353,6 +4388,9 @@ enum UploadEnd {
     Waiting,
 }
 
+/// How often an upload looks whether a pause is over.
+const PAUSED_UPLOAD_CHECK: Duration = Duration::from_millis(500);
+
 impl PendingUpload {
     /// Whether this upload only waits for its next attempt.
     fn resting(&self) -> bool {
@@ -4485,6 +4523,8 @@ impl PendingUpload {
             return false;
         }
         if lifecycle.preferences().paused {
+            // Rest meanwhile, or the loop would spin for the whole pause.
+            self.next_attempt = Instant::now() + PAUSED_UPLOAD_CHECK;
             return false;
         }
         // Another job may have found that the sign-in is lost. Starting the
@@ -4760,7 +4800,7 @@ impl PendingUpload {
                 )
                 .is_err()
                 {
-                    self.fail(journal, files, spool_dir, "journal_error");
+                    self.wait_for_journal();
                     return true;
                 }
                 self.attempts = 0;
@@ -4787,7 +4827,7 @@ impl PendingUpload {
                 )
                 .is_err()
                 {
-                    self.fail(journal, files, spool_dir, "journal_error");
+                    self.wait_for_journal();
                     return true;
                 }
                 self.attempts = 0;
@@ -4852,7 +4892,7 @@ impl PendingUpload {
                 })
                 .is_err()
                 {
-                    self.fail(journal, files, spool_dir, "journal_error");
+                    self.wait_for_journal();
                     return true;
                 }
                 self.attempts = 0;
@@ -4890,7 +4930,7 @@ impl PendingUpload {
                 )
                 .is_err()
                 {
-                    self.fail(journal, files, spool_dir, "journal_error");
+                    self.wait_for_journal();
                     return true;
                 }
                 self.advance_entry();
@@ -4924,8 +4964,11 @@ impl PendingUpload {
                     // The publish is accepted: the only local copy is no longer
                     // needed (S5-R4).
                     spool::release(journal.connection(), files, spool_dir, &ids);
+                    self.phase = UploadPhase::Done;
+                } else {
+                    // Sent once more later, it is answered with the same receipt.
+                    self.wait_for_journal();
                 }
-                self.phase = UploadPhase::Done;
                 true
             }
             WorkerOutcome::Failed(failure) => {
@@ -5129,7 +5172,7 @@ impl PendingUpload {
         )
         .is_err()
         {
-            self.fail(journal, files, spool_dir, "journal_error");
+            self.wait_for_journal();
             return true;
         }
         self.attempts = 0;
@@ -5180,7 +5223,7 @@ impl PendingUpload {
             )
             .is_err()
             {
-                self.fail(journal, files, spool_dir, "journal_error");
+                self.wait_for_journal();
                 return true;
             }
         }
@@ -5216,6 +5259,13 @@ impl PendingUpload {
         self.phase = UploadPhase::Done;
     }
 
+    /// The journal could not be written, which says nothing about the message. It
+    /// stays in the queue with its files and goes on later from what is stored.
+    fn wait_for_journal(&mut self) {
+        self.phase = UploadPhase::Done;
+        self.end = UploadEnd::Waiting;
+    }
+
     fn fail(&mut self, journal: &mut Journal, files: &FilePool, spool_dir: &Spool, code: &str) {
         self.phase = UploadPhase::Done;
         // The message may have left the queue while the server answered: held
@@ -5232,14 +5282,20 @@ impl PendingUpload {
         ) {
             return;
         }
-        let _ = messages::mark_state(
+        if messages::mark_state(
             journal.connection(),
             &self.channel_id,
             &self.agent_id,
             &self.operation_id,
             "failed",
             Some(code),
-        );
+        )
+        .is_err()
+        {
+            // It is still in the queue, so its files are still needed.
+            self.wait_for_journal();
+            return;
+        }
         let ids: Vec<String> = self
             .entries
             .iter()
@@ -6145,28 +6201,52 @@ fn needs_a_remote_slot(
 
 /// Whether a waiting job changes something on the server.
 fn changes_the_server(kind: &DeferredKind) -> bool {
-    matches!(
-        kind,
-        DeferredKind::Logout { .. }
-            | DeferredKind::QueueReconcile { .. }
-            | DeferredKind::Resubmit { .. }
-            | DeferredKind::Publish { .. }
-            | DeferredKind::Create { .. }
-            | DeferredKind::Join { .. }
-            | DeferredKind::Claim { .. }
-            | DeferredKind::RenewLease { .. }
-            | DeferredKind::ReleaseLease { .. }
-            | DeferredKind::EffectRecord { .. }
-            | DeferredKind::EffectResolve { .. }
-            | DeferredKind::CoordinatorTransition { .. }
-            | DeferredKind::CoordinatorOverride { .. }
-            | DeferredKind::TransitionApply { .. }
-            | DeferredKind::AccountLeave { .. }
-            | DeferredKind::LifecycleAction { .. }
-            | DeferredKind::PurgeApprove { .. }
-            | DeferredKind::HistoryTrim { .. }
-            | DeferredKind::HistoryPolicy { .. }
-    )
+    // Without a default, so that a new kind has to be decided.
+    match kind {
+        DeferredKind::Create { .. }
+        | DeferredKind::Join { .. }
+        | DeferredKind::Logout { .. }
+        | DeferredKind::Rename
+        | DeferredKind::Assign
+        | DeferredKind::DeviceLabel { .. }
+        | DeferredKind::Publish { .. }
+        | DeferredKind::Claim { .. }
+        | DeferredKind::RenewLease { .. }
+        | DeferredKind::ReleaseLease { .. }
+        | DeferredKind::EffectRecord { .. }
+        | DeferredKind::EffectResolve { .. }
+        | DeferredKind::CoordinatorTransition { .. }
+        | DeferredKind::TransitionApply { .. }
+        | DeferredKind::AccountLeave { .. }
+        | DeferredKind::HistoryTrim { .. }
+        | DeferredKind::HistoryCancel { .. }
+        | DeferredKind::HistoryPolicy { .. }
+        | DeferredKind::LifecycleAction { .. }
+        | DeferredKind::PurgeApprove { .. }
+        | DeferredKind::DutyCreate { .. }
+        | DeferredKind::CoordinatorOverride { .. }
+        | DeferredKind::QueueReconcile { .. }
+        | DeferredKind::Resubmit { .. } => true,
+        DeferredKind::JoinPreview
+        | DeferredKind::ChannelList
+        | DeferredKind::WebLink
+        | DeferredKind::Roster { .. }
+        | DeferredKind::Receipt { .. }
+        | DeferredKind::Coordination { .. }
+        | DeferredKind::ReceiptRead { .. }
+        | DeferredKind::TransitionPreview { .. }
+        | DeferredKind::LifecyclePreview { .. }
+        | DeferredKind::HistoryPreview { .. }
+        | DeferredKind::HistoryRetrieve { .. }
+        | DeferredKind::HistoryPolicyStatus { .. }
+        | DeferredKind::LifecycleStatus { .. }
+        | DeferredKind::JobStatus { .. }
+        | DeferredKind::Tombstone { .. }
+        | DeferredKind::Retirements { .. }
+        | DeferredKind::Session
+        | DeferredKind::Sync { .. }
+        | DeferredKind::ReconcileBackground => false,
+    }
 }
 
 /// A change can finish on the server after its time is up. Its answer still
@@ -9569,7 +9649,6 @@ enum ImportPhase {
     Copy {
         receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>>,
         results: Vec<Option<Result<CopyResult, FileFailure>>>,
-        submit_failed: bool,
     },
     Commit,
     Done,
@@ -9709,48 +9788,41 @@ impl PendingImport {
                         self.fail(journal, files, spool_dir, error);
                         return true;
                     }
-                    let mut receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>> =
-                        Vec::with_capacity(self.attachment_refs.len());
+                    let receivers: Vec<Option<Receiver<Result<CopyResult, FileFailure>>>> =
+                        (0..self.attachment_refs.len()).map(|_| None).collect();
                     let results: Vec<Option<Result<CopyResult, FileFailure>>> =
                         (0..self.attachment_refs.len()).map(|_| None).collect();
-                    let mut submit_failed = false;
-                    for (message_index, attachment_index) in &self.attachment_refs {
-                        let message = &self.chunk[*message_index];
-                        let attachment = &message.attachments[*attachment_index];
-                        let spool_id = &self.spool_ids[*message_index][*attachment_index];
-                        match files.copy(
-                            &attachment.source.canonical,
-                            &spool_dir.temp_path(spool_id),
-                            &spool_dir.file_path(spool_id),
-                            &attachment.source,
-                        ) {
-                            Ok(receiver) => receivers.push(Some(receiver)),
-                            Err(_) => {
-                                submit_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    while receivers.len() < self.attachment_refs.len() {
-                        receivers.push(None);
-                    }
-                    self.phase = ImportPhase::Copy {
-                        receivers,
-                        results,
-                        submit_failed,
-                    };
+                    self.phase = ImportPhase::Copy { receivers, results };
                 }
                 ImportPhase::Copy {
                     mut receivers,
                     mut results,
-                    submit_failed,
                 } => {
                     let mut complete = true;
+                    // The pool takes only so many at a time. The others follow
+                    // when it has room.
+                    let mut room = true;
                     for (index, slot) in receivers.iter_mut().enumerate() {
                         if results[index].is_some() {
                             continue;
                         }
                         let Some(receiver) = slot else {
+                            complete = false;
+                            if room {
+                                let (message_index, attachment_index) = self.attachment_refs[index];
+                                let attachment =
+                                    &self.chunk[message_index].attachments[attachment_index];
+                                let spool_id = &self.spool_ids[message_index][attachment_index];
+                                *slot = files
+                                    .copy(
+                                        &attachment.source.canonical,
+                                        &spool_dir.temp_path(spool_id),
+                                        &spool_dir.file_path(spool_id),
+                                        &attachment.source,
+                                    )
+                                    .ok();
+                                room = slot.is_some();
+                            }
                             continue;
                         };
                         match receiver.try_recv() {
@@ -9766,16 +9838,8 @@ impl PendingImport {
                         }
                     }
                     if !complete {
-                        self.phase = ImportPhase::Copy {
-                            receivers,
-                            results,
-                            submit_failed,
-                        };
+                        self.phase = ImportPhase::Copy { receivers, results };
                         return false;
-                    }
-                    if submit_failed {
-                        self.fail(journal, files, spool_dir, service_busy());
-                        return true;
                     }
                     let mut copy_error: Option<ErrorBody> = None;
                     for (index, (message_index, attachment_index)) in
@@ -10160,6 +10224,11 @@ impl PendingCutover {
                     let scan = match result {
                         Ok(scan) => scan,
                         Err(error) => {
+                            let error = if matches!(self.action, CutoverAction::RollbackExport) {
+                                channel_stopped_error(error)
+                            } else {
+                                error
+                            };
                             self.outcome = Some(failure(self.request_id.clone(), error));
                             self.phase = CutoverPhase::Done;
                             return true;
@@ -10436,7 +10505,10 @@ impl PendingCutover {
                             ));
                         }
                         Err(error) => {
-                            self.outcome = Some(failure(self.request_id.clone(), error));
+                            self.outcome = Some(failure(
+                                self.request_id.clone(),
+                                channel_stopped_error(error),
+                            ));
                         }
                     }
                     self.phase = CutoverPhase::Done;
@@ -15532,7 +15604,7 @@ fn apply_reconcile(
             }
             continue;
         }
-        bindings::adopt_remote_channel(
+        let adopted = bindings::adopt_remote_channel(
             journal.connection_mut(),
             profile_id,
             &channel.remote_channel_id,
@@ -15543,7 +15615,17 @@ fn apply_reconcile(
                 .agent
                 .as_ref()
                 .map(|(agent_id, agent_name)| (agent_id.as_str(), agent_name.as_str())),
-        )?;
+        );
+        match adopted {
+            Ok(_) => {}
+            // This one cannot be stored here. The others still can.
+            Err(error) if matches!(error.code, "channel_exists" | "invalid_name") => {
+                if let Some(entry) = profiles.by_id_mut(profile_id) {
+                    entry.last_error = Some(error.code.to_owned());
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(ambiguous)
 }
@@ -15779,7 +15861,10 @@ fn resolve_deferred(
                 return failure(request_id, error);
             }
             match report.outcome {
-                WorkerOutcome::WebLink(url) => success(request_id, json!({ "url": url })),
+                // The system opens whatever it is given.
+                WorkerOutcome::WebLink(url) if client::is_web_page(&url) => {
+                    success(request_id, json!({ "url": url }))
+                }
                 WorkerOutcome::Failed(cause) => failure(
                     request_id,
                     remote_failure_body(&cause, RemoteFailureClass::Command),
@@ -16118,10 +16203,14 @@ fn resolve_deferred(
                     failure(request_id, ErrorBody::uncertain_outcome())
                 }
                 WorkerOutcome::Failed(passing)
-                    if allow_queue && crate::workers::is_passing(&passing) =>
+                    if allow_queue
+                        && (crate::workers::is_passing(&passing)
+                            || crate::workers::needs_a_sign_in(&passing)) =>
                 {
                     // The server did not take the message. The consented row
-                    // stays queued and expires on its own deadline.
+                    // stays queued and expires on its own deadline. Without a
+                    // sign-in it waits for the next one, like a message with
+                    // files and one that was in the queue before.
                     sync_runtime.reconcile_due.insert(profile_id.clone());
                     match messages::receipt_for_owner(
                         journal.connection(),
@@ -16364,15 +16453,11 @@ fn resolve_deferred(
                     if sync_runtime.being_sent.contains(&source.operation_id) {
                         return failure(request_id, being_sent());
                     }
-                    let new_operation_id = Uuid::new_v4().to_string();
-                    let operation_id = match messages::resubmit_commit(
-                        journal.connection_mut(),
-                        &source,
-                        &new_operation_id,
-                    ) {
-                        Ok(operation_id) => operation_id,
-                        Err(error) => return failure(request_id, error),
-                    };
+                    let operation_id =
+                        match messages::resubmit_commit(journal.connection_mut(), &source) {
+                            Ok(operation_id) => operation_id,
+                            Err(error) => return failure(request_id, error),
+                        };
                     // A resubmitted attachment keeps its original operation ID
                     // and progress; the upload scheduler owns it. A plain row
                     // uses the normal reconciliation path.
@@ -24377,6 +24462,62 @@ mod tests {
         }
     }
 
+    /// A full disk says nothing about the message.
+    #[test]
+    fn an_upload_waits_for_a_journal_that_cannot_be_written() {
+        for table in ["upload_progress", "outbox"] {
+            let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+            let journal = |sql: &str, fixture: &UploadFixture| {
+                fixture.journal.connection().execute_batch(sql).unwrap();
+            };
+            let trigger = format!(
+                "CREATE TRIGGER full BEFORE UPDATE ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            );
+            journal(&trigger, &fixture);
+            fixture.settle();
+            assert_eq!(fixture.upload.end, UploadEnd::Waiting, "{table}");
+            journal("DROP TRIGGER full", &fixture);
+            assert_eq!(fixture.outbox_state().0, "queued", "{table}");
+            assert!(fixture.spool_exists(), "{table}: the only copy is kept");
+        }
+        // Refused for good, but that could not be written either.
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let trigger = "CREATE TRIGGER full BEFORE UPDATE ON outbox
+                       BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+        fixture.journal.connection().execute_batch(trigger).unwrap();
+        assert!(fixture.fail_with(WorkerFailure::Remote("upload_size_mismatch".into())));
+        assert_eq!(fixture.upload.end, UploadEnd::Waiting);
+        assert_eq!(fixture.outbox_state().0, "queued");
+        assert_eq!(harness_count(&fixture.journal, "spool_files"), 1);
+    }
+
+    #[test]
+    fn a_paused_upload_rests() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        fixture.lifecycle.set_paused(true).expect("paused");
+        assert!(!fixture.poll());
+        assert!(fixture.upload.resting());
+        assert!(fixture.upload.receiver.is_none());
+    }
+
+    #[test]
+    fn a_job_that_finds_no_room_does_not_block_its_channel() {
+        let mut harness = Harness::new();
+        harness.sync_runtime.begin("c1");
+        let job = DeferredRemote {
+            request_id: domain::request_id(),
+            kind: DeferredKind::Sync {
+                channel_id: "c1".into(),
+                device_id: String::new(),
+                epoch: 0,
+            },
+            replies: Vec::new(),
+        };
+        give_up(&harness.journal, &mut harness.sync_runtime, &job);
+        assert!(!harness.sync_runtime.is_inflight("c1"));
+    }
+
     #[test]
     fn an_upload_the_server_forgot_starts_again_once() {
         for (phase, current) in [(UploadPhase::Chunk, 0), (UploadPhase::Publish, 1)] {
@@ -24569,11 +24710,8 @@ mod tests {
         let mut fixture = UploadFixture::new(b"evidence", 0, 0);
         let operation_id = fixture.operation_id.clone();
         let source = messages::resubmit_source(fixture.journal.connection(), &operation_id);
-        let kept = messages::resubmit_commit(
-            fixture.journal.connection_mut(),
-            &source.expect("source"),
-            &Uuid::new_v4().to_string(),
-        );
+        let kept =
+            messages::resubmit_commit(fixture.journal.connection_mut(), &source.expect("source"));
         assert_eq!(kept.expect("resubmitted"), operation_id);
         fixture.settle();
         assert_eq!(fixture.outbox_state().0, "accepted");
@@ -27668,7 +27806,7 @@ mod tests {
             )
             .expect_err("the short client budget must time out");
             assert!(
-                matches!(&error, ServiceError::ClientTimeout(command) if command == "channel_create_remote"),
+                matches!(&error, ServiceError::ClientTimeout { command, .. } if command == "channel_create_remote"),
                 "unexpected error: {error}"
             );
             let body = ErrorBody::remote_pending("channel_create_remote");
@@ -28900,6 +29038,8 @@ mod tests {
             effect_id: String::new(),
         });
         assert_eq!(change, Some(json!({"may_have_happened": true})));
+        assert!(changes_the_server(&DeferredKind::Rename));
+        assert!(changes_the_server(&DeferredKind::Assign));
         assert_eq!(details(DeferredKind::JoinPreview), None);
     }
 
@@ -29658,6 +29798,54 @@ mod tests {
         let mut sync_runtime = SyncRuntime::default();
         settle_unanswered(&journal, &mut sync_runtime, &entry.deferred.kind, &[]);
         assert_eq!(state(), "accepted", "a known result is never forgotten");
+    }
+
+    /// A message that may wait does so until there is a sign-in again, like one
+    /// with files.
+    #[test]
+    fn a_message_that_may_wait_survives_a_lost_sign_in() {
+        for (failure, allow_queue, expected) in [
+            (WorkerFailure::ReauthRequired, true, "queued"),
+            (WorkerFailure::Locked, true, "queued"),
+            (WorkerFailure::MissingSecret, true, "queued"),
+            (WorkerFailure::Remote("queue_full".into()), true, "queued"),
+            (WorkerFailure::ReauthRequired, false, "failed"),
+            (WorkerFailure::Remote("invalid_kind".into()), true, "failed"),
+        ] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let operation_id = queue_row(
+                &harness.journal,
+                &channel_id,
+                &agent_id,
+                allow_queue,
+                "queued",
+            );
+            let kind = DeferredKind::Publish {
+                channel_id,
+                agent_id,
+                message_id: Uuid::new_v4().to_string(),
+                operation_id,
+                allow_queue,
+                thread_id: Uuid::new_v4().to_string(),
+                kind: "question".into(),
+            };
+            let told = format!("{failure:?} {allow_queue}");
+            let report = WorkerReport {
+                outcome: WorkerOutcome::Failed(failure),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            };
+            let answer = harness.finish(kind, &profile_id, report, None);
+            let state: String = harness
+                .journal
+                .connection()
+                .query_row("SELECT state FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(state, expected, "{told}");
+            assert_eq!(answer.error.is_none(), expected == "queued", "{told}");
+        }
     }
 
     /// A program that sends again must learn that nothing new was sent.

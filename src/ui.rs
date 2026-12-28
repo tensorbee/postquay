@@ -2427,7 +2427,7 @@ fn live_sidebar(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let shown: Vec<&crate::tui::ChannelView> = snapshot
         .channels
         .iter()
-        .filter(|channel| !state.hidden_channels.contains(&channel.id))
+        .filter(|channel| !state.hidden_channels.contains_key(&channel.id))
         .collect();
     let selected = state
         .selected_channel

@@ -420,14 +420,28 @@ pub fn publish_with_hints(
         let assigned = work::holder(&transaction, &channel.channel_id, &parent_thread)?;
         let returned = assigned == Some(None);
         let work_holder = assigned.flatten();
+        let root = threads::root_of(&thread).map(|root| {
+            (
+                root.sender_agent_id.clone(),
+                root.recipient_agent_id.is_some(),
+            )
+        });
         let mut rules = std::borrow::Cow::Borrowed(&thread);
         // A question to one agent that went back to the queue is answered like
         // one that was asked of everybody.
-        if returned
-            && threads::root_of(&thread).is_some_and(|root| root.recipient_agent_id.is_some())
-        {
+        if returned && let Some((requester, to_one)) = &root {
             for message in rules.to_mut() {
-                message.recipient_agent_id = None;
+                if let Some(recipient) = &message.recipient_agent_id
+                    && work::is_open_to_others(
+                        &transaction,
+                        &channel.channel_id,
+                        recipient,
+                        requester,
+                        *to_one,
+                    )?
+                {
+                    message.recipient_agent_id = None;
+                }
             }
         }
         threads::validate_reply(

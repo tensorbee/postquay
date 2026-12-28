@@ -598,7 +598,7 @@ impl AuthError {
                 "The selected successor has not consented to a fully approved transfer of these responsibilities."
             }
             Self::ConfirmationRequired => {
-                "The operator override requires the exact confirmation phrase."
+                "This needs the exact confirmation phrase. The help of the command shows it, or its preview returns it."
             }
             Self::OperatorForbidden => {
                 "This operator-only route is not available inside an approved agent session."

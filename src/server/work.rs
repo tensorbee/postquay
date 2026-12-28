@@ -39,6 +39,34 @@ pub fn insert_root_question(
     Ok(())
 }
 
+/// Whether a message in a thread whose work nobody holds is there for everybody,
+/// although it names a recipient. After a question to one agent went back to the
+/// queue it is. After one that was asked of everybody it is only when its
+/// recipient, who held the work for a while, is gone. What was sent to the
+/// requester stays theirs.
+pub fn is_open_to_others(
+    connection: &Connection,
+    channel_id: &str,
+    recipient: &str,
+    requester: &str,
+    asked_of_one: bool,
+) -> Result<bool, AuthError> {
+    if recipient == requester {
+        return Ok(false);
+    }
+    if asked_of_one {
+        return Ok(true);
+    }
+    connection
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM channel_agents
+             WHERE channel_id = ?1 AND agent_id = ?2 AND state = 'active')",
+            [channel_id, recipient],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)
+}
+
 /// Read the current work holder. The outer `None` means the thread has no work
 /// row (a standalone status or a thread created before schema 008); the inner
 /// `None` means the work is unassigned.

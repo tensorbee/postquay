@@ -13,7 +13,8 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 | Cycle 4 passes | On `1cc6297` by Neon, 8 of 8 finished, in [cycles/4](cycles/4). 30 findings and one of our own, all fixed or answered with a reason |
 | Cycle 5 passes | On `40fdc1a`, 7 of 8 finished, in [cycles/5](cycles/5): local core by Neon, the others by Sol. 52 findings, all fixed. The pass on server security was refused by Sol's provider ("flagged for possible cybersecurity risk") and is still missing |
 | Cycle 6 passes | On `52e7bbe` by Claude subagents, 8 of 8 finished, in [cycles/6](cycles/6). 58 findings, all fixed; one is fixed in part, with the reason beside it. Two reviewers reported small slips of the rules: one listed a folder of Cargo in the home folder and threw the output away, one named that folder in a search that matched nothing |
-| Next | Cycle 7: a full review by Claude subagents of the commit after the fixes of cycle 6. Two clean rounds in a row on the same commit are needed |
+| Cycle 7 passes | On `86eb2f5` by Claude subagents, 8 of 8 finished, in [cycles/7](cycles/7). 40 findings, none P0 or P1, all fixed |
+| Next | Cycle 8: a full review by Claude subagents of the commit after the fixes of cycle 7. Two clean rounds in a row on the same commit are needed |
 | Partial notes | The first cut-off passes left ten leads, all real: PQ-004, 005, 007 to 010 and 012 to 015 in [findings.md](findings.md). The passes cut off at 15:59 left L11 to L21: nine confirmed and fixed (PQ-062 to PQ-071), L13 partly explained, L14 is LC-002 |
 | Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059. All 57 pass again on `87ea65c`, and so do the browser checks |
 | Between cycles | The new logo, and PQ-075 and PQ-076, two slowdowns that came from cycle 1 fixes and were found by measuring again |

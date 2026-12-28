@@ -381,6 +381,17 @@ fn run(options: ServerOptions) -> Result<ExitCode, ExitCode> {
         )?;
         let person = answer(json, name.clone(), "What is your name?")?;
         let origin = match (&config.public_origin, origin) {
+            (Some(kept), Some(asked))
+                if client::validate_origin(kept).ok() != client::validate_origin(asked).ok() =>
+            {
+                return Err(failure(ErrorBody::new(
+                    "invalid_request",
+                    false,
+                    format!(
+                        "The configuration already sets the address: public_origin is {kept}. Change it there, or leave --address out."
+                    ),
+                )));
+            }
             (Some(origin), _) => origin.clone(),
             (None, Some(origin)) => origin.clone(),
             (None, None) => answer(

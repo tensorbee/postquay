@@ -2589,21 +2589,17 @@ pub fn source_expired(connection: &Connection, source: &ResubmitSource) -> Resul
         .map_err(|_| journal_error())
 }
 
-/// Commit a fresh consented outbox row with a new operation ID and the stored
-/// payload, replacing the held draft or old queued row in one transaction. The
+/// Commit a fresh consented outbox row with the stored payload, replacing the held draft or old queued row in one transaction. The
 /// message ID is reused because the original receipt lookup proved it never
 /// committed.
 pub fn resubmit_commit(
     connection: &mut Connection,
     source: &ResubmitSource,
-    new_operation_id: &str,
 ) -> Result<String, ErrorBody> {
-    validate_full_id(new_operation_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    // An attachment resubmit keeps its original operation ID because the server
-    // reservation is keyed by it; this is what lets the daemon resume from the
-    // durable offset instead of reserving the bytes again. A plain row keeps
-    // F-026's fresh operation ID.
+    // The operation ID stays. An agent that repeats its send then finds this
+    // one, and the server's reservation of files is keyed by it, so an upload
+    // resumes instead of reserving the bytes again.
     let has_progress: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM upload_progress
@@ -2616,11 +2612,7 @@ pub fn resubmit_commit(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    let operation_id = if has_progress {
-        source.operation_id.clone()
-    } else {
-        new_operation_id.to_owned()
-    };
+    let operation_id = source.operation_id.clone();
     // The server was asked in between. If the row was discarded or settled
     // meanwhile, writing it again would send a message nobody wants sent.
     let taken = if source.held {
@@ -5374,12 +5366,7 @@ mod tests {
         // server reservation is keyed by it; the durable progress is untouched
         // so the daemon resumes from offset 2 instead of re-sending the bytes.
         let source = resubmit_source(journal.connection(), &operation_id).unwrap();
-        let returned = resubmit_commit(
-            journal.connection_mut(),
-            &source,
-            &Uuid::new_v4().to_string(),
-        )
-        .unwrap();
+        let returned = resubmit_commit(journal.connection_mut(), &source).unwrap();
         assert_eq!(returned, operation_id);
         let (offset, upload, spool, state): (i64, Option<String>, String, String) = journal
             .connection()
@@ -5603,7 +5590,7 @@ mod tests {
     }
 
     #[test]
-    fn resubmit_reuses_the_payload_with_a_new_operation_id() {
+    fn resubmit_keeps_the_payload_and_the_operation_id() {
         let mut journal = crate::journal::Journal::open_in_memory().unwrap();
         let (context, _) = remote_fixture(&mut journal);
         let operation_id = Uuid::new_v4().to_string();
@@ -5620,15 +5607,15 @@ mod tests {
         let source = resubmit_source(journal.connection(), &operation_id).unwrap();
         assert!(source.held);
         assert_eq!(source.message_id, staged.message_id);
-        let new_operation_id = Uuid::new_v4().to_string();
-        resubmit_commit(journal.connection_mut(), &source, &new_operation_id).unwrap();
+        let kept = resubmit_commit(journal.connection_mut(), &source).unwrap();
+        assert_eq!(kept, operation_id, "a repeated send finds this one");
 
         let (state, message_id, payload, allow_queue): (String, String, String, i64) = journal
             .connection()
             .query_row(
                 "SELECT state, message_id, payload, allow_queue FROM outbox
                  WHERE operation_id = ?1",
-                params![&new_operation_id],
+                params![&operation_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
@@ -5947,7 +5934,7 @@ mod tests {
             let source = resubmit_source(journal.connection(), &operation_id).unwrap();
             assert_eq!(source.held, held);
             discard(journal.connection_mut(), &operation_id).unwrap();
-            let refused = resubmit_commit(journal.connection_mut(), &source, &new_id());
+            let refused = resubmit_commit(journal.connection_mut(), &source);
             assert_eq!(refused.unwrap_err().code, "not_resubmittable");
             assert_eq!(rows(&journal), 0);
         }
@@ -5964,7 +5951,7 @@ mod tests {
             3,
         )
         .unwrap();
-        assert!(resubmit_commit(journal.connection_mut(), &source, &new_id()).is_err());
+        assert!(resubmit_commit(journal.connection_mut(), &source).is_err());
         assert_eq!(rows(&journal), 1);
     }
 

@@ -121,7 +121,7 @@ export function Settings({
           ) : null
         }
       >
-        <Problem>{removing ? undefined : (keys.error ?? passkeys.error)}</Problem>
+        <Problem>{keys.late ?? (removing ? undefined : (keys.error ?? passkeys.error))}</Problem>
         <Confirm
           open={removing !== undefined}
           title={`Remove ${removing?.label ?? ''}?`}
@@ -139,7 +139,7 @@ export function Settings({
               await api('DELETE', `/passkeys/${removing.passkey_id}`)
               setRemoving((now) => (now === removing ? undefined : now))
               await Promise.all([passkeys.reload(), onChanged()])
-            })
+            }, `Remove ${removing.label}`)
           }}
         />
         {state.passkeys_work ? null : (

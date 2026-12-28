@@ -190,6 +190,11 @@ postquay serve --config ./server.toml</pre>
 
 <p>DNS, TLS and firewall are operator steps. Confirm DNS resolves to the Droplet, confirm Caddy obtained a certificate in its journal, review and apply the nftables policy, and apply the DigitalOcean Cloud Firewall in the console. Keep console recovery available before restricting SSH.</p>
 
+<p>Rules applied with <code>nft -f</code> last until the next reboot. Once SSH works from a second session, keep them:</p>
+
+<pre class="cmd">echo 'include "/etc/postquay/firewall.nft"' &gt;&gt; /etc/nftables.conf
+systemctl enable nftables</pre>
+
 <pre class="cmd">journalctl -u caddy -n 50
 nft -f /etc/postquay/firewall.nft
 systemctl restart postquay.service

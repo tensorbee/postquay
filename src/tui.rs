@@ -2896,13 +2896,16 @@ pub struct LiveState {
     pub transfer_selection: std::collections::BTreeSet<String>,
     pub transfer_target: usize,
     /// Channels hidden by a local detach for this run only.
-    pub hidden_channels: std::collections::BTreeSet<String>,
+    /// By ID, and whether a snapshot has shown since that it is gone.
+    pub hidden_channels: std::collections::BTreeMap<String, bool>,
     /// A previewed invitation waiting for the typed confirmation.
     pub pending_join: Option<(String, String)>,
     /// The channel a departure preview and its confirmation are pinned to.
     pub departure_target: Option<(String, String, String)>,
     /// The exact transfer scope sent for a preview, reused for the apply.
     pub pending_transfer: Option<PendingTransfer>,
+    /// The successor the latest departure preview was asked for.
+    pub departure_successor: Option<String>,
     /// A follow-up action to submit once the current one finishes.
     pub pending_action: Option<OperatorAction>,
     /// Settings -> Updates local state, checked release and rollback preview.
@@ -3067,6 +3070,19 @@ pub struct PendingTransfer {
     pub include_coordinator: bool,
 }
 
+impl PendingTransfer {
+    /// What the preview of this transfer asks the service.
+    fn body(&self) -> Value {
+        json!({
+            "action": "offer",
+            "target_agent_id": self.target_agent_id,
+            "work_ids": self.work_ids,
+            "duty_ids": self.duty_ids,
+            "include_coordinator": self.include_coordinator,
+        })
+    }
+}
+
 /// The latest transfer or leave receipt read through the reused receipt command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptResultView {
@@ -3114,6 +3130,16 @@ impl LiveState {
         } else {
             format!("{} channels · live daemon", snapshot.channels.len())
         };
+        // A channel that was detached or left can come back from outside.
+        self.hidden_channels.retain(|id, gone| {
+            let here = snapshot.channels.iter().any(|channel| {
+                channel.id == *id
+                    && !channel.detached
+                    && !matches!(channel.observed.as_str(), "membership_revoked" | "purged")
+            });
+            *gone |= !here;
+            !(here && *gone)
+        });
         self.snapshot = Some(snapshot);
         self.resolve_selection();
         if self.selected_thread != previous_thread {
@@ -3252,12 +3278,12 @@ impl LiveState {
             snapshot
                 .channels
                 .iter()
-                .any(|channel| &channel.id == id && !self.hidden_channels.contains(&channel.id))
+                .any(|channel| &channel.id == id && !self.hidden_channels.contains_key(&channel.id))
         }) {
             self.selected_channel = snapshot
                 .channels
                 .iter()
-                .find(|channel| !self.hidden_channels.contains(&channel.id))
+                .find(|channel| !self.hidden_channels.contains_key(&channel.id))
                 .map(|channel| channel.id.clone());
         }
         let channel = self.selected_channel();
@@ -3283,7 +3309,7 @@ impl LiveState {
         let visible: Vec<&ChannelView> = snapshot
             .channels
             .iter()
-            .filter(|channel| !self.hidden_channels.contains(&channel.id))
+            .filter(|channel| !self.hidden_channels.contains_key(&channel.id))
             .collect();
         if visible.is_empty() {
             self.selected_channel = None;
@@ -3524,20 +3550,30 @@ impl LiveState {
                     .selected_remote()
                     .is_some_and(|(name, owner)| name == *channel && owner == *profile)
             }
+            // Only the preview of what is asked for now, so the confirmation
+            // cannot name one recipient and send to another.
             OperatorAction::TransitionPreview {
-                channel, profile, ..
+                channel,
+                profile,
+                body,
             } => {
                 self.view == LiveView::Transfer
-                    && self.pending_transfer.is_some()
+                    && self
+                        .pending_transfer
+                        .as_ref()
+                        .is_some_and(|pending| pending.body() == *body)
                     && self
                         .coord
                         .as_ref()
                         .is_some_and(|coord| coord.channel == *channel && coord.profile == *profile)
             }
             OperatorAction::LeavePreview {
-                channel, profile, ..
+                channel,
+                profile,
+                successor,
             } => {
                 self.view == LiveView::Departure
+                    && self.departure_successor == *successor
                     && is_target(&self.departure_target, channel, profile)
             }
             OperatorAction::LifecycleStatus { channel, profile } => {
@@ -3589,16 +3625,16 @@ impl LiveState {
 
     pub fn apply_action(&mut self, action: &OperatorAction, outcome: ActionOutcome) {
         if !self.awaits(action) {
-            self.action_uncertain = false;
+            self.action_uncertain &= self.change_told;
             return;
         }
-        self.action_error = !outcome.ok;
-        self.action_uncertain = outcome.uncertain;
-        // The read that follows a change by itself does not hide what the change did.
+        // A read that ends right after a change does not hide what became of it.
         if !(self.change_told && outcome.ok && !action.changes_something()) {
+            self.action_error = !outcome.ok;
+            self.action_uncertain = outcome.uncertain;
             self.action_notice = Some(outcome.message.clone());
         }
-        self.change_told |= outcome.ok && action.changes_something();
+        self.change_told |= action.changes_something();
         // A view stays with the channel it was opened for.
         if let Some(channel_id) = outcome.channel_id.clone()
             && matches!(self.view, LiveView::Channels | LiveView::Join)
@@ -3686,14 +3722,10 @@ impl LiveState {
                             self.join_preview = Some(preview);
                             self.open_join_confirm();
                         }
-                        None => {
-                            self.clear_join();
-                            self.coord_error =
-                                Some("The invitation preview returned no usable data.".to_owned());
-                        }
+                        None => self.join_again("The invitation preview returned no usable data."),
                     }
                 } else {
-                    self.clear_join();
+                    self.join_again(&outcome.message);
                 }
             }
             OperatorAction::Join { .. } => {
@@ -3704,6 +3736,8 @@ impl LiveState {
                     }
                     self.view = LiveView::Channels;
                     self.show_help = false;
+                } else {
+                    self.join_again(&outcome.message);
                 }
             }
             OperatorAction::Leave { .. } if outcome.ok => {
@@ -4132,7 +4166,7 @@ impl LiveState {
             self.selected_channel = None;
             self.selected_thread = None;
         }
-        self.hidden_channels.insert(channel_id);
+        self.hidden_channels.insert(channel_id, false);
     }
 
     fn schedule_coordination_read(&mut self) {
@@ -5329,22 +5363,18 @@ impl LiveState {
             );
             return KeyAction::Continue;
         }
-        self.pending_transfer = Some(PendingTransfer {
+        let pending = PendingTransfer {
             target_agent_id: target.agent_id.clone(),
-            work_ids: work_ids.clone(),
-            duty_ids: duty_ids.clone(),
+            work_ids,
+            duty_ids,
             include_coordinator,
-        });
+        };
+        let body = pending.body();
+        self.pending_transfer = Some(pending);
         KeyAction::Submit(OperatorAction::TransitionPreview {
             channel: coord.channel.clone(),
             profile: coord.profile.clone(),
-            body: json!({
-                "action": "offer",
-                "target_agent_id": target.agent_id,
-                "work_ids": work_ids,
-                "duty_ids": duty_ids,
-                "include_coordinator": include_coordinator,
-            }),
+            body,
         })
     }
 
@@ -5399,6 +5429,7 @@ impl LiveState {
         };
         self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
         let successor = self.selected_successor();
+        self.departure_successor = successor.clone();
         self.coord_loading = true;
         KeyAction::Submit(OperatorAction::LeavePreview {
             channel,
@@ -5488,6 +5519,25 @@ impl LiveState {
     fn clear_join(&mut self) {
         self.pending_join = None;
         self.join_preview = None;
+    }
+
+    /// An invitation did not work. The next one needs a field to go into, or its
+    /// letters would be taken for commands.
+    fn join_again(&mut self, reason: &str) {
+        let told = (
+            self.action_notice.clone(),
+            self.action_error,
+            self.action_uncertain,
+        );
+        self.clear_join();
+        if self.view != LiveView::Join {
+            return;
+        }
+        let _ = self.open_view(LiveView::Join);
+        (self.action_notice, self.action_error, self.action_uncertain) = told;
+        if let Some(form) = self.coord_form.as_mut() {
+            form.error = reason.to_owned();
+        }
     }
 
     fn open_join_confirm(&mut self) {
@@ -5601,6 +5651,7 @@ impl LiveState {
             KeyCode::Esc => {
                 if matches!(form.kind, CoordFormKind::Join | CoordFormKind::JoinConfirm) {
                     self.clear_join();
+                    self.view = LiveView::Channels;
                 }
                 self.coord_form = None;
                 self.set_action_notice("Cancelled · no changes", false, false);
@@ -5975,7 +6026,12 @@ impl LiveState {
                 let confirm = form.fields[6].value.trim().to_owned();
                 self.coord_form = None;
                 KeyAction::Submit(OperatorAction::HistoryPolicy {
-                    channel: form.channel_name.clone(),
+                    // Another channel here may have the same name.
+                    channel: if scope == "server" {
+                        form.channel_name.clone()
+                    } else {
+                        form.channel_id.clone()
+                    },
                     profile: (scope == "server").then_some(form.profile.clone()),
                     scope,
                     action,
@@ -8567,7 +8623,7 @@ mod tests {
     fn a_join_selects_the_channel_that_was_joined() {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![remote_channel(false)]));
-        state.hidden_channels.insert("c1".into());
+        state.hidden_channels.insert("c1".into(), false);
         let join = OperatorAction::Join {
             profile: "ops".into(),
             invitation: "synthetic".into(),
@@ -8606,6 +8662,117 @@ mod tests {
         state.handle_key(KeyCode::Char('r'));
         state.apply_action(&read, told("read"));
         assert_eq!(state.action_notice.as_deref(), Some("read"));
+    }
+
+    #[test]
+    fn a_change_that_may_have_happened_stays_told_until_a_key() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let KeyAction::Submit(read) = state.handle_key(KeyCode::Char('h')) else {
+            panic!("the view reads first");
+        };
+        let change = OperatorAction::ProposalRespond {
+            channel: "remote".into(),
+            profile: "ops".into(),
+            proposal_id: "p1".into(),
+            action: "accept".into(),
+        };
+        let unsure = ActionOutcome {
+            ok: false,
+            uncertain: true,
+            ..answer(Value::Null)
+        };
+        let unsure = ActionOutcome {
+            message: "may have happened".into(),
+            ..unsure
+        };
+        state.apply_action(&change, unsure);
+        state.apply_action(&read, answer(coordination_value()));
+        assert_eq!(state.action_notice.as_deref(), Some("may have happened"));
+        assert!(state.action_error && state.action_uncertain);
+    }
+
+    #[test]
+    fn a_transfer_is_confirmed_only_with_its_own_preview() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Transfer;
+        state.coord = CoordinationView::from_value(&coordination_value());
+        let asked = |target: &str| PendingTransfer {
+            target_agent_id: target.into(),
+            work_ids: vec!["w1".into()],
+            duty_ids: vec![],
+            include_coordinator: false,
+        };
+        let preview = |target: &str| OperatorAction::TransitionPreview {
+            channel: "remote".into(),
+            profile: "ops".into(),
+            body: asked(target).body(),
+        };
+        state.pending_transfer = Some(asked("b"));
+        assert!(!state.awaits(&preview("a")), "the one asked before");
+        assert!(state.awaits(&preview("b")));
+
+        state.view = LiveView::Departure;
+        state.departure_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state.departure_successor = Some("b".into());
+        let leave = |successor: &str| OperatorAction::LeavePreview {
+            channel: "remote".into(),
+            profile: "ops".into(),
+            successor: Some(successor.into()),
+        };
+        assert!(!state.awaits(&leave("a")));
+        assert!(state.awaits(&leave("b")));
+    }
+
+    /// Another channel on this computer may have the same name.
+    #[test]
+    fn a_local_policy_names_its_channel_by_id() {
+        let mut state = history_state();
+        state.history_scope = "local".into();
+        let mut policy = HistoryPolicyView::from_value(&serde_json::json!({
+            "scope": "local",
+            "channel": "remote",
+            "enabled": false,
+            "older_than_seconds": 7_776_000,
+            "interval_seconds": 604_800,
+            "max_batch_threads": 100,
+            "max_batch_bytes": 536_870_912,
+            "estimate": {"threads": 0, "messages": 0, "attachments": 0,
+                         "bytes": 0, "empty": true},
+        }))
+        .expect("policy");
+        policy.fetched_at = Instant::now();
+        state.history_policy = Some(policy);
+        assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        let pinned = state.coord_form.as_ref().expect("form").channel_id.clone();
+        match state.handle_key(KeyCode::Enter) {
+            KeyAction::Submit(OperatorAction::HistoryPolicy {
+                channel, profile, ..
+            }) => {
+                assert_eq!(channel, pinned);
+                assert_ne!(channel, state.snapshot.as_ref().unwrap().channels[0].name);
+                assert!(profile.is_none());
+            }
+            other => panic!("the form must submit: {other:?} {:?}", state.coord_form),
+        }
+    }
+
+    #[test]
+    fn a_channel_that_comes_back_is_shown_again() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.hide_channel("c1".into());
+        // Read before the change was stored.
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert!(state.hidden_channels.contains_key("c1"));
+        let mut gone = remote_channel(false);
+        gone.detached = true;
+        state.apply(snapshot(vec![gone]));
+        assert!(state.hidden_channels.contains_key("c1"));
+        state.apply(snapshot(vec![remote_channel(false)]));
+        assert!(state.hidden_channels.is_empty());
+        assert_eq!(state.selected_channel.as_deref(), Some("c1"));
     }
 
     #[test]
@@ -9099,10 +9266,9 @@ mod tests {
         assert!(state.join_preview.is_none());
         assert!(
             state
-                .coord_error
-                .as_deref()
-                .unwrap_or("")
-                .contains("no usable data")
+                .coord_form
+                .as_ref()
+                .is_some_and(|form| form.error.contains("no usable data"))
         );
     }
 
@@ -9125,7 +9291,7 @@ mod tests {
         assert!(state.coord_form.is_none());
         assert!(state.pending_join.is_none());
         assert!(state.join_preview.is_none());
-        assert_eq!(state.view, LiveView::Join);
+        assert_eq!(state.view, LiveView::Channels);
     }
 
     #[test]
@@ -9186,6 +9352,15 @@ mod tests {
         assert!(state.pending_join.is_none());
         assert!(state.join_preview.is_none());
         assert_eq!(state.view, LiveView::Join);
+        // The next invitation goes into the field, not to the shortcuts.
+        for character in "postquay://q".chars() {
+            assert_eq!(
+                state.handle_key(KeyCode::Char(character)),
+                KeyAction::Continue
+            );
+        }
+        let form = state.coord_form.as_ref().expect("an open field");
+        assert_eq!(form.fields[1].value, "postquay://q");
     }
 
     #[test]
@@ -9236,7 +9411,7 @@ mod tests {
             },
         );
         assert_eq!(state.view, LiveView::Channels);
-        assert!(state.hidden_channels.contains("c1"));
+        assert!(state.hidden_channels.contains_key("c1"));
         assert_eq!(state.selected_channel.as_deref(), None);
         state.action_notice = None;
         let screen = text(&render(&state, 100, 30, true));
@@ -9366,17 +9541,13 @@ mod tests {
                 .transfer_selection
                 .contains("00000000-0000-4000-8000-0000000000b1")
         );
-        let action = state.handle_key(KeyCode::Enter);
-        assert!(matches!(
-            action,
-            KeyAction::Submit(OperatorAction::TransitionPreview { .. })
-        ));
+        let KeyAction::Submit(action @ OperatorAction::TransitionPreview { .. }) =
+            state.handle_key(KeyCode::Enter)
+        else {
+            panic!("the selection must ask for a preview");
+        };
         state.apply_action(
-            &OperatorAction::TransitionPreview {
-                channel: "remote".into(),
-                profile: "ops".into(),
-                body: serde_json::json!({"action": "offer"}),
-            },
+            &action,
             ActionOutcome {
                 ok: true,
                 message: "Preview ready".into(),
@@ -10037,7 +10208,7 @@ mod tests {
             },
         );
         assert_eq!(state.view, LiveView::Channels);
-        assert!(state.hidden_channels.contains("c1"));
+        assert!(state.hidden_channels.contains_key("c1"));
     }
 
     #[test]

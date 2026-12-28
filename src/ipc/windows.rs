@@ -58,6 +58,27 @@ impl Connection {
         self.kept = Some(value);
     }
 
+    /// Whether the client has closed its end of the pipe.
+    pub fn is_gone(&self) -> bool {
+        // SAFETY: the handle is open as long as `self`; every output is optional.
+        let open = unsafe {
+            PeekNamedPipe(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        open == 0
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(code) if code == ERROR_BROKEN_PIPE as i32
+                    || code == ERROR_PIPE_NOT_CONNECTED as i32
+            )
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > RESPONSE_LIMIT {
             return Err(Error::InvalidState("message exceeds size limit".into()));

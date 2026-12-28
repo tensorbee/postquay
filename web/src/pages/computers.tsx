@@ -279,13 +279,15 @@ function Keys({ me }: { me: Me }) {
             onSubmit={(event) => {
               event.preventDefault()
               void run(async () => {
-                setMade(
-                  await api<Key>('POST', '/keys', {
-                    account_id: account,
-                    label,
-                    days: Number(days),
-                  }),
-                )
+                const key = await api<Key>('POST', '/keys', {
+                  account_id: account,
+                  label,
+                  days: Number(days),
+                })
+                // Its only showing, also when the dialog was closed meanwhile.
+                setMade(key)
+                setEnding(undefined)
+                setAdding(true)
                 await keys.reload()
               }, 'Create key')
             }}

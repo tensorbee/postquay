@@ -463,7 +463,25 @@ fn forget_ways_in(
             params![account_id, org_id],
         ))?;
     }
+    end_computer_links(transaction, org_id, account_id, now_text)?;
     end_browsers(transaction, org_id, account_id, None, now_text)
+}
+
+/// Whoever knew the old password may have made a link that connects a computer
+/// as this person, and may still use it.
+fn end_computer_links(
+    transaction: &Transaction<'_>,
+    org_id: &str,
+    account_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    internal(transaction.execute(
+        "UPDATE invites SET revoked_at = ?3
+         WHERE org_id = ?1 AND account_id = ?2 AND purpose = 'computer'
+           AND connected_at IS NULL AND revoked_at IS NULL",
+        params![org_id, account_id, now_text],
+    ))?;
+    Ok(())
 }
 
 /// End every browser this person signed in to, except `keep`.
@@ -632,6 +650,7 @@ pub fn change_password(
         return Err(AuthError::PasskeyRequired);
     }
     save_password(&transaction, org_id, account_id, hash, &now_text)?;
+    end_computer_links(&transaction, org_id, account_id, &now_text)?;
     end_browsers(
         &transaction,
         org_id,
@@ -1338,7 +1357,21 @@ mod tests {
             Err(AuthError::WrongPassword)
         );
         assert!(lookup(&connection, &there.session, at(3)).is_ok());
+        // Whoever knew the old password may have made this.
+        let transaction = connection.transaction().unwrap();
+        let link = people::create_invite(
+            &transaction,
+            &session.context.org.org_id,
+            &session.context.account_id,
+            people::InvitePurpose::Computer,
+            None,
+            at(3),
+        )
+        .expect("link");
+        transaction.commit().unwrap();
+        assert!(people::view_invite(&connection, &link, at(3)).is_ok());
         change_password(&mut connection, &session, Some(&first), "second", at(3)).expect("change");
+        assert!(people::view_invite(&connection, &link, at(4)).is_err());
         assert!(lookup(&connection, &here.session, at(4)).is_ok());
         assert!(lookup(&connection, &there.session, at(4)).is_err());
         assert_eq!(

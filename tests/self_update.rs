@@ -293,7 +293,13 @@ impl Drop for ServiceGuard {
 }
 
 fn start_service(home: &Path) -> ServiceGuard {
-    let child = Command::new(install_root(home).join("current/postquay"))
+    start_service_with(home, "current")
+}
+
+/// The program that `interrupt_an_update` puts in place only stands for one, so
+/// the earlier release has to look after what is left there.
+fn start_service_with(home: &Path, release: &str) -> ServiceGuard {
+    let child = Command::new(install_root(home).join(release).join("postquay"))
         .args(["service", "start"])
         .env("POSTQUAY_HOME", state_dir(home))
         .stdin(Stdio::null())
@@ -892,14 +898,11 @@ fn the_updater_knows_what_the_installer_did() {
     assert_eq!(current(), PathBuf::from("releases/0.1.2"));
 }
 
-/// The very first update stopped after the switch. The record does not name a
-/// previous release yet, but there is one.
-#[test]
-fn an_interrupted_update_can_be_rolled_back() {
-    let directory = temp_home();
-    let (key, _, mirror, binary) = prepare(&directory);
-    ensure_journal(&directory);
-    let root = install_root(&directory);
+/// An update that stops right after the new program is in place.
+fn interrupt_an_update(directory: &Path) {
+    let (key, _, mirror, binary) = prepare(directory);
+    ensure_journal(directory);
+    let root = install_root(directory);
     let ready = directory.join("ready");
     let slow = directory.join("slow-postquay");
     let script = format!(
@@ -912,7 +915,7 @@ fn an_interrupted_update_can_be_rolled_back() {
     promote_011(&mirror, &key, &slow);
     let mut updater = Command::new(root.join("current/postquay"))
         .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(&directory))
+        .env("POSTQUAY_HOME", state_dir(directory))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -927,6 +930,36 @@ fn an_interrupted_update_can_be_rolled_back() {
     let _ = updater.kill();
     let _ = updater.wait();
     fs::write(&ready, "").expect("ready");
+}
+
+/// The new release is in use, but its download can no longer be checked. The
+/// service must still start.
+#[test]
+fn an_update_that_cannot_be_verified_any_more_ends() {
+    let directory = temp_home();
+    interrupt_an_update(&directory);
+    let root = install_root(&directory);
+    let path = root.join("updates/pending.json");
+    let staging = read_json(&path)["staging"]
+        .as_str()
+        .expect("staging")
+        .to_owned();
+    let signature = root.join("updates").join(staging).join("manifest.json.sig");
+    fs::write(signature, "damaged").expect("damage");
+    let guard = start_service_with(&directory, "releases/0.1.0");
+    stop_service(&directory, guard);
+    assert_eq!(read_json(&path)["phase"], "failed");
+    let current = fs::read_link(root.join("current")).expect("link");
+    assert_eq!(current, PathBuf::from("releases/0.1.1"));
+}
+
+/// The very first update stopped after the switch. The record does not name a
+/// previous release yet, but there is one.
+#[test]
+fn an_interrupted_update_can_be_rolled_back() {
+    let directory = temp_home();
+    interrupt_an_update(&directory);
+    let root = install_root(&directory);
     let current = || fs::read_link(root.join("current")).expect("current link");
     assert_eq!(current(), PathBuf::from("releases/0.1.1"));
 
@@ -938,6 +971,35 @@ fn an_interrupted_update_can_be_rolled_back() {
         .expect("roll back");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(current(), PathBuf::from("releases/0.1.0"));
+}
+
+/// The program was put back, but the computer stopped before that was recorded.
+#[test]
+fn an_interrupted_rollback_is_recorded_at_the_next_start() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    let root = install_root(&directory);
+    promote_011(&mirror, &key, &binary);
+    let output = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let path = root.join("updates/pending.json");
+    let mut pending = read_json(&path);
+    pending["phase"] = "requested".into();
+    pending["from_version"] = "0.1.1".into();
+    pending["to_version"] = "0.1.0".into();
+    pending["prior_service_state"] = "stopped".into();
+    fs::write(&path, pending.to_string()).expect("pending");
+    fs::remove_file(root.join("current")).expect("unlink");
+    std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).expect("link");
+
+    let guard = start_service(&directory);
+    stop_service(&directory, guard);
+    let state = read_json(&root.join("updates/state.json"));
+    assert_eq!(state["current_version"], "0.1.0", "{state}");
+    assert_eq!(state["previous_version"], "0.1.1", "{state}");
+    let record = read_json(&root.join("install.json"));
+    assert_eq!(record["release_version"], "0.1.0", "{record}");
 }
 
 /// A rollback that finds no usable copy of the journal changes nothing, and that

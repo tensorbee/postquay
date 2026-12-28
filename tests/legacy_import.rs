@@ -1356,6 +1356,44 @@ fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
     agent::cleanup(&node.home);
 }
 
+/// The file workers take fewer jobs at a time than one step can have files.
+#[test]
+fn an_import_with_many_small_files_finishes() {
+    let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));
+    let share = root.join("share");
+    make_share(&share, CHANNEL);
+    let names: Vec<String> = (0..8).map(|index| format!("note-{index}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), b"synthetic".as_slice()))
+        .collect();
+    for index in 0..12 {
+        let id = Uuid::new_v4().to_string();
+        write_peer_message(
+            &share,
+            "OWNER",
+            &id,
+            &id,
+            None,
+            "question",
+            &format!("2026-01-02T03:00:{index:02}.000Z"),
+            SUBJECT_MARKER,
+            b"synthetic",
+            &files,
+        );
+    }
+    write_state(&share, "OWNER", &[]);
+    write_state(&share, "INFRA", &[]);
+    let node = node();
+    create_channel(&node, "migration", "owner");
+    let (done, code) = import(&node, &share, "migration", "OWNER=owner,INFRA=infra", false);
+    assert_eq!(code, Some(0), "{done}");
+    assert_eq!(done["data"]["inserted"].as_i64(), Some(12));
+    assert_eq!(spool_files(&node.home), 96);
+    drop(node);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_bounded_import_commits_parent_first_and_resumes_on_the_next_run() {
     let root = std::env::temp_dir().join(format!("pq-f055-{}", Uuid::new_v4()));

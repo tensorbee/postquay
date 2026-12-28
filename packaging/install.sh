@@ -653,6 +653,8 @@ add_path_block() {
     return 0
   fi
   {
+    # The last line of the file may have no end yet.
+    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then echo; fi
     printf '%s\n' "$PATH_START"
     printf '%s\n' "$line"
     printf '%s\n' "$PATH_END"

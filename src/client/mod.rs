@@ -143,6 +143,35 @@ pub fn validate_origin(origin: &str) -> Result<String, ClientError> {
     Ok(text)
 }
 
+/// Whether an address is a web page that a server may name. It can have another
+/// name there than the one this computer connected to.
+pub fn is_web_page(address: &str) -> bool {
+    Url::parse(address)
+        .is_ok_and(|url| validate_origin(&url.origin().ascii_serialization()).is_ok())
+        && !address.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_web_page_is_opened() {
+    for good in [
+        "https://chat.example.test/join/abc",
+        "http://127.0.0.1:8787/join/abc",
+    ] {
+        assert!(is_web_page(good), "{good}");
+    }
+    for bad in [
+        "file:///System/Applications/Calculator.app",
+        "smb://host/share",
+        "http://chat.example.test/join/abc",
+        "--help",
+        "https://chat.example.test/\u{1b}[2J",
+        "",
+    ] {
+        assert!(!is_web_page(bad), "{bad}");
+    }
+}
+
 /// Open a page in the person's browser. `BROWSER` overrides the system choice.
 pub fn open_browser(url: &str) -> Result<(), ClientError> {
     use std::process::{Command, Stdio};

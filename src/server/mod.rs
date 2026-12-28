@@ -740,8 +740,15 @@ async fn serve_async(
 
     let mut completed = None;
     let mut shutdown_started = None;
+    // Without its writer the server can only refuse. It ends instead, so that
+    // systemd starts it again.
+    let mut writer_ended = false;
     let signal = tokio::select! {
-        signal = signals.recv() => Some(signal),
+        signal = signals.recv() => Some(signal.as_str()),
+        () = writer.ended() => {
+            writer_ended = true;
+            Some("writer ended")
+        }
         result = &mut server_task => {
             completed = Some(result);
             None
@@ -752,7 +759,7 @@ async fn serve_async(
         Some(signal) => {
             let started = std::time::Instant::now();
             shutdown_started = Some(started);
-            tracing::info!(signal = signal.as_str(), "shutdown requested");
+            tracing::info!(signal, "shutdown requested");
             state.set_shutting_down();
             state.stream().stop();
             notify.notify_one();
@@ -810,7 +817,13 @@ async fn serve_async(
         )),
     };
 
-    let outcome = drain_error.or(writer_error);
+    let ended = writer_ended.then(|| {
+        ServeError::runtime(
+            "writer_down",
+            "The thread that writes to the database ended by itself.",
+        )
+    });
+    let outcome = ended.or(drain_error).or(writer_error);
     if let Some(error) = &outcome {
         tracing::error!(
             code = error.code,

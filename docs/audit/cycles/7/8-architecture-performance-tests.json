@@ -1,0 +1,280 @@
+{
+ "summary": "The division of work is sound and the earlier fixes in this area are present in the code. One is incomplete: the loop does not rest while paused with an unfinished upload. Two further defects remain: a channel can stay marked as being fetched when all remote slots are taken, and queued commands get a misleading error when the service stops. All three were found by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "ARCH7-001",
+   "title": "Starting or repairing a channel while 64 remote jobs wait leaves it without incoming messages until the service restarts",
+   "category": "reliability",
+   "location": "src/service.rs:1208-1220 (daemon_loop, ReplyThenBackground); src/service.rs:19664-19665 (submit_sync); src/service.rs:7561 (channel_start), 7958 (sync_repair)",
+   "evidence": "submit_sync hands the fetch to the worker and calls sync_runtime.begin(channel). The loop then pushes the returned job only if pending.len() < MAX_PENDING_REMOTE (64) and otherwise drops it silently. finish(channel) is called in only two places: when a pending Sync job is resolved (src/service.rs:17837) and when it times out (src/service.rs:920). A dropped job reaches neither. From then on submit_sync, poll_sync and the follow-up pass skip the channel because is_inflight is true. The refusal at src/service.rs:6306 does not help: channel_start and sync_repair are not in client_read_timeout's deferred list, so needs_a_remote_slot is false for them. The periodic passes are safe because they receive the free slots as a limit.",
+   "reproduction": "1. Let a server accept connections but not answer, and have 64 remote commands waiting (the service takes up to 128 open calls; heartbeats of running sessions use the same slots). 2. Run `postquay channel start NAME` or the sync repair command for a server channel of a signed-in profile. It reports success. 3. Let the server recover. The channel is still marked as being fetched and is not asked for again until the service restarts. With 63 waiting, channel start can lose its fetch too, because the session job is pushed first.",
+   "root_cause": "The single-flight mark is set when the job is submitted, but the bound on waiting jobs is applied later, and dropping the job does not undo the mark.",
+   "impact": "Incoming messages of that channel stop, without an error, until a restart. It needs a full set of remote slots at that moment, which is unusual, but a hung server with many agents is when people try start or repair. Same class as LC6-01.",
+   "recommendation": "Do not submit the fetch when no slot is free: check the free slots before submit_sync in channel_start and sync_repair and leave the channel due for the next poll. Or, where the loop drops a background Sync job, call finish and retry_fetch for its channel, as the timeout branch does.",
+   "tradeoffs": "With the second option the worker still makes a fetch whose answer is ignored; it is repeated from the stored cursor, so nothing is lost.",
+   "verification": "By reading: all callers of begin, finish and is_inflight, the refusal check and the deferred command list. Not run. Suggested test: fill pending to the limit, start a remote channel, and check that it is not left in flight and is fetched once slots are free.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH7-002",
+   "title": "A paused service with an unfinished upload runs its loop 100 times a second for as long as it is paused",
+   "category": "performance",
+   "location": "src/service.rs:4358 (PendingUpload::resting); src/service.rs:4484-4489 (PendingUpload::poll); src/service.rs:1063-1072 (daemon_loop)",
+   "evidence": "resting() is true only while now < next_attempt. When the service is paused, poll returns false without moving next_attempt, so an upload whose time has come is never resting. `working` is then true and the loop waits WORKER_POLL (10 ms), not IDLE_POLL (100 ms). Each round also makes the per-round journal reads. Pause survives a restart, and resume_uploads does not look at it, so the upload is added again and the loop spins again.",
+   "reproduction": "Send a message with an attachment to a server channel, and run `postquay service pause` before the upload has finished (a large file, or an unreachable server). The loop stays on the 10 ms wait until `service resume`.",
+   "root_cause": "Pause is handled inside poll as \"not now\", but the check that decides how long to sleep does not know about it. SC3-005 and PERF-04 covered the back-off case only.",
+   "impact": "Needless processor and battery use during a pause that may last for days. The rate follows from the constants; the cost of this case was not measured.",
+   "recommendation": "When paused, move next_attempt ahead (for example one second) before returning false.",
+   "tradeoffs": "After resume an upload may start up to that delay later.",
+   "verification": "By reading: every use of resting and next_attempt. Not run or measured. Suggested test: a paused fixture upload whose time has come returns false from poll and is resting afterwards.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH7-003",
+   "title": "A command that was read but not handled when the service stops is reported as an invalid response that must not be repeated",
+   "category": "reliability",
+   "location": "src/service.rs:1222-1300 (end of daemon_loop); src/service.rs:3083 (client); src/cli.rs:5395",
+   "evidence": "After the loop ends, every entry of the pending lists gets a service_unavailable answer \"instead of closing the line on them\". connection_rx is not drained, so calls that were already read and queued are dropped with their connections. The client then parses an empty answer, which gives ServiceError::Protocol, shown as protocol_error, retryable false, \"The local service returned an invalid response.\"",
+   "reproduction": "Run several commands at the same time as `postquay service stop`, so that one is queued behind the stop request. The same happens when the loop ends because the accepting thread failed. It is a race with a short window.",
+   "root_cause": "The closing code answers the lists of waiting work but not the queue of commands that were not started.",
+   "impact": "An agent is told not to repeat a command that was never started, and the text points to a defect rather than a stopped service. No data is lost.",
+   "recommendation": "After accepting has stopped, drain connection_rx and answer each call with a retryable service_unavailable that says nothing was changed.",
+   "tradeoffs": "A few more answers at shutdown, within the existing limit for last answers.",
+   "verification": "By reading the loop, its end and the client path. The race was not reproduced. Suggested test: queue a call behind a stop and check its answer.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One thread owns the local journal; network and file work run elsewhere",
+  "Most kinds of waiting work have explicit limits and a busy answer",
+  "Query cost is tested by step counts with fixed limits, not by time",
+  "Stable operation IDs and receipts make retries safe",
+  "Server hints carry no content, and quiet sockets hold no database connection",
+  "The release workflow depends on the full checks with a pinned toolchain"
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Daemon loop, attendants, uploads, sync scheduling, dispatch guards, start/stop/pause and shutdown read; many command handlers not read"
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Worker threads, queues, queue pass, back-off, read limits and their tests"
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime state and scheduling"
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Including tests"
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "not_read",
+   "note": "Windows is not supported in this release"
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Pool, queue and file operations"
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "http.rs start and ws.rs connection code"
+  },
+  {
+   "module": "src/messages.rs, src/schema_020.sql",
+   "depth": "partial",
+   "note": "Inbox, head and wait queries, their indexes and the step-count test"
+  },
+  {
+   "module": "src/wake.rs, src/legacy/adapter.rs, src/tui.rs",
+   "depth": "skimmed",
+   "note": "Background loops only"
+  },
+  {
+   "module": "src/server/{mod,db,stream,shutdown,work,limiter,http}.rs",
+   "depth": "partial",
+   "note": "Writer, readers, hints, limits and shutdown"
+  },
+  {
+   "module": "src/server/{purge,retention}.rs",
+   "depth": "skimmed",
+   "note": "Workers and feed only"
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "First half of the publish path"
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Session start routes, live feed and its tests"
+  },
+  {
+   "module": "src/server/{uploads,claims,coordination,transitions,membership,sessions,sync}.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "live.ts, threads.ts and the first part of channels.tsx"
+  },
+  {
+   "module": "src/cli.rs, src/ui.rs, src/backup.rs, src/self_update.rs, src/retention.rs, src/snapshot.rs",
+   "depth": "not_read",
+   "note": "Except the error mapping in cli.rs"
+  },
+  {
+   "module": "docs/audit/bench.py, scripts/verify.py, .github/workflows",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Support code partly read; searched for skips and sleeps; a few tests read"
+  },
+  {
+   "module": "ARCH6-001",
+   "depth": "partial",
+   "note": "Passing proxy errors become Unavailable and uploads resume"
+  },
+  {
+   "module": "ARCH6-002",
+   "depth": "partial",
+   "note": "Queued messages survive passing failures; the regression test can fail"
+  },
+  {
+   "module": "ARCH6-003",
+   "depth": "partial",
+   "note": "A failed queue pass is scheduled again"
+  },
+  {
+   "module": "LC6-01",
+   "depth": "partial",
+   "note": "The channel is freed before the answer is applied, then retried. ARCH7-001 is another way to reach the same state"
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "Fetch back-off from 1 to 60 s"
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "partial",
+   "note": "The listener survives aborted connections and a lack of free files. Its gone-client test can probably fail only on macOS, and the no-free-file branch has no test"
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "partial",
+   "note": "Answers no longer run on the service thread; also ARCH2-001 and CONC-01"
+  },
+  {
+   "module": "ARCH5-002",
+   "depth": "partial",
+   "note": "A queue pass ends after 10 s or an unanswered send; also ARCH3-002"
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "partial",
+   "note": "Uploads, downloads and histories have their own threads; also ARCH2-002 and CONC-03"
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "partial",
+   "note": "The benchmark waits for the message it sent and counts late ones; also ARCH2-008"
+  },
+  {
+   "module": "ARCH4-001",
+   "depth": "partial",
+   "note": "Inbox, head and wait use indexes, with a step-count test; also PERF-01, PQ-075 and PQ-083"
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "Sockets borrow a reader for each check; also WT-06 and PERF-03"
+  },
+  {
+   "module": "ARCH2-006",
+   "depth": "partial",
+   "note": "Separate hint queues per organisation"
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Server worker reads and file work run on blocking threads; also ARCH2-003"
+  },
+  {
+   "module": "PERF-02",
+   "depth": "partial",
+   "note": "Kept HTTP agent, renewed after 10 s"
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "The loop sleeps when idle, except for ARCH7-002; also SC2-007 and ARCH2-007"
+  },
+  {
+   "module": "SC3-005",
+   "depth": "partial",
+   "note": "Works during back-off, but is incomplete while paused: ARCH7-002"
+  },
+  {
+   "module": "TEST-01",
+   "depth": "partial",
+   "note": "Workflows run the web tests and dist check. Read only"
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "partial",
+   "note": "Actions, images and toolchain are pinned; also OPS-10, OPS2-09, ARCH2-009 and C6-OPS-003. Read only"
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "The reason for the deferral is sound"
+  },
+  {
+   "module": "ARCH3-001",
+   "depth": "partial",
+   "note": "Rejection: no contrary evidence found"
+  },
+  {
+   "module": "ARCH4-004",
+   "depth": "partial",
+   "note": "Rejection: no contrary evidence found"
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source and review-context with cat, sed and grep",
+  "Checked that this report parses and has the required fields"
+ ],
+ "limitations": [
+  "No build, test, benchmark, network, git, docker or process inspection, as the brief requires",
+  "Test and measurement results in review-context are the implementer's and were not repeated",
+  "No CI run was seen; the workflows were only read",
+  "Large parts of the code were not read; see coverage"
+ ],
+ "release_blockers": []
+}

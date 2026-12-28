@@ -467,6 +467,7 @@ impl ErrorBody {
     /// description names the command that shows the settled state; a read is
     /// simply retried.
     pub fn remote_pending(command: &str) -> Self {
+        let mut read = false;
         let description = match command {
             "profile_logout" => {
                 "The local service did not answer within its remote timeout. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
@@ -474,11 +475,55 @@ impl ErrorBody {
             "channel_create_remote" | "channel_join" => {
                 "The local service did not answer within its remote timeout. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
             }
+            "agent_coordination"
+            | "agent_transition_preview"
+            | "channel_join_preview"
+            | "channel_leave_preview"
+            | "channel_lifecycle_preview"
+            | "channel_list"
+            | "channel_status"
+            | "context"
+            | "coordination"
+            | "folder_binding"
+            | "history_policy_status"
+            | "history_preview"
+            | "history_retrieve"
+            | "inbox"
+            | "job_status"
+            | "legacy_cutover_parity"
+            | "legacy_cutover_status"
+            | "legacy_status"
+            | "profile_list"
+            | "queue_list"
+            | "receipt"
+            | "roster"
+            | "roster_remote"
+            | "snapshot"
+            | "state"
+            | "status"
+            | "sync_status"
+            | "thread"
+            | "transition_preview"
+            | "wait"
+            | "wake_status"
+            | "web_link" => {
+                read = true;
+                "The local service did not answer in time. Nothing was changed; retry in a moment."
+            }
+            "send" | "reply" | "resolve" | "claim" | "renew" | "release" | "effect_record"
+            | "effect_resolve" => {
+                "The local service did not answer in time. The change may still happen. Before you repeat it, ask with `postquay agent receipt OPERATION_ID`."
+            }
+            // Also for a command that is new and not in the list of reads.
             _ => {
-                "The local service did not answer the remote read within its timeout; retry when the profile is reachable."
+                "The local service did not answer in time. The change may still happen; check before you repeat it."
             }
         };
-        Self::new("remote_unavailable", true, description)
+        let error = Self::new("remote_unavailable", true, description);
+        if read {
+            return error;
+        }
+        error.with_details(json!({"may_have_happened": true}))
     }
 
     pub fn profile_offline() -> Self {
@@ -509,7 +554,7 @@ impl ErrorBody {
         Self::new(
             "local_record_failed",
             false,
-            "The remote membership was created but the local journal write failed; refresh the channel list to adopt it.",
+            "The server has added you, but this computer could not record it. Run `postquay channel list --all` to try again. If a channel you are creating has the same name, finish or rename that first.",
         )
     }
 
@@ -1105,7 +1150,7 @@ impl ErrorBody {
             ),
             "confirmation_required" => (
                 false,
-                "The operator override requires the exact confirmation phrase.",
+                "This needs the exact confirmation phrase. The help of the command shows it, or its preview returns it.",
             ),
             "operator_forbidden" => (
                 false,

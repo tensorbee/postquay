@@ -1,0 +1,571 @@
+{
+ "summary": "The web app and the terminal app are in good shape: most earlier fixes hold when traced in the code. Nine points still need a change. The one P2 is a transfer confirmation in the terminal that can name one agent and apply the preview made for another. The others are gaps in earlier fixes (a hidden failure, a dead end after a failed join, a wrong Live label, a lost refusal) and small state errors. All findings come from reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "WT7-01",
+   "title": "A transfer confirmation can name one recipient and apply the preview made for another (WT5-07 incomplete)",
+   "category": "UI/UX, messaging integrity",
+   "location": "src/tui.rs: transfer_preview (5294), awaits (TransitionPreview arm), open_transfer_confirm (5446), submit_coord_form TransferConfirm; src/ui.rs draw_coord_form TransferConfirm",
+   "evidence": "transfer_preview overwrites pending_transfer on every Enter and there is no guard against a second preview while one is running. awaits() accepts a TransitionPreview result by channel and profile only, not by its body. open_transfer_confirm then takes target and items from pending_transfer (the newest request), while submit sends self.preview.preview_id (the result that arrived). ActionWorker accepts one running and one queued request, so two previews can be outstanding.",
+   "reproduction": "View T, select an item, target @a, Enter. While that preview is on its way press T for target @b and Enter. The first result opens the window with 'To @b' but holds the preview of @a. Type TRANSFER and Enter before the second result arrives: the transfer is offered to @a. If the second preview is refused (for example @b is no longer eligible) there is no time limit: the window with 'To @b' stays open over the preview of @a.",
+   "root_cause": "The question is built from the latest key presses, not from the preview being confirmed.",
+   "impact": "Work, duties or the coordinator role go to an agent the person did not confirm. The typed confirmation gives false assurance.",
+   "recommendation": "In awaits(), compare the TransitionPreview body with pending_transfer (target, work, duties, role), or carry the request with the preview and build the window from it. Do the same for the successor in LeavePreview for consistency.",
+   "tradeoffs": "A result of a superseded request is dropped; the person waits for the second one.",
+   "verification": "Unit test: submit preview for a, change target, submit for b, apply the result of a: no form opens. Apply the result of b: the form names b and submits b's preview_id.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-02",
+   "title": "After a failed or cancelled join the screen asks for a paste but has no field, and pasting an invitation quits the program",
+   "category": "UI/UX, error recovery",
+   "location": "src/tui.rs: apply_action JoinPreview/Join arms, handle_coord_form_key Esc, handle_view_key 'q'; src/ui.rs view_join (1090)",
+   "evidence": "A failed preview, a failed join and Esc in either window leave view = Join with coord_form = None (asserted by a_failed_join_drops_the_invitation_and_preview and esc_on_the_join_confirmation_drops_the_invitation). view_join then prints 'Paste an invitation · it stays masked', and the key bar offers 'Tab Field Enter Preview'. No key in handle_view_key reopens the form; J is not handled there. Invitations start with 'postquay://' (src/server/invitations.rs:100), and the TUI does not enable bracketed paste, so the 'q' of 'postquay' reaches handle_view_key and returns KeyAction::Quit.",
+   "reproduction": "Press J, enter a damaged or expired invitation, Enter. The preview is refused. Follow the text on the screen and paste the right invitation: the program closes at the fifth character. Any input not yet read by the program goes to the shell.",
+   "root_cause": "The Join view exists without its form, and its text describes the form.",
+   "impact": "The natural retry always ends the program. Part of the one-use invitation may be typed visibly into the shell (not verified, it depends on how much the terminal library had already read).",
+   "recommendation": "Reopen an empty Join form with the reason as its error after a refusal, and return to Channels on Esc. At least handle J in the view and change the text.",
+   "tradeoffs": "None of note. The invitation itself should still be dropped.",
+   "verification": "Unit test: after a failed preview, feed 'postquay://...' as keys; the result is never Quit and the characters are in a masked field.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-03",
+   "title": "A failed or uncertain change is hidden by a read that was already waiting (WT6-01 incomplete)",
+   "category": "UI/UX, reliability",
+   "location": "src/tui.rs: apply_action, change_told (3597-3601); test the_read_after_a_change_does_not_hide_its_result",
+   "evidence": "The notice is protected only when change_told is set, and that happens only for outcome.ok. After a failed or uncertain change the next successful read replaces action_notice and clears action_uncertain. Reads are accepted while a change runs (block_for returns None for them), so a read is often queued. reconcile_required stays, but the next local snapshot, at most about two seconds later, clears it. The test covers only a successful change.",
+   "reproduction": "Confirm LEAVE, a role grant or a proposal answer on a slow server and press R while waiting. The change ends with 'The change may still complete; check before you repeat it.' The queued read ends right after it and the line says 'Read coordination for X.'",
+   "root_cause": "The rule that a follow-up read must not hide a result was written for success only.",
+   "impact": "The person is not told that the change failed or may have happened, and may repeat it or assume it worked. History and lifecycle previews keep their own error lines; these changes do not.",
+   "recommendation": "Set change_told for every result of a change, whatever its outcome, and keep action_uncertain with the notice until the next key.",
+   "tradeoffs": "An old error stays until the next key press, as a success does now.",
+   "verification": "Extend the existing test with ok:false and uncertain:true.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-04",
+   "title": "The local retention policy form fails when another channel has the same name (WT-03 incomplete)",
+   "category": "Functional correctness",
+   "location": "src/tui.rs: submit_coord_form HistoryPolicy (5977, channel: form.channel_name, profile only for server); src/service.rs resolve_history_channel (12532); src/bindings.rs resolve_channel/only_channel",
+   "evidence": "For the local scope the form sends the channel name without a profile. resolve_channel with no profile looks at all channels of that name and returns ambiguous_channel for more than one. The matching read already avoids this: HistoryPolicyStatus for the local scope sends the channel ID, which the service accepts.",
+   "reproduction": "Have 'checkout' locally and in a profile, or in two profiles. Select one, Z, G, fill in a local policy, Enter: it is refused as ambiguous although one channel was selected.",
+   "root_cause": "The form was not moved to the ID when the read was.",
+   "impact": "The policy cannot be set or turned off in the terminal for such a channel. It fails closed: no wrong channel is changed.",
+   "recommendation": "Send form.channel_id for the local scope.",
+   "tradeoffs": "None. The service already accepts the ID.",
+   "verification": "Unit test: the local form submits the channel ID. Service test with two channels of one name.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-05",
+   "title": "A channel that was detached or left stays hidden after it is added again outside the terminal app",
+   "category": "UI/UX",
+   "location": "src/tui.rs: hidden_channels, hide_channel (4130), resolve_selection, move_channel; src/ui.rs live_sidebar",
+   "evidence": "hidden_channels is filled by Leave and Detach and emptied only by a successful Join in the same terminal app. apply() never compares it with the snapshot, although the snapshot carries 'detached' for each channel.",
+   "reproduction": "Detach a channel with L. In another terminal run 'postquay channel reattach --profile P --channel C'. The running terminal app never shows the channel again. The same holds for leaving and then joining with 'postquay channel join'.",
+   "root_cause": "A hint meant to bridge the time until the next snapshot is kept for the whole run.",
+   "impact": "An active channel is missing from the live view with no sign of it, until a restart.",
+   "recommendation": "Drop the entry when a snapshot requested after the change shows the channel as attached, or as a member again. For a detach the flag is already there.",
+   "tradeoffs": "For a leave the snapshot needs a field that tells whether the person is still a member.",
+   "verification": "Unit test: hide c1, apply a later snapshot with c1 not detached, expect it in the list.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-06",
+   "title": "The web app says Live when a tab is shown again, before it is connected (caused by the fix of WT6-15; WT-11 again)",
+   "category": "UI/UX, connection state",
+   "location": "web/src/lib/live.ts: close, shownOrHidden",
+   "evidence": "Hiding the page closes the EventSource but leaves the state at 'Live'. Showing it calls open(), which does not change the state either. It changes only at onopen or onerror. The test 'a page that nobody sees gives its connection back' does not look at the label.",
+   "reproduction": "Open Channels until it says Live. Switch to another tab, lose the route to the server in a way that drops packets (VPN off, sleep), and come back. The page shows old messages and 'Live' until the connection attempt times out.",
+   "root_cause": "Closing the connection is not reflected in the state.",
+   "impact": "Old content is presented as current for as long as the connection attempt lasts.",
+   "recommendation": "Set 'Connecting' (or 'Reconnecting') when the connection is closed or opened again.",
+   "tradeoffs": "The label changes briefly on each return, and the status region may announce it.",
+   "verification": "In the existing test, expect the status not to be 'Live' after the page is shown and before onopen.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-07",
+   "title": "Settings drops the refusal of a passkey removal when its dialog was closed (WT5-10 not applied to WT6-14)",
+   "category": "UI/UX, frontend",
+   "location": "web/src/pages/settings.tsx: Settings, keys = useAction(), Confirm onClose/onConfirm, Problem at line 124",
+   "evidence": "useAction puts an error that arrives after clear() into 'late'. People, Computers, Keys and PasswordSection show it. The passkey section reads only keys.error, and keys.run is called without a name for the action.",
+   "reproduction": "Settings, Remove a passkey, confirm, press Escape while the request runs, and let the server refuse it or the connection drop. Nothing is shown.",
+   "root_cause": "The confirmation was added without the 'late' part of the pattern.",
+   "impact": "Someone who removes a lost device's passkey is not told that it still signs in. The passkey stays in the list, which is the only sign.",
+   "recommendation": "Show keys.late in the section and pass `Remove ${label}` to keys.run.",
+   "tradeoffs": "None.",
+   "verification": "Page test like 'a refusal that comes late does not appear in the next dialog', for passkeys.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-08",
+   "title": "A script key that is created after its dialog was closed is never shown, and nobody is told",
+   "category": "UI/UX, frontend",
+   "location": "web/src/pages/computers.tsx: Keys, form onSubmit, setMade; button Create key calls setMade(undefined)",
+   "evidence": "The answer only sets 'made', which is rendered inside the dialog. With the dialog closed nothing appears except a new row in the list. Opening the dialog again clears 'made'. The People page handles the same case by opening the link dialog.",
+   "reproduction": "Create key, submit, press Escape before the answer. The key exists, for up to a year, and its secret can no longer be read.",
+   "root_cause": "The success path does not consider that the form may be gone.",
+   "impact": "An unusable but active credential that must be turned off by hand.",
+   "recommendation": "Open the dialog with the key when the answer arrives (setAdding(true)), or keep the dialog open while the request runs.",
+   "tradeoffs": "A dialog may open over something else, as on the People page.",
+   "verification": "Page test: submit, Escape, resolve; the key is shown.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT7-09",
+   "title": "Some changes that time out are still reported as a failed read (WT6-01 incomplete)",
+   "category": "Reliability, CLI and TUI contracts",
+   "location": "src/service.rs: changes_the_server (6147), remote_timeout (17969); DeferredKind HistoryCancel (12975), DutyCreate (14973), Rename (15127), Assign (15191)",
+   "evidence": "changes_the_server lists the kinds that may have happened after a timeout. HistoryCancel, DutyCreate, Rename and Assign are not in it, although each asks the server for a change. They fall through to 'The remote read did not finish in time; retry when the profile is reachable.' without may_have_happened, so the terminal app treats the result as settled, and the late answer is dropped. The regression test checks only EffectRecord and JoinPreview.",
+   "reproduction": "In the terminal app press C in History for a running trim job while the server is too slow to answer in time. The message calls it a read that did not finish, and the next change is allowed at once. The same text comes from the command line for a new duty, a rename or an assignment.",
+   "root_cause": "The list is a matches! with a silent default, so a kind that was forgotten counts as a read.",
+   "impact": "The person is told that nothing but a read failed. The effect is limited: cancelling again is harmless, and a duty with the same operation ID is replayed.",
+   "recommendation": "Add the missing kinds and write the function as a match without a default, so a new kind has to be decided.",
+   "tradeoffs": "These jobs then also wait longer for a late answer, as the other changes do.",
+   "verification": "Table test over all kinds that change the server.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A page keeps the token of the sign-in it was loaded with, so it cannot act for a person another tab signed in.",
+  "Message text is rendered as text in both interfaces, and the terminal removes control and direction characters.",
+  "A strict content policy, same-origin checks, a CSRF token and view-only sessions from the command line work together.",
+  "Changes in the terminal go through one gate for connection, size, running and unsettled actions.",
+  "Paging by retention revision keeps deleted text from being mixed with current text."
+ ],
+ "coverage": [
+  {
+   "module": "web/src (app, lib, components, pages)",
+   "depth": "full",
+   "note": "All source files read. approvals.test.ts and clipboard.test.ts not read."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Only a search for a few sentences of recent fixes; whether it equals the source was not checked."
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "Product code read; most of its tests not."
+  },
+  {
+   "module": "src/server/web/passwords.rs, passkeys.rs",
+   "depth": "not_read",
+   "note": "Only their callers. The server security pass covers them."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, results, workers and main loop read. JSON view parsing (lines 700-2700) and many tests not."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "Live views read except most of view_lifecycle; the demo drawing (from 2869) not."
+  },
+  {
+   "module": "docs/guide",
+   "depth": "partial",
+   "note": "Terminal and web sections of index.html and section 6 of operator-reference.html compared with the code. Pictures not looked at."
+  },
+  {
+   "module": "src/service.rs, bindings.rs, snapshot.rs, server/sync.rs, server/transitions.rs",
+   "depth": "partial",
+   "note": "Only the paths behind the findings."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "block_for gates every change in submit_action, including those an earlier result asked for."
+  },
+  {
+   "module": "WT-02",
+   "depth": "full",
+   "note": "state() uses the saved address through address() and public_origin()."
+  },
+  {
+   "module": "WT-03",
+   "depth": "full",
+   "note": "Start, Stop and Bind carry the profile. The local policy form does not name the channel uniquely: WT7-04."
+  },
+  {
+   "module": "WT-04",
+   "depth": "full",
+   "note": "V reads coordination first and the index leaves room for 'no successor'."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "Conversations without their start are read by thread_id; only a hint for the open channel reads messages."
+  },
+  {
+   "module": "WT-06",
+   "depth": "full",
+   "note": "One task per feed, hidden channels asked once, places counted per account. The measurement was not repeated."
+  },
+  {
+   "module": "WT-07",
+   "depth": "full",
+   "note": "The open roster takes every key."
+  },
+  {
+   "module": "WT-08",
+   "depth": "full",
+   "note": "Two rows per channel are kept on screen."
+  },
+  {
+   "module": "WT-09",
+   "depth": "full",
+   "note": "Popups take the height of their wrapped text."
+  },
+  {
+   "module": "WT-10",
+   "depth": "full",
+   "note": "goTo and show clear the error of the form before."
+  },
+  {
+   "module": "WT-11",
+   "depth": "full",
+   "note": "Headings and description are there. 'Live' too early came back in another way: WT7-06."
+  },
+  {
+   "module": "WT-13",
+   "depth": "full",
+   "note": "Footer and Enter agree with what happens."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "full",
+   "note": "Only a 204 answer adopts a new token; the tests cover the other answers."
+  },
+  {
+   "module": "WT2-04",
+   "depth": "full",
+   "note": "No follow-up read is scheduled after Leave."
+  },
+  {
+   "module": "WT2-06",
+   "depth": "full",
+   "note": "The __Host- cookie is looked up first."
+  },
+  {
+   "module": "WT2-07",
+   "depth": "full",
+   "note": "Setup and dialogs clear errors; tests present."
+  },
+  {
+   "module": "WT2-08",
+   "depth": "full",
+   "note": "follow() loads the newest messages while nothing was loaded."
+  },
+  {
+   "module": "WT3-01",
+   "depth": "full",
+   "note": "The phrase uses remote_channel_id; the test uses two different IDs."
+  },
+  {
+   "module": "WT3-02",
+   "depth": "full",
+   "note": "awaits() drops previews of a closed view and Esc clears the apply flag."
+  },
+  {
+   "module": "WT3-03",
+   "depth": "full",
+   "note": "update_block includes the size check."
+  },
+  {
+   "module": "WT3-05",
+   "depth": "full",
+   "note": "The error page has a heading."
+  },
+  {
+   "module": "WT4-01",
+   "depth": "full",
+   "note": "Drawing and changing use is_too_small."
+  },
+  {
+   "module": "WT4-02",
+   "depth": "full",
+   "note": "Reads and previews are matched to their view and channel. Two transfer previews for the same channel are not told apart: WT7-01."
+  },
+  {
+   "module": "WT4-03",
+   "depth": "full",
+   "note": "One numbering for work, duties and role; list_window keeps the marked line."
+  },
+  {
+   "module": "WT4-04",
+   "depth": "full",
+   "note": "The trim gate looks only at the preview."
+  },
+  {
+   "module": "WT4-05",
+   "depth": "full",
+   "note": "move_channel resets the reading position."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "full",
+   "note": "The key of SignedIn contains the account and organisation."
+  },
+  {
+   "module": "WT5-02",
+   "depth": "full",
+   "note": "may_have_happened and uncertain_outcome set the gate."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "All pages must have one retention revision, or the reading starts again."
+  },
+  {
+   "module": "WT5-04",
+   "depth": "full",
+   "note": "onopen catches up and coalesced() joins bursts."
+  },
+  {
+   "module": "WT5-05",
+   "depth": "full",
+   "note": "F checks the size before it arms the removal."
+  },
+  {
+   "module": "WT5-06",
+   "depth": "full",
+   "note": "A receipt needs the Handover view and the same operation."
+  },
+  {
+   "module": "WT5-07",
+   "depth": "full",
+   "note": "Target and items are named, but may belong to another preview: WT7-01."
+  },
+  {
+   "module": "WT5-08",
+   "depth": "full",
+   "note": "The approved preview and phrase are kept and sent again."
+  },
+  {
+   "module": "WT5-09",
+   "depth": "full",
+   "note": "isJob separates started from done."
+  },
+  {
+   "module": "WT5-10",
+   "depth": "full",
+   "note": "Fixed on People, Computers, Keys and the password dialog; missing for passkeys: WT7-07."
+  },
+  {
+   "module": "WT5-11",
+   "depth": "full",
+   "note": "The roster scrolls to its end."
+  },
+  {
+   "module": "WT6-01",
+   "depth": "full",
+   "note": "Leave, transfer, lifecycle, trim and policy are marked uncertain. Other changes are missing from the list (WT7-09), and the text can be replaced at once (WT7-03)."
+  },
+  {
+   "module": "WT6-02",
+   "depth": "full",
+   "note": "action_pending ends only with a change. The test fails without it."
+  },
+  {
+   "module": "WT6-03",
+   "depth": "full",
+   "note": "The windows name channel, profile and what changes."
+  },
+  {
+   "module": "WT6-04",
+   "depth": "full",
+   "note": "Lifecycle and History scroll, with the impact first. Esc closes the question so that the view can be scrolled; Enter reopens the lifecycle one."
+  },
+  {
+   "module": "WT6-05",
+   "depth": "full",
+   "note": "A typed word and the proposal's details are required; the mark follows the ID."
+  },
+  {
+   "module": "WT6-06",
+   "depth": "full",
+   "note": "The shown conversation is kept in a ref; the test covers it."
+  },
+  {
+   "module": "WT6-07",
+   "depth": "full",
+   "note": "sanitize_lines keeps lines and removes control characters."
+  },
+  {
+   "module": "WT6-08",
+   "depth": "full",
+   "note": "The notice takes the rows it needs."
+  },
+  {
+   "module": "WT6-09",
+   "depth": "full",
+   "note": "C no longer depends on can_accept."
+  },
+  {
+   "module": "WT6-10",
+   "depth": "full",
+   "note": "The join uses local_channel_id. Joining outside the app still leaves the channel hidden: WT7-05."
+  },
+  {
+   "module": "WT6-11",
+   "depth": "full",
+   "note": "Esc in a view keeps an unsettled notice."
+  },
+  {
+   "module": "WT6-12",
+   "depth": "full",
+   "note": "Q waits for an update; Ctrl-C leaves with an explanation."
+  },
+  {
+   "module": "WT6-13",
+   "depth": "full",
+   "note": "Narrow key bars exist for the long views and the test looks for the last key."
+  },
+  {
+   "module": "WT6-14",
+   "depth": "full",
+   "note": "Both ask first. Its late refusal is lost for passkeys: WT7-07."
+  },
+  {
+   "module": "WT6-15",
+   "depth": "full",
+   "note": "The connection is given back. The label stays at Live: WT7-06."
+  },
+  {
+   "module": "WT6-16",
+   "depth": "full",
+   "note": "Request and release have their own words."
+  },
+  {
+   "module": "WT6-17",
+   "depth": "full",
+   "note": "The dialog for browsers has its own text."
+  },
+  {
+   "module": "PQ-020",
+   "depth": "full",
+   "note": "Titles, focus and copying are as described. Contrast was not measured."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "full",
+   "note": "token() and isStale() keep the page's own sign-in."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "full",
+   "note": "isWithdrawn clears the messages and the list takes the page away."
+  },
+  {
+   "module": "PQ-060",
+   "depth": "full",
+   "note": "A note is named by its own subject; tested."
+  },
+  {
+   "module": "WT-12",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "WT2-02",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "WT2-03",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "WT2-05",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "WT2-09",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "WT3-04",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "PERF-03",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "not_read",
+   "note": "Not verified one by one in this pass."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source, tests, guides and review context. No build, test, browser or terminal session was run."
+ ],
+ "limitations": [
+  "Rendering, contrast, zoom, screen reader output and real terminals were not observed.",
+  "Regression tests were judged by reading; none was run with its fix removed.",
+  "The earlier results in evidence.md were not repeated.",
+  "The layout of the channels page with very many channels was not judged, because it needs a real browser."
+ ],
+ "release_blockers": []
+}

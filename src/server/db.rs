@@ -590,6 +590,7 @@ pub struct Writer {
     done: std::sync::Mutex<Receiver<()>>,
     #[allow(dead_code)] // Read by `is_up`; append routes arrive in F-019 onward.
     up: Arc<AtomicBool>,
+    gone: Arc<tokio::sync::Notify>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -609,11 +610,13 @@ impl Writer {
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let thread_up = Arc::clone(&up);
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let thread_gone = Arc::clone(&gone);
 
         let join = thread::Builder::new()
             .name("postquay-server-writer".to_owned())
             .spawn(move || {
-                let _guard = WriterGuard(Arc::clone(&thread_up));
+                let _guard = WriterGuard(Arc::clone(&thread_up), thread_gone);
                 let mut connection = connection;
                 thread_up.store(true, Ordering::SeqCst);
                 let _ = started_tx.send(());
@@ -1490,6 +1493,7 @@ impl Writer {
             sender,
             done: std::sync::Mutex::new(done),
             up,
+            gone,
             join: Some(join),
         })
     }
@@ -1497,6 +1501,11 @@ impl Writer {
     #[allow(dead_code)] // Append routes arrive in F-019 onward; unit tests exercise this.
     pub fn is_up(&self) -> bool {
         self.up.load(Ordering::SeqCst)
+    }
+
+    /// Ends when the thread did, also when it did so by itself.
+    pub async fn ended(&self) {
+        self.gone.notified().await;
     }
 
     /// A cloneable client for the request handlers. The owning `Writer` keeps
@@ -1553,11 +1562,12 @@ impl Writer {
     }
 }
 
-struct WriterGuard(Arc<AtomicBool>);
+struct WriterGuard(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
 
 impl Drop for WriterGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+        self.1.notify_one();
     }
 }
 
@@ -3109,5 +3119,29 @@ mod tests {
         readers.close();
         drop(borrowed);
         assert_eq!(kept(&readers), None, "nothing stays open");
+    }
+
+    /// A fault in one job ends the thread. The server hears of it and ends too.
+    #[tokio::test]
+    async fn a_writer_that_ends_by_itself_is_noticed() {
+        let (_directory, _path, connection) = test_support::temp_database();
+        let up = Arc::new(AtomicBool::new(false));
+        let writer = Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::clone(&up),
+            Arc::new(test_support::FixedClock::at(0)),
+            crate::server::config::LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let wait = Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, writer.ended()).await.is_err());
+        let client = writer.client();
+        let job = client.run(|_, _| -> Result<(), AuthError> { panic!("synthetic") });
+        assert!(matches!(job.await, Err(WriterError::WriterDown)));
+        tokio::time::timeout(Duration::from_secs(5), writer.ended())
+            .await
+            .expect("it is told");
     }
 }

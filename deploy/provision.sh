@@ -239,6 +239,10 @@ Provisioning complete. Next operator steps:
   1. Point DNS for $DOMAIN at this host (A/AAAA) and wait for propagation.
   2. Review /etc/postquay/firewall.nft, then apply it with:
        nft -f /etc/postquay/firewall.nft
+     That lasts until the next reboot. Once SSH works from a second session,
+     keep it:
+       echo 'include "/etc/postquay/firewall.nft"' >> /etc/nftables.conf
+       systemctl enable nftables
      Apply the DigitalOcean Cloud Firewall in the console and keep SSH limited
      to $ADMIN_CIDR. Keep console recovery available.
   3. From an authorised workstation run:

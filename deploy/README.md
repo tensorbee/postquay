@@ -99,7 +99,13 @@ Every `postquay server` command runs as the `postquay` user in the same way.
 1. Confirm DNS resolves to the Droplet from an external network.
 2. Confirm Caddy obtained a certificate: `journalctl -u caddy -n 50`.
 3. Review `/etc/postquay/firewall.nft` and apply it:
-   `nft -f /etc/postquay/firewall.nft`.
+   `nft -f /etc/postquay/firewall.nft`. This lasts until the next reboot. Once
+   you have checked from a second session that SSH still works, keep it:
+
+   ```console
+   echo 'include "/etc/postquay/firewall.nft"' >> /etc/nftables.conf
+   systemctl enable nftables
+   ```
 4. Apply the DigitalOcean Cloud Firewall in the console: allow TCP 443 (and
    optional 80), restrict SSH to the operator CIDR, deny everything else.
 5. Keep console recovery available in case a wrong CIDR locks out SSH.
@@ -241,7 +247,7 @@ synthetic sign-in and a synthetic message. Never downgrade the schema in place.
   `ProtectHome` and `PrivateTmp`.
 - Join links carry a one-time code in the path. With a different proxy or a CDN,
   keep `/join/` addresses out of its logs too.
-- Caddy access logs delete the request URI and request headers; the server logs
+- Caddy's access and error logs delete the request URI and request headers; the server logs
   only the method, matched route template, status and latency. File names never
   appear in URLs because routes use opaque IDs.
 - The diagnostic reads the database header without opening it, so it creates no

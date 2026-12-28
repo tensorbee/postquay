@@ -605,7 +605,8 @@ fn same_version_path_repair_preserves_record_identity() {
     // Simulate a user removing the marked block, then repair it with the same
     // pinned version. The record rewrite must keep the install identity and the
     // previous release rather than minting a new install.
-    fs::write(directory.join(".profile"), b"# user profile\n").expect("profile");
+    // The last line of a file that a person wrote may have no end.
+    fs::write(directory.join(".profile"), b"# user profile").expect("profile");
     let mut repair = mirror_args(&mirror, &public);
     repair.extend([
         "--version".to_owned(),
@@ -622,7 +623,12 @@ fn same_version_path_repair_preserves_record_identity() {
     assert_eq!(after["path_edit"]["added"].as_bool(), Some(true));
     let profile = fs::read_to_string(directory.join(".profile")).expect("profile");
     assert!(profile.contains("# >>> postquay installer >>>"));
-    assert!(profile.contains("# user profile"));
+    assert!(profile.lines().any(|line| line == "# user profile"));
+    assert!(
+        profile
+            .lines()
+            .any(|line| line == "# >>> postquay installer >>>")
+    );
 }
 
 #[test]

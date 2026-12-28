@@ -2882,6 +2882,10 @@ where
 {
     let mut call = |token: &str| {
         let mut response = call(token)?;
+        // The address is built here. One that the server names is not used.
+        if let Some(body) = response.body.as_object_mut() {
+            body.remove("approval_url");
+        }
         if let Some(id) = response.body.get("approval_id").and_then(Value::as_str)
             && uuid::Uuid::parse_str(id).is_ok()
         {
@@ -2914,6 +2918,14 @@ fn refused_twice(response: &HttpResponse) -> WorkerFailure {
         WorkerFailure::GrantRevoked => WorkerFailure::GrantRevoked,
         _ => WorkerFailure::ReauthRequired,
     }
+}
+
+/// A failure for want of a sign-in. The request never reached the server.
+pub fn needs_a_sign_in(failure: &WorkerFailure) -> bool {
+    matches!(
+        failure,
+        WorkerFailure::ReauthRequired | WorkerFailure::Locked | WorkerFailure::MissingSecret
+    )
 }
 
 /// A failure that says nothing about the request itself, so the same request may
@@ -4582,13 +4594,8 @@ impl Blocked {
         failure: &WorkerFailure,
     ) -> QueueOutcome {
         let Some((reason, wide)) = held_reason(failure) else {
-            self.unreachable |= matches!(
-                failure,
-                WorkerFailure::Unavailable
-                    | WorkerFailure::ReauthRequired
-                    | WorkerFailure::Locked
-                    | WorkerFailure::MissingSecret
-            );
+            self.unreachable |=
+                matches!(failure, WorkerFailure::Unavailable) || needs_a_sign_in(failure);
             return QueueOutcome::Retry { operation_id };
         };
         let archived = archived_refusal(failure);
@@ -4959,6 +4966,38 @@ mod tests {
         }
         fn redeem(&self, _: &str, _: &str, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
             panic!("remote must not be called")
+        }
+    }
+
+    /// The address that a person is asked to open is never the server's choice.
+    #[test]
+    fn an_approval_address_is_built_here() {
+        let id = "00000000-0000-4000-8000-0000000000a9";
+        for (approval_id, expected) in [
+            (id, Some(format!("https://comms.example.test/approve/{id}"))),
+            ("\u{1b}[2J", None),
+        ] {
+            let mut cache = TokenCache::new(
+                Some(Zeroizing::new("synthetic".into())),
+                SharedToken::default(),
+            );
+            let answer = call_with_token(
+                &mut cache,
+                &identity(),
+                &crate::client::credential::MemoryStore::new(),
+                &NeverRemote,
+                |_| {
+                    Ok(HttpResponse {
+                        status: 403,
+                        body: serde_json::json!({"approval_id": approval_id,
+ "approval_url": "https://elsewhere.test"}),
+                        retry_after: None,
+                    })
+                },
+            )
+            .expect("answer");
+            let url = answer.body["approval_url"].as_str().map(str::to_owned);
+            assert_eq!(url, expected);
         }
     }
 
