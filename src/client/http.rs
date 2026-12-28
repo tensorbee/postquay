@@ -283,6 +283,7 @@ pub fn parse_credentials(body: &Value) -> Result<IssuedCredentials, ClientError>
     let username = account
         .get("username")
         .and_then(Value::as_str)
+        .filter(|value| !value.chars().any(char::is_control))
         .map(str::to_owned);
     let subject = account
         .get("subject")

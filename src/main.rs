@@ -47,7 +47,7 @@ mod workers;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    cli::run(std::env::args().skip(1).collect())
+    cli::own_arguments().map_or_else(cli::refuse_arguments, cli::run)
 }
 
 #[cfg(test)]

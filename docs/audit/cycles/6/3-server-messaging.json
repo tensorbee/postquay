@@ -1,0 +1,268 @@
+{
+ "summary": "The server's messaging area is sound in its main lines: one writer with short transactions, receipts for repeats, bounded pages and queues, and hints only after commit. Four findings remain, none of them P0 or P1. One P2: the fix of 3SM5-03 misses a requester asking back on an earlier answer after a handover, so the question reaches nobody who may answer it. Two P3 concern closing a role offer after the role was released and the order of IDs when leaving. One P4 is the unbounded refusal left over from 3SM5-05. Everything is based on reading the code; nothing was run.",
+ "findings": [
+  {
+   "id": "3SM6-01",
+   "title": "After a handover, asking back on the earlier answer still goes to the first recipient, who may not reply (3SM5-03 is only partly fixed)",
+   "category": "correctness",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/threads.rs:382 (reply_recipient); called from src/server/messages.rs:450",
+   "evidence": "reply_recipient uses work_holder only when `kind == CLARIFICATION && parent.sender_agent_id == caller_agent`. In every other case it returns the parent's sender. When the requester clarifies on the first agent's answer, the parent's sender is that first agent, so the stored recipient is the old holder. validate_reply (same file, ACK and ANSWER, `assigned` branch) then refuses everybody except the current holder with NotRequester. The client's inbox, addressed_item_above and addressed_head (src/messages.rs:2763-2900) select only rows with `recipient_agent_id = own agent`, so the holder is not told. The comment above the function promises 'Work that changed hands addresses its current holder.' The test who_holds_the_work_now_asks_back_and_is_asked (threads.rs:812) only covers a clarification on the root message.",
+   "reproduction": "From the code, not executed. 1) A asks B a question. 2) B answers. 3) B's work is transferred to C, or B leaves with C as successor. 4) A sends a clarification with reply_to = B's answer, the message A is asking about. 5) The server stores recipient B. 6) B, if still a member, sees it in its inbox but ack and answer return 403 not_requester. C may answer, but its inbox and wait never show the message. If B left, nobody is told. If the work went back to the queue instead, the clarification is addressed to the departed B and not left open to everybody: the caller only clears recipients of existing messages, and this branch uses the parent's sender.",
+   "root_cause": "The fix was put in the branch for a clarification on the caller's own message. The branch for a parent written by a former holder was left as it was.",
+   "impact": "The follow-up question is accepted but reaches nobody who may answer it. The requester waits without an error. The thread and its data stay intact, and the holder can find the message by reading the thread.",
+   "recommendation": "For a clarification by the root's sender, when the parent's sender is not that requester, address the current work holder if there is one. If the work row exists without a holder, store no recipient. Pass the 'returned' state into the function instead of deriving it from edited recipients. Keep the present rule for threads without a work row and for clarifications from the answering side.",
+   "tradeoffs": "The former holder is no longer addressed when asked about its own answer. That matches the reply rule, which already refuses its reply.",
+   "verification": "Extend the unit test with an answer by b, holder c and a clarification by a on that answer: expect c; with returned work expect none. Add a server test that publishes this sequence and checks that the holder's answer to the clarification is accepted and the stored recipient is the holder."
+  },
+  {
+   "id": "3SM6-02",
+   "title": "An offer that includes the coordinator role cannot be declined or cancelled once the role is vacant",
+   "category": "correctness",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/transitions.rs:3040 (preview of accept/decline/cancel), 1008 (reload_item), 636 (load_coordinator); src/server/coordination.rs:1045 (release)",
+   "evidence": "The preview of accept, decline and cancel calls reload_item for every stored item. For the coordinator item this is load_coordinator, which returns CoordinatorVacant when holder_agent_id is NULL. The error is returned with `?` before the action is looked at, although the comment at line 3042 says 'Decline and cancel may still close a drifted proposal.' Apply needs a preview_id, so there is no other way to decline. coordination::release clears the holder and does not touch transfer_proposals. The existing test a_vacant_coordinator_is_refused covers only a new request.",
+   "reproduction": "From the code, not executed. 1) The coordinator offers the role to B. 2) Before B responds, the coordinator runs `agent transition release`. 3) B previews 'decline', or the creator or an admin previews 'cancel': the answer is coordinator_vacant. 4) The proposal stays pending until it expires.",
+   "root_cause": "Decline and cancel load the current state of the items as strictly as accept does, though they need only the stored proposal.",
+   "impact": "A pointless proposal stays in the handover view and cannot be closed by its parties or an admin until its expiry. The error speaks of the role and not of the proposal. No authority or data is affected.",
+   "recommendation": "For decline and cancel, build the item list from the stored proposal rows, using the current state only where it exists. Do the same where apply checks the preview's items for these two actions. Alternatively close pending proposals that contain the role when it is released.",
+   "tradeoffs": "The preview may show recorded holders and revisions that are no longer current. For closing a proposal this is harmless.",
+   "verification": "Test: offer with include_coordinator, release the role, then preview and apply decline (and, separately, cancel): both succeed. Accept must still be refused."
+  },
+  {
+   "id": "3SM6-03",
+   "title": "Leaving with explicit work or duty IDs depends on their order",
+   "category": "correctness",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/transitions.rs:1924-2020 (resolve_leave_proposal) and 2068-2130 (find_matching_leave_proposal)",
+   "evidence": "Held items come from queries with ORDER BY work_id / duty_id and proposal items with ORDER BY item_kind, item_id. The caller's lists are compared to them with `!=` / `==` as Vec<String>, so order matters. No step sorts them: uuid_array (src/service.rs:14575) and uuid_list (src/server/routes/transitions.rs) keep the order. leave_binding_digest sorts the same lists, which shows that they are meant as sets.",
+   "reproduction": "From the code, not executed. 1) Agent A holds W1 < W2 and B has requested both. 2) A sends `agent transition-preview --stdin` with action leave, successor_agent_id B and work_ids [W2, W1]. 3) The answer is consent_required although B consented to exactly these items. With [W1, W2] it works. Without a successor the same list gives invalid_payload.",
+   "root_cause": "Sets are compared as sequences.",
+   "impact": "An agent is told that consent is missing when it is not, and may ask for it again without success. Only callers that name the IDs themselves are affected; leaving without IDs works.",
+   "recommendation": "Sort and deduplicate the requested lists once at the start of the leave path, before both the comparison and the digest.",
+   "tradeoffs": "None of note.",
+   "verification": "Test leave preview and apply with the IDs in reverse order, with a successor, with an explicit proposal and without either."
+  },
+  {
+   "id": "3SM6-04",
+   "title": "A refused departure lists every held item, so with very much work the client cannot read the refusal (rest of 3SM5-05)",
+   "category": "reliability",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/transitions.rs:2466-2482 (StaleRevisionItems in commit_leave); src/server/error.rs (StaleRevisionItems); src/client/http.rs:16",
+   "evidence": "3SM5-05 limited the preview and the outcome to MAX_LISTED_ITEMS = 500. The refusal for a token that no longer matches still collects the IDs of all held work and duties, and error.rs writes the whole list. An ID takes 39 bytes in JSON, so about 1,680 IDs exceed the client's MAX_RESPONSE_BYTES of 64 KiB, and read_body_with_limit then returns InvalidResponse.",
+   "reproduction": "From the code and by arithmetic, not executed. An agent holding more than about 1,680 work items previews its departure, receives one more question, and applies the old preview. Instead of the refusal with its reason, the client reports invalid_response.",
+   "root_cause": "The limit was applied to successful answers only.",
+   "impact": "The user sees 'The remote service returned an invalid response' instead of being told to preview again. Nothing is changed on the server, and a new preview works.",
+   "recommendation": "Truncate the item list of this error to MAX_LISTED_ITEMS, and add the full count if it is useful.",
+   "tradeoffs": "Not every ID is named. The list already holds the full scope and not only what changed, so little is lost.",
+   "verification": "Extend leaving_works_however_much_is_held_and_replays_exactly: apply a stale preview while holding more than 500 items and check that the list is limited."
+  }
+ ],
+ "strengths": [
+  "Every mutation checks membership, session and revision inside one immediate transaction and stores a receipt, so a repeat gives the same answer.",
+  "Live hints are sent only after commit and carry no content. A slow consumer is disconnected and catches up from its cursor.",
+  "Large file work stays outside the writer, under a lock per upload that outlives a timed-out chunk or completion request.",
+  "Lists that can grow say what they left out and give exact counts.",
+  "Migrations run one per transaction, and the schema is checked before and after."
+ ],
+ "coverage": [
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Fixed for chunk and complete: settle() runs the commit in its own task, which keeps the upload lock until the writer answers. Its test drops the waiting request and would fail without the spawned task. It tests settle() with a stand-in, not the routes."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "The client now stores a reply whose parent it cannot read. I read the test a_reply_to_an_unreadable_message_still_reaches_its_agent; the client code itself was not read."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "Incomplete, see 3SM6-01. The holder may ask back and returned work is open to others; the requester's clarification on an earlier answer is still misaddressed."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Fixed: abandoned actions come first, at most 100, oldest first, the rest is counted. The test covers one abandoned action and many."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Fixed for preview, outcome and replay, with exact counts. The refusal is still unbounded, see 3SM6-04."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "Fixed: roster_part limits the list and the route returns `truncated`."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Fixed: saturating_add in both page readers; the test passes i64::MAX to both."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "Fixed: returned work can be answered by anybody but the requester."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "Fixed: the view and the resolution use the same test for an abandoned action."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "Fixed: a session that went silent is refused in messages, claims, coordination, transitions and uploads."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "Fixed in StreamHub: one queue per organisation. The web page's use of it was not read."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "Fixed: uploads check for an open channel before touching files."
+  },
+  {
+   "module": "3SM3-01..07",
+   "depth": "partial",
+   "note": "The changes named in findings.md are present in the code. Tests were not each read."
+  },
+  {
+   "module": "3SM2-01..07, 3SM2-09",
+   "depth": "partial",
+   "note": "The changes named in findings.md are present in the code. Tests were not each read."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "not_read",
+   "note": "Limit for web event streams: not checked."
+  },
+  {
+   "module": "PQ-009, PQ-010, PQ-015, PQ-028, PQ-041..PQ-055, PQ-057",
+   "depth": "partial",
+   "note": "The changes are present in the server code. Tests were not each read."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "not_read",
+   "note": "Client limits: not checked as an earlier finding."
+  },
+  {
+   "module": "ARCH3-004, ARCH4-002",
+   "depth": "partial",
+   "note": "Sockets borrow readers per check; the events_by_thread index of schema 018 matches the query's condition."
+  },
+  {
+   "module": "src/server/messages.rs, sync.rs, sessions.rs, agents.rs, claims.rs",
+   "depth": "full",
+   "note": "All non-test code; tests only where named."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Non-test code from line 60 on."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Logic from line 344 to 4227; type definitions only in outline; selected tests."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Including tests."
+  },
+  {
+   "module": "src/server/uploads.rs, routes/uploads.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/roster.rs, work.rs, stream.rs, events.rs",
+   "depth": "full",
+   "note": "Non-test code; events.rs up to about line 250."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer loop, readers and command handling; repetitive parts skipped."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Lines 1-783, without tests."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "Read 005 (start), 006-010 and 018. The others were not read."
+  },
+  {
+   "module": "src/server/mod.rs, shutdown.rs",
+   "depth": "partial",
+   "note": "State, start, sweep and ordered stop."
+  },
+  {
+   "module": "src/server/routes: messages, claims, transitions",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/server/routes: channels, coordination, sessions",
+   "depth": "partial",
+   "note": "Roster, events, snapshot, view, request, acknowledge and the parsers."
+  },
+  {
+   "module": "src/server/membership.rs, account_leave.rs, http.rs, error.rs",
+   "depth": "partial",
+   "note": "Only the functions the area calls."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Rules and the relevant tests."
+  },
+  {
+   "module": "src/messages.rs, src/service.rs, src/client/http.rs",
+   "depth": "skimmed",
+   "note": "Only inbox selection, transition commands and the response limit."
+  },
+  {
+   "module": "src/server/web",
+   "depth": "not_read",
+   "note": "Outside the paths I followed."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported tree with sed, cat, grep and similar tools.",
+  "Traced each finding from the route or command to the database statement and looked for a guard elsewhere.",
+  "Checked that this report parses and has the keys and values the schema requires."
+ ],
+ "limitations": [
+  "No build, test, product run, network, git or docker, as the brief demands. No finding was reproduced by running it, and that tests pass is known only from review-context/evidence.md.",
+  "For many findings of cycles 1 to 3 I checked that the change is in the code, not that its test would fail without it.",
+  "review-context/baseline.md, coverage.md and changes.diff were not read, and long lines of findings.md were partly cut off.",
+  "Not read: the web application, most test modules and schema files 001-004 and 011-017."
+ ],
+ "release_blockers": []
+}

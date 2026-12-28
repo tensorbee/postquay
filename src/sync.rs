@@ -195,8 +195,11 @@ pub struct AddressedItem {
 pub enum SnapshotResult {
     Advanced {
         has_more: bool,
+        addressed: Vec<AddressedItem>,
     },
-    Complete,
+    Complete {
+        addressed: Vec<AddressedItem>,
+    },
     /// The channel was detached while this page was in flight (F-039). Nothing
     /// was stored and the cursor was not touched.
     Detached,
@@ -312,6 +315,8 @@ pub struct SyncRuntime {
     /// pass. Filled at daemon start, on reconnect, on re-login and after a
     /// resubmit; process-local only.
     pub reconcile_due: std::collections::HashSet<String>,
+    /// How often the last fetches of a channel failed in a row.
+    pub failed_fetches: HashMap<String, u32>,
     /// Profiles whose last pass left rows for later, and when that is.
     pub reconcile_later: HashMap<String, std::time::Instant>,
     /// Sends that got no answer lately. They go last, so that one of them does
@@ -392,6 +397,7 @@ impl Default for SyncRuntime {
             last_activity: HashMap::new(),
             ready_due: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
+            failed_fetches: HashMap::new(),
             reconcile_later: HashMap::new(),
             unanswered: HashMap::new(),
             reconcile_waiting: HashMap::new(),
@@ -692,6 +698,24 @@ impl SyncRuntime {
         self.more.insert(channel_id.to_owned());
         self.retry_at
             .insert(channel_id.to_owned(), std::time::Instant::now() + delay);
+    }
+
+    /// A fetch brought nothing. While the socket is up nobody else asks again, so
+    /// this does: after 1, 2, 4 and so on up to 60 seconds.
+    pub fn retry_fetch(&mut self, channel_id: &str) {
+        let failed = self
+            .failed_fetches
+            .entry(channel_id.to_owned())
+            .or_insert(0);
+        let delay = std::time::Duration::from_secs((1u64 << (*failed).min(6)).min(60));
+        *failed += 1;
+        if !self.more.contains(channel_id) {
+            self.schedule_retry(channel_id, delay);
+        }
+    }
+
+    pub fn fetch_worked(&mut self, channel_id: &str) {
+        self.failed_fetches.remove(channel_id);
     }
 
     pub fn retry_ready(&self, channel_id: &str) -> bool {
@@ -1552,36 +1576,15 @@ pub fn ingest_events_notifying(
                 // F-051: the delivery stages are written in this committing
                 // transaction and their errors are ignored, so a stage failure
                 // never rolls back the page (S9-R6).
-                if let Some(recipient) = &message.recipient_agent_id {
-                    crate::wake::record_delivery(
-                        &transaction,
-                        channel_id,
-                        &message.message_id,
-                        Some(recipient),
-                        notify
-                            && crate::wake::channel_running(&transaction, channel_id)
-                                .unwrap_or(false),
-                    );
-                    if own.iter().any(|agent| agent == recipient) {
-                        addressed.push(AddressedItem {
-                            message_id: message.message_id.clone(),
-                            agent_id: recipient.clone(),
-                        });
-                    }
-                }
-                if own.iter().any(|agent| agent == &message.sender_agent_id)
-                    && matches!(
-                        message.kind.as_str(),
-                        "ack" | "answer" | "clarification" | "resolution"
-                    )
-                {
-                    crate::wake::record_handled(
-                        &transaction,
-                        channel_id,
-                        &message.thread_id,
-                        &message.sender_agent_id,
-                    );
-                }
+                record_arrival(
+                    &transaction,
+                    channel_id,
+                    &own,
+                    message,
+                    notify,
+                    &mut addressed,
+                );
+                record_answer(&transaction, channel_id, &own, message);
             }
         }
     }
@@ -1684,6 +1687,7 @@ pub fn ingest_snapshot(
     channel_id: &str,
     device_id: &str,
     page: &SnapshotPage,
+    notify: bool,
 ) -> Result<SnapshotResult, ErrorBody> {
     // A detached channel never accepts a snapshot page (F-039). A purged
     // channel keeps readable history but never accepts a stale snapshot page
@@ -1711,8 +1715,9 @@ pub fn ingest_snapshot(
     if bindings::channel_detached(&transaction, channel_id)? {
         return Ok(SnapshotResult::Detached);
     }
+    let mut addressed = Vec::new();
     for message in &page.messages {
-        insert_message(
+        let inserted = insert_message(
             &transaction,
             channel_id,
             &own,
@@ -1721,6 +1726,23 @@ pub fn ingest_snapshot(
             Some(message.seq),
             page.generation,
         )?;
+        // What was there before the agent joined is history, not news.
+        if inserted
+            && let Some(recipient) = &message.recipient_agent_id
+            && joined_before(&transaction, channel_id, recipient, &message.created_at)?
+        {
+            record_arrival(
+                &transaction,
+                channel_id,
+                &own,
+                message,
+                notify,
+                &mut addressed,
+            );
+        }
+        if inserted {
+            record_answer(&transaction, channel_id, &own, message);
+        }
     }
     let (last_seq, snapshot_head, snapshot_generation, state) = if page.has_more {
         (
@@ -1798,9 +1820,78 @@ pub fn ingest_snapshot(
         .map_err(|_| journal_error())?;
     transaction.commit().map_err(|_| journal_error())?;
     if page.has_more {
-        Ok(SnapshotResult::Advanced { has_more: true })
+        Ok(SnapshotResult::Advanced {
+            has_more: true,
+            addressed,
+        })
     } else {
-        Ok(SnapshotResult::Complete)
+        Ok(SnapshotResult::Complete { addressed })
+    }
+}
+
+/// Whether the agent worked here already when a message was sent.
+fn joined_before(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    sent_at: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bindings
+             WHERE channel_id = ?1 AND agent_id = ?2 AND substr(created_at, 1, 19) <= ?3)",
+            params![channel_id, agent_id, sent_at.get(..19).unwrap_or(sent_at)],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
+
+/// Note that a new message for an agent of this computer is here.
+fn record_arrival(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    message: &RemoteMessage,
+    notify: bool,
+    addressed: &mut Vec<AddressedItem>,
+) {
+    let Some(recipient) = &message.recipient_agent_id else {
+        return;
+    };
+    crate::wake::record_delivery(
+        connection,
+        channel_id,
+        &message.message_id,
+        Some(recipient),
+        notify && crate::wake::channel_running(connection, channel_id).unwrap_or(false),
+    );
+    if own.contains(recipient) {
+        addressed.push(AddressedItem {
+            message_id: message.message_id.clone(),
+            agent_id: recipient.clone(),
+        });
+    }
+}
+
+/// Note that an agent of this computer answered in a thread.
+fn record_answer(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    message: &RemoteMessage,
+) {
+    if own.contains(&message.sender_agent_id)
+        && matches!(
+            message.kind.as_str(),
+            "ack" | "answer" | "clarification" | "resolution"
+        )
+    {
+        crate::wake::record_handled(
+            connection,
+            channel_id,
+            &message.thread_id,
+            &message.sender_agent_id,
+        );
     }
 }
 
@@ -2987,7 +3078,14 @@ mod tests {
             has_more: false,
             retention_revision: 0,
         };
-        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &snapshot,
+            true,
+        )
+        .unwrap();
         let (account, device, username, hostname, session): (
             String,
             String,
@@ -3154,8 +3252,14 @@ mod tests {
             has_more: false,
             retention_revision: 0,
         };
-        let result =
-            ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        let result = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &snapshot,
+            true,
+        )
+        .unwrap();
         assert_eq!(result, SnapshotResult::Detached);
         let after = cursor(journal.connection(), &channel_id, DEVICE)
             .unwrap()
@@ -3335,16 +3439,35 @@ mod tests {
             has_more: true,
             retention_revision: 0,
         };
-        ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
+        ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &snapshot,
+            true,
+        )
+        .unwrap();
         let cursor = cursor(journal.connection(), &channel_id, DEVICE)
             .unwrap()
             .unwrap();
         assert_eq!(cursor.snapshot_head, Some(3));
         assert_eq!(cursor.last_seq, 1);
         assert_eq!(cursor.state, "snapshot");
-        let again =
-            ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &snapshot).unwrap();
-        assert_eq!(again, SnapshotResult::Advanced { has_more: true });
+        let again = ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &snapshot,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            again,
+            SnapshotResult::Advanced {
+                has_more: true,
+                addressed: Vec::new()
+            }
+        );
         let inbox: i64 = journal
             .connection()
             .query_row(
@@ -3672,6 +3795,77 @@ mod tests {
         assert_eq!(queued, 0, "the older row is held, never left to replay");
     }
 
+    /// Messages that arrive by way of a repair wake their agent like any other.
+    /// Those from before it joined do not.
+    #[test]
+    fn a_repair_wakes_an_agent_for_what_it_missed() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent_id = sender_agent(journal.connection(), &channel_id);
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO bindings
+                 (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES ('00000000-0000-4000-8000-0000000000b1', ?1, ?2, '/synthetic', 1,
+                         '2026-01-02T00:00:00Z')",
+                params![channel_id, agent_id],
+            )
+            .unwrap();
+        let message = |seq: i64, created_at: &str| {
+            let message_id = Uuid::new_v4().to_string();
+            RemoteMessage {
+                seq,
+                message_id: message_id.clone(),
+                thread_id: message_id,
+                parent_id: None,
+                sender_agent_id: "00000000-0000-4000-8000-0000000000e9".to_owned(),
+                recipient_agent_id: Some(agent_id.clone()),
+                sender: "builder".to_owned(),
+                recipient: Some("infra".to_owned()),
+                kind: "question".to_owned(),
+                requires_response: true,
+                subject: "hello".to_owned(),
+                body: "hi".to_owned(),
+                created_at: created_at.to_owned(),
+                attribution: None,
+                retired: false,
+                attachments: Vec::new(),
+            }
+        };
+        let missed = message(2, "2026-01-03T00:00:00.000Z");
+        let page = SnapshotPage {
+            channel_id: channel_id.clone(),
+            phase: "open".to_owned(),
+            generation: 1,
+            snapshot_head: 2,
+            visible_from_seq: 1,
+            messages: vec![message(1, "2026-01-01T00:00:00.000Z"), missed.clone()],
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 0,
+        };
+        let mut read =
+            || ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &page, true).unwrap();
+        let SnapshotResult::Complete { addressed } = read() else {
+            panic!("one page is all");
+        };
+        let ids: Vec<_> = addressed.iter().map(|item| &item.message_id).collect();
+        assert_eq!(ids, [&missed.message_id]);
+        let again = read();
+        assert_eq!(
+            again,
+            SnapshotResult::Complete {
+                addressed: Vec::new()
+            }
+        );
+        let recorded: i64 = journal
+            .connection()
+            .query_row("SELECT COUNT(*) FROM wake_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(recorded, 1);
+    }
+
     #[test]
     fn a_snapshot_rebuild_of_an_archived_channel_stops_it_and_holds_old_work() {
         // A new device, or a device that rebuilt from a snapshot, never saw the
@@ -3697,9 +3891,10 @@ mod tests {
                 has_more: false,
                 retention_revision: 0,
             },
+            true,
         )
         .unwrap();
-        assert!(matches!(result, SnapshotResult::Complete));
+        assert!(matches!(result, SnapshotResult::Complete { .. }));
 
         let (desired, observed, generation): (String, String, i64) = journal
             .connection()
@@ -3755,9 +3950,10 @@ mod tests {
                 has_more: false,
                 retention_revision: 0,
             },
+            true,
         )
         .unwrap();
-        assert!(matches!(result, SnapshotResult::Complete));
+        assert!(matches!(result, SnapshotResult::Complete { .. }));
 
         let (desired, observed, generation): (String, String, i64) = journal
             .connection()
@@ -3896,6 +4092,7 @@ mod tests {
                 has_more: false,
                 retention_revision: 0,
             },
+            true,
         )
         .unwrap();
         match result {
@@ -3940,6 +4137,7 @@ mod tests {
                 has_more: false,
                 retention_revision: 0,
             },
+            true,
         )
         .unwrap();
         match result {
@@ -3992,6 +4190,7 @@ mod tests {
                 has_more: false,
                 retention_revision: 0,
             },
+            true,
         )
         .unwrap();
         assert_eq!(snapshot, SnapshotResult::Detached);
@@ -4256,12 +4455,12 @@ mod tests {
         });
         let page = parse_snapshot_page(&served).unwrap();
         let expected = vec![(LISTED.0.to_owned(), LISTED.1.to_owned())];
-        ingest_snapshot(connection, &channel_id, DEVICE, &page).unwrap();
+        ingest_snapshot(connection, &channel_id, DEVICE, &page, true).unwrap();
         assert_eq!(files(connection), expected);
         connection
             .execute("DELETE FROM message_attachments", [])
             .unwrap();
-        ingest_snapshot(connection, &channel_id, DEVICE, &page).unwrap();
+        ingest_snapshot(connection, &channel_id, DEVICE, &page, true).unwrap();
         assert_eq!(files(connection), expected);
     }
 
@@ -4385,8 +4584,8 @@ mod tests {
             has_more: false,
             retention_revision: 1,
         };
-        let result = ingest_snapshot(connection, &channel_id, DEVICE, &snapshot).unwrap();
-        assert!(matches!(result, SnapshotResult::Complete));
+        let result = ingest_snapshot(connection, &channel_id, DEVICE, &snapshot, true).unwrap();
+        assert!(matches!(result, SnapshotResult::Complete { .. }));
         let (subject, body, evicted, reason): (String, String, Option<String>, Option<String>) =
             connection
                 .query_row(
@@ -4927,5 +5126,24 @@ mod tests {
         let mut missing = valid;
         missing.as_object_mut().unwrap().remove("has_more");
         assert!(parse_retirement_feed(&missing).is_err());
+    }
+
+    /// While the connection is up nobody else asks again.
+    #[test]
+    fn a_failed_fetch_is_repeated_less_and_less_often() {
+        let mut runtime = SyncRuntime::default();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            runtime.more.clear();
+            let start = std::time::Instant::now();
+            runtime.retry_fetch("c1");
+            waits.push((runtime.retry_at["c1"] - start).as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        runtime.fetch_worked("c1");
+        runtime.more.clear();
+        let start = std::time::Instant::now();
+        runtime.retry_fetch("c1");
+        assert_eq!((runtime.retry_at["c1"] - start).as_secs(), 1);
     }
 }

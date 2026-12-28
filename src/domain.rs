@@ -128,7 +128,7 @@ impl ErrorBody {
     }
 
     pub fn json_required() -> Self {
-        Self::new("json_required", false, "Agent operation requires --json.")
+        Self::new("json_required", false, "This command requires --json.")
     }
 
     pub fn stdin_required() -> Self {
@@ -1297,6 +1297,7 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "ambiguous_profile"
         | "ambiguous_remote_channel"
         | "unknown_agent"
+        | "unknown_channel"
         | "invite_not_found"
         | "attachment_not_found"
         | "channel_purged"

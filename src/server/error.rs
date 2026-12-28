@@ -11,6 +11,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+/// So many items a refusal names at most.
+const MAX_NAMED_ITEMS: usize = 500;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
     InvalidRequest,
@@ -684,7 +687,8 @@ impl IntoResponse for AuthError {
                 body["reason"] = json!(reason);
             }
             Self::StaleRevisionItems { items } => {
-                body["items"] = json!(items);
+                // A client reads 64 KiB, and one stale item is reason enough.
+                body["items"] = json!(&items[..items.len().min(MAX_NAMED_ITEMS)]);
             }
             Self::LifecycleConflict { phase } => {
                 body["phase"] = json!(phase);

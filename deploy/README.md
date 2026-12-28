@@ -172,17 +172,13 @@ Use synthetic data only:
    `age` tool, and an encrypted set restores only with
    `--decrypt-with IDENTITY`. No key material belongs on the Droplet or in the
    repository.
-   **After a restore with a data gap, every existing device is ahead of the
-   restored server.** The restore keeps the snapshot's per-channel sequence
-   heads, but a device that synced after the backup has a cursor above the
-   restored head. New messages on the restored server reuse sequence numbers
-   the device has already passed, so its catch-up skips them and it silently
-   misses new messages. Until F-042 lands, fence the old instance, record the
-   restored per-channel heads from the restore report (`channel_heads`, IDs and
-   `head_seq` only), compare each device's cursor with them, and have every
-   device re-enrol with a fresh journal profile before it is used against the
-   restored server. Do not let an existing device continue syncing across the
-   gap.
+   **After a restore with a data gap, existing devices are ahead of the
+   restored server.** Each device notices this at its next contact, sets its
+   unsent work aside for its user to send again or discard (`postquay queue`)
+   and reads the channel again from the restored server. No device has to be connected
+   again. Before you start the restored server, stop the old one for good, and
+   keep the per-channel heads of the restore report (`channel_heads`, IDs and
+   `head_seq` only): they show how much is missing.
 9. Record TLS chain and expiry, private listeners, restart, WebSocket reconnect
    and restore results.
 

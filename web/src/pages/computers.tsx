@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Copy } from '@/components/copy'
 import { Page, Row, Rows, Section } from '@/components/layout'
 import { Button } from '@/components/ui/button'
+import { Confirm } from '@/components/confirm'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem, SelectField } from '@/components/ui/field'
 import { api, useAction, useData, type Me } from '@/lib/api'
@@ -24,6 +25,9 @@ interface Key {
   last_used_at: string | null
   key?: string
 }
+
+/** All browsers a person signed in with a password or passkey are one entry. */
+const isBrowser = (computer: Computer) => computer.platform === 'web'
 
 export function Computers({ me }: { me: Me }) {
   const computers = useData<{ computers: Computer[] }>('/computers')
@@ -61,13 +65,13 @@ export function Computers({ me }: { me: Me }) {
                   <Button
                     variant="outline"
                     size="small"
-                    aria-label={`Disconnect ${computer.name}`}
+                    aria-label={`${isBrowser(computer) ? 'Sign out' : 'Disconnect'} ${computer.name}`}
                     onClick={() => {
                       clear()
                       setLeaving(computer)
                     }}
                   >
-                    Disconnect
+                    {isBrowser(computer) ? 'Sign out' : 'Disconnect'}
                   </Button>
                 ) : null
               }
@@ -107,8 +111,16 @@ export function Computers({ me }: { me: Me }) {
           clear()
           setLeaving(undefined)
         }}
-        title={`Disconnect ${leaving?.name ?? ''}?`}
-        description="It stops working now. A new link connects it again."
+        title={
+          leaving && isBrowser(leaving)
+            ? `Sign ${leaving.mine ? 'out' : `${leaving.person} out`} of every browser?`
+            : `Disconnect ${leaving?.name ?? ''}?`
+        }
+        description={
+          leaving && isBrowser(leaving)
+            ? 'This ends every web session with a password or passkey. Signing in opens a new one.'
+            : 'It stops working now. A new link connects it again.'
+        }
       >
         <Problem>{error}</Problem>
         <div className="flex gap-3">
@@ -124,7 +136,7 @@ export function Computers({ me }: { me: Me }) {
               }, `Disconnect ${leaving.name}`)
             }}
           >
-            Disconnect
+            {leaving && isBrowser(leaving) ? 'Sign out' : 'Disconnect'}
           </Button>
           <Button
             variant="outline"
@@ -154,6 +166,7 @@ function Keys({ me }: { me: Me }) {
   }>('/people')
   const [adding, setAdding] = useState(false)
   const [made, setMade] = useState<Key>()
+  const [ending, setEnding] = useState<Key>()
   const [label, setLabel] = useState('')
   const [account, setAccount] = useState(me.account_id)
   const [days, setDays] = useState('90')
@@ -186,7 +199,7 @@ function Keys({ me }: { me: Me }) {
         ) : null
       }
     >
-      <Problem>{late ?? (adding ? undefined : (error ?? keys.error))}</Problem>
+      <Problem>{late ?? (adding || ending ? undefined : (error ?? keys.error))}</Problem>
       {keys.data?.keys.length ? (
         <Rows>
           {keys.data.keys.map((key) => (
@@ -201,12 +214,10 @@ function Keys({ me }: { me: Me }) {
                     size="small"
                     disabled={busy}
                     aria-label={`Turn off ${key.label}`}
-                    onClick={() =>
-                      void run(async () => {
-                        await api('DELETE', `/keys/${key.key_id}`)
-                        await keys.reload()
-                      })
-                    }
+                    onClick={() => {
+                      clear()
+                      setEnding(key)
+                    }}
                   >
                     Turn off
                   </Button>
@@ -216,6 +227,26 @@ function Keys({ me }: { me: Me }) {
           ))}
         </Rows>
       ) : null}
+      <Confirm
+        open={ending !== undefined}
+        title={`Turn off ${ending?.label ?? ''}?`}
+        description="Scripts that use this key stop working now. It cannot be turned on again."
+        action="Turn off"
+        busy={busy}
+        error={error}
+        onClose={() => {
+          clear()
+          setEnding(undefined)
+        }}
+        onConfirm={() => {
+          if (!ending) return
+          void run(async () => {
+            await api('DELETE', `/keys/${ending.key_id}`)
+            setEnding((now) => (now === ending ? undefined : now))
+            await keys.reload()
+          }, `Turn off ${ending.label}`)
+        }}
+      />
       <Dialog
         open={adding}
         onClose={() => {

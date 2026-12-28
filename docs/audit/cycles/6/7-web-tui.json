@@ -1,0 +1,490 @@
+{
+ "summary": "Review by reading only. The web app is in good shape: the session, CSRF and identity handling, the page policy and the fixes of cycle 5 hold. The terminal has the larger gaps. WT5-02 and WT5-07 are incomplete, the one-change-at-a-time gate can be passed after two reads, and several irreversible actions are confirmed without their subject or full impact in view. No P0 or P1 was found.",
+ "findings": [
+  {
+   "id": "WT6-01",
+   "title": "WT5-02 is incomplete: a change that timed out is still shown as a plain failure and does not block the next one",
+   "category": "reliability / TUI state",
+   "location": "src/tui.rs outcome_from_envelope (`uncertain: code == \"uncertain_outcome\"`); src/service.rs:17893 remote_timeout, 6162 keep_for_a_late_result",
+   "evidence": "When the server does not answer a change in time, the service replies through remote_timeout(). Only Publish gets `uncertain_outcome`. TransitionApply, CoordinatorTransition, LifecycleAction, HistoryTrim, HistoryPolicy, Join and the other kinds of changes_the_server() get code `service_unavailable` with the text \"The change may still complete; check before you repeat it\". The terminal compares only with `uncertain_outcome`, so these set uncertain=false and reconcile_required stays false.",
+   "reproduction": "In the terminal confirm an archive, trim, grant or join against a server that accepts the request and answers after the worker timeout. The outcome is red (failed), not gold (uncertain), and a second change is accepted at once.",
+   "root_cause": "The fix tested one error code. The timeout path expresses the same uncertainty with another code, and its test only covers a hand-written `uncertain_outcome`.",
+   "impact": "The commonest unknown outcome of a change passes the gate that WT5-02 added. The person can repeat or stack changes while the first is still being made.",
+   "recommendation": "Mark it in the protocol: give the timeout of a change its own code or a detail such as `may_have_happened: true`, and let the terminal read that. Do not match on the text.",
+   "tradeoffs": "A new detail field is compatible; changing the code affects scripts.",
+   "verification": "Feed the real envelope of remote_timeout(LifecycleAction) to outcome_from_envelope and expect uncertain; expect false for a read.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-02",
+   "title": "An older read that finishes opens the change gate while a change is still running",
+   "category": "concurrency / TUI state",
+   "location": "src/tui.rs run() (`state.action_pending = false` on every result), submit_action, ActionWorker (sync_channel(1))",
+   "evidence": "action_pending is one boolean. Reads are not blocked by it, and the channel holds one queued action besides the one being executed. Every result clears the boolean, whichever action it belongs to.",
+   "reproduction": "In H press R twice: read A runs, read B is queued. A finishes: pending=false. Press A (accept): the change is queued behind B, pending=true. B finishes: pending=false although the change is now running. Another change, for example C or D, is accepted and is sent as soon as the first ends, whatever its outcome.",
+   "root_cause": "A boolean stands for up to two outstanding actions.",
+   "impact": "The rule \"one change at a time, and none after an unknown outcome\" does not hold: the second change is already queued when the first returns uncertain.",
+   "recommendation": "Count outstanding actions (add on submit, subtract on result), or remember separately whether a change is outstanding, and gate changes on that.",
+   "tradeoffs": "None of note.",
+   "verification": "Extract the submit/result bookkeeping into LiveState and test the sequence read, read, result, change, result: mutation_block must still answer.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-03",
+   "title": "WT5-07 was fixed for TRANSFER only: LEAVE, DETACH, DISABLE, JOIN, UPDATE and ROLLBACK do not say what they act on",
+   "category": "UX / destructive actions",
+   "location": "src/ui.rs draw_coord_form (`_ => {}` arm, about line 2146); src/tui.rs open_leave_confirm, open_wake_disable_confirm",
+   "evidence": "draw_coord_form adds lines only for lifecycle, trim, transfer and policy. The other windows contain the field \"Type LEAVE\" and the keys, nothing else. The window is drawn in the middle over the view behind it. In V at 80x24 the header takes about 3 rows and the preview 2, so the \"Coordinator ... Successor ...\" line falls under the window as soon as a few items are listed. R in V also resets the marked successor to \"No successor\" (CoordinationRead sets selection=0).",
+   "reproduction": "Open V with some responsibilities at 80x24, choose a successor, press R, press Enter. The window asks for LEAVE and names neither the channel nor that nobody takes over.",
+   "root_cause": "The subject of each confirmation is left to the view underneath, which the window covers.",
+   "impact": "A departure is final for the agent and can leave its work unassigned. The person confirms without seeing the channel or successor. DISABLE does not name the binding, UPDATE not the version.",
+   "recommendation": "Give every window its subject: channel and profile, successor or \"nobody\", number of items left unassigned, binding and agent, version from and to, organisation and channel for a join.",
+   "tradeoffs": "Two or three more lines in the window; draw_popup already sizes itself.",
+   "verification": "For each CoordFormKind render at 64x20 and assert that the subject is inside the window.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-04",
+   "title": "At 80x24 the impact of a purge or trim is cut off and cannot be scrolled to",
+   "category": "UX / destructive actions",
+   "location": "src/ui.rs view_lifecycle, view_history (plain Paragraph without scroll); src/tui.rs view_list_len returns 0 for both",
+   "evidence": "An 80x24 window leaves 17 text rows. With two devices and an audit entry, the lifecycle read takes 12 rows and the preview begins at row 13. The impact takes rows 16-17, and the line with unconfirmed devices, earliest purge, legal hold and second approver, and the backup line, come after it. History has a policy block, device lines, ticket and result below each other in the same way. Neither view scrolls, and nothing says that text is missing. Counted from the format strings by wrapping them at 76 and 74 columns; not rendered.",
+   "reproduction": "Open Y on an archived channel with two devices at 80x24 and press P. The last lines of the impact are missing. Up, Down and PgDn do nothing.",
+   "root_cause": "The change gate checks a minimum size (64x20) that these two views do not fit in.",
+   "impact": "Someone confirms an irreversible deletion without the facts the preview exists to show.",
+   "recommendation": "Scroll both views with Up/Down/PgUp/PgDn as the roster does and mark hidden rows; put the preview above the general read.",
+   "tradeoffs": "More key handling; the scroll state must reset with the view.",
+   "verification": "Render both previews at 64x20 and 80x24, scroll to the end and assert that \"legal hold\" and \"Backup\" were visible.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-05",
+   "title": "Handover accepts, declines or cancels with one key, does not say what the proposal is, and moves the mark by itself",
+   "category": "UX / accidental actions",
+   "location": "src/tui.rs apply_action CoordinationRead (`self.selection = 0`), proposal_response; src/ui.rs view_handover",
+   "evidence": "A, D and C submit at once for proposals[selection]. A finished read replaces the list and sets selection to 0, and R does not block the keys while the old list is still shown (coord_mutation_block does not look at coord_loading). A row shows action, number of items, state, approvals and expiry. target_agent_id and include_coordinator are parsed but never drawn.",
+   "reproduction": "With two proposals press R, Down (marks the second), and A just after the answer arrives. The first proposal is accepted.",
+   "root_cause": "The selection is a position instead of the proposal ID, and this change has no confirmation, unlike the transfer that made the proposal.",
+   "impact": "Work or the coordinator role can go to the wrong agent, and the person cannot see from the row to whom.",
+   "recommendation": "Keep the selection by proposal_id across reads, show the target and whether the role is included, and ask for a confirmation that names them.",
+   "tradeoffs": "One more step to accept.",
+   "verification": "Apply a read with the order changed while the second is marked; the same proposal must stay marked. Assert that the target is on screen.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-06",
+   "title": "In the web app the open conversation is replaced when another one gets a message",
+   "category": "UX / selection",
+   "location": "web/src/pages/channels.tsx:280-282 ChannelView (`threads.find(...) ?? threads[0]`)",
+   "evidence": "Until somebody clicks, `chosen` is undefined and the page shows threads[0]. groupThreads sorts by the newest message, so a message in any other conversation makes that one threads[0]. Conversation has key={thread.id}, so it is mounted anew. Channels already guards its own list against this (\"Keep showing the first choice when a new channel sorts before it\"); the conversations have no such guard.",
+   "reproduction": "Open a channel on a wide screen and read the conversation shown without clicking it. Let an agent write in another conversation. The text being read is replaced.",
+   "root_cause": "The default choice is worked out again on each render instead of being kept.",
+   "impact": "In a busy channel the page changes under the reader, who may take the new text for the old conversation. A screen reader or keyboard user in that pane loses the place.",
+   "recommendation": "Keep the first shown thread ID in state as Channels does, and change it only by a click or when the thread is gone.",
+   "tradeoffs": "The newest conversation no longer opens by itself; it is still first in the list.",
+   "verification": "Component test: render one thread, send a hint with a newer thread, assert that the heading of the pane is unchanged.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-07",
+   "title": "The terminal joins all lines of a message into one, so code and lists cannot be read",
+   "category": "UX / message display",
+   "location": "src/tui.rs sanitize (newline to space), MessageView::from_value; src/ui.rs live_messages",
+   "evidence": "MessageView passes the body through sanitize(), which turns every \\n, \\r and \\t into a space. live_messages then draws one Line. The same call cuts at 2,000 characters with only an ellipsis, while \"[body truncated]\" is drawn only when the snapshot itself had cut the body. The web app keeps the lines (whitespace-pre-wrap). I found no documented limit about this.",
+   "reproduction": "Send a message with a code block or a list and open it in `postquay tui`.",
+   "root_cause": "A function for one-line labels is used for message bodies.",
+   "impact": "The main text of the product, often code from agents, is hard to read in the terminal, and a body over 2,000 characters looks complete apart from one character.",
+   "recommendation": "Clean the body line by line, keep the breaks, expand tabs, and set body_truncated when the limit was reached.",
+   "tradeoffs": "Longer messages need more scrolling; the row count already comes from line_count.",
+   "verification": "Render a three-line body and assert three rows; a body of 2,001 characters must show \"[body truncated]\". Keep the test for control and bidi characters.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-08",
+   "title": "Results are cut at the window edge, which hides the approval link of an archive or purge",
+   "category": "UX / error messages",
+   "location": "src/ui.rs draw_live (controls paragraph without wrap); src/tui.rs outcome_from_envelope, apply_action LifecycleAction",
+   "evidence": "The result of an action is one line that is not wrapped. For approval_required it is \"  approval_required · Approve this in the web app, then run the same command again. · URL\", so the URL begins at column 87. A trim shows its link in the view and a policy shows its error there. A refused LifecycleAction stores nothing, so this line is the only place.",
+   "reproduction": "Archive a channel from Y at 80x24. The line ends before the link.",
+   "root_cause": "One fixed row for texts of up to about 500 characters.",
+   "impact": "The link is not visible in most windows, and the end of longer errors is lost everywhere. The web app does show the waiting approval to someone who opens it.",
+   "recommendation": "Show the refusal and link in the lifecycle view as for a trim, and let the notice wrap or open in full with a key.",
+   "tradeoffs": "A taller bar takes rows from the view.",
+   "verification": "Apply an approval_required outcome for an archive and assert at 80x24 that the whole URL is on screen.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-09",
+   "title": "Someone who offered a transfer cannot cancel it in the terminal",
+   "category": "functional / TUI",
+   "location": "src/tui.rs:5239 proposal_response; src/server/transitions.rs:4190-4200 can_accept, 3010-3028 allowed",
+   "evidence": "The terminal requires can_accept for A, D and C. The server sets can_accept only when a side of the caller has not approved yet, and an offer is approved by its outgoing side when made (creation_preapproved). The server allows a cancel to the account that created the proposal and to administrators, and a decline to either party.",
+   "reproduction": "Offer work with T, open H, mark the offer, press C: \"No proposal action is available for this operator's agent.\"",
+   "root_cause": "One permission meant for accepting guards three actions.",
+   "impact": "The guide lists C as cancel, but it does not work in its main case. The sender has to wait for the offer to expire or use an agent command.",
+   "recommendation": "Gate only A on can_accept. Send C and D and show the server's answer, or add permissions for each proposal.",
+   "tradeoffs": "A refused try costs one request.",
+   "verification": "With can_accept false, C on a proposal must submit ProposalRespond cancel.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-10",
+   "title": "After a join the terminal selects another channel, and a channel left before in the same run stays hidden",
+   "category": "functional / TUI",
+   "location": "src/tui.rs apply_action (selected_channel = outcome.channel_id), hidden_channels; src/service.rs:15684 Join and 15653 JoinPreview answers",
+   "evidence": "Both answers carry the server's channel ID as channel_id. The terminal stores it as its local selection. No local channel has that ID, so the next snapshot selects the first channel in the list. A preview that is then cancelled moves the selection too. hidden_channels is only added to, and adopt_remote_channel reuses the local row of a known channel, so leaving and joining again gives a hidden channel. The tests use channel_id None for joins.",
+   "reproduction": "Select the third channel, press J, preview an invitation, press Esc: the first channel is selected. Or leave a channel with V and join it again with J: \"Joined the channel.\" and it is not listed until a restart.",
+   "root_cause": "Local and server IDs share one field name, as in WT3-01.",
+   "impact": "S, X or B then act on a channel the person did not choose; S and X do so at once.",
+   "recommendation": "Return local_channel_id from a join and use only that for the selection, ignore channel_id of a preview, and take the ID out of hidden_channels when a join succeeds.",
+   "tradeoffs": "None of note.",
+   "verification": "Use the real shape of both answers with different IDs, and assert the selection and visibility after the next snapshot.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-11",
+   "title": "Esc says \"Closed · no changes\" while a confirmed change is running or has just been made",
+   "category": "UX / status",
+   "location": "src/tui.rs:4489 handle_view_key Esc",
+   "evidence": "The notice is always the same. It does not look at action_pending, reconcile_required or a change that finished in this view, and it replaces the notice of an unknown outcome.",
+   "reproduction": "Confirm an archive and press Esc before the answer. The screen says that nothing changed; the archive goes on.",
+   "root_cause": "A text written for closing a read is used for every close.",
+   "impact": "A wrong statement about a change on the server, even if the result replaces it later. This is the kind of claim WT3-02 removed for previews.",
+   "recommendation": "Say \"Closed\" alone; while an action runs say that it continues; keep an uncertain notice.",
+   "tradeoffs": "Several tests expect the present text.",
+   "verification": "Set action_pending and reconcile_required in turn, press Esc, and assert that \"no changes\" is not shown.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-12",
+   "title": "Q leaves in the middle of an update without a word",
+   "category": "reliability / TUI",
+   "location": "src/tui.rs handle_view_key Q, run() and ActionWorker (thread is not joined)",
+   "evidence": "UpdateApply and RollbackApply run in a thread of this process. Q and Ctrl-C return from run() at once and the process ends with that thread. The key bar of this view offers \"Q Detach\", which elsewhere means that work carries on. The update journal is made to recover, but only at the next `self update` or `service start`.",
+   "reproduction": "Confirm UPDATE and press Q while \"Working…\" is shown and the service is stopped for the exchange. Not run.",
+   "root_cause": "Detach is safe for work in the service; an update works in the terminal itself.",
+   "impact": "The service can stay stopped, so messages are not delivered, and nothing tells the person to start it.",
+   "recommendation": "While an update or rollback runs, refuse Q with a reason, and let Ctrl-C leave with a message that names `postquay service start`.",
+   "tradeoffs": "The person waits for the update to end.",
+   "verification": "With an update pending, Q must return Continue and a notice.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-13",
+   "title": "Key bars are cut in narrow windows, and G for the retention policy is not named once a policy was read",
+   "category": "UX / discoverability",
+   "location": "src/ui.rs view_keys (`let _ = wide`), view_history, draw_help",
+   "evidence": "view_keys ignores its width argument. The Handover bar has 83 columns, Coordinator 80, Transfer 75, Lifecycle 72, Updates 68 and History 66, while 64 is supported. \"Esc Close\" is what falls off. In History G and C appear only in the line shown while no policy was read, and the policy is read on opening. The help line for History names C but not G.",
+   "reproduction": "Open H at 80 columns: \"Esc Close\" is cut. Open Z and wait for the policy: G is on neither the bar nor the help.",
+   "root_cause": "One text for all widths, and hints tied to a missing policy.",
+   "impact": "People do not see how to leave a view, or that a policy can be edited, although the guide says that the bottom rows always list the keys.",
+   "recommendation": "Use a compact bar below 86 columns, add G and C to the History bar and G to its help.",
+   "tradeoffs": "Shorter labels.",
+   "verification": "For every view assert that both bars fit in 64 columns and name Esc, and that every handled key is in the help.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-14",
+   "title": "Turning off a script key or removing a passkey happens on one click and cannot be undone",
+   "category": "UX / destructive actions",
+   "location": "web/src/pages/computers.tsx:199-212; web/src/pages/settings.tsx passkey Remove button",
+   "evidence": "Both buttons send the DELETE at once. Disconnecting a computer, which a new link repairs, and removing a person ask first. A key is shown once and its secret cannot be had again. Removing a passkey also ends every browser it opened.",
+   "reproduction": "Click \"Turn off\" beside a key. It is revoked at once.",
+   "root_cause": "The confirmation used elsewhere was not applied here.",
+   "impact": "A slip stops a CI job or signs a person out of their devices.",
+   "recommendation": "Use the same dialog, naming the key or passkey and what stops.",
+   "tradeoffs": "One more click.",
+   "verification": "Component test: the first click sends nothing, the confirmation sends the DELETE.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-15",
+   "title": "On plain http a few open channel tabs can use every connection of the browser",
+   "category": "reliability / web",
+   "location": "web/src/lib/live.ts useLive",
+   "evidence": "Each channels page holds an EventSource for as long as it is open, also in a hidden tab. Browsers allow about six HTTP/1.1 connections to one host over all tabs. The app supports plain http (localhost trials and private networks). HTTP/2 through the proxy does not have this limit. The server cap of 100 for an account does not help.",
+   "reproduction": "Open the channels page in six tabs at http://localhost:8787 and load a seventh. Its requests should wait. Not run in a browser.",
+   "root_cause": "One stream for each tab, never released.",
+   "impact": "New tabs stay blank, and open tabs show a time-out as \"The server did not answer\" although the server is well.",
+   "recommendation": "Close the stream while the tab is hidden and open it again when it is shown; opening already reads everything again.",
+   "tradeoffs": "A hidden tab is not up to date until it is shown.",
+   "verification": "Test that visibilitychange closes and reopens the feed; check once with seven tabs in a browser.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-16",
+   "title": "Asking for or giving up the coordinator role is reported as a transfer",
+   "category": "UX / status",
+   "location": "src/tui.rs success_message TransitionApply; role_request, role_release",
+   "evidence": "E sends {\"action\":\"request\"} and X sends {\"action\":\"release\"} as TransitionApply. Its message is always \"Transfer committed · the receipt is shown in H.\"",
+   "reproduction": "Press X in C while holding the role.",
+   "root_cause": "One message for three actions; the body with the action is ignored.",
+   "impact": "Someone who gave up the role reads that a transfer was made. An offer that still waits for the other side is also called committed.",
+   "recommendation": "Choose the text by action and by the state in the answer: requested, released, offered and waiting for approval, transferred.",
+   "tradeoffs": "None.",
+   "verification": "Assert the message for request, release and a pending offer.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT6-17",
+   "title": "The web page says that a new link reconnects a disconnected browser",
+   "category": "UX / wording",
+   "location": "web/src/pages/computers.tsx:104-112; src/server/web/sessions.rs browser_device",
+   "evidence": "All password and passkey browsers of a person are one entry called \"Web browser\" in Computers. Its dialog has the text for computers: \"It stops working now. A new link connects it again.\" In fact it signs out every such browser of that person, also the present one, and signing in is what brings it back. The API sends platform \"web\", which the page does not use.",
+   "reproduction": "Sign in with a password, open Computers and choose Disconnect beside \"Web browser\".",
+   "root_cause": "One text for two kinds of entry.",
+   "impact": "People do not expect to be signed out everywhere, and look for a link they do not need.",
+   "recommendation": "For platform \"web\" say \"Signs this person out of the web app in every browser\" and name the button Sign out.",
+   "tradeoffs": "None.",
+   "verification": "Component test with platform web.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The page keeps the CSRF token of the sign-in it was loaded with, and the server refuses it for anyone else, so tabs cannot act for the wrong person.",
+  "Strict page policy with a nonce, no inline script, __Host- cookies, SameSite=Strict, an Origin check and no-store on every answer. Message text is only ever rendered as text.",
+  "A command-line browser session can only look; changes need a password or passkey, and adding a way in needs a recent one.",
+  "The live feed carries no content, checks the session again and ends for slow readers and at shutdown.",
+  "Terminal text is cleaned of control and bidi characters, and late answers are matched to the view that asked.",
+  "Web component tests drive real pages with axe and controlled answer order."
+ ],
+ "coverage": [
+  {
+   "module": "web/src (all .ts, .tsx, .css)",
+   "depth": "full",
+   "note": "Every source file read. session.test.ts and pages.test.tsx read; the tests for clipboard, approvals and threads not opened."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Two strings of the cycle 5 fixes found in app.js. Not rebuilt, so equality with the source rests on evidence.md."
+  },
+  {
+   "module": "src/server/web/mod.rs, api.rs, passkeys.rs",
+   "depth": "full",
+   "note": "Product code read; tests in passkeys.rs partly."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "Product code read; tests skimmed."
+  },
+  {
+   "module": "src/server/web/passwords.rs",
+   "depth": "partial",
+   "note": "Read to the queries; its tests not read."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, actions, workers and run loop read in full. Parsers of coordination, lifecycle and history values only in part. About 15 of the tests read."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "All of the live view read. The offline demo drawing (draw, sidebar_view, detail, popup) not read."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Terminal, team and web app sections read as text; pictures not viewed."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Section 6 read in full, the rest searched."
+  },
+  {
+   "module": "src/service.rs, src/server/transitions.rs, src/bindings.rs, src/snapshot.rs",
+   "depth": "skimmed",
+   "note": "Only the paths followed for WT6-01, 07, 09 and 10."
+  },
+  {
+   "module": "tests/tui.rs, tests/tui_coordination.rs, tests/web.rs",
+   "depth": "skimmed",
+   "note": "Test names only."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "full",
+   "note": "Holds. SignedIn is keyed by visit, account and organisation; the App test would fail without the key."
+  },
+  {
+   "module": "WT5-02",
+   "depth": "full",
+   "note": "Incomplete, see WT6-01. The test covers only the code uncertain_outcome."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "Holds. All pages and threads of one reading must have one revision, otherwise it starts again; the test counts the reads."
+  },
+  {
+   "module": "WT5-04",
+   "depth": "full",
+   "note": "Holds. onopen reads again, and coalesced() makes one more reading for a burst; both tested."
+  },
+  {
+   "module": "WT5-05",
+   "depth": "full",
+   "note": "Holds. F checks the size when pressed and submit_action checks it again before the removal."
+  },
+  {
+   "module": "WT5-06",
+   "depth": "full",
+   "note": "Holds. Receipt is matched to view, channel, profile and operation."
+  },
+  {
+   "module": "WT5-07",
+   "depth": "full",
+   "note": "Holds for TRANSFER, tested at 64x20. The same fault remains in the other windows, see WT6-03."
+  },
+  {
+   "module": "WT5-08",
+   "depth": "full",
+   "note": "Holds. waiting_trim keeps the preview and phrase for the channel and is cleared by the next answer. Archive and purge lack the visible link, see WT6-08."
+  },
+  {
+   "module": "WT5-09",
+   "depth": "full",
+   "note": "Holds. isJob separates deletions from actions that are done at once; tested for trim and archive."
+  },
+  {
+   "module": "WT5-10",
+   "depth": "full",
+   "note": "Holds. useAction counts forms and shows a late error on the page; tested."
+  },
+  {
+   "module": "WT5-11",
+   "depth": "full",
+   "note": "Holds. The roster scrolls to its last line; tested with 30 rows at 64x20."
+  },
+  {
+   "module": "WT4-01",
+   "depth": "full",
+   "note": "Holds. Drawing and gate use is_too_small. The limit is too small for two views, see WT6-04."
+  },
+  {
+   "module": "WT4-02",
+   "depth": "full",
+   "note": "Holds. awaits() covers all reads and previews, and Esc clears the targets."
+  },
+  {
+   "module": "WT4-03",
+   "depth": "full",
+   "note": "Holds. Work, duties and role share one numbering in keys and drawing."
+  },
+  {
+   "module": "WT4-04",
+   "depth": "full",
+   "note": "Holds. A trim needs only the fresh server preview or its waiting approval."
+  },
+  {
+   "module": "WT3-03",
+   "depth": "full",
+   "note": "Holds. UpdateApply and RollbackApply pass update_block, which includes the size."
+  },
+  {
+   "module": "WT2-01, WT2-06",
+   "depth": "full",
+   "note": "Hold. Only a 204 answer adopts a new token, and the __Host- cookie is read first; tests present."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "The gate exists for all three actions. It can be passed in another way, see WT6-02."
+  },
+  {
+   "module": "WT-06, PERF-03",
+   "depth": "partial",
+   "note": "Live feed caps, session recheck and ending read; measurements not repeated."
+  },
+  {
+   "module": "WT-10, WT-11, WT-12",
+   "depth": "partial",
+   "note": "Setup errors, heading, Live and dialog description read in the source and hold. The download header was not followed."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source; nothing was built or run.",
+  "Counted the terminal key bars with a small script: 83, 80, 75, 72, 68 and 66 columns for the longest.",
+  "Wrapped the lifecycle lines at 76 and 74 columns to count rows at 80x24.",
+  "Calculated contrast of quiet text on the line and paper colours: 4.68 and 5.75."
+ ],
+ "limitations": [
+  "Product, tests, browser and terminal were not run, as the brief requires. No screenshots, axe run, screen reader or zoom check.",
+  "WT6-12 and WT6-15 follow from the code and known browser behaviour and were not reproduced.",
+  "Pictures in the guide were not viewed.",
+  "Regression tests were judged by reading, not by taking the fixes out.",
+  "One search named the Cargo registry in the home directory, which the brief does not allow. The pattern matched nothing, so nothing was read there. How ratatui counts lines was therefore not checked in its source."
+ ],
+ "release_blockers": []
+}

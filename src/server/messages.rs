@@ -453,6 +453,7 @@ pub fn publish_with_hints(
                 parent,
                 &agent_id,
                 work_holder.as_deref(),
+                returned,
             ),
         )
     } else {

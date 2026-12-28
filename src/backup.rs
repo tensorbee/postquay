@@ -921,6 +921,7 @@ fn create_set(
     // The online backup runs on a separate read-only connection. The source
     // connection is never used to write, and a live-file copy is forbidden.
     let source = db::open_reader(live_database).map_err(|_| BackupError::source_unavailable())?;
+    crate::self_update::hold_snapshot(&source).map_err(|_| BackupError::source_unavailable())?;
     let backup_database = set_dir.join(SET_DATABASE_FILE);
     let mut destination =
         Connection::open(&backup_database).map_err(|_| BackupError::write_failed())?;
@@ -944,7 +945,7 @@ fn create_set(
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(_) => return Err(BackupError::source_corrupt()),
-                Err(_) => return Err(BackupError::source_corrupt()),
+                Err(error) => return Err(copy_error(&error)),
             }
         }
     }
@@ -979,8 +980,7 @@ fn create_set(
         if let Some(parent) = destination_path.parent() {
             server_fs::prepare_state_dir(parent).map_err(|_| BackupError::write_failed())?;
         }
-        let (size, digest) = copy_file(&source_path, &destination_path)
-            .map_err(|_| BackupError::source_corrupt())?;
+        let (size, digest) = copy_file(&source_path, &destination_path)?;
         if size != blob.size_bytes.max(0) as u64 || digest != blob.sha256 {
             return Err(BackupError::source_corrupt());
         }
@@ -1371,6 +1371,27 @@ fn restore_into(
                 params![now_seconds, now_text],
             )
             .map_err(|_| BackupError::restore_failed())?;
+        // Since the backup a policy may have been ended and a trim cancelled.
+        // Nothing is deleted before an administrator says so again.
+        if table_exists(&transaction, "retention_policies") {
+            transaction
+                .execute(
+                    "UPDATE retention_policies
+                     SET pause_reason = 'restored', last_outcome = 'paused', updated_at = ?1
+                     WHERE enabled = 1 AND revoked_at IS NULL AND pause_reason IS NULL",
+                    params![now_text],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
+        if table_exists(&transaction, "trim_items") {
+            transaction
+                .execute(
+                    "UPDATE trim_items SET state = 'skipped', reason = 'restored'
+                     WHERE state = 'pending'",
+                    [],
+                )
+                .map_err(|_| BackupError::restore_failed())?;
+        }
         if table_exists(&transaction, "trim_jobs") {
             transaction
                 .execute(
@@ -2388,22 +2409,48 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Copy one file owner-only and return its size and SHA-256.
-fn copy_file(from: &Path, to: &Path) -> std::io::Result<(u64, String)> {
-    let mut source = File::open(from)?;
-    let mut destination = open_owner_only(to)?;
+/// Tell damaged data from a destination that cannot take the copy.
+fn copy_error(error: &rusqlite::Error) -> BackupError {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => BackupError::insufficient_storage(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => BackupError::source_corrupt(),
+        _ => BackupError::write_failed(),
+    }
+}
+
+fn write_error(error: &std::io::Error) -> BackupError {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            BackupError::insufficient_storage()
+        }
+        _ => BackupError::write_failed(),
+    }
+}
+
+/// Copy one stored file. Not being able to read it means that it is damaged.
+fn copy_file(from: &Path, to: &Path) -> Result<(u64, String), BackupError> {
+    let mut source = File::open(from).map_err(|_| BackupError::source_corrupt())?;
+    let mut destination = open_owner_only(to).map_err(|error| write_error(&error))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_BUFFER];
     let mut size = 0u64;
     loop {
-        let read = source.read(&mut buffer)?;
+        let read = source
+            .read(&mut buffer)
+            .map_err(|_| BackupError::source_corrupt())?;
         if read == 0 {
             break;
         }
-        destination.write_all(&buffer[..read])?;
+        destination
+            .write_all(&buffer[..read])
+            .map_err(|error| write_error(&error))?;
         hasher.update(&buffer[..read]);
         size += read as u64;
     }
-    destination.sync_all()?;
+    destination
+        .sync_all()
+        .map_err(|error| write_error(&error))?;
     Ok((size, hex(&hasher.finalize())))
 }
 
@@ -4221,5 +4268,104 @@ mod tests {
             let error = merge_deletions(&mut records, vec![independent]).expect_err("refused");
             assert_eq!(error.code, BackupError::deletions_invalid().code);
         }
+    }
+
+    /// Since the backup somebody may have ended a policy. It does not start
+    /// deleting again just because an old copy still has it.
+    #[test]
+    fn a_restored_policy_waits_for_an_administrator() {
+        let fixture = fixture();
+        let database = fixture.data_dir.join(server_fs::DATABASE_FILE);
+        Connection::open(&database)
+            .unwrap()
+            .execute(
+                "INSERT INTO retention_policies
+                 (channel_id, org_id, enabled, min_age_seconds, max_batch_threads,
+                  max_batch_bytes, interval_seconds, granted_by_account_id, granted_at,
+                  expires_at, next_due_at, updated_at)
+                 VALUES (?1, ?2, 1, 86400, 10, 1000, 86400,
+                         (SELECT account_id FROM devices LIMIT 1), ?3, '2099-01-01T00:00:00.000Z',
+                         ?3, ?3)",
+                params![
+                    fixture.channel_id,
+                    fixture.org_id,
+                    "2026-01-01T00:00:00.000Z"
+                ],
+            )
+            .unwrap();
+        let (_, set, _) = create_set(&fixture);
+        let restored_dir = fixture.root.path().join("restored-data");
+        let config = restored_config(fixture.root.path(), &restored_dir);
+        restore(
+            &config,
+            &set,
+            None,
+            Some(DeletionSource::AcceptedUnverified),
+            &NoopTool,
+            &FixedClock::at(NOW as u64),
+        )
+        .expect("restore");
+        let reason: Option<String> = Connection::open(restored_dir.join(server_fs::DATABASE_FILE))
+            .unwrap()
+            .query_row("SELECT pause_reason FROM retention_policies", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("restored"));
+    }
+
+    #[test]
+    fn a_full_backup_disk_is_not_reported_as_damaged_data() {
+        let failure = |code| {
+            copy_error(&rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+            .code
+        };
+        assert_eq!(failure(rusqlite::ffi::SQLITE_FULL), "insufficient_storage");
+        assert_eq!(
+            failure(rusqlite::ffi::SQLITE_CORRUPT),
+            "backup_source_corrupt"
+        );
+        assert_ne!(
+            failure(rusqlite::ffi::SQLITE_IOERR_WRITE),
+            "backup_source_corrupt"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        std::fs::write(&source, "synthetic").unwrap();
+        let nowhere = directory.path().join("missing").join("copy");
+        let error = copy_file(&source, &nowhere).unwrap_err();
+        assert_ne!(error.code, "backup_source_corrupt");
+        let error = copy_file(&nowhere, &directory.path().join("copy")).unwrap_err();
+        assert_eq!(error.code, "backup_source_corrupt");
+    }
+
+    /// A copy in steps starts again after every write, unless it holds on to
+    /// one state of the database.
+    #[test]
+    fn a_backup_ends_while_others_keep_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("busy.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (x);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+                 INSERT INTO t SELECT zeroblob(8192) FROM n;",
+            )
+            .unwrap();
+        let source = Connection::open(&path).unwrap();
+        crate::self_update::hold_snapshot(&source).unwrap();
+        let mut copy = Connection::open_in_memory().unwrap();
+        let backup = rusqlite::backup::Backup::new(&source, &mut copy).unwrap();
+        for _ in 0..100 {
+            writer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            if backup.step(5).unwrap() == rusqlite::backup::StepResult::Done {
+                return;
+            }
+        }
+        panic!("the backup never came to an end");
     }
 }

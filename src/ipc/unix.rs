@@ -105,6 +105,17 @@ impl Connection {
     }
 }
 
+/// How long to wait for a free file before the next try to accept.
+const NO_FILES_WAIT: Duration = Duration::from_millis(50);
+
+/// Check who is there and bound every read and write.
+fn prepare(stream: &UnixStream, owner: u32) -> Result<()> {
+    verify_peer(stream, owner)?;
+    stream.set_read_timeout(Some(READ_SLICE))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(())
+}
+
 pub struct Listener {
     listener: StdListener,
     endpoint: PathBuf,
@@ -114,10 +125,29 @@ pub struct Listener {
 
 impl Listener {
     pub fn accept(&mut self) -> Result<Connection> {
-        let (stream, _) = self.listener.accept()?;
-        verify_peer(&stream, self.owner)?;
-        stream.set_read_timeout(Some(READ_SLICE))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        let stream = match self.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                return Err(Error::Disconnected);
+            }
+            // The client waits in the queue until something is closed again.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) =>
+            {
+                std::thread::sleep(NO_FILES_WAIT);
+                return Err(Error::Disconnected);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // From here on a failure is about this client only. macOS refuses to set
+        // a timeout, for example, once the other side is gone.
+        prepare(&stream, self.owner).map_err(|error| match error {
+            Error::PeerRejected => Error::PeerRejected,
+            _ => Error::Disconnected,
+        })?;
         Ok(Connection {
             stream,
             read_timeout: IO_TIMEOUT,
@@ -162,9 +192,7 @@ pub fn connect(state: &Path) -> Result<Connection> {
         }
         Err(error) => return Err(error.into()),
     };
-    verify_peer(&stream, process_owner())?;
-    stream.set_read_timeout(Some(READ_SLICE))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    prepare(&stream, process_owner())?;
     Ok(Connection {
         stream,
         read_timeout: IO_TIMEOUT,
@@ -435,6 +463,25 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         assert_eq!(peer_uid(&server).unwrap(), process_owner());
         assert_eq!(peer_uid(&client).unwrap(), process_owner());
+    }
+
+    #[test]
+    fn a_client_that_is_gone_does_not_end_the_listener() {
+        let dir = PrivateDir::new("gone");
+        let endpoint = dir.path().join("socket");
+        let mut listener = Listener {
+            listener: StdListener::bind(&endpoint).unwrap(),
+            endpoint: endpoint.clone(),
+            fallback_dir: None,
+            owner: process_owner(),
+        };
+        drop(UnixStream::connect(&endpoint).unwrap());
+        assert!(matches!(
+            listener.accept(),
+            Ok(_) | Err(Error::Disconnected)
+        ));
+        let _client = UnixStream::connect(&endpoint).unwrap();
+        assert!(listener.accept().is_ok());
     }
 
     #[test]

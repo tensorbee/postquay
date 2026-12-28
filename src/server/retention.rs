@@ -294,7 +294,8 @@ fn load_input(
     collect_fact(
         transaction,
         channel_id,
-        "SELECT message_id FROM claim_effects WHERE channel_id = ?1 AND phase = 'uncertain'",
+        "SELECT message_id FROM claim_effects
+         WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
         &[],
         &thread_of_message,
         &mut facts.effects_uncertain,
@@ -1656,7 +1657,7 @@ pub fn trim_cancel(
     require_active_member(&transaction, context)?;
     require_human_member(&transaction, context)?;
     require_channel_admin(&transaction, context, &channel_id)?;
-    if matches!(phase.as_str(), "completed" | "failed" | "cancelled") {
+    if matches!(phase.as_str(), "completed" | "cancelled") {
         return Err(AuthError::JobNotCancellable);
     }
     let updated = transaction
@@ -1664,8 +1665,10 @@ pub fn trim_cancel(
             "UPDATE trim_jobs
              SET phase = 'cancelled', outcome = 'cancelled', completed_at = ?2,
                  updated_at = ?2
-             WHERE job_id = ?1 AND phase IN
-                 ('requested', 'retiring', 'reclaiming', 'verifying')",
+             WHERE job_id = ?1 AND (phase IN
+                 ('requested', 'retiring', 'reclaiming', 'verifying')
+                 -- A failed job is tried again, unless a restore replaced it.
+                 OR (phase = 'failed' AND error_class IS NOT 'restore_superseded'))",
             params![&input.job_id, &now_text],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -2001,6 +2004,22 @@ fn retire_batch(
             )?;
             return Ok(TrimStepAction::Failed);
         }
+    }
+    if job.source == "policy" {
+        // Whoever ended the policy, or replaced it by another one, wanted no
+        // more deletions by this one. The job still ends in order, so what it
+        // already removed is announced.
+        transaction
+            .execute(
+                "UPDATE trim_items SET state = 'skipped', reason = 'policy_ended'
+                 WHERE job_id = ?1 AND state = 'pending' AND NOT EXISTS(
+                     SELECT 1 FROM trim_jobs j
+                     JOIN retention_policies p ON p.channel_id = j.channel_id
+                     WHERE j.job_id = ?1 AND p.enabled = 1 AND p.revoked_at IS NULL
+                       AND p.granted_at <= j.created_at)",
+                params![&job.job_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
     }
     let pending: Vec<(String, i64)> = {
         let mut statement = transaction
@@ -2452,7 +2471,8 @@ pub fn trim_files_done(
         for blob_id in &report.handled {
             transaction
                 .execute(
-                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL,
+                         name = 'deleted', sha256 = printf('%064d', 0)
                      WHERE channel_id = ?1 AND blob_id = ?2",
                     params![&job.channel_id, blob_id],
                 )
@@ -2471,7 +2491,8 @@ pub fn trim_files_done(
         for blob_id in &report.deferred {
             transaction
                 .execute(
-                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL,
+                         name = 'deleted', sha256 = printf('%064d', 0)
                      WHERE channel_id = ?1 AND blob_id = ?2",
                     params![&job.channel_id, blob_id],
                 )
@@ -3158,7 +3179,7 @@ pub fn retirements_feed(
 // ---------------------------------------------------------------------------
 
 /// A standing server policy defaults to a ninety-day minimum age.
-pub const POLICY_DEFAULT_MIN_AGE_SECONDS: i64 = 2_592_000;
+pub const POLICY_DEFAULT_MIN_AGE_SECONDS: i64 = 7_776_000;
 /// A standing server policy defaults to a hundred threads per run.
 pub const POLICY_DEFAULT_MAX_BATCH_THREADS: i64 = 100;
 /// A standing server policy defaults to 512 MiB per run.
@@ -6540,5 +6561,137 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored, outcome.expires_at);
+    }
+
+    /// Ending a policy ends its job as well, and also one that has failed and
+    /// waits to be tried again can be stopped.
+    #[test]
+    fn a_job_removes_nothing_more_once_its_policy_has_ended() {
+        for change in [
+            "UPDATE retention_policies SET enabled = 0, revoked_at = granted_at",
+            "UPDATE retention_policies SET granted_at = '2099-01-01T00:00:00.000Z'",
+            "DELETE FROM retention_policies",
+        ] {
+            let (mut connection, channel_id, org_id, context, now) = fixture();
+            granted_policy(&mut connection, &channel_id, &context, now);
+            let now_text = rfc3339_utc(now);
+            let job_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO channel_lifecycle
+                     (channel_id, phase, preview_revision, updated_at)
+                     VALUES (?1, 'open', 0, ?2)",
+                    params![channel_id, now_text],
+                )
+                .expect("lifecycle");
+            insert_trim_job_from(
+                &connection,
+                &job_id,
+                &channel_id,
+                &org_id,
+                "policy",
+                "retiring",
+                &now_text,
+            );
+            connection
+                .execute(
+                    "INSERT INTO trim_items (job_id, thread_id, state) VALUES (?1, ?2, 'pending')",
+                    params![job_id, Uuid::new_v4().to_string()],
+                )
+                .expect("item");
+            connection.execute(change, []).expect("change");
+            step_to_end(&mut connection, &job_id, now);
+            let reason: String = connection
+                .query_row("SELECT state || ' ' || reason FROM trim_items", [], |row| {
+                    row.get(0)
+                })
+                .expect("item");
+            assert_eq!(reason, "skipped policy_ended", "{change}");
+        }
+    }
+
+    #[test]
+    fn a_failed_trim_can_be_cancelled_before_it_is_tried_again() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        for (class, expected) in [("step_failed", true), ("restore_superseded", false)] {
+            let job_id = Uuid::new_v4().to_string();
+            insert_trim_job(
+                &connection,
+                &job_id,
+                &channel_id,
+                &org_id,
+                "failed",
+                &now_text,
+            );
+            connection
+                .execute(
+                    "UPDATE trim_jobs SET error_class = ?2, outcome = 'failed', completed_at = ?3
+                     WHERE job_id = ?1",
+                    params![job_id, class, now_text],
+                )
+                .expect("failed");
+            let input = TrimCancelInput {
+                job_id: job_id.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            };
+            let cancelled = trim_cancel(&mut connection, &context, &input, now, None);
+            assert_eq!(cancelled.is_ok(), expected, "{class}: {cancelled:?}");
+        }
+    }
+
+    #[test]
+    fn a_removed_file_leaves_neither_its_name_nor_its_checksum() {
+        let (mut connection, channel_id, org_id, _, now) = fixture();
+        let now_text = rfc3339_utc(now);
+        let directory = tempfile::tempdir().expect("directory");
+        let job_id = Uuid::new_v4().to_string();
+        insert_trim_job(
+            &connection,
+            &job_id,
+            &channel_id,
+            &org_id,
+            "reclaiming",
+            &now_text,
+        );
+        let blob = retired_blob_fixture(
+            &connection,
+            directory.path(),
+            &channel_id,
+            &org_id,
+            &job_id,
+            &now_text,
+        );
+        let report = TrimFileReport {
+            handled: vec![blob],
+            removed: 1,
+            bytes: 4,
+            ..TrimFileReport::default()
+        };
+        trim_files_done(&mut connection, &job_id, &report, now).expect("files");
+        let left: (String, String) = connection
+            .query_row("SELECT name, sha256 FROM uploads", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("upload");
+        assert_eq!(left, ("deleted".to_owned(), "0".repeat(64)));
+    }
+
+    /// An action whose outcome a person settled no longer keeps its thread.
+    #[test]
+    fn a_settled_action_does_not_protect_a_thread() {
+        for source in [
+            include_str!("retention.rs"),
+            include_str!("../retention.rs"),
+        ] {
+            let production = source.split("#[cfg(test)]").next().expect("code");
+            for (at, _) in production.match_indices("phase = 'uncertain'") {
+                assert!(
+                    production[at..].starts_with("phase = 'uncertain' AND resolution IS NULL"),
+                    "{}",
+                    &production[at..at + 60]
+                );
+            }
+        }
     }
 }

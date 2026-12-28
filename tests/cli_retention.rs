@@ -31,7 +31,7 @@ fn help_lists_the_policy_commands_and_their_flags() {
     assert!(help.contains("postquay history policy --channel NAME_OR_ID"));
     assert!(help.contains("postquay history policy status --channel NAME_OR_ID"));
     assert!(help.contains("--scope local|server"));
-    assert!(help.contains("--enable|--disable"));
+    assert!(help.contains("--enable|--update|--disable"));
     assert!(help.contains("--interval daily|weekly|off"));
     assert!(help.contains("--max-batch N"));
     assert!(help.contains("--expires-in DAYS"));

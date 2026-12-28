@@ -559,6 +559,7 @@ fn copy_journal(source_path: &Path, destination_path: &Path) -> Result<(), Error
     .map_err(|_| not_found())?;
     let _ = source.busy_timeout(Duration::from_secs(5));
     let _ = source.pragma_update(None, "query_only", true);
+    hold_snapshot(&source).map_err(|_| invalid_record())?;
     let mut destination = Connection::open(destination_path).map_err(|_| write_failed())?;
     destination
         .busy_timeout(Duration::from_secs(5))
@@ -596,6 +597,13 @@ fn copy_journal(source_path: &Path, destination_path: &Path) -> Result<(), Error
         .map_err(|_| write_failed())?;
     file.sync_all().map_err(|_| write_failed())?;
     Ok(())
+}
+
+/// Read one state of a database until this connection closes. A copy in steps
+/// would otherwise start again whenever somebody writes in between.
+pub fn hold_snapshot(source: &Connection) -> rusqlite::Result<()> {
+    source.execute_batch("BEGIN")?;
+    source.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
 }
 
 fn remove_sidecars(path: &Path) {
@@ -773,7 +781,7 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     // Remove the reversible pieces first so a failed profile write leaves every
     // owned file and `install.json` intact for a retry.
     let removed_path_block = match path_edit {
-        Some(edit) => remove_path_block(&edit)?,
+        Some(edit) => remove_path_blocks(&edit)?,
         None => false,
     };
     if let Some(link) = current_link {
@@ -847,6 +855,31 @@ fn symlink_under(path: &Path, root: &Path) -> Result<Option<PathBuf>, ErrorBody>
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(ErrorBody::uninstall_conflict()),
     }
+}
+
+/// What the installer writes around its line. Its record names the marker
+/// `postquay-installer`, and only the first of the files it changed.
+const INSTALLER_MARKER: &str = "postquay installer";
+
+fn remove_path_blocks(edit: &PathEdit) -> Result<bool, ErrorBody> {
+    let mut files = vec![edit.file.clone()];
+    for name in [".profile", ".zshrc"] {
+        let file = edit.file.with_file_name(name);
+        if file != edit.file && fs::symlink_metadata(&file).is_ok_and(|found| found.is_file()) {
+            files.push(file);
+        }
+    }
+    let mut removed = false;
+    for file in files {
+        for marker in [edit.marker.as_str(), INSTALLER_MARKER] {
+            removed |= remove_path_block(&PathEdit {
+                file: file.clone(),
+                marker: marker.to_owned(),
+                added: true,
+            })?;
+        }
+    }
+    Ok(removed)
 }
 
 fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
@@ -1777,6 +1810,13 @@ fn recover_pending_locked(
         cleanup_staging(root)?;
         return Ok(None);
     };
+    if let Some(reason) = cannot_resume(root, &pending) {
+        end_pending(root, &mut pending);
+        return Ok(Some(format!(
+            "gave up an interrupted update to {}: {reason}",
+            pending.to_version
+        )));
+    }
     match pending.phase.as_str() {
         PHASE_COMMITTED | PHASE_FAILED | PHASE_ROLLED_BACK => {
             cleanup_staging(root)?;
@@ -1860,6 +1900,27 @@ fn recover_pending_locked(
     }
 }
 
+/// Why an interrupted update must not go on, if there is a reason. The release
+/// in use stays then, and the service starts with it.
+fn cannot_resume(root: &Path, pending: &PendingUpdate) -> Option<&'static str> {
+    let replaced = match pending.phase.as_str() {
+        PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN => false,
+        PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED => true,
+        _ => return None,
+    };
+    let active = active_release(root)?;
+    // The installer may have put another release in place meanwhile, and a
+    // failed update may have gone back already without being able to say so.
+    if active != pending.to_version && (replaced || active != pending.from_version) {
+        return Some("another release is in use now");
+    }
+    let staged = pending.staging.as_ref().is_some_and(|name| {
+        let staging = root.join(UPDATE_DIR).join(name);
+        staging.join("manifest.json").is_file() && staging.join("manifest.json.sig").is_file()
+    });
+    (!staged).then_some("its downloaded files are gone")
+}
+
 /// Every recovery path that cannot finish marks the journal terminal and
 /// removes the referenced staging tree, so a later command never fails on a
 /// stale journal (S11-R12).
@@ -1874,10 +1935,23 @@ fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
     ) {
         return;
     }
+    end_pending(root, pending);
+}
+
+/// Write down that the update failed. Its files go only after that: a journal
+/// that still asks for them could not be finished without them.
+fn end_pending(root: &Path, pending: &mut PendingUpdate) {
     pending.phase = PHASE_FAILED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-    let _ = write_pending(root, pending);
-    let _ = cleanup_staging(root);
+    if write_pending(root, pending).is_ok() {
+        let _ = cleanup_staging(root);
+    }
+}
+
+/// The release that `current` points to.
+fn active_release(root: &Path) -> Option<String> {
+    let target = fs::read_link(root.join("current")).ok()?;
+    Some(target.file_name()?.to_str()?.to_owned())
 }
 
 /// Resume a `replaced` or later phase from the staged metadata and archive. The
@@ -2194,10 +2268,7 @@ fn finish_replacement(
             error.description, pending.from_version
         );
         let _ = write_health(state_dir, manifest, "failed", Some(&error));
-        pending.phase = PHASE_FAILED.to_owned();
-        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-        let _ = write_pending(root, pending);
-        let _ = cleanup_staging(root);
+        end_pending(root, pending);
         return Err(failed);
     }
 
@@ -2782,8 +2853,13 @@ fn fetch_archive(
         return Ok(copied);
     }
     let url = format!("{}/{}", base.trim_end_matches('/'), relative);
-    let response = ureq::get(&url)
-        .timeout(Duration::from_secs(60))
+    // A slow connection may take as long as it needs, but not stand still. The
+    // signed size limits how much is read.
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+        .get(&url)
         .call()
         .map_err(|_| download_failed())?;
     let reader = response.into_reader();
@@ -3920,5 +3996,109 @@ mod update_tests {
             login_executable(&release),
             root.join("current").join(BIN_NAME)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// An update to 2 from 1, stopped in `phase`, on a computer that uses `active`.
+    fn stopped(phase: &str, active: &str, staged: bool) -> (tempfile::TempDir, PendingUpdate) {
+        let root = tempfile::tempdir().expect("root");
+        symlink(format!("releases/{active}"), root.path().join("current")).expect("link");
+        let staging = root.path().join(UPDATE_DIR).join("staging-synthetic");
+        fs::create_dir_all(&staging).expect("staging");
+        if staged {
+            fs::write(staging.join("manifest.json"), "{}").expect("manifest");
+            fs::write(staging.join("manifest.json.sig"), "").expect("signature");
+        }
+        let pending = PendingUpdate {
+            phase: phase.to_owned(),
+            from_version: "1".to_owned(),
+            to_version: "2".to_owned(),
+            target: "synthetic".to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 0,
+            local_schema_min: 1,
+            local_schema_max: 1,
+            protocol_major: 1,
+            snapshot_id: None,
+            prior_service_state: "running".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: Some("staging-synthetic".to_owned()),
+            trust_rotation_seq: None,
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        (root, pending)
+    }
+
+    /// The service starts with the release that is there, whatever an
+    /// interrupted update left behind.
+    #[test]
+    fn an_update_goes_on_only_over_the_release_it_knows() {
+        for (phase, active, staged, goes_on) in [
+            (PHASE_STAGED, "1", true, true),
+            (PHASE_SNAPSHOT_TAKEN, "2", true, true),
+            (PHASE_STAGED, "3", true, false),
+            (PHASE_STAGED, "1", false, false),
+            (PHASE_REPLACED, "2", true, true),
+            (PHASE_REPLACED, "3", true, false),
+            (PHASE_SERVICE_STARTED, "1", false, false),
+        ] {
+            let (root, pending) = stopped(phase, active, staged);
+            let reason = cannot_resume(root.path(), &pending);
+            assert_eq!(reason.is_none(), goes_on, "{phase} {active}: {reason:?}");
+            if goes_on {
+                continue;
+            }
+            write_pending(root.path(), &pending).expect("pending");
+            let told = recover_pending_locked(root.path(), root.path(), false).expect("recovered");
+            assert!(told.is_some_and(|told| told.contains("gave up")));
+            let ended = read_pending(root.path()).expect("read").expect("pending");
+            assert_eq!(ended.phase, PHASE_FAILED);
+        }
+    }
+
+    /// What a journal still asks for is kept until the journal says otherwise.
+    #[test]
+    fn staged_files_outlive_a_journal_that_cannot_be_written() {
+        let (root, mut pending) = stopped(PHASE_STAGED, "1", true);
+        let journal = root.path().join(UPDATE_PENDING);
+        fs::create_dir_all(journal.join("in the way")).expect("obstacle");
+        let staged = root.path().join(UPDATE_DIR).join("staging-synthetic");
+        end_pending(root.path(), &mut pending);
+        assert!(staged.is_dir());
+        fs::remove_dir_all(&journal).expect("remove");
+        end_pending(root.path(), &mut pending);
+        assert!(!staged.exists());
+    }
+
+    /// These are the lines and the record that `packaging/install.sh` writes.
+    #[test]
+    fn the_lines_of_the_installer_are_removed_from_every_file() {
+        let installer = include_str!("../packaging/install.sh");
+        let start = format!("# >>> {INSTALLER_MARKER} >>>");
+        let end = format!("# <<< {INSTALLER_MARKER} <<<");
+        assert!(installer.contains(&format!("PATH_START='{start}'")));
+        assert!(installer.contains(&format!("PATH_END='{end}'")));
+        let home = tempfile::tempdir().expect("home");
+        for name in [".profile", ".zshrc"] {
+            let text = format!("mine\n{start}\nexport PATH=synthetic\n{end}\nalso mine\n");
+            fs::write(home.path().join(name), text).expect("profile");
+        }
+        let edit = PathEdit {
+            file: home.path().join(".profile"),
+            marker: "postquay-installer".to_owned(),
+            added: true,
+        };
+        assert!(remove_path_blocks(&edit).expect("removed"));
+        for name in [".profile", ".zshrc"] {
+            let left = fs::read_to_string(home.path().join(name)).expect("profile");
+            assert_eq!(left, "mine\nalso mine\n");
+        }
+        assert!(!remove_path_blocks(&edit).expect("nothing left"));
     }
 }

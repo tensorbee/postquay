@@ -69,8 +69,9 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
 
 The same restore is the lost-Droplet drill on a separately authorised
 replacement host. Copy the newest completed backup set (the directory carrying
-`manifest.json`) and the newest exported deletion log to the replacement host, write an owner-only
-`/etc/postquay/server.toml` that names an absent or empty `data_dir`, and run
+`manifest.json`) and the newest exported deletion log to the replacement host. Write `/etc/postquay/server.toml` with owner `root`, group
+`postquay` and mode `0640`, so that the service can read it. It names an absent
+or empty `data_dir`. Then run
 `postquay backup restore --config /etc/postquay/server.toml --set <set> --deletions <log>`
 as root, then `chown -R postquay:postquay` on the `data_dir`. Start the unit, run `--check-config`, verify `/livez` and
 `/readyz`, then a synthetic sign-in, the message and attachment digests, the

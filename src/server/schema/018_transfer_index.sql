@@ -14,3 +14,9 @@ CREATE INDEX events_by_thread
 -- nobody has finished yet.
 CREATE INDEX uploads_by_blob ON uploads(channel_id, blob_id) WHERE blob_id IS NOT NULL;
 CREATE INDEX claim_effects_by_phase ON claim_effects(channel_id, phase, message_id);
+
+-- A removed file leaves neither its name nor its checksum. Earlier trims kept both.
+UPDATE uploads SET name = 'deleted', sha256 = printf('%064d', 0)
+WHERE state = 'expired' AND EXISTS(
+    SELECT 1 FROM message_retirements r
+    WHERE r.channel_id = uploads.channel_id AND r.message_id = uploads.message_id);

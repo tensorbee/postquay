@@ -11,23 +11,24 @@ export function useLive(onChange: (channelId?: string) => void): Connection {
   const callback = useRef(onChange)
   callback.current = onChange
   useEffect(() => {
-    let source: EventSource
+    let source: EventSource | undefined
     let timer: number | undefined
     let wait = FIRST_WAIT
     const open = () => {
-      source = new EventSource('/web/api/live')
-      source.onopen = () => {
+      const current = new EventSource('/web/api/live')
+      source = current
+      current.onopen = () => {
         wait = FIRST_WAIT
         setConnection('Live')
         // Anything sent before this connection is picked up here, also what came
         // between the first reading of the page and now.
         callback.current()
       }
-      source.onerror = () => {
+      current.onerror = () => {
         setConnection('Reconnecting')
         // The browser retries a lost connection by itself, but gives up for good
         // when the server answers with an error, for example while restarting.
-        if (source.readyState !== EventSource.CLOSED) return
+        if (current.readyState !== EventSource.CLOSED) return
         timer = window.setTimeout(() => {
           // Also finds out whether this browser was signed out.
           callback.current()
@@ -35,15 +36,27 @@ export function useLive(onChange: (channelId?: string) => void): Connection {
         }, wait)
         wait = Math.min(wait * 2, LONGEST_WAIT)
       }
-      source.addEventListener('channel', (event) => {
+      current.addEventListener('channel', (event) => {
         callback.current(JSON.parse(event.data).channel_id)
       })
-      source.addEventListener('reload', () => callback.current())
+      current.addEventListener('reload', () => callback.current())
     }
-    open()
-    return () => {
+    // Browsers allow only a few connections to one server at a time, and a page
+    // that nobody sees would keep one. It reads everything again when shown.
+    const close = () => {
       window.clearTimeout(timer)
-      source.close()
+      source?.close()
+      source = undefined
+    }
+    const shownOrHidden = () => {
+      if (document.hidden) close()
+      else if (!source) open()
+    }
+    if (!document.hidden) open()
+    document.addEventListener('visibilitychange', shownOrHidden)
+    return () => {
+      document.removeEventListener('visibilitychange', shownOrHidden)
+      close()
     }
   }, [])
   return connection

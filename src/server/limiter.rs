@@ -83,11 +83,12 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
         let mut failures = self.lock();
         if failures.len() >= MAX_KEYS && !failures.contains_key(&key) {
             failures.retain(|_, (started, _)| now.duration_since(*started) < self.window);
-            // Still full: forget the oldest, so a new key is always counted.
+            // Still full: forget the oldest, so a new key is always counted. One
+            // that is blocked stays, or filling the table would unblock it.
             if failures.len() >= MAX_KEYS
                 && let Some(oldest) = failures
                     .iter()
-                    .min_by_key(|(_, (started, _))| *started)
+                    .min_by_key(|(_, (started, count))| (*count >= self.most, *started))
                     .map(|(key, _)| key.clone())
             {
                 failures.remove(&oldest);
@@ -198,5 +199,19 @@ mod tests {
         assert!(limiter.is_blocked(&ONE) && !limiter.is_blocked(&TWO));
         limiter.refund(&ONE);
         assert!(!limiter.is_blocked(&ONE));
+    }
+
+    #[test]
+    fn a_full_table_does_not_let_go_of_who_is_blocked() {
+        let limiter = Limiter::<usize>::new(Duration::from_secs(60));
+        let start = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            limiter.failed_at(0, start);
+        }
+        for key in 1..MAX_KEYS + 100 {
+            limiter.failed_at(key, start + Duration::from_millis(key as u64));
+        }
+        assert!(limiter.blocked_at(&0, start + Duration::from_secs(30)));
+        assert_eq!(limiter.lock().len(), MAX_KEYS);
     }
 }

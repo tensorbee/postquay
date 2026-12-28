@@ -352,11 +352,13 @@ fn run_connect(options: ConnectOptions) -> Result<ExitCode, ExitCode> {
         .unwrap_or(profile);
     println!(
         "Connected to {} as {}.",
-        credentials.organisation_name.as_deref().unwrap_or(&origin),
-        credentials
-            .username
-            .as_deref()
-            .unwrap_or(&credentials.subject)
+        super::shown(credentials.organisation_name.as_deref().unwrap_or(&origin)),
+        super::shown(
+            credentials
+                .username
+                .as_deref()
+                .unwrap_or(&credentials.subject)
+        )
     );
     // A home folder holds every project, so it is not one itself.
     if interactive && current_folder().is_ok_and(|folder| !is_home(&folder)) {

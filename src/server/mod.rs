@@ -497,6 +497,10 @@ fn announce_setup(state: &AppState, public_origin: Option<&str>) {
     state.set_setup_code(setup);
 }
 
+/// The least time the writer gets to finish. `TimeoutStopSec` in
+/// `deploy/postquay.service` leaves room for it after the drain limit.
+const WRITER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn serve_async(
     config: config::ValidatedConfig,
     database: std::path::PathBuf,
@@ -795,6 +799,8 @@ async fn serve_async(
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     readers.close();
+    // A download that used up all the time does not take the writer's.
+    let remaining = remaining.max(WRITER_STOP);
     let writer_result = tokio::task::spawn_blocking(move || writer.shutdown(remaining)).await;
     let writer_error = match writer_result {
         Ok(Ok(())) => None,

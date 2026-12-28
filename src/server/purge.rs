@@ -2123,7 +2123,8 @@ fn reconcile_message_retired(
         for blob_id in &blobs {
             transaction
                 .execute(
-                    "UPDATE uploads SET state = 'expired', blob_id = NULL
+                    "UPDATE uploads SET state = 'expired', blob_id = NULL,
+                         name = 'deleted', sha256 = printf('%064d', 0)
                      WHERE channel_id = ?1 AND blob_id = ?2",
                     params![channel_id, blob_id],
                 )

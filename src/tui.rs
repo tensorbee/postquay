@@ -627,6 +627,14 @@ pub enum OperatorAction {
 }
 
 impl OperatorAction {
+    fn exchanges_the_program(&self) -> bool {
+        matches!(self, Self::UpdateApply | Self::RollbackApply)
+    }
+
+    fn changes_something(&self) -> bool {
+        self.is_mutation() || self.exchanges_the_program()
+    }
+
     /// A mutation changes server or journal state and is gated on a fresh
     /// snapshot; reads and previews are not.
     pub fn is_mutation(&self) -> bool {
@@ -2059,6 +2067,11 @@ pub enum CoordFormKind {
         duty_ids: Vec<String>,
         include_coordinator: bool,
     },
+    /// H: the typed answer to one proposal.
+    ProposalConfirm {
+        proposal: ProposalView,
+        action: String,
+    },
     /// V: the typed departure confirmation.
     LeaveConfirm { proposal_id: Option<String> },
     /// L: the typed local detach confirmation.
@@ -2111,6 +2124,7 @@ impl CoordForm {
             CoordFormKind::Join => None,
             CoordFormKind::Grant => None,
             CoordFormKind::TransferConfirm { .. } => Some("TRANSFER".to_owned()),
+            CoordFormKind::ProposalConfirm { action, .. } => Some(action.to_uppercase()),
             CoordFormKind::LeaveConfirm { .. } => Some("LEAVE".to_owned()),
             CoordFormKind::DetachConfirm => Some("DETACH".to_owned()),
             CoordFormKind::LifecycleConfirm { phrase, .. } => Some(phrase.clone()),
@@ -2657,6 +2671,7 @@ impl ThreadView {
 
 impl MessageView {
     fn from_value(value: &Value) -> Result<Self, String> {
+        let (body, cut) = sanitize_lines(&text(value, "body")?, MAX_BODY);
         Ok(Self {
             id: text(value, "message_id")?,
             parent_id: value
@@ -2670,11 +2685,12 @@ impl MessageView {
                 .map(|recipient| sanitize(recipient, MAX_FIELD)),
             kind: sanitize(&text(value, "kind")?, MAX_FIELD),
             subject: sanitize(&text(value, "subject")?, MAX_FIELD),
-            body: sanitize(&text(value, "body")?, MAX_BODY),
-            body_truncated: value
-                .get("body_truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            body,
+            body_truncated: cut
+                || value
+                    .get("body_truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             requires_response: value
                 .get("requires_response")
                 .and_then(Value::as_bool)
@@ -2758,6 +2774,18 @@ pub fn sanitize(text: &str, limit: usize) -> String {
     out
 }
 
+/// The same for a text of several lines, such as code. Also tells whether
+/// something was left out at the end.
+fn sanitize_lines(text: &str, limit: usize) -> (String, bool) {
+    let cut = text.chars().nth(limit).is_some();
+    let kept: String = text.chars().take(limit).collect();
+    let lines: Vec<String> = kept
+        .lines()
+        .map(|line| sanitize(&line.replace('\t', "    "), usize::MAX))
+        .collect();
+    (lines.join("\n"), cut)
+}
+
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
@@ -2799,7 +2827,16 @@ pub struct LiveState {
     pub action_notice: Option<String>,
     pub action_error: bool,
     pub action_uncertain: bool,
+    /// A change was sent and its result is still to come.
     pub action_pending: bool,
+    /// The notice tells what a change did, and no key was pressed since.
+    pub change_told: bool,
+    /// This process is exchanging the program right now.
+    pub update_running: bool,
+    /// How far a view that is longer than the window was scrolled, and how far
+    /// it can be.
+    pub view_scroll: usize,
+    pub view_rows: Cell<usize>,
     pub reconcile_required: bool,
     pub reconcile_after: u64,
     pub too_small: bool,
@@ -3093,6 +3130,31 @@ impl LiveState {
             self.reconcile_required = false;
             self.reconcile_after = 0;
         }
+    }
+
+    pub fn action_started(&mut self, action: &OperatorAction) {
+        self.action_pending |= action.changes_something();
+        self.update_running |= action.exchanges_the_program();
+    }
+
+    /// One result came. A read that ends says nothing about a change that was
+    /// sent after it, and only one change runs at a time.
+    pub fn action_ended(&mut self, action: &OperatorAction) {
+        self.action_pending &= !action.changes_something();
+        self.update_running &= !action.exchanges_the_program();
+    }
+
+    /// Leaving would stop an update half-way, with the service switched off.
+    fn quit(&mut self) -> KeyAction {
+        if self.update_running {
+            self.set_action_notice(
+                "The update is still running · wait for its result before you leave.",
+                true,
+                false,
+            );
+            return KeyAction::Continue;
+        }
+        KeyAction::Quit
     }
 
     pub fn mutation_block(&self) -> Option<&'static str> {
@@ -3532,7 +3594,11 @@ impl LiveState {
         }
         self.action_error = !outcome.ok;
         self.action_uncertain = outcome.uncertain;
-        self.action_notice = Some(outcome.message.clone());
+        // The read that follows a change by itself does not hide what the change did.
+        if !(self.change_told && outcome.ok && !action.changes_something()) {
+            self.action_notice = Some(outcome.message.clone());
+        }
+        self.change_told |= outcome.ok && action.changes_something();
         // A view stays with the channel it was opened for.
         if let Some(channel_id) = outcome.channel_id.clone()
             && matches!(self.view, LiveView::Channels | LiveView::Join)
@@ -3550,9 +3616,10 @@ impl LiveState {
                 if outcome.ok {
                     match outcome.data.as_ref().and_then(CoordinationView::from_value) {
                         Some(coord) => {
+                            let marked = self.marked_id();
                             self.coord = Some(coord);
                             self.coord_error = None;
-                            self.selection = 0;
+                            self.selection = self.position_of(marked.as_deref());
                             self.transfer_selection.clear();
                             self.transfer_target = 0;
                             if self.view == LiveView::Handover {
@@ -3632,6 +3699,9 @@ impl LiveState {
             OperatorAction::Join { .. } => {
                 self.clear_join();
                 if outcome.ok {
+                    if let Some(channel_id) = &outcome.channel_id {
+                        self.hidden_channels.remove(channel_id);
+                    }
                     self.view = LiveView::Channels;
                     self.show_help = false;
                 }
@@ -3669,6 +3739,7 @@ impl LiveState {
                 }
             }
             OperatorAction::LifecyclePreview { .. } => {
+                self.view_scroll = 0;
                 self.lifecycle_loading = false;
                 if outcome.ok {
                     match outcome
@@ -3716,6 +3787,7 @@ impl LiveState {
                 }
             }
             OperatorAction::HistoryPreview { .. } => {
+                self.view_scroll = 0;
                 self.history_loading = false;
                 if outcome.ok {
                     match outcome
@@ -4452,7 +4524,7 @@ impl LiveState {
             return KeyAction::Continue;
         }
         match code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => KeyAction::Quit,
+            KeyCode::Char('q') | KeyCode::Char('Q') => self.quit(),
             KeyCode::Esc => {
                 self.view = LiveView::Channels;
                 self.show_help = false;
@@ -4486,7 +4558,26 @@ impl LiveState {
                 self.update_preview = None;
                 self.update_error = None;
                 self.update_loading = false;
-                self.set_action_notice("Closed · no changes", false, false);
+                self.view_scroll = 0;
+                // What is not settled yet stays on the screen.
+                if self.action_pending {
+                    self.set_action_notice("Closed · the last action goes on.", false, false);
+                } else if !self.reconcile_required {
+                    self.set_action_notice("Closed", false, false);
+                }
+                KeyAction::Continue
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+                if matches!(self.view, LiveView::Lifecycle | LiveView::History) =>
+            {
+                let rows = self.view_scroll.min(self.view_rows.get());
+                self.view_scroll = match code {
+                    KeyCode::Up => rows.saturating_sub(1),
+                    KeyCode::PageUp => rows.saturating_sub(10),
+                    KeyCode::Down => rows + 1,
+                    _ => rows + 10,
+                }
+                .min(self.view_rows.get());
                 KeyAction::Continue
             }
             KeyCode::Up => {
@@ -4693,6 +4784,39 @@ impl LiveState {
                 .and_then(|channel| channel.wake.as_ref())
                 .map_or(0, |block| block.bindings.len()),
             LiveView::Updates => 0,
+            _ => 0,
+        }
+    }
+
+    /// What the mark stands on in a list that a new reading replaces.
+    fn marked_id(&self) -> Option<String> {
+        match self.view {
+            LiveView::Handover => self
+                .coord
+                .as_ref()?
+                .proposals
+                .get(self.selection)
+                .map(|proposal| proposal.proposal_id.clone()),
+            LiveView::Departure => self.selected_successor(),
+            _ => None,
+        }
+    }
+
+    fn position_of(&self, id: Option<&str>) -> usize {
+        let Some(id) = id else { return 0 };
+        match self.view {
+            LiveView::Handover => self
+                .coord
+                .iter()
+                .flat_map(|coord| &coord.proposals)
+                .position(|proposal| proposal.proposal_id == id)
+                .unwrap_or(0),
+            // The first line is "no successor".
+            LiveView::Departure => self
+                .transfer_targets()
+                .iter()
+                .position(|member| member.agent_id == id)
+                .map_or(0, |index| index + 1),
             _ => 0,
         }
     }
@@ -5236,20 +5360,37 @@ impl LiveState {
             self.set_action_notice("Select a proposal first.", true, false);
             return KeyAction::Continue;
         };
-        if !coord.can_accept {
+        // Whoever made a proposal can withdraw it, which only the server knows.
+        if action == "accept" && !coord.can_accept {
             self.set_action_notice(
-                "No proposal action is available for this operator's agent.",
+                "This proposal does not wait for this operator's agent.",
                 true,
                 false,
             );
             return KeyAction::Continue;
         }
-        KeyAction::Submit(OperatorAction::ProposalRespond {
-            channel: coord.channel.clone(),
+        let label = match action {
+            "accept" => "Type ACCEPT",
+            "decline" => "Type DECLINE",
+            _ => "Type CANCEL",
+        };
+        self.coord_form = Some(CoordForm {
+            kind: CoordFormKind::ProposalConfirm {
+                proposal: proposal.clone(),
+                action: action.to_owned(),
+            },
+            fields: vec![CoordField {
+                label,
+                value: String::new(),
+                masked: false,
+            }],
+            focus: 0,
+            channel_id: coord.channel_id.clone(),
+            channel_name: coord.channel.clone(),
             profile: coord.profile.clone(),
-            proposal_id: proposal.proposal_id.clone(),
-            action: action.to_owned(),
-        })
+            error: String::new(),
+        });
+        KeyAction::Continue
     }
 
     fn preview_leave(&mut self) -> KeyAction {
@@ -5599,6 +5740,20 @@ impl LiveState {
                         "preview_id": preview.preview_id,
                         "action": preview.action,
                     }),
+                })
+            }
+            CoordFormKind::ProposalConfirm { proposal, action } => {
+                if let Some(reason) = self.coord_mutation_block() {
+                    form.error = reason.to_owned();
+                    self.coord_form = Some(form);
+                    return KeyAction::Continue;
+                }
+                self.coord_form = None;
+                KeyAction::Submit(OperatorAction::ProposalRespond {
+                    channel: form.channel_name.clone(),
+                    profile: form.profile.clone(),
+                    proposal_id: proposal.proposal_id.clone(),
+                    action: action.clone(),
                 })
             }
             CoordFormKind::LeaveConfirm { proposal_id } => {
@@ -5964,6 +6119,7 @@ impl LiveState {
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> KeyAction {
+        self.change_told = false;
         if let Some(form) = self.form.take() {
             return self.handle_form_key(form, code);
         }
@@ -6063,7 +6219,7 @@ impl LiveState {
             KeyCode::Char('w') | KeyCode::Char('W') => self.open_wake_view(),
             KeyCode::Char('y') | KeyCode::Char('Y') => self.open_view(LiveView::Lifecycle),
             KeyCode::Char(',') => self.open_view(LiveView::Updates),
-            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => KeyAction::Quit,
+            KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => self.quit(),
             KeyCode::Char('r') | KeyCode::Char('R') => KeyAction::Refresh,
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 self.show_roster = !self.show_roster;
@@ -6091,12 +6247,13 @@ enum Request {
 /// Hand an action to the worker. A change needs a fresh, settled snapshot,
 /// whether a key or an earlier result asked for it.
 fn submit_action(state: &mut LiveState, actions: &ActionWorker, action: OperatorAction) {
+    let started = action.clone();
     if let Some(reason) = state.block_for(&action) {
         state.set_action_notice(reason, true, state.reconcile_required);
     } else if actions.submit(action).is_err() {
         state.action_busy();
     } else {
-        state.action_pending = true;
+        state.action_started(&started);
     }
 }
 
@@ -6448,8 +6605,13 @@ fn update_result(result: Result<Value, ErrorBody>) -> Result<Value, ServiceError
 fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcome {
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         let data = value.get("data");
+        // A server has its own number for a channel, which nothing here knows.
+        let key = match action {
+            OperatorAction::Join { .. } | OperatorAction::JoinPreview { .. } => "local_channel_id",
+            _ => "channel_id",
+        };
         let channel_id = data
-            .and_then(|data| data.get("channel_id"))
+            .and_then(|data| data.get(key))
             .and_then(Value::as_str)
             .map(str::to_owned);
         ActionOutcome {
@@ -6485,7 +6647,11 @@ fn outcome_from_envelope(action: &OperatorAction, value: &Value) -> ActionOutcom
             channel_id: None,
             // The server may have done it. Nothing else starts before a newer
             // reading.
-            uncertain: code == "uncertain_outcome",
+            uncertain: code == "uncertain_outcome"
+                || value
+                    .pointer("/error/details/may_have_happened")
+                    .and_then(Value::as_bool)
+                    == Some(true),
             data: value.get("error").cloned(),
         }
     }
@@ -6560,8 +6726,17 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
                 .unwrap_or("offer");
             format!("Preview ready · type TRANSFER to confirm {action}.")
         }
-        OperatorAction::TransitionApply { .. } => {
-            "Transfer committed · the receipt is shown in H.".to_owned()
+        OperatorAction::TransitionApply { body, .. } => {
+            let what = match body.get("action").and_then(Value::as_str) {
+                Some("request") => "Request for the coordinator role",
+                Some("release") => "Release of the coordinator role",
+                _ => "Transfer",
+            };
+            if data_str(data, "state") == "pending" {
+                format!("{what} sent · it waits for approval, see H.")
+            } else {
+                format!("{what} committed · the receipt is shown in H.")
+            }
         }
         OperatorAction::LeavePreview { channel, .. } => {
             format!("Departure preview ready for {channel} · type LEAVE to confirm.")
@@ -6734,7 +6909,7 @@ pub fn run(
                     }
                 }
                 if let Some((action, outcome)) = actions.try_result() {
-                    state.action_pending = false;
+                    state.action_ended(&action);
                     state.apply_action(&action, outcome);
                     if state.action_uncertain {
                         state.reconcile_required = true;
@@ -6780,6 +6955,11 @@ pub fn run(
         },
     );
     worker.stop();
+    if state.update_running {
+        eprintln!(
+            "The update was interrupted. Run `postquay service start` to finish it and start the service."
+        );
+    }
     result
 }
 
@@ -8068,7 +8248,7 @@ mod tests {
         assert_eq!(state.view, LiveView::Channels);
         state.apply_action(&preview, outcome(eligible));
         assert_eq!(state.pending_action, None);
-        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+        assert_eq!(state.action_notice.as_deref(), Some("Closed"));
         // Nothing asks for a confirmation on another screen either.
         let version = serde_json::json!({"available_version": "0.2.0", "current": false});
         state.apply_action(&OperatorAction::UpdateCheck, outcome(version.clone()));
@@ -8114,7 +8294,7 @@ mod tests {
         state.handle_key(KeyCode::Esc);
         assert!(state.coord.is_none() && state.departure_target.is_none());
         state.apply_action(&read, outcome(coordination_value()));
-        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+        assert_eq!(state.action_notice.as_deref(), Some("Closed"));
         state.handle_key(KeyCode::Down);
         assert_eq!(state.selected_channel.as_deref(), Some("c2"));
         submitted(state.handle_key(KeyCode::Char('v')));
@@ -8138,7 +8318,7 @@ mod tests {
         for late in [&job, &OperatorAction::UpdateStatus] {
             state.apply_action(late, outcome(Value::Null));
         }
-        assert_eq!(state.action_notice.as_deref(), Some("Closed · no changes"));
+        assert_eq!(state.action_notice.as_deref(), Some("Closed"));
 
         // A local policy is not the policy of the server.
         state.handle_key(KeyCode::Char('z'));
@@ -8148,6 +8328,301 @@ mod tests {
         submitted(state.handle_key(KeyCode::Char('s')));
         assert!(!state.awaits(&policy));
         assert!(state.awaits(&state.pending_action.clone().expect("the server policy")));
+    }
+
+    fn answer(data: Value) -> ActionOutcome {
+        ActionOutcome {
+            ok: true,
+            message: "Read.".into(),
+            channel_id: None,
+            uncertain: false,
+            data: Some(data),
+        }
+    }
+
+    /// Two actions can wait at once. The end of a read does not open the gate.
+    #[test]
+    fn a_change_waits_for_the_change_before_it() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let read = OperatorAction::UpdateStatus;
+        state.action_started(&read);
+        state.action_started(&OperatorAction::Pause);
+        assert!(state.block_for(&read).is_none());
+        state.action_ended(&read);
+        assert!(state.block_for(&OperatorAction::Resume).is_some());
+        state.action_ended(&OperatorAction::Pause);
+        assert!(state.block_for(&OperatorAction::Resume).is_none());
+    }
+
+    #[test]
+    fn a_change_that_timed_out_is_uncertain() {
+        let refusal = |details: Value| {
+            serde_json::json!({"ok": false, "error": {"code": "service_unavailable",
+                "description": "No answer.", "details": details}})
+        };
+        let late = refusal(serde_json::json!({"may_have_happened": true}));
+        assert!(outcome_from_envelope(&OperatorAction::Pause, &late).uncertain);
+        let never = refusal(serde_json::json!({}));
+        assert!(!outcome_from_envelope(&OperatorAction::Pause, &never).uncertain);
+    }
+
+    #[test]
+    fn nobody_leaves_in_the_middle_of_an_update() {
+        let mut state = LiveState::default();
+        state.action_started(&OperatorAction::UpdateApply);
+        for view in [LiveView::Updates, LiveView::Channels] {
+            state.view = view;
+            assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Continue);
+            let notice = state.action_notice.clone().expect("reason");
+            assert!(notice.contains("still running"), "{notice}");
+        }
+        state.action_ended(&OperatorAction::UpdateApply);
+        assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
+    }
+
+    #[test]
+    fn closing_a_view_says_nothing_about_a_change_that_is_not_settled() {
+        let mut state = LiveState {
+            view: LiveView::Lifecycle,
+            ..LiveState::default()
+        };
+        state.action_started(&OperatorAction::Pause);
+        state.handle_key(KeyCode::Esc);
+        assert!(state.action_notice.as_ref().unwrap().contains("goes on"));
+        state.action_ended(&OperatorAction::Pause);
+        state.view = LiveView::Lifecycle;
+        state.reconcile_required = true;
+        state.set_action_notice("Nobody knows", true, true);
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(state.action_notice.as_deref(), Some("Nobody knows"));
+    }
+
+    /// The window lies over the view, so it has to name what it is about.
+    #[test]
+    fn a_proposal_is_answered_by_name_and_keeps_its_mark() {
+        let proposal = |id: &str| {
+            serde_json::json!({"proposal_id": id, "action": "offer", "state": "pending",
+                "target_agent_id": "00000000-0000-4000-8000-0000000000a2",
+                "include_coordinator": true, "item_count": 3, "approved": [],
+                "expires_at": "2099-01-01T00:00:00Z"})
+        };
+        let mut value = coordination_value();
+        value["pending_proposals"] = serde_json::json!([proposal("p1"), proposal("p2")]);
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let KeyAction::Submit(read) = state.handle_key(KeyCode::Char('h')) else {
+            panic!("the view reads first");
+        };
+        state.apply_action(&read, answer(value.clone()));
+        state.pending_action = None;
+        state.handle_key(KeyCode::Down);
+        // Another one was added above the marked one.
+        value["pending_proposals"] =
+            serde_json::json!([proposal("p0"), proposal("p1"), proposal("p2")]);
+        value["permissions"]["can_accept"] = false.into();
+        state.apply_action(&read, answer(value));
+        assert_eq!(state.selection, 2);
+        let screen = text(&render(&state, 120, 40, true));
+        assert!(
+            screen.contains("to @builder · 3 items and the coordinator role"),
+            "{screen}"
+        );
+
+        assert_eq!(state.handle_key(KeyCode::Char('a')), KeyAction::Continue);
+        assert!(
+            state.coord_form.is_none(),
+            "it does not wait for this agent"
+        );
+        // Whoever offered it can still take it back.
+        assert_eq!(state.handle_key(KeyCode::Char('c')), KeyAction::Continue);
+        let screen = text(&render(&state, 80, 24, true));
+        for part in [
+            "# remote",
+            "@builder",
+            "the coordinator role",
+            "Type CANCEL",
+        ] {
+            assert!(screen.contains(part), "{part}: {screen}");
+        }
+        for key in "CANCEL".chars() {
+            state.handle_key(KeyCode::Char(key));
+        }
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter),
+            KeyAction::Submit(OperatorAction::ProposalRespond { proposal_id, action, .. })
+                if proposal_id == "p2" && action == "cancel"
+        ));
+    }
+
+    #[test]
+    fn a_confirmation_names_what_it_changes() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.update_check = UpdateCheckView::from_value(
+            &serde_json::json!({"available_version": "0.2.0", "current": false}),
+        );
+        state.open_update_confirm();
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("0.2.0"), "{screen}");
+        state.coord = CoordinationView::from_value(&coordination_value());
+        state.departure_target = Some(("c1".into(), "remote".into(), "ops".into()));
+        state.departure = Some(PreviewView {
+            preview_id: String::new(),
+            action: "leave".into(),
+            expires_at: String::new(),
+            items: Vec::new(),
+            unassigned: Vec::new(),
+            item_count: 5,
+            unassigned_count: 4,
+            coordinator_disposition: None,
+            required_approvals: Vec::new(),
+            warnings: Vec::new(),
+            proposal_id: None,
+            successor_agent_id: None,
+        });
+        state.open_leave_confirm(None);
+        let screen = text(&render(&state, 80, 24, true));
+        for part in ["# remote", "ops", "nobody", "4 of 5 items"] {
+            assert!(screen.contains(part), "{part}: {screen}");
+        }
+    }
+
+    /// Someone who confirms a deletion must be able to read all of it.
+    #[test]
+    fn a_long_view_scrolls_and_shows_the_preview_first() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Lifecycle;
+        state.lifecycle = LifecycleStatusView::from_value(&lifecycle_status_value("archived"));
+        state.lifecycle_preview =
+            LifecyclePreviewView::from_value(&lifecycle_preview_value("purge", "archived"));
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("second approver"), "{screen}");
+        assert!(screen.contains("more rows"), "{screen}");
+        assert!(!screen.contains("off-host"), "{screen}");
+        for _ in 0..4 {
+            state.handle_key(KeyCode::PageDown);
+        }
+        let screen = text(&render(&state, 80, 24, true));
+        assert!(screen.contains("off-host"), "{screen}");
+        state.handle_key(KeyCode::Up);
+        assert_eq!(state.view_scroll + 1, state.view_rows.get());
+    }
+
+    #[test]
+    fn the_end_of_a_long_notice_is_visible() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.set_action_notice(
+            format!(
+                "{}https://synthetic.test/END",
+                "approval_required · ".repeat(6)
+            ),
+            true,
+            false,
+        );
+        for (width, height) in [(80, 24), (64, 20)] {
+            let screen = text(&render(&state, width, height, true));
+            assert!(screen.contains("END"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn every_key_bar_fits_into_a_narrow_window() {
+        for view in [
+            LiveView::Coordinator,
+            LiveView::Handover,
+            LiveView::Transfer,
+            LiveView::Join,
+            LiveView::Departure,
+            LiveView::Detach,
+            LiveView::Lifecycle,
+            LiveView::History,
+            LiveView::Wake,
+            LiveView::Updates,
+        ] {
+            let state = LiveState {
+                view,
+                ..LiveState::default()
+            };
+            let screen = text(&render(&state, 64, 20, true));
+            assert!(screen.contains("Esc Close"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_message_keeps_its_lines() {
+        let (body, cut) = sanitize_lines("fn main() {\n\tcall();\u{1b}[2J\r\n}", 100);
+        assert_eq!(
+            (body.as_str(), cut),
+            ("fn main() {\n    call();[2J\n}", false)
+        );
+        assert!(sanitize_lines(&"x".repeat(11), 10).1);
+        assert!(!sanitize_lines(&"x".repeat(10), 10).1);
+    }
+
+    /// The server's number of a channel is not the one used here.
+    #[test]
+    fn a_join_selects_the_channel_that_was_joined() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.hidden_channels.insert("c1".into());
+        let join = OperatorAction::Join {
+            profile: "ops".into(),
+            invitation: "synthetic".into(),
+        };
+        let value = serde_json::json!({"ok": true, "data": {"channel_id": "remote-id"}});
+        assert_eq!(outcome_from_envelope(&join, &value).channel_id, None);
+        let value = serde_json::json!({"ok": true,
+            "data": {"channel_id": "remote-id", "local_channel_id": "c1"}});
+        state.view = LiveView::Join;
+        state.pending_join = Some(("ops".into(), "synthetic".into()));
+        state.apply_action(&join, outcome_from_envelope(&join, &value));
+        assert_eq!(state.selected_channel.as_deref(), Some("c1"));
+        assert!(state.hidden_channels.is_empty());
+    }
+
+    #[test]
+    fn the_read_after_a_change_does_not_hide_its_result() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        let KeyAction::Submit(read) = state.handle_key(KeyCode::Char('h')) else {
+            panic!("the view reads first");
+        };
+        let change = OperatorAction::ProposalRespond {
+            channel: "remote".into(),
+            profile: "ops".into(),
+            proposal_id: "p1".into(),
+            action: "accept".into(),
+        };
+        let told = |message: &str| ActionOutcome {
+            message: message.into(),
+            ..answer(coordination_value())
+        };
+        state.apply_action(&change, told("accepted"));
+        state.apply_action(&read, told("read"));
+        assert_eq!(state.action_notice.as_deref(), Some("accepted"));
+        state.handle_key(KeyCode::Char('r'));
+        state.apply_action(&read, told("read"));
+        assert_eq!(state.action_notice.as_deref(), Some("read"));
+    }
+
+    #[test]
+    fn a_role_is_not_reported_as_a_transfer() {
+        let told = |action: &str, state: &str| {
+            let action = OperatorAction::TransitionApply {
+                channel: "remote".into(),
+                profile: "ops".into(),
+                body: serde_json::json!({"action": action}),
+            };
+            success_message(&action, Some(&serde_json::json!({"state": state})))
+        };
+        assert!(
+            told("release", "committed").starts_with("Release of the coordinator role committed")
+        );
+        assert!(told("request", "pending").contains("waits for approval"));
+        assert!(told("offer", "pending").starts_with("Transfer sent"));
     }
 
     /// What Space selects is the line that is marked, however long the list.

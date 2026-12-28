@@ -1834,7 +1834,8 @@ fn replay_membership(
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some((agent_id, role, visible_from_seq, _state)) = row else {
+    // Whoever left since then needs a new invitation.
+    let Some((agent_id, role, visible_from_seq, _)) = row.filter(|row| row.3 == "active") else {
         return Ok(None);
     };
     let channel = load_channel_access(connection, channel_id, account_id)?;
@@ -3583,7 +3584,17 @@ mod tests {
             let (id, secret) = split(&created.invite);
             redeem(connection, &fixture.member, &id, &secret, now(1_001)).expect("redeem")
         };
-        join(&mut connection, "first");
+        let member = &fixture.member.account_id;
+        let first = invite(&mut connection, &fixture.admin, &channel, member, "first");
+        let used = split(&first.invite);
+        redeem(
+            &mut connection,
+            &fixture.member,
+            &used.0,
+            &used.1,
+            now(1_001),
+        )
+        .expect("redeem");
         connection
             .execute(
                 "UPDATE channel_memberships SET state = 'revoked' WHERE account_id = ?1",
@@ -3591,6 +3602,15 @@ mod tests {
             )
             .unwrap();
         assert!(require_channel_member_read(&connection, &fixture.member, &channel).is_err());
+        // The invitation that was used up does not bring anybody back.
+        let used = redeem(
+            &mut connection,
+            &fixture.member,
+            &used.0,
+            &used.1,
+            now(1_002),
+        );
+        assert!(matches!(used, Err(AuthError::InviteConsumed)), "{used:?}");
         let second = join(&mut connection, "second");
         let access = require_channel_member_read(&connection, &fixture.member, &channel)
             .expect("the new membership counts");

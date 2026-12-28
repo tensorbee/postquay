@@ -73,6 +73,9 @@ impl Saved {
 pub struct Gate {
     permits: Arc<Semaphore>,
     people: Limiter<String>,
+    /// Names nobody has. Apart from the people, so that inventing many of them
+    /// never makes the gate forget the guesses at a real one.
+    nobody: Limiter<String>,
 }
 
 impl Default for Gate {
@@ -80,6 +83,7 @@ impl Default for Gate {
         Self {
             permits: Arc::new(Semaphore::new(AT_ONCE)),
             people: Limiter::new(PERSON_WINDOW),
+            nobody: Limiter::new(PERSON_WINDOW),
         }
     }
 }
@@ -210,7 +214,11 @@ impl Gate {
         let people: Vec<String> = if saved.is_empty() {
             let name: String = typed.trim().chars().take(64).collect();
             let mut nobody = vec![format!("name:{}", name.to_lowercase())];
-            nobody.retain(&mut open);
+            nobody.retain(|name| {
+                let blocked = self.nobody.is_blocked(name);
+                paused |= blocked;
+                !blocked
+            });
             nobody
         } else {
             saved.retain(|entry| open(&key(&entry.org_id, &entry.account_id)));
@@ -223,8 +231,13 @@ impl Gate {
             return Err(AuthError::TooManyAttempts);
         }
         // Counted first: a client that hangs up cannot take its guess back.
+        let counted = if saved.is_empty() {
+            &self.nobody
+        } else {
+            &self.people
+        };
         for person in &people {
-            self.people.failed(person.clone());
+            counted.failed(person.clone());
         }
         let found: Vec<Saved> = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -560,5 +573,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("the turns never came back");
+    }
+
+    /// Names that nobody has are counted apart, or inventing enough of them
+    /// would make room for more guesses at a real one.
+    #[tokio::test]
+    async fn invented_names_do_not_make_room_for_more_guesses() {
+        let gate = Gate::default();
+        let guess = gate.check("Nobody", Vec::new(), typed("anything"), at(0), || false);
+        assert_eq!(guess.await.err(), Some(AuthError::WrongPassword));
+        let name = "name:nobody".to_owned();
+        for _ in 0..9 {
+            gate.nobody.failed(name.clone());
+        }
+        assert!(gate.nobody.is_blocked(&name) && !gate.people.is_blocked(&name));
     }
 }

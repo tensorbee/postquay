@@ -553,7 +553,7 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
 
     tui.send(b"\x1b");
     assert!(
-        tui.wait_text("Closed · no changes", Duration::from_secs(30)),
+        tui.wait_text("Closed", Duration::from_secs(30)),
         "Esc did not return to the channel list: {:?}",
         tui.text()
     );

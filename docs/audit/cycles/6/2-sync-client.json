@@ -1,0 +1,445 @@
+{
+ "summary": "The client side is careful about duplicates, revocation, uncertain outcomes and restart, and most earlier fixes hold in the code. What remains has one common cause: temporary server faults that arrive as an HTTP answer (408, 500, 503) are treated as final or are never followed by another attempt, while an unreachable server is handled well. This delays incoming messages (SC6-001), fails queued messages and uploads that should wait (SC6-002, SC6-003), and leaves queue passes without a successor (SC6-004). Two smaller findings concern IPv6 origins and wakes after a snapshot. All findings come from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "SC6-001",
+   "title": "A catch-up fetch that fails while the hint socket is up is never tried again, so a delivered message stays invisible",
+   "category": "messaging integrity / recovery",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/service.rs: poll_sync (19446, skip when stream_connected and neither hinted nor ready), apply_events_page fallback branch (~19168-19186), apply_snapshot_page fallback branch (~19270-19283), DeferredKind::Sync in resolve_deferred (~17837-17870), daemon_loop deadline branch (~914-919), refuse_for_repair (19291)",
+   "evidence": "poll_sync takes the hint and the ready flag when the fetch is submitted. When the fetch fails, nothing puts them back: a non-200/409/410 page only calls mark_sync_blocked unless Retry-After is present (no such header was found in the server source for these routes); Failed(Remote|InvalidResponse|Unavailable) and Panicked only call mark_sync_blocked; an Err from the journal or from parsing only returns a failure; the 75 s deadline only calls sync_runtime.finish. The comments say 'retried on the next poll' and 'the next tick retries', but poll_sync skips every channel of a profile whose stream is connected. schedule_retry (src/sync.rs:691) would work, because follow_up_sync does not look at the stream state, but these branches do not call it. The existing test a_reconnect_during_a_fetch_asks_for_another_one_at_once (src/service.rs:28707) even asserts that a failed fetch without a new ready leaves no follow-up. refuse_for_repair relies on 'only the baseline tick tries again', which does not run either while the stream is connected.",
+   "reproduction": "1. Sign in, start a remote channel, let the socket connect and catch up. 2. A peer publishes; the hint arrives and one events request goes out. 3. The server answers that request with 500, 503 or 408 (its ordinary routes have a 10 s limit that answers 408 with an empty body), or the profile's worker is busy for more than 75 s. 4. Send nothing else. The cursor is 'blocked', the message is not in the inbox and wakes nobody. Traced in code, not run.",
+   "root_cause": "The hint is consumed at submission instead of at success, and the failure paths rely on a poll that is switched off while the socket is connected.",
+   "impact": "An addressed message can stay unseen, and an agent in `agent wait` not told, until another hint for that channel or the next reconnect. The socket closes when its access token ends (default 900 s), and the reconnect then asks again, so the delay is up to about a quarter of an hour. A transport failure recovers sooner, because the profile goes offline and its return triggers the checks that lead to a new fetch. Nothing is lost on the server.",
+   "recommendation": "Schedule a retry with a capped backoff (sync_runtime.schedule_retry) in every branch that ends a fetch without applying its page, including the deadline and the Err case. Leave out detached and purged channels. In refuse_for_repair, use a long retry instead of stop_follow_up while the stream is connected.",
+   "tradeoffs": "A few more requests to a server that is in trouble; the backoff must be capped and jittered.",
+   "verification": "Unit test: connected stream, take the hint through poll_sync, finish the job with status 500, then 408 with an empty body, then Failed(Remote), then the deadline; each time follow_up_sync must submit another fetch after the backoff. Change the ready=false half of the existing test."
+  },
+  {
+   "id": "SC6-002",
+   "title": "A brief server fault while an upload is reserved, checked, given a session or published fails the message and deletes its files (LC2-02 and PQ-077 incomplete)",
+   "category": "messaging integrity / durability",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/workers.rs: reserve_upload (3956), upload_status (~4045), find_or_start_session (3566), attempt_publish (3746), remote_failure (2919); src/service.rs: PendingUpload::handle_failure (4931-5025)",
+   "evidence": "upload_chunk maps 408, 502, 503 and 504 to Unavailable, with a comment that otherwise the send would fail and its spool copy be released. reserve_upload, upload_status and the session create/heartbeat that precedes each of these steps return remote_failure for the same answers: 503 becomes Remote('queue_full') or Remote('internal_error'), and an empty 408 becomes InvalidResponse. handle_failure ends in self.fail for every other Remote code and for `_`, which marks the row failed (mark_state clears the payload), clears progress and releases the spool files. allow_queue is not looked at. The reserve and session routes go through the bounded server writer (64 places) and answer writer_error_response, whose body says retryable: true. A 500 on a chunk also ends the upload.",
+   "reproduction": "1. `agent send --attach` with allow_queue. 2. Let POST /uploads, GET /uploads/{id} or POST/heartbeat of the session answer 503 queue_full once, or 408 with no body. 3. The outbox row is 'failed', its payload is NULL and the spool copy is removed, although the next attempt would have worked. Traced in code, not run.",
+   "root_cause": "Which server answers are temporary is decided separately in each upload call, and only the chunk and completion steps do it. The service then treats every unknown code as final.",
+   "impact": "A sender who agreed to queueing loses the queued message and its staged copy because the server was busy for a moment, most likely after a server restart when many clients return. The sender sees 'failed' and must send again from the original file. The documented behaviour is that an upload waits like a plain message.",
+   "recommendation": "Classify once, in one helper used by all upload steps and by session start: 408, 429 and 5xx except insufficient_storage are temporary and become Unavailable, so resume_after_break applies. For the publish step keep the receipt-first rule: queue_full is safe to repeat, anything else ambiguous stays uncertain. This does not make the profile offline, so the reason for the rejected part of LC3-03 does not apply.",
+   "tradeoffs": "A server that always answers 500 is tried for about three minutes, and then by the existing rule for consented messages until they expire.",
+   "verification": "UploadFixture tests with 503 queue_full, 503 internal_error, 500 and an empty 408 once on reserve, status, session create, heartbeat and publish: the row stays queued, the file exists, and the next poll finishes. Keep a test that insufficient_storage still fails at once."
+  },
+  {
+   "id": "SC6-003",
+   "title": "A queued message is given up and its text erased when the server only says that it is busy",
+   "category": "messaging integrity / durability",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/workers.rs: attempt_publish (3746-3778), queue_pass (4776-4787); src/service.rs: DeferredKind::Publish with allow_queue (~16100-16135); src/messages.rs: mark_state (1121)",
+   "evidence": "attempt_publish treats 503 queue_full as a definitive refusal, which is right in the sense that nothing was committed. queue_pass then maps every Refused(Remote(code)) without a hold reason to QueueOutcome::Failed, and mark_state sets payload to NULL for 'failed'. The interactive path does the same for a consented send: any failure other than Unavailable, Uncertain or a hold reason becomes 'failed', including a 503 or 500 from the session start that precedes the publish. The server describes queue_full as 'The server write queue is full; retry shortly.' with retryable: true (src/server/db.rs:451-456). The documents say that a documented rejection fails a row; they do not list queue_full as one, and it says nothing about the message.",
+   "reproduction": "1. Queue a message with allow_queue while offline. 2. Reconnect while the server's writer queue is full, so that the publish answers 503 queue_full. 3. The row is 'failed' with result queue_full, its payload is gone, and nothing sends it later. With allow_queue online, one 503 from POST sessions has the same end. Traced in code, not run.",
+   "root_cause": "'Not committed' and 'never to be tried again' are treated as the same thing.",
+   "impact": "A message its sender explicitly asked to keep for up to 24 hours is dropped at the moment the server is under load, for example when many computers reconnect after a restart. It is reported as failed, so it is not silent, but the text cannot be resubmitted because it was erased.",
+   "recommendation": "For consented rows, turn a temporary refusal (queue_full, 429, and 408/5xx from the session start) into Retry and schedule another pass; keep the row queued until it expires. Without consent, keep failing, as a retryable error.",
+   "tradeoffs": "Needs the rescheduling of SC6-004, otherwise the row would wait without a next attempt.",
+   "verification": "queue_pass test: publish answers 503 queue_full once, then 201. Expect Retry with a backoff, the payload still stored, then Accepted. The same for a consented DeferredKind::Publish with Failed(Remote('queue_full'))."
+  },
+  {
+   "id": "SC6-004",
+   "title": "A queue pass that meets a server fault is not repeated, so queued and uncertain messages wait for an unrelated event (SC5-006 incomplete)",
+   "category": "reliability / recovery",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/workers.rs: queue_pass (4639-4808), Blocked::refuse (4557); src/service.rs: background_queue_reconcile (19942), note_queue_pass (20096)",
+   "evidence": "queue_pass asks for another pass (`again`) only when its time is over or a publish got no answer. If the receipt lookup or the session start fails with a code (500, 503) or an empty 408, Blocked::refuse returns Retry, documented as 'tried again later', with unreachable = false. The status stays Connected and again stays None. A published answer that cannot be parsed also gives Retry without again. note_queue_pass does nothing for Retry, and background_queue_reconcile has already removed the due flag. set_profile_connected sets it again only when the profile was not connected before, so a mere reconnect of the hint socket does not.",
+   "reproduction": "1. Leave one consented queued row and one uncertain row. 2. Reconnect; the pass runs, and GET /operations/{id} or POST sessions answers 500 or 503 once. 3. The server recovers at once. No further pass is scheduled while the profile stays connected. Traced in code, not run.",
+   "root_cause": "The next pass is tied to two special cases instead of to the fact that a row was left as Retry.",
+   "impact": "After a single short fault a queued message can wait until it expires after 24 hours, and an uncertain one stays uncertain, unless the profile goes offline and returns, the service restarts, or another send happens to make the profile due.",
+   "recommendation": "When a pass leaves any row as Retry and the profile was not unreachable, return again = QUEUE_BACKOFF, with a growing and capped delay for repeated faults. Do the same when the pass panicked, failed as a whole or could not be submitted.",
+   "tradeoffs": "A small periodic request while the server keeps failing. The delay must grow so that a permanently refused lookup does not repeat every 30 s until expiry.",
+   "verification": "queue_pass test with a lookup that answers 500, and one with a session start that answers 503: `again` must be set. Service test: after such a report reconcile_later holds the profile and the next pass delivers the row."
+  },
+  {
+   "id": "SC6-005",
+   "title": "The hint connection cannot be opened to a server addressed by an IPv6 literal",
+   "category": "functional correctness",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/client/ws.rs: connect (233-248)",
+   "evidence": "The host comes from uri.host(), which for an IPv6 literal keeps its square brackets, and is passed as (host, port).to_socket_addrs(). The standard library parses or resolves the text as given, and '[::1]' is neither an address nor a name. validate_origin accepts such origins; src/client/mod.rs has a test with http://[::1]:8787. The test of stream_url uses only a name and an IPv4 address. The behaviour of the two libraries is from knowledge of their APIs and was not executed here.",
+   "reproduction": "Connect a profile to http://[::1]:8787 or https://[2001:db8::1]. HTTP requests can work, but every socket attempt should end in a transport error before a TCP connection.",
+   "root_cause": "A bracketed URI host is used as a socket address host.",
+   "impact": "Such a client falls back to polling every 30 s, or 120 s when idle, and keeps trying to reconnect. Messages still arrive, late.",
+   "recommendation": "Strip the brackets before the lookup; keep them for the Host header and the TLS handling as the libraries expect.",
+   "tradeoffs": "None of note.",
+   "verification": "Test that connects to a listener on [::1], skipped where IPv6 loopback is missing."
+  },
+  {
+   "id": "SC6-006",
+   "title": "An addressed message that arrives through a snapshot is not recorded as received and wakes nobody",
+   "category": "functional correctness",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium",
+   "location": "src/sync.rs: ingest_snapshot (~1683-1725) compared with the events ingest (~1542-1575); src/service.rs: apply_snapshot_page",
+   "evidence": "The events path calls wake::record_delivery for each newly inserted addressed message and returns it in `addressed`, so that the service asks for a wake. ingest_snapshot discards the result of insert_message, writes no wake record, and SnapshotResult carries no addressed items. The cursor then jumps to the pinned head, so the events route never delivers those messages again. docs/system.md:134 and docs/agents.md:214 say that received and notified are written at ingest and do not exclude snapshots.",
+   "reproduction": "1. Enable a wake for a binding. 2. Let the client's cursor fall below the retained floor (410), or cause two sequence gaps. 3. A peer's question that is still retained and new to this client is stored by the snapshot. `wake status` counts nothing and no launcher starts, although the message is in the inbox. Traced in code, not run.",
+   "root_cause": "The wake stages were added to the events ingest only.",
+   "impact": "An agent that is only started by wakes does not learn of such a question until another addressed message arrives. The inbox itself is right, and snapshots after the first join are rare.",
+   "recommendation": "Record newly stored, still open addressed messages from a repair snapshot as received, and request at most one coalesced wake per binding when the snapshot completes. Leave out the first snapshot after a join. If the omission is intended, document it.",
+   "tradeoffs": "Old questions must not start agents in bulk; the coalescing window and the limit per hour help.",
+   "verification": "Test: 410, then a snapshot with one new question for the bound agent; expect one received record and one wake request. The first snapshot after a join gives none."
+  }
+ ],
+ "strengths": [
+  "Receipt-first handling of unanswered publishes, with stable operation and message IDs across all paths.",
+  "One journal writer, and network work on separate threads per kind of transfer.",
+  "Removals are applied before replay and ingest, and the recorded revision never passes what was complete.",
+  "A sign-in ended by the server is remembered, late reports cannot undo it, and stopped workers cannot touch a newer secret.",
+  "Downloads are hashed before they are shown, and changed cache files are quarantined.",
+  "Wake launchers run without a shell, in their own process group, with limits and cancellation."
+ ],
+ "coverage": [
+  {
+   "module": "SYNC-001",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. PendingUpload waits for the purge and retirement checks and stops when the sign-in is lost. The later tests an_upload_waits_until_the_channel_was_checked and signing_out_during_an_upload_starts_no_new_worker were read."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. One token renewal, and no error body in the file."
+  },
+  {
+   "module": "SYNC-003",
+   "depth": "partial",
+   "note": "The regression test was only located (src/bindings.rs:2225); running_remote_targets was read."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. A closed session is replaced once. Other session faults: see SC6-003 and SC6-004."
+  },
+  {
+   "module": "SYNC-005",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. keep_for_a_late_result and settle_unanswered cover the timeout."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. The receipt is asked after a refused repeat."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. Separate threads for downloads, uploads and histories."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "partial",
+   "note": "Progress is matched by the local id. It has no test of its own, as findings.md says."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. Refusals come before the row says hydrating, and settle_hydration handles a row that is gone."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. quarantine_rows copies staged_files of held drafts, and unreferenced_staged looks at the quarantine."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. The placeholder of a removed message is kept, and an incomplete thread is refused."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "Unreadable tombstone and retirement answers are tried again after 30 s. No test of its own, as findings.md says. The same gap remains for ordinary catch-up fetches: SC6-001."
+  },
+  {
+   "module": "LC2-02",
+   "depth": "partial",
+   "note": "The busy file queue is fixed and its test read. The same loss through a busy server remains: SC6-002."
+  },
+  {
+   "module": "LC2-03",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. "
+  },
+  {
+   "module": "LC2-04",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. mark_unanswered records an unanswered send as uncertain."
+  },
+  {
+   "module": "LC2-05",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. "
+  },
+  {
+   "module": "LC2-06",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. release_settled_uploads was read."
+  },
+  {
+   "module": "PQ-077",
+   "depth": "partial",
+   "note": "Works for an unreachable server. Fails for faults with an answer: SC6-002."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "handle_failure holds refusals and resets not_found once. The start of the test was read. See SC6-002 for the remaining final failures."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. SignIn::while_current guards the stored secret."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. held as grant_revoked."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. A lost sign-in resets the row instead of calling the file corrupt, and a timeout answers the caller while the download goes on."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "The supervisor parks when it has no children, and submit, cancel and stop unpark it. The measurement was not repeated."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. The later version of the test was read."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. The sign-in counter and the stop before store/delete were read."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. add_upload refuses a second upload of one operation."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. An uncertain upload is left to its receipt."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. The rejected part (server faults as offline) is reasonable for the profile state. SC6-002 is about losing the message, not about that state."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. The starting lock serialises session starts."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "Code read, and the start of its test."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. Blocked::refuse decides in one place; the start of the test was read."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "full",
+   "note": "Works, test read. That test also asserts that a failed fetch without a new ready is not repeated, which is SC6-001."
+  },
+  {
+   "module": "LC3-03",
+   "depth": "full",
+   "note": "See SC3-005."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. ended_by_server keeps the reason over a restart."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "Code and most of the test read. 429 and 5xx are tried again."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. quarantine_regression resets both retirement revisions."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. "
+  },
+  {
+   "module": "LC4-03",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. PQ-082 has the same test."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. The recorded revision is that of the complete part only."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "not_read",
+   "note": "The fix is on the server and was not traced."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "full",
+   "note": "Code and the start or all of the named regression test read; the test would fail with the old behaviour. "
+  },
+  {
+   "module": "SC5-004",
+   "depth": "partial",
+   "note": "refused_twice names the reason; the cases of the test were read."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. prepare_queue_entries leaves out queued rows with files."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Code and test read. The limit and the backoff after an unanswered send work. A pass that ends in Retry for a server fault is not scheduled again: SC6-004."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "supervise keeps an ended launcher's group until it is empty or the limit is reached. The test was located, not read."
+  },
+  {
+   "module": "ARCH5-002",
+   "depth": "partial",
+   "note": "Same as SC5-006."
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "partial",
+   "note": "Code read; its regression test was not read. Own thread, 40 s and 32 MiB in read_thread."
+  },
+  {
+   "module": "LC4-04, LC5-01, LC5-03, LC5-04",
+   "depth": "not_read",
+   "note": "The order of wake cancellation and the local delivery records were not verified in this pass."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Most production code read. Not read: about 2959-3150 (create, join, reconcile) and 3349-3458 (transitions, account leave). Tests: selected ones."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests only listed."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "ws.rs production code in full; http.rs in large parts; mod.rs 1-290; credential.rs 1-200. Parts of the ureq implementation and most tests not read."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "Production code in full, one test read."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Production code in full, tests not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 1-278 read; tests only by name."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Production code read except about lines 745-860 (session start and report application)."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "About two thirds of the production code read; roster labels, totals and the size limit not."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "Reservation, staging, release and sweep read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "The remote paths: daemon loop, uploads, hydration, resolve, status, sync, purge, retirement and queue passes. Local commands, adoption and much of dispatch were not read."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox, hold, resubmit and reconciliation functions."
+  },
+  {
+   "module": "src/server/",
+   "depth": "partial",
+   "note": "Only the hint stream, the events route, timeouts and the writer's errors, to know what the client receives."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "findings.md and evidence.md read. changes.diff was only searched; baseline.md and coverage.md not read."
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands (sed, grep, cat, ls, awk, wc) on the checkout.",
+  "Search for Retry-After in the server source: none found on the events or snapshot error paths.",
+  "Search for callers of background_sync: only at service start.",
+  "Search for queue_full in docs: no mention found.",
+  "The report was parsed as JSON and compared with the required fields and values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, and no test was executed; reproductions are traced, not observed.",
+  "No network, git, docker or processes were used, so timing and load behaviour were not measured.",
+  "That a regression test can fail was judged by reading; for entries marked partial the test was often not read.",
+  "How often the server answers 408, 500 or 503 in practice is not known.",
+  "SC6-005 depends on the behaviour of two libraries that was not executed.",
+  "Some long command outputs were saved by the tool harness outside the checkout; those files were not opened, and the parts were read again from the checkout.",
+  "A short script that generated this report was written next to it and removed again; no other file was created or changed."
+ ],
+ "release_blockers": []
+}

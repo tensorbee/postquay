@@ -2916,6 +2916,19 @@ fn refused_twice(response: &HttpResponse) -> WorkerFailure {
     }
 }
 
+/// A failure that says nothing about the request itself, so the same request may
+/// work a moment later.
+pub fn is_passing(failure: &WorkerFailure) -> bool {
+    match failure {
+        WorkerFailure::Unavailable | WorkerFailure::InvalidResponse => true,
+        WorkerFailure::Remote(code) => matches!(
+            code.as_str(),
+            "queue_full" | "internal_error" | "too_many_attempts" | "shutdown_timeout"
+        ),
+        _ => false,
+    }
+}
+
 fn remote_failure(response: &HttpResponse) -> WorkerFailure {
     let error = response.body.get("error");
     let code = error
@@ -2923,6 +2936,9 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
         .and_then(Value::as_str)
         .unwrap_or_default();
     match code {
+        // Not our server's own words, so most likely from a proxy in front of a
+        // server that is starting or busy.
+        "" if matches!(response.status, 408 | 429 | 500 | 502..=504) => WorkerFailure::Unavailable,
         "" => WorkerFailure::InvalidResponse,
         "device_revoked" | "grant_revoked" | "refresh_reuse" | "account_disabled" => {
             WorkerFailure::GrantRevoked
@@ -3733,6 +3749,11 @@ fn parse_published(response: &HttpResponse) -> Result<(String, i64, bool), Worke
     ))
 }
 
+/// The server took the message, so an answer nobody can read leaves it uncertain.
+fn read_published(response: &HttpResponse) -> Result<(String, i64, bool), WorkerFailure> {
+    parse_published(response).map_err(|_| WorkerFailure::Uncertain)
+}
+
 /// One publish attempt. A response is definitive only when it is a 2xx or
 /// carries a server `error.code`. A transport error, or a response without a
 /// server code (for example a 502 or 504 from a proxy), may follow a commit and
@@ -3808,7 +3829,7 @@ fn publish_message(
         &request.channel_id,
         &publish_body(request, &session_id),
     ) {
-        PublishAttempt::Published(response) => parse_published(&response),
+        PublishAttempt::Published(response) => read_published(&response),
         PublishAttempt::Refused(WorkerFailure::Remote(code)) if code == "session_closed" => {
             let session_id = renew_session(
                 cache,
@@ -3828,7 +3849,7 @@ fn publish_message(
                 &request.channel_id,
                 &publish_body(request, &session_id),
             ) {
-                PublishAttempt::Published(response) => parse_published(&response),
+                PublishAttempt::Published(response) => read_published(&response),
                 PublishAttempt::Refused(failure) => Err(failure),
                 PublishAttempt::Ambiguous => reconcile_publish(
                     cache,
@@ -3902,7 +3923,7 @@ fn reconcile_publish(
             &request.channel_id,
             &publish_body(request, &session_id),
         ) {
-            PublishAttempt::Published(response) => return parse_published(&response),
+            PublishAttempt::Published(response) => return read_published(&response),
             PublishAttempt::Refused(WorkerFailure::Remote(code))
                 if code == "session_closed" && !session_refreshed =>
             {
@@ -4625,7 +4646,7 @@ fn read_thread(
 /// How long one queue pass may start new rows.
 const QUEUE_PASS: Duration = Duration::from_secs(10);
 /// How long the queue rests after a send that got no answer.
-const QUEUE_BACKOFF: Duration = Duration::from_secs(30);
+pub const QUEUE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Reconcile queued and uncertain rows in one worker job. Each row first reads
 /// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
@@ -4647,6 +4668,8 @@ fn queue_pass(
 ) -> (Vec<QueueOutcome>, WorkerStatus, Option<Duration>) {
     let started = Instant::now();
     let mut again = None;
+    // A lookup or a session failed only for the moment.
+    let mut passing = false;
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut status = WorkerStatus::Connected;
     let mut blocked = Blocked::default();
@@ -4717,6 +4740,7 @@ fn queue_pass(
                 ) {
                     Ok(session_id) => session_id,
                     Err(failure) => {
+                        passing |= is_passing(&failure);
                         merge_status(&mut status, &failure);
                         outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
                         continue;
@@ -4754,6 +4778,7 @@ fn queue_pass(
                             &publish_body(request, &session_id),
                         ),
                         Err(failure) => {
+                            passing |= is_passing(&failure);
                             merge_status(&mut status, &failure);
                             outcomes.push(blocked.refuse(operation_id, channel_id, &failure));
                             continue;
@@ -4769,10 +4794,17 @@ fn queue_pass(
                             replayed,
                         }),
                         Err(failure) => {
+                            passing = true;
                             merge_status(&mut status, &failure);
                             outcomes.push(QueueOutcome::Retry { operation_id });
                         }
                     },
+                    // Not written, and the server has too much to do already.
+                    PublishAttempt::Refused(failure) if is_passing(&failure) => {
+                        again = Some(QUEUE_BACKOFF);
+                        merge_status(&mut status, &failure);
+                        outcomes.push(QueueOutcome::Retry { operation_id });
+                    }
                     PublishAttempt::Refused(failure) => {
                         merge_status(&mut status, &failure);
                         match (&failure, held_reason(&failure)) {
@@ -4794,6 +4826,7 @@ fn queue_pass(
             Err(failure) => {
                 // Only the lookup was refused, so the message may have arrived.
                 // Without consent nothing but its receipt can settle it.
+                passing |= is_passing(&failure);
                 merge_status(&mut status, &failure);
                 let refused = blocked.refuse(operation_id.clone(), channel_id, &failure);
                 outcomes.push(if entry.allow_queue {
@@ -4804,6 +4837,7 @@ fn queue_pass(
             }
         }
     }
+    let again = again.or(passing.then_some(QUEUE_BACKOFF));
     (outcomes, status, again)
 }
 
@@ -7021,6 +7055,80 @@ mod tests {
                 .collect();
             assert_eq!(kinds, [first, "retry", "retry"]);
         }
+    }
+
+    #[test]
+    fn a_passing_failure_keeps_a_queued_message_for_the_next_pass() {
+        let entries = [1, 2].map(|index| {
+            let operation = format!("00000000-0000-4000-8000-0000000000f{index}");
+            queue_entry(&operation, true, Some(replay_request(&operation)))
+        });
+        let store = crate::client::credential::MemoryStore::new();
+        let empty = |status| HttpResponse {
+            status,
+            retry_after: None,
+            body: Value::Null,
+        };
+        type Lookup = fn() -> Result<HttpResponse, ClientError>;
+        for fetch in [lookup_missing as Lookup, || {
+            Ok(refused_response(500, "internal_error"))
+        }] {
+            let remote = ScriptedRemote {
+                fetch: Some(fetch),
+                session: scripted_session(),
+                publish: Some(|_| Ok(refused_response(503, "queue_full"))),
+                ..ScriptedRemote::default()
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let (outcomes, status, next) = queue_pass(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                &entries,
+                QUEUE_PASS,
+            );
+            assert_eq!(next, Some(QUEUE_BACKOFF));
+            assert_eq!(status, WorkerStatus::Connected);
+            assert!(remote.publishes.load(Ordering::SeqCst) <= 1);
+            let kept = |outcome: &QueueOutcome| matches!(outcome, QueueOutcome::Retry { .. });
+            assert!(outcomes.iter().all(kept), "{outcomes:?}");
+        }
+        // A proxy speaks for a server that is away. Our own refusals are final.
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert_eq!(remote_failure(&empty(status)), WorkerFailure::Unavailable);
+        }
+        assert_eq!(remote_failure(&empty(400)), WorkerFailure::InvalidResponse);
+        for code in ["insufficient_storage", "unavailable", "not_found"] {
+            assert!(!is_passing(&remote_failure(&refused_response(503, code))));
+        }
+    }
+
+    #[test]
+    fn a_send_that_was_taken_is_not_failed_for_an_unreadable_answer() {
+        let remote = ScriptedRemote {
+            session: scripted_session(),
+            publish: Some(|_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: Value::Null,
+                })
+            }),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let sent = publish_message(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &replay_request("00000000-0000-4000-8000-0000000000f1"),
+        );
+        assert_eq!(sent, Err(WorkerFailure::Uncertain));
     }
 
     #[test]

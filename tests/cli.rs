@@ -1829,3 +1829,17 @@ fn json_output_never_waits_for_somebody_at_a_terminal() {
         assert_eq!(answer["error"]["code"], code, "{line}");
     }
 }
+
+/// A file name of another system may not be text. That is refused, not a crash.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_argument_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["thread".as_ref(), std::ffi::OsStr::from_bytes(b"\xff\xfe")])
+        .output()
+        .expect("run");
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(told.contains("invalid_request"), "{output:?}");
+}

@@ -216,7 +216,10 @@ test('a page catches up when it connects, and once for a burst of hints', async 
   // Sent after the messages were read and before the live connection was there.
   found = [written(2, 'second words')]
   Feed.last.onopen?.()
-  await screen.findByText(/second words/)
+  await screen.findByRole('button', { name: /Synthetic 2/ })
+  // What somebody is reading stays, although the new one is now the first.
+  expect(screen.getByText(/first words/)).toBeTruthy()
+  expect(screen.queryByText(/second words/)).toBeNull()
 
   const reads = () => asked.filter((path) => path.includes('/messages')).length
   await waitFor(() => expect(reads()).toBe(2))
@@ -294,4 +297,67 @@ test.each([
   })
   render(<Approve id="p1" me={me} state={state} />)
   await screen.findByText(words)
+})
+
+test('what cannot be undone is asked first and says what stops', async () => {
+  answers['GET /computers'] = () => ({
+    computers: [
+      {
+        device_id: 'd1',
+        name: 'Web browser',
+        platform: 'web',
+        last_seen_at: '2026-01-01T00:00:00Z',
+        mine: true,
+        person: 'Alex',
+      },
+    ],
+  })
+  answers['GET /keys'] = () => ({
+    keys: [
+      {
+        key_id: 'k1',
+        person: 'Alex',
+        label: 'nightly build',
+        expires_at: '2099-01-01T00:00:00Z',
+        last_used_at: null,
+      },
+    ],
+  })
+  answers['GET /people'] = () => ({ people: [] })
+  answers['DELETE /keys/k1'] = () => ({})
+  render(<Computers me={me} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Turn off nightly build' }))
+  await screen.findByRole('dialog', { name: 'Turn off nightly build?' })
+  expect(asked).not.toContain('DELETE /keys/k1')
+  await isAccessible()
+  press('Turn off')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out Web browser' }))
+  await screen.findByText(/ends every web session/)
+  await isAccessible()
+})
+
+test('a page that nobody sees gives its connection back', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 0, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [],
+    next_after_seq: 0,
+    visible_from_seq: 1,
+    head_seq: 0,
+    retention_revision: 0,
+    has_more: false,
+  })
+  const before = Feed.last
+  render(<Channels />)
+  await waitFor(() => expect(Feed.last).not.toBe(before))
+  const first = Feed.last
+  const closed = vi.spyOn(first, 'close')
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+  fireEvent(document, new Event('visibilitychange'))
+  expect(closed).toHaveBeenCalled()
+  hidden.mockReturnValue(false)
+  fireEvent(document, new Event('visibilitychange'))
+  expect(Feed.last).not.toBe(first)
+  hidden.mockRestore()
 })

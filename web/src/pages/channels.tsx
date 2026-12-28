@@ -279,7 +279,12 @@ function ChannelView({
   const threads = useMemo(() => groupThreads(messages), [messages])
   const [chosen, setChosen] = useState<string>()
   const [reading, setReading] = useState(false)
-  const thread = threads.find((entry) => entry.id === chosen) ?? threads[0]
+  // Keep showing the first conversation when a message moves another one above.
+  const shown = useRef<string>(undefined)
+  const thread = threads.find((entry) => entry.id === (chosen ?? shown.current)) ?? threads[0]
+  useEffect(() => {
+    shown.current = thread?.id
+  }, [thread?.id])
   // On a narrow screen the list and the conversation replace each other. The
   // keyboard follows, or it would be left on something that is no longer shown.
   const pane = useRef<HTMLDivElement>(null)

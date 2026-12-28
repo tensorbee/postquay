@@ -1287,7 +1287,15 @@ fn updates_check(install: &InstallRecordRead, root: Option<&Path>) -> Check {
             continue;
         };
         match read_update_word(&path, key) {
-            Some(word) => parts.push(format!("{label} {word}")),
+            Some(word) => {
+                if key == "phase"
+                    && !matches!(word.as_str(), "committed" | "failed" | "rolled_back")
+                {
+                    status = CheckStatus::Warn;
+                    code = Some("update_unfinished");
+                }
+                parts.push(format!("{label} {word}"));
+            }
             None => {
                 status = CheckStatus::Warn;
                 code = Some("update_invalid");

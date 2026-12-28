@@ -1,3 +1,4 @@
+import { Confirm } from '@/components/confirm'
 import { useState } from 'react'
 import { Page, Row, Rows, Section } from '@/components/layout'
 import { AccountName, PasswordField, PasswordForm } from '@/components/password'
@@ -58,6 +59,7 @@ export function Settings({
   onChanged: () => Promise<void>
 }) {
   const passkeys = useData<{ passkeys: Passkey[] }>('/passkeys')
+  const [removing, setRemoving] = useState<Passkey>()
   const [name, setName] = useState(me.organisation)
   const [saved, setSaved] = useState(false)
   const keys = useAction()
@@ -119,7 +121,27 @@ export function Settings({
           ) : null
         }
       >
-        <Problem>{keys.error ?? passkeys.error}</Problem>
+        <Problem>{removing ? undefined : (keys.error ?? passkeys.error)}</Problem>
+        <Confirm
+          open={removing !== undefined}
+          title={`Remove ${removing?.label ?? ''}?`}
+          description="It no longer signs you in, and every browser it signed in is signed out now."
+          action="Remove"
+          busy={keys.busy}
+          error={keys.error}
+          onClose={() => {
+            keys.clear()
+            setRemoving(undefined)
+          }}
+          onConfirm={() => {
+            if (!removing) return
+            void keys.run(async () => {
+              await api('DELETE', `/passkeys/${removing.passkey_id}`)
+              setRemoving((now) => (now === removing ? undefined : now))
+              await Promise.all([passkeys.reload(), onChanged()])
+            })
+          }}
+        />
         {state.passkeys_work ? null : (
           <p className="text-quiet">Passkeys need an https:// address with a name, not a number.</p>
         )}
@@ -154,12 +176,10 @@ export function Settings({
                       size="small"
                       disabled={keys.busy}
                       aria-label={`Remove ${passkey.label}`}
-                      onClick={() =>
-                        void keys.run(async () => {
-                          await api('DELETE', `/passkeys/${passkey.passkey_id}`)
-                          await Promise.all([passkeys.reload(), onChanged()])
-                        })
-                      }
+                      onClick={() => {
+                        keys.clear()
+                        setRemoving(passkey)
+                      }}
                     >
                       Remove
                     </Button>

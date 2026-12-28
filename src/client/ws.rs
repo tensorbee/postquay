@@ -242,7 +242,8 @@ impl StreamClient for TungsteniteStreamClient {
             } else {
                 80
             });
-        let addresses: Vec<SocketAddr> = (host.as_str(), port)
+        // An IPv6 address stands in brackets in a URL, and only there.
+        let addresses: Vec<SocketAddr> = (host.trim_matches(['[', ']']), port)
             .to_socket_addrs()
             .map_err(|_| StreamError::transport(ClientError::ServiceUnavailable))?
             .collect();
@@ -764,5 +765,27 @@ mod tests {
             stream_url("ftp://x").unwrap_err(),
             ClientError::InvalidOrigin
         );
+    }
+
+    #[test]
+    fn an_ipv6_address_can_be_reached() {
+        // Not every machine has IPv6.
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let address = listener.local_addr().expect("address");
+        let accepted = std::thread::spawn(move || listener.accept().is_ok());
+        let short = Duration::from_millis(500);
+        let client = TungsteniteStreamClient::with_timeouts(short, short);
+        assert!(
+            client
+                .connect(&format!("http://{address}"), "pqa_SYNTHETIC")
+                .is_err()
+        );
+        // Wakes the listener if nobody came.
+        let came = accepted.is_finished();
+        let _ = TcpStream::connect(address);
+        let _ = accepted.join();
+        assert!(came, "no connection was made");
     }
 }

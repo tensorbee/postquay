@@ -265,6 +265,8 @@ enum HistoryCommand {
         channel: String,
         scope: String,
         enabled: bool,
+        /// Change the server policy that is there instead of granting a new one.
+        update: bool,
         older_than_seconds: Option<u64>,
         interval_seconds: Option<u64>,
         max_batch_threads: Option<i64>,
@@ -1876,6 +1878,7 @@ fn route_history(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::unsupported());
     }
     match args {
+        [] => Route::Failure(ErrorBody::missing_command()),
         [policy, status, rest @ ..] if policy == "policy" && status == "status" => {
             let mut profile: Option<String> = None;
             let mut channel: Option<String> = None;
@@ -1923,6 +1926,7 @@ fn route_history(args: &[String]) -> Route {
             let mut channel: Option<String> = None;
             let mut scope: Option<String> = None;
             let mut enable = false;
+            let mut update = false;
             let mut disable = false;
             let mut older_than: Option<u64> = None;
             let mut interval: Option<u64> = None;
@@ -1968,6 +1972,13 @@ fn route_history(args: &[String]) -> Route {
                             return Route::Failure(ErrorBody::unsupported());
                         }
                         enable = true;
+                        index += 1;
+                    }
+                    "--update" => {
+                        if update {
+                            return Route::Failure(ErrorBody::unsupported());
+                        }
+                        update = true;
                         index += 1;
                     }
                     "--disable" => {
@@ -2055,7 +2066,9 @@ fn route_history(args: &[String]) -> Route {
                 return Route::Failure(ErrorBody::json_required());
             }
             // `--interval off` belongs to a policy that is being disabled.
-            if enable == disable || (enable && interval == Some(0)) {
+            if [enable, update, disable].iter().filter(|set| **set).count() != 1
+                || (!disable && interval == Some(0))
+            {
                 return Route::Failure(ErrorBody::invalid_request());
             }
             let (Some(channel), Some(scope)) = (channel, scope) else {
@@ -2067,11 +2080,16 @@ fn route_history(args: &[String]) -> Route {
             if scope == "server" && profile.is_none() {
                 return Route::Failure(ErrorBody::invalid_request());
             }
+            // A local policy has no expiry and no phrase, and `--enable` changes it.
+            if scope == "local" && (update || expires_in.is_some() || confirm.is_some()) {
+                return Route::Failure(ErrorBody::invalid_request());
+            }
             Route::History(HistoryCommand::Policy {
                 profile,
                 channel,
                 scope,
-                enabled: enable,
+                enabled: !disable,
+                update,
                 older_than_seconds: older_than,
                 interval_seconds: interval,
                 max_batch_threads: max_batch,
@@ -2403,6 +2421,7 @@ fn route_wake(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::unsupported());
     }
     match args {
+        [] => Route::Failure(ErrorBody::missing_command()),
         [status, rest @ ..] if status == "status" => {
             let mut binding: Option<String> = None;
             let mut channel: Option<String> = None;
@@ -3699,6 +3718,7 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             channel,
             scope,
             enabled,
+            update,
             older_than_seconds,
             interval_seconds,
             max_batch_threads,
@@ -3716,7 +3736,7 @@ fn history_command(command: HistoryCommand) -> ExitCode {
             max_batch_bytes,
             expires_in_seconds,
             confirm.as_deref(),
-            None,
+            update.then_some("update"),
         )),
         HistoryCommand::PolicyStatus { profile, channel } => {
             service_result(service::history_policy_status(profile.as_deref(), &channel))
@@ -3853,18 +3873,34 @@ fn failure(error: ErrorBody) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// The arguments of this program, or `None` when one of them is not text.
+pub fn own_arguments() -> Option<Vec<String>> {
+    std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.into_string().ok())
+        .collect()
+}
+
+/// Answer arguments that are not text. They are not repeated, as they may be
+/// anything.
+pub fn refuse_arguments() -> ExitCode {
+    let mut error = ErrorBody::invalid_request();
+    error.description = "An argument is not valid UTF-8 text. Nothing was done.".to_owned();
+    failure(error)
+}
+
 /// Whether a person reads this output. Programs, agents and `--json` always
 /// get the one-line envelope on standard output.
 fn for_a_person() -> bool {
     io::stdout().is_terminal()
         && session::read_handle().is_none()
-        && !wants_json(&std::env::args().skip(1).collect::<Vec<_>>())
+        && !wants_json(&own_arguments().unwrap_or_default())
 }
 
 /// Whether somebody can answer a question here. A program that asked for JSON
 /// may have a terminal too, and would wait for ever.
 fn may_ask() -> bool {
-    io::stdin().is_terminal() && !wants_json(&std::env::args().skip(1).collect::<Vec<_>>())
+    io::stdin().is_terminal() && !wants_json(&own_arguments().unwrap_or_default())
 }
 
 /// What follows `run` belongs to the program it names.
@@ -3882,21 +3918,30 @@ fn print_failure(envelope: &serde_json::Value) {
 }
 
 /// One refusal in plain words, with its code for looking it up.
+/// Text from somewhere else, for a terminal: without what would control it.
+fn shown(text: &str) -> String {
+    crate::tui::sanitize(text, 2_000)
+}
+
 fn explain(envelope: &serde_json::Value) -> String {
     let error = &envelope["error"];
     let text = |name: &str| error[name].as_str().unwrap_or_default();
-    let mut lines = vec![format!("{} ({})", text("description"), text("code"))];
+    let mut lines = vec![format!(
+        "{} ({})",
+        shown(text("description")),
+        shown(text("code"))
+    )];
     if let Some(operation) = error["operation_id"].as_str() {
         lines.push(format!("Operation: {operation}"));
     }
     if let Some(details) = error["details"].as_object() {
         // The approval address has a message of its own.
-        let shown = details.iter().filter(|(name, _)| *name != "approval_url");
-        lines.extend(shown.map(|(name, value)| {
+        let listed = details.iter().filter(|(name, _)| *name != "approval_url");
+        lines.extend(listed.map(|(name, value)| {
             let value = value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_owned);
-            format!("{}: {value}", name.replace('_', " "))
+            format!("{}: {}", name.replace('_', " "), shown(&value))
         }));
     }
     lines.join("\n")
@@ -4516,8 +4561,7 @@ fn channel_join(profile: &str, from_stdin: bool, yes: bool) -> ExitCode {
     let field = |key: &str| {
         data.get(key)
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned()
+            .map_or_else(|| "unknown".to_owned(), shown)
     };
     eprintln!(
         "Join {} ({}) on {} at {} as agent {}.",
@@ -5778,11 +5822,17 @@ All commands:
                                 the uniform 404 (exit 3). It requires a
                                 human administrator role.
   postquay history policy --channel NAME_OR_ID [--profile NAME]
-                --scope local|server (--enable|--disable) [--older-than AGE]
+                --scope local|server (--enable|--update|--disable)
+                [--older-than AGE]
                 [--interval daily|weekly|off] [--max-batch N]
                 [--expires-in DAYS] [--confirm PHRASE] --json
                                 Enable, update or disable one local or server
-                                standing retention policy. Both scopes default
+                                standing retention policy. For a server policy,
+                                --enable grants a new one with the defaults for
+                                what is not named, and --update keeps what is
+                                not named, the grantor and the expiry. A local
+                                one is changed with --enable and takes neither
+                                --expires-in nor --confirm. Both scopes default
                                 off and a local rule is never promoted to server
                                 scope. Local scope stays within the 2 s budget
                                 and reads the local journal; server scope is
@@ -6994,6 +7044,48 @@ mod tests {
             Route::Failure(error) if error.code == "operator_forbidden"
         ));
         assert!(help().contains("postquay job status JOB_ID [--profile NAME] --json"));
+    }
+
+    #[test]
+    fn a_policy_can_be_updated_and_a_local_one_takes_no_server_options() {
+        let policy = |rest: &str| {
+            let words = format!("history policy --channel pilot {rest} --json");
+            route(&args(&words.split(' ').collect::<Vec<_>>()), false)
+        };
+        assert!(matches!(
+            policy("--scope server --profile eng --update --older-than 30d --confirm X"),
+            Route::History(HistoryCommand::Policy { update: true, .. })
+        ));
+        for refused in [
+            "--scope local --update --older-than 30d",
+            "--scope local --enable --older-than 30d --expires-in 30",
+            "--scope local --enable --older-than 30d --confirm X",
+            "--scope server --profile eng --update --enable --older-than 30d --confirm X",
+        ] {
+            assert!(matches!(policy(refused), Route::Failure(_)), "{refused}");
+        }
+        for family in ["history", "wake"] {
+            assert!(matches!(
+                route(&args(&[family]), false),
+                Route::Failure(error) if error.code == "missing_command"
+            ));
+        }
+    }
+
+    /// A server is not trusted with the terminal of the person who reads this.
+    #[test]
+    fn a_refusal_cannot_control_the_terminal() {
+        let told = explain(&serde_json::json!({
+            "ok": false,
+            "error": {"code": "bad\u{1b}[2J", "description": "a\u{1b}]0;title\u{7}b",
+                      "details": {"name": "c\u{9b}31md"}},
+        }));
+        let escapes = |text: &str| {
+            text.chars()
+                .any(|character| character.is_control() && character != '\n')
+        };
+        assert!(!escapes(&told), "{told:?}");
+        assert!(!escapes(&shown("\u{1b}[1mname")));
     }
 
     #[test]

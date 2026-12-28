@@ -688,7 +688,8 @@ fn local_preview_inner(
         &mut facts.effects_in_progress,
     )?;
     collect(
-        "SELECT message_id FROM claim_effect_intents WHERE channel_id = ?1 AND phase = 'uncertain'",
+        "SELECT message_id FROM claim_effect_intents
+         WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
         &mut facts.effects_uncertain,
     )?;
     // A queued, uncertain or held reply protects the parent's whole thread even

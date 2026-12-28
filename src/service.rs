@@ -639,6 +639,7 @@ fn daemon_loop(
     // before any batch row exists. Other channel mutations are refused while an
     // entry is present (F-055, S5-R3).
     let mut active_imports: HashSet<String> = HashSet::new();
+    let mut accept_failure = None;
     loop {
         // F-051: apply supervisor reports here. The supervisor never opens the
         // journal; this thread alone writes the wake outcome.
@@ -881,7 +882,8 @@ fn daemon_loop(
         // The accepting thread is the only place that can fail to accept. If
         // it died, stop instead of serving forever without new clients.
         if let Some(error) = accept.take_failure() {
-            return Err(error.into());
+            accept_failure = Some(error);
+            break;
         }
         let mut index = 0;
         while index < pending.len() {
@@ -914,8 +916,9 @@ fn daemon_loop(
                 match &entry.deferred.kind {
                     DeferredKind::Sync { channel_id, .. } => {
                         // A timed-out catch-up job releases the single-flight
-                        // slot; the next tick retries from the persisted cursor.
+                        // slot and is tried again from the persisted cursor.
                         sync_runtime.finish(channel_id);
+                        sync_runtime.retry_fetch(channel_id);
                     }
                     DeferredKind::Tombstone { channel_id, .. } => {
                         // A timed-out probe is inconclusive; keep it due.
@@ -1294,7 +1297,7 @@ fn daemon_loop(
         };
         answer(connection, failure(request_id, error));
     }
-    Ok(())
+    accept_failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
 /// One local command: what it asks, and where its answer goes.
@@ -1351,6 +1354,10 @@ impl Attendants {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn waiting(&self) -> usize {
+        self.state().waiting.len()
     }
 
     /// Beyond the limit the caller does the work, which slows new clients down
@@ -1527,7 +1534,12 @@ impl AcceptLoop {
                                             Some(value.get("request_id")?.as_str()?.to_owned())
                                         })
                                         .unwrap_or_else(domain::request_id);
-                                    return answer(connection, failure(id, too_many_calls()));
+                                    // While many still wait to hear that, one more
+                                    // only finds the line closed.
+                                    if ANSWERING.waiting() < MAX_SLOW_CLIENTS {
+                                        answer(connection, failure(id, too_many_calls()));
+                                    }
+                                    return;
                                 };
                                 connection.keep(Box::new(seat));
                                 let _ = connections.send(Call {
@@ -3273,6 +3285,7 @@ enum DeferredKind {
     /// One uncertain-effect resolution (F-033).
     EffectResolve {
         effect_id: String,
+        resolution: String,
     },
     /// One bounded coordination read (F-034).
     Coordination {
@@ -4993,7 +5006,9 @@ impl PendingUpload {
                 self.fail(journal, files, spool_dir, &code);
                 true
             }
-            WorkerFailure::Unavailable => self.resume_after_break(journal, files, spool_dir),
+            failure if crate::workers::is_passing(&failure) => {
+                self.resume_after_break(journal, files, spool_dir)
+            }
             WorkerFailure::Uncertain => {
                 // The publish may have committed; the receipt reconciliation
                 // settles it and keeps the spool copy (S5-R4).
@@ -13746,6 +13761,7 @@ fn effect_resolve_command(
             request_id: request_id.to_owned(),
             kind: DeferredKind::EffectResolve {
                 effect_id: effect_id.to_owned(),
+                resolution: resolution.to_owned(),
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -15683,9 +15699,10 @@ fn resolve_deferred(
             match report.outcome {
                 WorkerOutcome::Joined(membership) => {
                     match complete_join(journal, &row, &membership) {
-                        Ok(()) => success(
+                        Ok(local_channel_id) => success(
                             request_id,
                             json!({
+                                "local_channel_id": local_channel_id,
                                 "channel_id": membership.channel_id,
                                 "channel": membership.name,
                                 "profile": row.name,
@@ -16039,6 +16056,7 @@ fn resolve_deferred(
                 report.last_sync.as_deref(),
                 wake,
             ) {
+                sync_runtime.reconcile_due.insert(profile_id);
                 return failure(request_id, error);
             }
             match report.outcome {
@@ -16057,6 +16075,7 @@ fn resolve_deferred(
                         &operation_id,
                         seq,
                     ) {
+                        sync_runtime.reconcile_due.insert(profile_id);
                         return failure(request_id, error);
                     }
                     // F-051: a committed remote reply records `handled` for the
@@ -16098,8 +16117,10 @@ fn resolve_deferred(
                     sync_runtime.reconcile_due.insert(profile_id.clone());
                     failure(request_id, ErrorBody::uncertain_outcome())
                 }
-                WorkerOutcome::Failed(WorkerFailure::Unavailable) if allow_queue => {
-                    // The request never reached the server. The consented row
+                WorkerOutcome::Failed(passing)
+                    if allow_queue && crate::workers::is_passing(&passing) =>
+                {
+                    // The server did not take the message. The consented row
                     // stays queued and expires on its own deadline.
                     sync_runtime.reconcile_due.insert(profile_id.clone());
                     match messages::receipt_for_owner(
@@ -16241,18 +16262,23 @@ fn resolve_deferred(
                 report.last_sync.as_deref(),
                 wake,
             ) {
+                sync_runtime.reconcile_due.insert(profile_id);
                 return failure(request_id, error);
             }
             match report.outcome {
                 WorkerOutcome::QueueReconciled { outcomes, again } => {
                     note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
                     if let Err(error) = apply_queue_outcomes(journal, &outcomes) {
+                        sync_runtime.reconcile_due.insert(profile_id);
                         return failure(request_id, error);
                     }
                 }
                 // A failed or panicked pass changed nothing; the rows keep
-                // their state and wait for the next reconnect or re-login.
-                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {}
+                // their state for the next one.
+                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
+                    let again = Some(crate::workers::QUEUE_BACKOFF);
+                    note_queue_pass(sync_runtime, &profile_id, &[], again);
+                }
                 _ => return failure(request_id, invalid_remote_response()),
             }
             if let Err(error) =
@@ -16707,7 +16733,10 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::EffectResolve { effect_id } => {
+        DeferredKind::EffectResolve {
+            effect_id,
+            resolution: wanted,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -16736,6 +16765,29 @@ fn resolve_deferred(
                             "effect_id": effect_id,
                             "resolution": resolved,
                             "resolved_at": resolved_at,
+                        }),
+                    )
+                }
+                // The server never heard of the action, because its record was
+                // refused or lost. What this computer holds is settled here.
+                WorkerOutcome::Failed(WorkerFailure::Remote(code))
+                    if code == "not_found"
+                        && crate::claims::find_effect(journal.connection(), &effect_id)
+                            .is_ok_and(|effect| {
+                                effect.is_some_and(|effect| effect.phase == "uncertain")
+                            }) =>
+                {
+                    if let Err(error) =
+                        crate::claims::resolve_effect(journal.connection(), &effect_id, &wanted)
+                    {
+                        return failure(request_id, error);
+                    }
+                    success(
+                        request_id,
+                        json!({
+                            "effect_id": effect_id,
+                            "resolution": wanted,
+                            "resolved_at": sync::now_text(),
                         }),
                     )
                 }
@@ -17781,6 +17833,8 @@ fn resolve_deferred(
             epoch,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
+            // Freed first: a channel that stays taken is never asked for again.
+            sync_runtime.finish(&channel_id);
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
@@ -17790,9 +17844,9 @@ fn resolve_deferred(
                 report.last_sync.as_deref(),
                 wake,
             ) {
+                sync_runtime.retry_fetch(&channel_id);
                 return failure(request_id, error);
             }
-            sync_runtime.finish(&channel_id);
             // A repair arrived while this page was in flight. The page was
             // planned against the old cursor; discard it and let the follow-up
             // schedule the repaired snapshot instead of clobbering the cursor.
@@ -17801,6 +17855,16 @@ fn resolve_deferred(
                 return success(request_id, json!({"sync": "discarded"}));
             }
             let last_sync = report.last_sync.clone().unwrap_or_else(sync::now_text);
+            // Any other refusal has its own way on, or none.
+            let passing = match &report.outcome {
+                WorkerOutcome::EventsPage { page, .. }
+                | WorkerOutcome::SnapshotPage { page, .. } => {
+                    matches!(page.status, 408 | 429 | 500..)
+                }
+                WorkerOutcome::Failed(failure) => crate::workers::is_passing(failure),
+                WorkerOutcome::Panicked => true,
+                _ => false,
+            };
             let result = match report.outcome {
                 WorkerOutcome::EventsPage {
                     channel_id: _remote_channel_id,
@@ -17827,6 +17891,8 @@ fn resolve_deferred(
                     &device_id,
                     &page,
                     &last_sync,
+                    paused,
+                    wake,
                 ),
                 WorkerOutcome::Failed(WorkerFailure::ReauthRequired) => {
                     mark_sync_blocked(journal, &channel_id, &device_id, "reauth_required");
@@ -17850,9 +17916,13 @@ fn resolve_deferred(
                 }
                 _ => Err(invalid_remote_response()),
             };
+            let failed = passing || result.is_err();
+            if !failed {
+                sync_runtime.fetch_worked(&channel_id);
+            }
             match result {
                 // A background sync has no client waiting; a failure is
-                // recorded on the cursor and retried on the next poll.
+                // recorded on the cursor and retried a little later.
                 Ok(()) => {
                     // A hint that arrived while the fetch was in flight asks for
                     // one more page from the advanced cursor.
@@ -17861,12 +17931,18 @@ fn resolve_deferred(
                     if sync_runtime.take_ready(&channel_id) || hinted {
                         sync_runtime.continue_with(&channel_id);
                     }
+                    if failed {
+                        sync_runtime.retry_fetch(&channel_id);
+                    }
                     // A successful fetch without a socket is the polling
                     // fallback in action.
                     sync_runtime.note_polling(&profile_id);
                     success(request_id, json!({"sync": "fetched"}))
                 }
-                Err(error) => failure(request_id, error),
+                Err(error) => {
+                    sync_runtime.retry_fetch(&channel_id);
+                    failure(request_id, error)
+                }
             }
         }
         DeferredKind::ReconcileBackground => {
@@ -17904,7 +17980,12 @@ fn remote_timeout(kind: &DeferredKind) -> ErrorBody {
         }
         _ => "The remote read did not finish in time; retry when the profile is reachable.",
     };
-    ErrorBody::new("service_unavailable", true, description)
+    let error = ErrorBody::new("service_unavailable", true, description);
+    if changes_the_server(kind) {
+        // For programs, which should not have to read the sentence.
+        return error.with_details(json!({"may_have_happened": true}));
+    }
+    error
 }
 
 fn validate_remote_label(label: &str, limit: usize) -> Result<(), ErrorBody> {
@@ -18122,7 +18203,7 @@ fn complete_join(
     journal: &mut Journal,
     row: &ProfileRow,
     membership: &crate::workers::RemoteMembership,
-) -> Result<(), ErrorBody> {
+) -> Result<String, ErrorBody> {
     bindings::adopt_remote_channel(
         journal.connection_mut(),
         &row.profile_id,
@@ -18132,7 +18213,6 @@ fn complete_join(
         membership.visible_from_seq,
         Some((&membership.agent_id, &membership.agent_name)),
     )
-    .map(|_| ())
     .map_err(|_| ErrorBody::local_record_failed())
 }
 
@@ -19187,6 +19267,32 @@ fn apply_events_page(
     }
 }
 
+/// A snapshot may bring many messages at once. The newest wakes each agent.
+fn wake_once_each(
+    journal: &Journal,
+    wake: Option<&crate::wake::WakeSupervisor>,
+    channel_id: &str,
+    addressed: Vec<sync::AddressedItem>,
+    paused: bool,
+) {
+    let Some(supervisor) = wake else { return };
+    let newest: HashMap<String, String> = addressed
+        .into_iter()
+        .map(|item| (item.agent_id, item.message_id))
+        .collect();
+    for (agent_id, message_id) in newest {
+        crate::wake::request_wake(
+            journal.connection(),
+            supervisor,
+            channel_id,
+            &message_id,
+            &agent_id,
+            paused,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The service state is explicit.
 fn apply_snapshot_page(
     journal: &mut Journal,
     sync_runtime: &mut SyncRuntime,
@@ -19195,6 +19301,8 @@ fn apply_snapshot_page(
     device_id: &str,
     page: &crate::workers::RemotePage,
     last_sync: &str,
+    paused: bool,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let value: Value = serde_json::from_str(&page.body).map_err(|_| invalid_remote_response())?;
     // A detach may have committed while this snapshot page was in flight
@@ -19220,14 +19328,25 @@ fn apply_snapshot_page(
             sync_runtime.record_head(channel_id, parsed.snapshot_head, last_sync.to_owned());
             // A successful snapshot page does not clear a refusal count: only a
             // successful events page (the tail replay) proves the repair ended.
-            match sync::ingest_snapshot(journal.connection_mut(), channel_id, device_id, &parsed)? {
-                sync::SnapshotResult::Advanced { has_more } => {
+            match sync::ingest_snapshot(
+                journal.connection_mut(),
+                channel_id,
+                device_id,
+                &parsed,
+                !paused,
+            )? {
+                sync::SnapshotResult::Advanced {
+                    has_more,
+                    addressed,
+                } => {
+                    wake_once_each(journal, wake, channel_id, addressed, paused);
                     sync_runtime.clear_gap(channel_id);
                     if has_more {
                         sync_runtime.continue_with(channel_id);
                     }
                 }
-                sync::SnapshotResult::Complete => {
+                sync::SnapshotResult::Complete { addressed } => {
+                    wake_once_each(journal, wake, channel_id, addressed, paused);
                     sync_runtime.clear_gap(channel_id);
                     // Replay the tail from the pinned head through the events
                     // route so nothing appended between pages is missed.
@@ -19284,6 +19403,9 @@ fn apply_snapshot_page(
     }
 }
 
+/// When a channel that was refused again and again is tried once more.
+const BLOCKED_RETRY: Duration = Duration::from_secs(300);
+
 /// A 409 clears both snapshot pins and retries after a capped backoff. After a
 /// bounded number of consecutive refusals the channel is marked blocked and
 /// only the baseline tick tries again, so a stale local generation cannot spin
@@ -19299,7 +19421,7 @@ fn refuse_for_repair(
     sync::require_snapshot(journal.connection(), channel_id, device_id, None)?;
     if count > sync::MAX_CONSECUTIVE_REFUSALS {
         mark_sync_blocked(journal, channel_id, device_id, code);
-        sync_runtime.stop_follow_up(channel_id);
+        sync_runtime.schedule_retry(channel_id, BLOCKED_RETRY);
     } else {
         sync_runtime.schedule_retry(channel_id, sync::refusal_backoff(count));
     }
@@ -28703,6 +28825,84 @@ mod tests {
         }
     }
 
+    /// The server refused to record an action or never heard of it. What this
+    /// computer holds can still be settled, or the message stays blocked.
+    #[test]
+    fn an_action_the_server_does_not_know_can_be_settled() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let effect_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        // Its message does not matter here.
+        let connection = harness.journal.connection();
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO claim_effect_intents
+                 (effect_id, lease_id, channel_id, message_id, phase, effect_ref, resolution,
+                  created_at, updated_at)
+                 VALUES (?1, ?1, ?2, ?3, 'uncertain', 'synthetic', NULL, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![&effect_id, &channel_id, &message_id],
+            )
+            .unwrap();
+        let blocks = |harness: &Harness| {
+            crate::claims::uncertain_blocks(harness.journal.connection(), &channel_id, &message_id)
+                .unwrap()
+        };
+        for (code, settled) in [("forbidden", false), ("not_found", true)] {
+            let answer = harness.finish(
+                DeferredKind::EffectResolve {
+                    effect_id: effect_id.clone(),
+                    resolution: "completed".into(),
+                },
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.into())),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(answer.error.is_none(), settled, "{code}");
+            assert_eq!(blocks(&harness), !settled, "{code}");
+        }
+    }
+
+    /// A pass that brought nothing is followed by another one.
+    #[test]
+    fn a_failed_pass_over_the_queue_is_made_again() {
+        let mut harness = Harness::new();
+        harness.finish(
+            DeferredKind::QueueReconcile {
+                profile_id: "nobody".into(),
+                operation_ids: Vec::new(),
+            },
+            "nobody",
+            WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        assert!(harness.sync_runtime.reconcile_later.contains_key("nobody"));
+    }
+
+    #[test]
+    fn a_change_that_timed_out_says_that_it_may_have_happened() {
+        let details = |kind| remote_timeout(&kind).details;
+        let change = details(DeferredKind::EffectRecord {
+            effect_id: String::new(),
+        });
+        assert_eq!(change, Some(json!({"may_have_happened": true})));
+        assert_eq!(details(DeferredKind::JoinPreview), None);
+    }
+
     #[test]
     fn a_reconnect_during_a_fetch_asks_for_another_one_at_once() {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -28728,7 +28928,10 @@ mod tests {
                 },
                 None,
             );
-            assert_eq!(harness.sync_runtime.take_more(&channel_id), ready);
+            // Without a reconnect it is asked again too, but a little later.
+            assert_eq!(harness.sync_runtime.retry_ready(&channel_id), ready);
+            assert!(harness.sync_runtime.take_more(&channel_id));
+            harness.sync_runtime.clear_retry(&channel_id);
             assert!(!harness.sync_runtime.has_ready(&channel_id));
         }
     }
@@ -31152,6 +31355,8 @@ mod tests {
             device_id,
             &snapshot,
             timestamp,
+            false,
+            None,
         )
         .expect("snapshot rebuild");
         // A later empty events page at the same head is a duplicate, not a

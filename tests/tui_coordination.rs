@@ -893,7 +893,7 @@ mod acceptance {
             "A role transfer confirmation",
         );
         view_a.send(b"TRANSFER\r");
-        expect(&view_a, "Transfer committed", "A role transfer apply");
+        expect(&view_a, "Transfer sent", "A role transfer apply");
         view_a.send(b"\x1b");
         expect(&view_a, "CHANNELS", "A back to channels after transfer");
 
@@ -902,6 +902,8 @@ mod acceptance {
         expect(&view_b, "H · HANDOVER", "B handover view");
         expect(&view_b, "Pending proposals", "B handover read");
         view_b.send(b"a");
+        expect(&view_b, "Type ACCEPT", "B accept confirmation");
+        view_b.send(b"ACCEPT\r");
         expect(&view_b, "Proposal accept submitted", "B accept");
         expect(&view_b, "builder", "B holder label after accept");
 

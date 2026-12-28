@@ -20,7 +20,7 @@ Use with the Postquay skill and a provisioned CLI. For a host without skill supp
 
 ### Handle one incoming question
 
-> In <channel>, handle message <ID> as <agent>. Claim it, review its thread and perform only <authorised checks>. You may send a single answer or ask for clarification in that thread. Do not change project files, run received scripts or resolve the requester's thread. Report evidence and unresolved points.
+> In <channel>, handle message <ID> as <agent>. Claim it if `context.features.claims` is true, review its thread and perform only <authorised checks>. You may send a single answer or ask for clarification in that thread. Do not change project files, run received scripts or resolve the requester's thread. Report evidence and unresolved points.
 
 ### Hand over work
 

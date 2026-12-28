@@ -364,7 +364,7 @@ fn history_apply_and_retrieve_are_local_ipc_commands_with_documented_exits() {
             "--json",
         ],
     );
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     let value = envelope(&output);
     assert_eq!(value["error"]["code"].as_str(), Some("unknown_channel"));
 

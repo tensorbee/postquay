@@ -227,11 +227,30 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
         return;
     }
 
+    let notice = if let Some(action) = &state.action_notice {
+        let color = if state.action_uncertain {
+            GOLD
+        } else if state.action_error {
+            ROSE
+        } else {
+            MINT
+        };
+        Line::from(format!("  {action}").fg(color))
+    } else if let Some(reason) = &state.stale_reason {
+        Line::from(format!("  {reason}").fg(GOLD))
+    } else {
+        Line::from(format!("  {}", state.notice)).fg(MUTED)
+    };
+    // An error may end in the link that is needed next, so all of it is shown.
+    let notice = Paragraph::new(notice).wrap(Wrap { trim: false });
+    let rows =
+        (notice.line_count(area.width) as u16).clamp(1, area.height.saturating_sub(14).max(1));
+
     let [header, status, body, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(10),
-        Constraint::Length(3),
+        Constraint::Length(2 + rows),
     ])
     .areas(area);
     let head = vec![
@@ -289,26 +308,13 @@ pub fn draw_live(f: &mut Frame, state: &crate::tui::LiveState, options: RenderOp
             "  N New  B Bind  S Start  X Stop  P Pause  U Resume",
         )
     };
-    let mut controls = vec![
+    let controls = vec![
         Line::from(navigation.fg(MUTED)),
         Line::from(actions.fg(MUTED)),
     ];
-    let notice = if let Some(action) = &state.action_notice {
-        let color = if state.action_uncertain {
-            GOLD
-        } else if state.action_error {
-            ROSE
-        } else {
-            MINT
-        };
-        Line::from(format!("  {action}").fg(color))
-    } else if let Some(reason) = &state.stale_reason {
-        Line::from(format!("  {reason}").fg(GOLD))
-    } else {
-        Line::from(format!("  {}", state.notice)).fg(MUTED)
-    };
-    controls.push(notice);
-    f.render_widget(Paragraph::new(controls).bg(BAR), keys);
+    let [bars, below] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(keys);
+    f.render_widget(Paragraph::new(controls).bg(BAR), bars);
+    f.render_widget(notice.bg(BAR), below);
     if state.show_roster {
         draw_roster(f, state, area);
     }
@@ -350,7 +356,7 @@ fn draw_help(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         crate::tui::LiveView::Detach => "Detach: Enter confirm   Esc close",
         crate::tui::LiveView::Lifecycle => "Lifecycle: A archive   O restore   P purge   R re-read",
         crate::tui::LiveView::History => {
-            "History: L local   S server   F apply   T trim   C cancel"
+            "History: L local  S server  F apply  T trim  G policy  C cancel"
         }
         crate::tui::LiveView::Wake => "Wake: D disable   R re-read   Esc close",
         crate::tui::LiveView::Updates => {
@@ -533,7 +539,34 @@ fn form_field(label: &str, value: &str, active: bool) -> Line<'static> {
 }
 
 fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'static str) {
-    let _ = wide;
+    if !wide {
+        // Everything fits into the narrowest window that is supported.
+        let keys = match state.view {
+            crate::tui::LiveView::Coordinator => {
+                "  ^v Member  E Request  X Release  G Grant  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Handover => {
+                "  A Accept  D Decline  C Cancel  I Receipt  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Transfer => {
+                "  ^v  Space Select  T Target  Enter Preview  R Read  Esc Close"
+            }
+            crate::tui::LiveView::Departure => {
+                "  ^v Successor  Enter Preview  R Read  Esc Close  Q Detach"
+            }
+            crate::tui::LiveView::Lifecycle => {
+                "  A Archive  O Reopen  P Purge  Enter Type  R Read  Esc Close"
+            }
+            crate::tui::LiveView::History => {
+                "  L Here  S Server  F/T Trim  G Policy  C Cancel  R  Esc Close"
+            }
+            crate::tui::LiveView::Updates => "  U Update  B Rollback  R Read  Esc Close  Q Detach",
+            _ => "",
+        };
+        if !keys.is_empty() {
+            return (keys, "");
+        }
+    }
     match state.view {
         crate::tui::LiveView::Coordinator => (
             "  ↑↓ Member   E Request   X Release   G Grant   R Re-read   Esc Close   Q Detach",
@@ -564,7 +597,7 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  Every action needs the exact server phrase · no global purge shortcut",
         ),
         crate::tui::LiveView::History => (
-            "  L Free space here   S Trim server history   R Re-run   Esc Close",
+            "  L Free here   S Trim server   G Policy   C Cancel job   R Re-run   Esc Close",
             "  F removes the previewed text from this computer · T trims the server",
         ),
         crate::tui::LiveView::Wake => (
@@ -764,6 +797,24 @@ fn view_coordinator(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     view_card(f, lines, selected, "C · COORDINATOR", area);
 }
 
+/// Who would get the work of a proposal.
+fn proposal_target(
+    coord: &crate::tui::CoordinationView,
+    proposal: &crate::tui::ProposalView,
+) -> String {
+    match &proposal.target_agent_id {
+        None => "nobody".to_owned(),
+        Some(id) => coord
+            .eligible
+            .iter()
+            .find(|member| &member.agent_id == id)
+            .map_or_else(
+                || fit(id, 40),
+                |member| format!("@{}", fit(&member.agent_name, 32)),
+            ),
+    }
+}
+
 fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines = Vec::new();
     let mut selected = None;
@@ -786,8 +837,14 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 tag(if active { "› " } else { "  " }, MINT),
                 tag(fit(&proposal.action, 12), if active { MINT } else { TEXT }),
                 format!(
-                    "  {} items · state {} · approvals {} · expires {}",
+                    "  to {} · {} items{} · state {} · approvals {} · expires {}",
+                    proposal_target(coord, proposal),
                     proposal.item_count,
+                    if proposal.include_coordinator {
+                        " and the coordinator role"
+                    } else {
+                        ""
+                    },
                     fit(&proposal.state, 12),
                     if proposal.approved.is_empty() {
                         "none".to_owned()
@@ -1243,6 +1300,7 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     if let Some(error) = &state.lifecycle_error {
         lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
     }
+    let general = lines.len();
     match &state.lifecycle {
         Some(status) => {
             lines.push(Line::from(vec![
@@ -1381,6 +1439,7 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         None => lines.push(Line::from("No lifecycle read yet · R reads it.".fg(MUTED))),
     }
 
+    let preview_at = lines.len();
     if let Some(preview) = &state.lifecycle_preview {
         lines.push(Line::from(vec![
             "Preview  ".fg(MUTED),
@@ -1454,6 +1513,9 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         ));
     }
 
+    // What is about to be confirmed comes before what can be read any time.
+    lines[general..].rotate_left(preview_at - general);
+
     if let Some(job) = &state.lifecycle_job {
         lines.push(Line::from(vec![
             "Job  ".fg(MUTED),
@@ -1491,12 +1553,31 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         lines.push(Line::from(format!("Job read failed · {error}").fg(ROSE)));
     }
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Y · LIFECYCLE".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    draw_scrolled_view(f, state, "Y · LIFECYCLE", lines, area);
+}
+
+/// A view whose text may be longer than the window. The title says so.
+fn draw_scrolled_view(
+    f: &mut Frame,
+    state: &crate::tui::LiveState,
+    title: &str,
+    lines: Vec<Line>,
+    area: Rect,
+) {
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let inside = card(title.into(), MINT).inner(area);
+    let hidden = text
+        .line_count(inside.width)
+        .saturating_sub(inside.height.into());
+    state.view_rows.set(hidden);
+    let scroll = state.view_scroll.min(hidden);
+    let title = match hidden - scroll {
+        0 if hidden == 0 => title.to_owned(),
+        0 => format!("{title} · ↑↓ end"),
+        rows => format!("{title} · ↑↓ {rows} more rows"),
+    };
+    let scroll = scroll.min(u16::MAX.into()) as u16;
+    f.render_widget(text.block(card(title, MINT)).scroll((scroll, 0)), area);
 }
 
 fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
@@ -1539,6 +1620,7 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             "STALE · press R to re-read before trimming, editing a policy or cancelling.".fg(GOLD),
         ));
     }
+    let policy_at = lines.len();
     if state.history_policy_loading {
         lines.push(Line::from("Reading retention policy…".fg(MUTED)));
     }
@@ -1647,6 +1729,7 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .fg(MUTED),
         ));
     }
+    let preview_at = lines.len();
     match &state.history {
         Some(preview) => {
             lines.push(Line::from(vec![
@@ -1816,12 +1899,8 @@ fn view_history(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
         )),
     }
 
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Z · HISTORY".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    lines[policy_at..].rotate_left(preview_at - policy_at);
+    draw_scrolled_view(f, state, "Z · HISTORY", lines, area);
 }
 
 /// The content-free wake activity view (F-051). It renders IDs, state words,
@@ -2076,6 +2155,13 @@ fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     view_card(f, lines, chosen, "W · WAKE", area);
 }
 
+fn form_fact(name: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        format!("{name}  ").fg(MUTED),
+        fit(&value, 60).fg(TEXT),
+    ])
+}
+
 fn draw_coord_form(
     f: &mut Frame,
     state: &crate::tui::LiveState,
@@ -2086,6 +2172,7 @@ fn draw_coord_form(
         crate::tui::CoordFormKind::Join => "JOIN · INVITATION",
         crate::tui::CoordFormKind::Grant => "GRANT · COORDINATOR",
         crate::tui::CoordFormKind::TransferConfirm { .. } => "CONFIRM · TRANSFER",
+        crate::tui::CoordFormKind::ProposalConfirm { .. } => "CONFIRM · PROPOSAL",
         crate::tui::CoordFormKind::LeaveConfirm { .. } => "CONFIRM · LEAVE",
         crate::tui::CoordFormKind::JoinConfirm => "CONFIRM · JOIN",
         crate::tui::CoordFormKind::DetachConfirm => "CONFIRM · DETACH",
@@ -2102,6 +2189,13 @@ fn draw_coord_form(
         crate::tui::CoordFormKind::RollbackConfirm => "CONFIRM · ROLLBACK",
     };
     let mut lines = Vec::new();
+    // The window covers the view, so it says itself what it is about.
+    if !form.channel_name.is_empty() {
+        lines.push(form_fact("Channel", format!("# {}", form.channel_name)));
+    }
+    if !form.profile.is_empty() {
+        lines.push(form_fact("Profile", form.profile.clone()));
+    }
     match &form.kind {
         crate::tui::CoordFormKind::LifecycleConfirm { phrase, .. }
         | crate::tui::CoordFormKind::HistoryTrimConfirm { phrase, .. } => {
@@ -2143,6 +2237,94 @@ fn draw_coord_form(
         crate::tui::CoordFormKind::HistoryPolicy { .. } => {
             if let Some(phrase) = form.history_policy_phrase() {
                 lines.push(Line::from(vec!["Phrase  ".fg(MUTED), phrase.fg(MINT)]));
+            }
+        }
+        crate::tui::CoordFormKind::ProposalConfirm { proposal, .. } => {
+            if let Some(coord) = &state.coord {
+                lines.push(form_fact("To", proposal_target(coord, proposal)));
+            }
+            lines.push(form_fact(
+                "Moves",
+                format!(
+                    "{} items{}",
+                    proposal.item_count,
+                    if proposal.include_coordinator {
+                        " and the coordinator role"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        crate::tui::CoordFormKind::LeaveConfirm { .. } => {
+            if let Some(preview) = &state.departure {
+                let targets = state.transfer_targets();
+                let successor = preview.successor_agent_id.as_ref().map(|id| {
+                    targets
+                        .iter()
+                        .find(|target| &target.agent_id == id)
+                        .map_or_else(|| fit(id, 40), |target| format!("@{}", target.agent_name))
+                });
+                lines.push(form_fact(
+                    "Takes over",
+                    successor.unwrap_or_else(|| "nobody".to_owned()),
+                ));
+                lines.push(form_fact(
+                    "Left without an owner",
+                    format!(
+                        "{} of {} items",
+                        preview.unassigned_count, preview.item_count
+                    ),
+                ));
+            }
+        }
+        crate::tui::CoordFormKind::DetachConfirm => {
+            if let Some(detach) = &state.detach {
+                lines.push(form_fact(
+                    "Not sent yet",
+                    format!(
+                        "{} queued · {} uncertain · {} held",
+                        detach.queued, detach.uncertain, detach.held
+                    ),
+                ));
+            }
+        }
+        crate::tui::CoordFormKind::JoinConfirm => {
+            if let Some(preview) = &state.join_preview {
+                lines.push(form_fact("Channel", preview.channel.clone()));
+                lines.push(form_fact("Organisation", preview.organisation.clone()));
+                lines.push(form_fact("As", format!("@{}", preview.offered_agent)));
+            }
+        }
+        crate::tui::CoordFormKind::WakeDisableConfirm { binding_id } => {
+            let binding = state
+                .selected_channel()
+                .and_then(|channel| channel.wake.as_ref())
+                .and_then(|wake| {
+                    let mut bindings = wake.bindings.iter();
+                    bindings.find(|binding| &binding.binding_id == binding_id)
+                });
+            lines.push(form_fact("Binding", binding_id.clone()));
+            if let Some(binding) = binding {
+                let host = binding.host.as_deref().unwrap_or("no host");
+                lines.push(form_fact("Agent", format!("{} · {host}", binding.agent_id)));
+            }
+        }
+        crate::tui::CoordFormKind::UpdateConfirm => {
+            let from = state.update_status.as_ref();
+            let from = from.and_then(|status| status.current_release.as_deref());
+            let to = state.update_check.as_ref();
+            lines.push(form_fact("From", from.unwrap_or("unknown").to_owned()));
+            lines.push(form_fact(
+                "To",
+                to.map_or("unknown", |check| &check.available_version)
+                    .to_owned(),
+            ));
+        }
+        crate::tui::CoordFormKind::RollbackConfirm => {
+            if let Some(preview) = &state.update_preview {
+                lines.push(form_fact("From", preview.current_version.clone()));
+                lines.push(form_fact("To", preview.previous_version.clone()));
             }
         }
         _ => {}
@@ -2591,7 +2773,9 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 ));
             }
             if !message.body.is_empty() {
-                lines.push(Line::from(format!("  {}", message.body).fg(TEXT)));
+                for line in message.body.lines() {
+                    lines.push(Line::from(format!("  {line}").fg(TEXT)));
+                }
             }
             for attachment in &message.attachments {
                 let mut label = format!(

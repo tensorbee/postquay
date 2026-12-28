@@ -118,7 +118,7 @@ fn the_systemd_unit_is_hardened_and_runs_unprivileged() {
         "LockPersonality=yes",
         "Restart=on-failure",
         "RestartSec=5s",
-        "TimeoutStopSec=30",
+        "TimeoutStopSec=45",
         "KillSignal=SIGTERM",
         "ExecStart=/usr/local/bin/postquay serve --config /etc/postquay/server.toml",
         "LimitNOFILE=65536",

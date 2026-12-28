@@ -1018,6 +1018,25 @@ fn reload_item(
     }
 }
 
+/// An item of a proposal that is to be closed. Nothing moves, so it may be gone
+/// or held by nobody by now; then it is shown as it was recorded.
+fn item_to_close(
+    connection: &Connection,
+    channel_id: &str,
+    stored: &StoredItem,
+) -> Result<ItemSnapshot, AuthError> {
+    match reload_item(connection, channel_id, stored) {
+        Err(AuthError::CoordinatorVacant | AuthError::NotFound) => Ok(ItemSnapshot {
+            kind: stored.kind.clone(),
+            id: stored.id.clone(),
+            revision: stored.revision,
+            holder: None,
+            name: None,
+        }),
+        current => current,
+    }
+}
+
 fn proposal_outgoing(
     connection: &Connection,
     channel_id: &str,
@@ -1915,6 +1934,13 @@ fn item_ids(items: &[StoredItem], kind: &str) -> Vec<String> {
         .collect()
 }
 
+/// The same IDs in the order the database lists them.
+fn in_order(ids: &[String]) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids
+}
+
 /// Resolve the approved transfer proposal a departure completes. A named
 /// successor must be backed by an approved, unexpired proposal whose work and
 /// duty items exactly cover the requested transfer scope; a proposal may also
@@ -1932,17 +1958,18 @@ fn resolve_leave_proposal(
     scope: &LeaveScope,
     now_text: &str,
 ) -> Result<Option<LeaveProposal>, AuthError> {
+    let (requested_work, requested_duty) = (in_order(requested_work), in_order(requested_duty));
     let held_work: Vec<String> = scope.work.iter().map(|item| item.id.clone()).collect();
     let held_duty: Vec<String> = scope.duty.iter().map(|item| item.id.clone()).collect();
     let wanted_work = if requested_work.is_empty() {
         held_work.clone()
     } else {
-        requested_work.to_vec()
+        requested_work.clone()
     };
     let wanted_duty = if requested_duty.is_empty() {
         held_duty.clone()
     } else {
-        requested_duty.to_vec()
+        requested_duty.clone()
     };
 
     let proposal = match proposal_id {
@@ -3037,7 +3064,11 @@ pub fn preview(
         let stored = load_proposal_items(&transaction, &channel.channel_id, &proposal.proposal_id)?;
         let mut items = Vec::with_capacity(stored.len());
         for item in stored {
-            let current = reload_item(&transaction, &channel.channel_id, &item)?;
+            let current = if input.action == ACTION_ACCEPT {
+                reload_item(&transaction, &channel.channel_id, &item)?
+            } else {
+                item_to_close(&transaction, &channel.channel_id, &item)?
+            };
             // Accepting binds to the exact scope and revisions the proposal
             // recorded. Decline and cancel may still close a drifted proposal.
             if input.action == ACTION_ACCEPT && current.revision != item.revision {
@@ -3389,7 +3420,12 @@ pub fn apply(
     // and holder, so a scope that drifted after the accept preview is reported
     // as `stale_revision` with the item IDs (F-036). Offer, request, decline and
     // cancel keep the F-035 preview snapshot rule.
-    if input.action != ACTION_ACCEPT {
+    if matches!(input.action.as_str(), ACTION_DECLINE | ACTION_CANCEL) {
+        // The proposal decides here, not what became of its items since.
+        for item in &stored {
+            items.push(item_to_close(&transaction, &channel.channel_id, item)?);
+        }
+    } else if input.action != ACTION_ACCEPT {
         for item in &stored {
             let current = reload_item(&transaction, &channel.channel_id, item)?;
             if current.revision != item.revision {
@@ -6655,5 +6691,40 @@ mod tests {
             .execute("UPDATE claim_effects SET phase = 'completed'", [])
             .expect("settle");
         apply(&mut connection, &fixture.member, &input, now, None).expect("leave");
+    }
+
+    /// A proposal over the coordinator role has to be closed also when nobody
+    /// holds the role any more.
+    #[test]
+    fn a_proposal_can_be_closed_after_the_coordinator_left() {
+        for action in [ACTION_CANCEL, ACTION_DECLINE] {
+            let mut connection = migrated_connection();
+            let fixture = fixture(&mut connection);
+            coordinator(&mut connection, &fixture, &fixture.admin_agent);
+            let target = Some(fixture.member_agent.as_str());
+            let input = preview_input(&fixture, ACTION_OFFER, target, vec![], vec![], true, None);
+            let offering = (&fixture.admin, &fixture.admin_session);
+            let proposal_id = step(&mut connection, &fixture, offering, &input)
+                .expect("offer")
+                .proposal_id
+                .expect("proposal");
+            connection
+                .execute("UPDATE channel_coordinators SET holder_agent_id = NULL", [])
+                .expect("vacant");
+            let closing = if action == ACTION_CANCEL {
+                offering
+            } else {
+                (&fixture.member, &fixture.member_session)
+            };
+            let input = respond(&fixture, action, &proposal_id);
+            let closed = step(&mut connection, &fixture, closing, &input).expect(action);
+            assert!(closed.state.starts_with(&action[..5]), "{}", closed.state);
+        }
+    }
+
+    #[test]
+    fn the_order_in_which_items_are_named_does_not_matter() {
+        let ids = ["b", "a", "c"].map(str::to_owned);
+        assert_eq!(in_order(&ids), ["a", "b", "c"]);
     }
 }

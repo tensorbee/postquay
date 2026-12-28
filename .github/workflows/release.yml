@@ -56,6 +56,8 @@ jobs:
           PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: Build
         run: |
+          # In the containers the checkout belongs to another user.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
           cargo "+$RUST_VERSION" build --release --locked --target ${{ matrix.target }}

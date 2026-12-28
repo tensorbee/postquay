@@ -3536,7 +3536,7 @@ fn validate_local_reply(
         .ok_or_else(invalid_parent)?;
     Ok((
         parent.thread_id.clone(),
-        threads::reply_recipient(kind, &thread, parent, &context.agent_id, None),
+        threads::reply_recipient(kind, &thread, parent, &context.agent_id, None, false),
     ))
 }
 

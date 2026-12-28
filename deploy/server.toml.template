@@ -12,6 +12,7 @@ public_origin = "__POSTQUAY_PUBLIC_ORIGIN__"
 listen = "127.0.0.1:8787"
 data_dir = "/var/lib/postquay"
 allow_non_loopback = false
+# Keep TimeoutStopSec in postquay.service at least 15 seconds above this.
 shutdown_timeout_seconds = 30
 log_level = "info"
 

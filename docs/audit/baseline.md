@@ -131,3 +131,25 @@ Measured on `9fc80a5`. Other work kept the computer busy this time (load 6 to 10
 | Program size | 27.35 MB | 28.29 MB | 28.60 MB |
 
 The place of a message that PQ-083 stores costs a local send about 0.1 to 0.2 ms, going by the best runs. In return an inbox is quick for every mix of agents, which the earlier way was not. Counted in database steps by the unit tests, so without noise: 50 removed files take 49,200 steps instead of 559,200, and one batch of a trim among 2,100 messages, each with a finished action, stays below 42,000 where it took 73,100.
+
+## After review cycle 5
+
+Measured on `f987331`. The first five rows are the median of short runs that take turns with the version before the audit and the one after cycle 4. The others are one full run of each.
+
+| What | Before (`6cfe5ac`) | After cycle 4 | Now (`f987331`) |
+|---|---|---|---|
+| List an inbox | 250.1 ms | 5.25 ms | 5.3 ms |
+| Send on this computer | 1.3 ms | 1.6 ms | 1.65 ms |
+| Send on this computer with a full history | 1.4 ms | 1.6 ms | 1.7 ms |
+| Eight senders at once | 1,579 a second | 1,676 a second | 1,591 a second |
+| Start a program with `postquay run` | 2.7 ms | 3.1 ms | 3.1 ms |
+| Message reaches the other computer after sending, median | 226.3 ms | | 93.5 ms |
+| Send to a server, median | 12.9 ms | | 12.7 ms |
+| Idle service, processor | 3.9% | | 0.05% |
+| Idle service, wake-ups a second | 111.8 | | 9.8 |
+| Idle service connected to a server, processor | 2.6% | | 0.2% |
+| Idle server with two computers, processor | 2.15% | | 0% |
+| Restart after being killed | 18.4 ms | | 18.5 ms |
+| Messages kept after being killed, of 2,800 | 2,800 | | 2,800 |
+| Disk for each 1,000-byte message | 3.7 KB | | 4.0 KB |
+| Service memory, idle | 15.3 MB | | 15.8 MB |

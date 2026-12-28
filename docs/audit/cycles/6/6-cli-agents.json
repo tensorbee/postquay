@@ -1,0 +1,398 @@
+{
+ "summary": "The command line and agent integration are in good order. The fixes of cycle 5 in this area hold, except that CLI5-007 left three commands in docs/agents.md that do not exist. No P0 or P1 was found. One P2 was met outside the area: the default age of a server retention policy is 30 days, not the documented 90. Seven P3 and one P4 remain: a server policy that cannot be updated from the CLI without resetting it, two ignored flags, a documented exit status that is not given, a skill step that always fails on local channels, a crash on arguments that are not UTF-8, unfiltered server text in the terminal, and small faults in documents and help.",
+ "findings": [
+  {
+   "id": "CLI6-009",
+   "title": "The default minimum age of a server retention policy is 30 days, although the code comment and the documents say 90",
+   "category": "Retention / data loss",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/retention.rs:3160-3161 (used at 791, 3572, 3850, 3867); tests/retention_policy.rs:212; docs/retention.md:47; docs/hld/16-development-backlog.md:353; src/retention.rs:1053; src/tui.rs:4966",
+   "evidence": "The comment reads \"A standing server policy defaults to a ninety-day minimum age\", but the constant is 2_592_000 seconds, which is 30 days. docs/retention.md and the acceptance text say \"Defaults are 90 days, 100 threads, 512 MiB, weekly and a 30-day grant expiry\". The local default is 7_776_000 (90 days). The test asserts 2_592_000, so it holds the wrong value in place. The value next to it for the grant expiry, which is meant to be 30 days, is the same number.",
+   "reproduction": "1. Take a server channel without a policy. 2. `history policy status` for it returns `min_age_seconds: 2592000`. 3. Open the policy form in the terminal app: it takes the age from that answer, so it offers 30d and a phrase ending in 30. 4. Accept the default, type the phrase and approve. Resolved threads older than 30 days become eligible for deletion. From the CLI without `--older-than`, the phrase for 90 days is refused and only the one for 30 is accepted.",
+   "root_cause": "Wrong constant, probably the 30-day expiry value copied; the test was written from the code and not from the document.",
+   "impact": "An administrator who relies on the documented default deletes shared history 60 days earlier than expected, for everybody and without undo. The guards are that the phrase and the approval page show the real age, and that policies are off until granted.",
+   "recommendation": "Set the constant to 7_776_000 and correct the test. If 30 days is wanted, change the comment and all documents instead.",
+   "tradeoffs": "Existing policies store their own age and do not change.",
+   "verification": "Correct the assertion in tests/retention_policy.rs to 7_776_000, and add a grant without `min_age_seconds` that accepts only the phrase ending in 90."
+  },
+  {
+   "id": "CLI6-001",
+   "title": "`history policy --scope server --enable` cannot update a policy: it always issues a new grant and resets what was not named",
+   "category": "CLI contract / retention",
+   "location": "src/cli.rs:3698-3720 (history_command, last argument `None`); src/service.rs history_policy_command (`requested_action.unwrap_or(if enabled {\"grant\"} else {\"revoke\"})`); src/server/retention.rs:3569-3611; help src/cli.rs:5784",
+   "evidence": "The CLI passes no action, so the service sends `grant` whenever `--enable` is given. The server's `grant` branch fills every value that was not named from POLICY_DEFAULT_* and replaces grantor, grant time and expiry. Its separate `update` branch keeps the existing values. Only the TUI passes `update`. The help promises \"Enable, update or disable one local or server standing retention policy\", and docs/agents.md says that an update keeps the grantor and the last run. For `--scope local` the same command does keep unnamed values (`.or(current...)`).",
+   "reproduction": "1. Grant a server policy with `--older-than 365d --interval weekly --max-batch 10 --expires-in 7`. 2. Change only the interval: `history policy --profile p --channel c --scope server --enable --older-than 365d --interval daily --confirm \"POLICY c ID8 365\" --json`, and approve it. 3. `history policy status` shows max batch 100, not 10, a new 30-day expiry and a new grantor.",
+   "root_cause": "The operator CLI has no way to name the `update` action and the fallback in the service does not look for an existing policy.",
+   "impact": "A small change to a standing deletion rule silently widens its batch and prolongs its grant. The minimum age is in the typed phrase, and the approval page shows the resulting values, so an attentive approver can notice; nothing says that they changed.",
+   "recommendation": "Let the CLI choose `update` when an active policy exists (read the status first), or add an explicit `--update`. At least correct the help and docs to say that `--enable` replaces the whole server policy.",
+   "tradeoffs": "Reading the status first costs one request; an explicit flag is simpler but adds to the public surface.",
+   "verification": "A CLI test against a real server: grant with non-default batch and expiry, change only the interval, and assert that the other values and the grantor stay.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "CLI6-002",
+   "title": "`history policy --scope local` accepts `--expires-in` and `--confirm` and ignores them",
+   "category": "CLI contract",
+   "location": "src/cli.rs:1955-2085 (route_history, policy); src/service.rs history_policy_command, local branch",
+   "evidence": "The router checks `--enable`/`--disable`, scope and profile, but not these two flags. The local branch of the service reads only older_than, interval and the two batch limits, and returns success. Neither `expires_in_seconds` nor `confirm` is looked at.",
+   "reproduction": "Run `postquay history policy --channel c --scope local --enable --older-than 30d --expires-in 7 --json` for a remote channel. It succeeds; the local policy has no expiry and keeps running after seven days.",
+   "root_cause": "Same class as CLI4-002: flags without an effect are refused elsewhere, and this command was missed.",
+   "impact": "The operator believes that automatic local clean-up ends by itself, but it continues. Text removed locally can be fetched again only while the server still has it.",
+   "recommendation": "Refuse `--expires-in` and `--confirm` with `--scope local` as `invalid_request`, before the service is called.",
+   "tradeoffs": "Scripts that pass a meaningless flag will now be refused.",
+   "verification": "Add both lines to `an_argument_that_has_no_effect_is_refused`.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-003",
+   "title": "An unknown channel exits 2, although the documents promise 3",
+   "category": "CLI contract / exit codes",
+   "location": "src/domain.rs:1269-1412 (exit_code_for has no `unknown_channel`); docs/legacy-protocol.md:243; docs/implementation-notes.md:188; docs/system.md:174; docs/guide/operator-reference.html section 10.3; tests/service.rs:367-369",
+   "evidence": "`unknown_channel` is not in the table and falls to `_ => 2`. docs/legacy-protocol.md, docs/implementation-notes.md and docs/system.md state exit 3 for it, and the operator reference defines 3 as \"Unknown, ambiguous or missing target. Check the binding, channel, profile...\". `unknown_profile`, `unknown_agent` and `ambiguous_channel` do give 3. tests/service.rs asserts 2, so it fixes the wrong value. `unknown_thread`, `unknown_receipt` and `unknown_recipient` are missing from the table in the same way.",
+   "reproduction": "With the service running: `postquay legacy import --share S --channel absent --map OWNER=a,INFRA=b --json; echo $?` with a valid share, or `postquay channel start absent`. The code is `unknown_channel` and the exit status is 2.",
+   "root_cause": "CLI-006 merged two exit tables into one, but codes missing from it silently get 2, and no test compares the table with the documents.",
+   "impact": "Scripts that follow the documented contract treat a missing channel as a usage error.",
+   "recommendation": "Add `unknown_channel` to the exit 3 group and correct the test. Decide the same for `unknown_thread`, `unknown_receipt` and `unknown_recipient`, or document them as 2.",
+   "tradeoffs": "It changes an exit status that somebody may already rely on; the program is not released yet, and the documents already say 3.",
+   "verification": "Unit test for the codes, and a test that reads the code and exit columns of docs/legacy-protocol.md.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-004",
+   "title": "The bundled skill tells agents to claim every message, which always fails on a channel of one computer",
+   "category": "Agent integration",
+   "location": "skills/postquay/SKILL.md:21; prompts/README.md:23; src/service.rs:13355-13360 (claim_command); src/contract.rs (claim is remote_only)",
+   "evidence": "The skill says \"For authorised handling read the thread and acquire `postquay agent claim MESSAGE_ID`\", without a condition. On a local channel the service answers `unsupported` (exit 2), and `agent context` leaves `claim` out of `commands` and sets `features.claims` to false. The skill never tells the agent to look at `commands` or `features`, nor what to do without claims. The one-computer setup is the first path in README.md and the guide.",
+   "reproduction": "1. Follow README \"Use it on one computer\". 2. In the second window ask Claude Code to handle the open question. 3. It follows the skill and runs `agent claim ID --json`, which returns `unsupported`, exit 2.",
+   "root_cause": "The skill was written for server channels. `skills_name_only_commands_that_exist` checks only that a command exists, not that it works on the channel in use.",
+   "impact": "In the most common first use the agent's documented first step is an error. It may stop and report a failure, or improvise. What a real host then does was not observed.",
+   "recommendation": "Say in the skill: claim only when `context.features.claims` is true; otherwise answer directly without `lease_id` and `fencing`. Change the \"Handle one incoming question\" prompt likewise.",
+   "tradeoffs": "A little more text in the skill. Installed copies need `skills update`.",
+   "verification": "A test that runs the skill's handling steps on a local channel, and a recorded run with one real host.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-005",
+   "title": "A command-line argument that is not UTF-8 crashes the program instead of being refused",
+   "category": "Robustness / CLI contract",
+   "location": "src/main.rs:50; src/cli.rs:3861, 3867",
+   "evidence": "`std::env::args()` panics on an argument that is not valid Unicode. main collects all arguments that way before anything else, so no envelope is written, the exit status is 101 and the standard panic message shows the argument.",
+   "reproduction": "On Linux: `postquay run cat $'caf\\xff'`, `postquay bind $'caf\\xff' --channel c --agent a`, or in a session `postquay agent send --stdin --json --attach $'caf\\xff.txt'`.",
+   "root_cause": "The program uses `args` rather than `args_os`. The fix of CLI5-001 covers the current folder, but not a path that is given as an argument.",
+   "impact": "An agent that expects one JSON object gets none and an undocumented exit status. `postquay run` cannot start a program with such a file name although the operating system allows it.",
+   "recommendation": "Collect `args_os`, and refuse one that is not text with `invalid_request` in an envelope. Pass the arguments after `run PROGRAM` and `--` on as they are, if that is cheap; otherwise refuse them too.",
+   "tradeoffs": "Refusing is a few lines. Passing raw arguments through changes the types of `Route::Run` and `SessionLaunch`.",
+   "verification": "A process test on Linux with `OsStr::from_bytes(b\"caf\\xff\")` that asserts exit 2 and a parseable envelope.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-006",
+   "title": "Text from a server is printed to the terminal without removing control characters",
+   "category": "Security / terminal output",
+   "location": "src/cli.rs:4515-4535 (channel_join); src/cli/onboard.rs:353-360 with src/client/http.rs:283-286 (username); src/workers.rs:3007-3018",
+   "evidence": "`channel join` prints channel, display name, organisation, origin, agent and history policy from the join preview with `eprintln!`. The worker copies them from the reply as they are. `connect` prints `username`, which parse_credentials takes without a check, although it refuses control characters in `subject` and `organisation_name` beside it. The TUI has `sanitize` for this; the CLI does not use it. A proper Postquay server cleans names, so this needs a hostile or altered server.",
+   "reproduction": "Use a server that answers the join preview with `\"org_name\": \"Acme\\u001b[2K\\u001b[1A...\"`, connect a profile to it and run `postquay channel join --profile p` in a terminal. The escape sequence is executed just above the question \"Join this channel? [y/N]\".",
+   "root_cause": "Server replies are treated as trusted text on this path.",
+   "impact": "A server can rewrite the details that the person is asked to confirm, or change the title or clipboard of a terminal that allows it.",
+   "recommendation": "Pass these values, and the strings in `explain`, through one function that removes control and direction characters, such as `tui::sanitize`. Check `username` like `subject`.",
+   "tradeoffs": "None of note; names from a proper server do not change.",
+   "verification": "A unit test of the printed line with ESC, C1 and direction characters, and a parse_credentials case for `username`.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-007",
+   "title": "docs/agents.md names operator commands that do not exist (CLI5-007 is incomplete)",
+   "category": "Documentation",
+   "location": "docs/agents.md:74; src/cli.rs route_agent, route_device, route",
+   "evidence": "The paragraph lists `agent revoke`, `device revoke` and `binding disable` among the operator actions, in the same list as real commands such as `channel detach`, `job status` and `doctor`. route_agent knows `rename` and `assign`, route_device knows `set-label`, and there is no `binding` command. The help has none of them.",
+   "reproduction": "Run `postquay device revoke`, `postquay agent revoke --json` or `postquay binding disable`. Each answers `unsupported_command`, exit 2.",
+   "root_cause": "Planned names were left when F-043 was finished. The tests compare the guides and skills with the help, but not this document.",
+   "impact": "Somebody who has to cut off a lost computer finds a command that does not exist. The working ways are Disconnect in the web app and `postquay server remove NAME`.",
+   "recommendation": "Remove the three names, and point to the web app and `server remove` for ending access.",
+   "tradeoffs": "None.",
+   "verification": "Extend the check in tests/guide.rs to the `postquay` commands and this list in docs/agents.md.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI6-008",
+   "title": "`postquay history` and `postquay wake` alone do not show their help, and the hint about `--json` speaks of agents",
+   "category": "CLI usability",
+   "location": "src/cli.rs:1874-2394 (route_history), 2401-2597 (route_wake); src/domain.rs:131",
+   "evidence": "Other groups (`queue`, `job`, `skills`, `service`, `channel`, `backup`, `legacy`) answer an empty command with `missing_command`, and `run` then prints the help of that group for a person. history and wake have no `[]` case and answer \"Unsupported command\". Also, `json_required` always reads \"Agent operation requires --json.\", although `queue list`, `history`, `wake status`, `skills` and `legacy` use it for operators.",
+   "reproduction": "In a terminal, compare `postquay queue` with `postquay history`; then run `postquay skills install --host codex`.",
+   "root_cause": "Two groups were left out, and one text is shared by two audiences.",
+   "impact": "A small obstacle when somebody explores the commands.",
+   "recommendation": "Add `[] => missing_command()` to both routers and change the text to \"This command requires --json.\"",
+   "tradeoffs": "None.",
+   "verification": "Add both to a route test over every group.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The session capability travels only on descriptor 3 and is checked by type, size, seals or access mode before use; operator commands are refused inside a session before they are parsed.",
+  "Skill installation stays inside the project, refuses links and edited files, writes by rename and records what it owns before it writes.",
+  "connect checks the credential store before it uses up a link, and ends the new credential if it cannot be saved.",
+  "One function each decides whether anybody may be asked and whether a person reads the output.",
+  "The wake launcher is a fixed program with fixed arguments, and no message text reaches it."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "All routing and command code and the help text. Of its unit tests I read about the first 600 lines and searched the rest."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "connect, here, web and run, with their service calls."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "All commands. people.rs only where names and keys are checked."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "All of the product code; tests partly."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": "Product code: handle, launch, signals and limits. Unit tests not read."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "Envelope, about the first 420 lines and the exit table; all codes made with ErrorBody::new were compared with the table by a script."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only handlers reached from the CLI: session launch, folder binding, bind, claim, transitions, wake status, history policy, join preview."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "bind_resolved and for_folder."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Grant, update, revoke, defaults and status of a policy."
+  },
+  {
+   "module": "src/client/http.rs, src/client/mod.rs",
+   "depth": "partial",
+   "note": "Credentials, browser opening, host name."
+  },
+  {
+   "module": "skills/, prompts/",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "README.md",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read in full and checked against the code in samples, not sentence by sentence."
+  },
+  {
+   "module": "docs/guide/index.html, docs/guide/operator-reference.html",
+   "depth": "full",
+   "note": "All text; pictures and layout not seen."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "Only tests named by earlier findings of this area, and tests/cli_retention.rs in part."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "partial",
+   "note": "In a session, `device`, `agent rename` and `agent assign` are refused before parsing. Fixed."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "partial",
+   "note": "The skill now sends joining to the user and names only existing commands. Fixed; see CLI6-004 for another gap in the other skill."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "partial",
+   "note": "update and uninstall use only roots in the manifest. Fixed."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "partial",
+   "note": "With --json and without --yes only the refusal is printed. Fixed; by reading."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "partial",
+   "note": "One table is used by both paths, but codes missing from it get 2; see CLI6-003."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "partial",
+   "note": "run passes the current folder to session_launch. Fixed."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "partial",
+   "note": "Malformed job IDs answer invalid_payload. Fixed."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "partial",
+   "note": "parse_command_args and flags_are_clear refuse repeats and swallowed flags. Fixed."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "partial",
+   "note": "checked_profiles waits only after a refused sign-in. Fixed; by reading."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "partial",
+   "note": "Too long input is remembered and refused as input_too_large. Fixed; by reading."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "The approval link is reduced to its ID. Fixed; one more wrong list in docs/agents.md is CLI6-007."
+  },
+  {
+   "module": "CLI2-003",
+   "depth": "partial",
+   "note": "Every question goes through may_ask, is_interactive or answer(json). Fixed."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "partial",
+   "note": "INT and QUIT are left to the program, TERM and HUP passed on, and the session is revoked after wait. The test would fail without the handlers."
+  },
+  {
+   "module": "CLI2-006",
+   "depth": "partial",
+   "note": "Shared check present. The test covers the hand-written parsers."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "partial",
+   "note": "--json is optional for wake configure, and may_ask prevents a question with it. Fixed."
+  },
+  {
+   "module": "CLI4-002",
+   "depth": "partial",
+   "note": "The named cases are fixed; `history policy --scope local` was missed, see CLI6-002."
+  },
+  {
+   "module": "CLI4-003",
+   "depth": "partial",
+   "note": "Flags are not taken as IDs for thread and receipt, and the others need a UUID. Fixed."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "current_folder refuses a path that is not text, and `bind` does so for the current folder. The Linux test uses a twin folder and can fail. Arguments are not covered, see CLI6-005."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "full",
+   "note": "own_words skips the word after --launcher-arg and stops at `--`; used by wants_json and flags_are_clear. Tests can fail. Fixed."
+  },
+  {
+   "module": "CLI5-003",
+   "depth": "full",
+   "note": "Section 7.9 now has both agents in the channel before the first question. Fixed."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "full",
+   "note": "managed_roots looks only at roots in the manifest; the test puts a link at .claude/skills. Fixed."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "The intended entry is saved before the first file. A foreign file is still never overwritten without --force. The test interrupts after the first skill and can fail. Fixed."
+  },
+  {
+   "module": "CLI5-006",
+   "depth": "full",
+   "note": "The opener is watched for two seconds and a failure prints the address. The test covers the waiting, not `postquay web`. Fixed."
+  },
+  {
+   "module": "CLI5-007",
+   "depth": "full",
+   "note": "Help and guides agree where compared; docs/agents.md still names three commands that do not exist, see CLI6-007."
+  },
+  {
+   "module": "CLI5-008",
+   "depth": "full",
+   "note": "The stdin hint appears only when --stdin alone is missing; otherwise unsupported_command. Tests can fail. Fixed."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, grep and short Python scripts.",
+  "Script: every code in ErrorBody::new compared with exit_code_for.",
+  "Both guides converted to text and compared by reading with the routers and the help."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, terminal, browser, server or real coding agent. All reproductions are traced in the code, not executed.",
+  "Whether Claude Code, Codex and the other hosts pass descriptor 3 on to the commands that they start was not verified. The guide says that no run with a real coding tool has been recorded. This decides whether the main use works, so it should be tried before a release.",
+  "Fixes marked partial in the coverage were checked in the code; their tests were not all read.",
+  "Windows was left out as unsupported."
+ ],
+ "release_blockers": []
+}

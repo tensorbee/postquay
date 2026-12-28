@@ -209,7 +209,7 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"].as_bool(), Some(false));
     assert_eq!(body["scope"].as_str(), Some("server"));
-    assert_eq!(body["min_age_seconds"].as_i64(), Some(2_592_000));
+    assert_eq!(body["min_age_seconds"].as_i64(), Some(7_776_000));
     assert_eq!(body["max_batch_threads"].as_i64(), Some(100));
     assert_eq!(body["max_batch_bytes"].as_i64(), Some(536_870_912));
     assert_eq!(body["interval_seconds"].as_i64(), Some(604_800));
