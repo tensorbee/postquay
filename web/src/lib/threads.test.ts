@@ -16,7 +16,7 @@ function message(kind: string, sender: string, extra: Partial<Message> = {}): Me
     subject: kind === 'question' ? 'Rename the price field?' : '',
     body: '',
     created_at: '2026-01-01T00:00:00Z',
-    attribution: { username: 'sam', hostname: 'laptop' },
+    attribution: { agent: 'synthetic', username: 'sam', hostname: 'laptop' },
     attachments: [],
     ...extra,
   }

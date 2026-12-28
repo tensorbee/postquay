@@ -1375,8 +1375,37 @@ fn follow_rename(
     }
 }
 
-/// Record the name an agent has on the server. A name has one agent there, so
-/// another agent that has it here was renamed or is gone: it gives way.
+/// A name has one agent on the server. Another agent that has it here was renamed
+/// or is gone, so it gives way.
+pub(crate) fn free_agent_name(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    connection
+        .query_row(
+            "SELECT agent_id FROM memberships
+             WHERE channel_id = ?1 AND display_name = ?2 AND agent_id <> ?3",
+            params![channel_id, name, agent_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .and_then(|holder| match holder {
+            Some(holder) => connection.execute(
+                RENAME,
+                params![channel_id, holder, stand_in_name(name, &holder)],
+            ),
+            None => Ok(0),
+        })
+        .map(|_| ())
+        .map_err(|_| journal_error())
+}
+
+const RENAME: &str = "UPDATE memberships SET display_name = ?3
+                      WHERE channel_id = ?1 AND agent_id = ?2 AND display_name <> ?3";
+
+/// Record the name an agent has on the server.
 fn set_name(
     connection: &Connection,
     channel_id: &str,
@@ -1386,29 +1415,28 @@ fn set_name(
     if !crate::names::is_valid_short_name(name) {
         return Ok(());
     }
-    let holder: Option<String> = connection
-        .query_row(
-            "SELECT agent_id FROM memberships
-             WHERE channel_id = ?1 AND display_name = ?2 AND agent_id <> ?3
-               AND EXISTS(SELECT 1 FROM memberships
-                          WHERE channel_id = ?1 AND agent_id = ?3)",
-            params![channel_id, name, agent_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| journal_error())?;
-    let rename = "UPDATE memberships SET display_name = ?3
-                  WHERE channel_id = ?1 AND agent_id = ?2 AND display_name <> ?3";
-    if let Some(holder) = holder {
-        let label = stand_in_name(name, &holder);
-        connection
-            .execute(rename, params![channel_id, holder, label])
-            .map_err(|_| journal_error())?;
+    if !is_member(connection, channel_id, agent_id)? {
+        return Ok(());
     }
+    free_agent_name(connection, channel_id, agent_id, name)?;
     connection
-        .execute(rename, params![channel_id, agent_id, name])
+        .execute(RENAME, params![channel_id, agent_id, name])
         .map_err(|_| journal_error())?;
     Ok(())
+}
+
+pub(crate) fn is_member(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships WHERE channel_id = ?1 AND agent_id = ?2)",
+            params![channel_id, agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
 }
 
 /// What an agent is called here while another one has its name.

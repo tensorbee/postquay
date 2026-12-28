@@ -465,6 +465,11 @@ const VERBS: Record<string, string> = {
   status: 'gave an update',
 }
 
+/** The name of that time: a rename or departure does not change who wrote it. */
+function writer({ attribution, sender }: Message): string {
+  return attribution.agent && attribution.agent !== 'unknown' ? attribution.agent : sender
+}
+
 function Conversation({
   channelId,
   thread,
@@ -490,7 +495,7 @@ function Conversation({
             className="arrive -mx-3 grid gap-1 rounded-control px-3 py-2"
           >
             <p className="flex flex-wrap items-baseline gap-x-2">
-              <strong>{message.sender}</strong>
+              <strong>{writer(message)}</strong>
               <span>
                 {VERBS[message.kind] ?? message.kind}
                 {message.kind === 'question' && message.recipient ? ` ${message.recipient}` : ''}

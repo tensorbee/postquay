@@ -576,6 +576,9 @@ const LATE_RESULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bound the attachment commands one local user can pin. Each one holds a
 /// connection while its file jobs run on the bounded pool.
 const MAX_PENDING_ATTACHMENTS: usize = 16;
+/// How many uploads of one profile run together. A server that does not answer
+/// must leave places for the files of the others.
+const MAX_PROFILE_UPLOADS: usize = 4;
 /// Attempts in a row before an upload is set aside. They take about three
 /// minutes in all, so a server restart costs no message.
 const MAX_UPLOAD_ATTEMPTS: u8 = 12;
@@ -5458,6 +5461,9 @@ fn resume_uploads(
         {
             continue;
         }
+        if !has_upload_place(pending_uploads, &operation.profile_id) {
+            continue;
+        }
         if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
             continue;
         }
@@ -5504,13 +5510,24 @@ fn resume_uploads(
     }
 }
 
+fn has_upload_place(pending_uploads: &[PendingUpload], profile_id: &str) -> bool {
+    let taken = pending_uploads
+        .iter()
+        .filter(|upload| upload.profile_id == profile_id)
+        .count();
+    taken < MAX_PROFILE_UPLOADS
+}
+
 /// Start an upload, unless a repeated send already has one. When too many run,
 /// `resume_uploads` starts it from its stored progress later.
 fn add_upload(pending_uploads: &mut Vec<PendingUpload>, upload: PendingUpload) {
     let known = pending_uploads
         .iter()
         .any(|existing| existing.operation_id == upload.operation_id);
-    if !known && pending_uploads.len() < MAX_PENDING_ATTACHMENTS {
+    if !known
+        && pending_uploads.len() < MAX_PENDING_ATTACHMENTS
+        && has_upload_place(pending_uploads, &upload.profile_id)
+    {
         pending_uploads.push(upload);
     }
 }
@@ -14302,8 +14319,6 @@ fn transition_operator_command(
                 "successor_agent_id",
                 "work_ids",
                 "duty_ids",
-                "lease_id",
-                "fencing",
             ],
         )?;
         let profile = field(value, "profile")?;
@@ -14315,11 +14330,6 @@ fn transition_operator_command(
         let successor = optional_uuid(value, "successor_agent_id")?;
         let work_ids = uuid_array(value, "work_ids")?;
         let duty_ids = uuid_array(value, "duty_ids")?;
-        let lease_id = optional_uuid(value, "lease_id")?;
-        let fencing = match value.get("fencing") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(value.as_i64().ok_or_else(invalid_request)?),
-        };
         if work_ids.len() + duty_ids.len() > 50 {
             return Err(invalid_request());
         }
@@ -14339,14 +14349,12 @@ fn transition_operator_command(
             .ok_or_else(ErrorBody::unsupported_transitions)?;
 
         // Request and release are one-step server actions; they carry no
-        // preview, proposal, item or lease scope.
+        // preview, proposal or item scope.
         if matches!(action, "request" | "release") {
             if preview_id.is_some()
                 || proposal_id.is_some()
                 || !work_ids.is_empty()
                 || !duty_ids.is_empty()
-                || lease_id.is_some()
-                || fencing.is_some()
             {
                 return Err(invalid_request());
             }
@@ -14388,22 +14396,12 @@ fn transition_operator_command(
         let preview_id = preview_id.ok_or_else(invalid_request)?;
         match action {
             "offer" => {
-                if proposal_id.is_some()
-                    || !work_ids.is_empty()
-                    || !duty_ids.is_empty()
-                    || lease_id.is_some()
-                    || fencing.is_some()
-                {
+                if proposal_id.is_some() || !work_ids.is_empty() || !duty_ids.is_empty() {
                     return Err(invalid_request());
                 }
             }
             _ => {
                 if proposal_id.is_none() || !work_ids.is_empty() || !duty_ids.is_empty() {
-                    return Err(invalid_request());
-                }
-                if lease_id.is_some() != fencing.is_some()
-                    || fencing.is_some_and(|fencing| fencing < 1)
-                {
                     return Err(invalid_request());
                 }
             }
@@ -14418,10 +14416,6 @@ fn transition_operator_command(
         }
         if !duty_ids.is_empty() {
             body["duty_ids"] = json!(duty_ids);
-        }
-        if let (Some(lease_id), Some(fencing)) = (lease_id, fencing) {
-            body["lease_id"] = json!(lease_id);
-            body["fencing"] = json!(fencing);
         }
         let receiver = workers
             .submit(
@@ -19987,7 +19981,15 @@ fn drain_worker_events(
                 state,
                 backoff_ms,
             } => sync_runtime.note_stream(&profile_id, state.as_str(), backoff_ms),
-            WorkerEvent::StreamAuth { profile_id, error } => {
+            // It was on its way when the person signed in again.
+            WorkerEvent::StreamAuth {
+                profile_id,
+                sign_in,
+                ..
+            } if workers.has_newer(&profile_id, sign_in) => {}
+            WorkerEvent::StreamAuth {
+                profile_id, error, ..
+            } => {
                 // A 1008 close or a 401/403 at the upgrade pauses only this
                 // profile through the existing observed-state path. The worker
                 // is stopped so no in-flight report can clear the pause; the
@@ -25164,7 +25166,40 @@ mod tests {
             other.operation_id = number.to_string();
             add_upload(&mut pending, other);
         }
+        assert_eq!(pending.len(), MAX_PROFILE_UPLOADS);
+        // The places of the others stay free, up to the limit of all.
+        for number in 0..MAX_PENDING_ATTACHMENTS {
+            let mut other = again();
+            other.operation_id = format!("other-{number}");
+            other.profile_id = format!("other-{}", number / 2);
+            add_upload(&mut pending, other);
+        }
         assert_eq!(pending.len(), MAX_PENDING_ATTACHMENTS);
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_leaves_places_for_the_others() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let operations = messages::pending_upload_operations(fixture.journal.connection()).unwrap();
+        // The own profile has a place for the one that waits. A busy one does not.
+        for (profile_id, started) in [("another", 1), (operations[0].profile_id.as_str(), 0)] {
+            let mut pending: Vec<PendingUpload> = (0..MAX_PROFILE_UPLOADS)
+                .map(|number| {
+                    let mut busy = PendingUpload::from_operation(operations[0].clone(), Vec::new());
+                    busy.operation_id = number.to_string();
+                    busy.profile_id = profile_id.to_owned();
+                    busy
+                })
+                .collect();
+            resume_uploads(
+                &fixture.journal,
+                &fixture.profiles,
+                &mut fixture.sync_runtime,
+                &mut pending,
+                MAX_PENDING_ATTACHMENTS,
+            );
+            assert_eq!(pending.len(), MAX_PROFILE_UPLOADS + started, "{profile_id}");
+        }
     }
 
     #[test]
@@ -31697,13 +31732,21 @@ mod tests {
         let profile_id: String = connection
             .query_row("SELECT profile_id FROM profiles", [], |row| row.get(0))
             .expect("profile");
-        for (error, expected) in [
-            ("credential_store_unavailable", profiles::LOCKED),
-            ("grant_revoked", profiles::REAUTH_REQUIRED),
+        let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+            .expect("profiles")
+            .expect("profile");
+        let untouched = row.observed_state.clone();
+        for (error, sign_in, expected) in [
+            // The person signed in again while it was on its way.
+            ("grant_revoked", 0, untouched.as_str()),
+            ("credential_store_unavailable", u64::MAX, profiles::LOCKED),
+            ("grant_revoked", u64::MAX, profiles::REAUTH_REQUIRED),
         ] {
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
             let (sender, receiver) = mpsc::channel();
             let event = WorkerEvent::StreamAuth {
                 profile_id: profile_id.clone(),
+                sign_in,
                 error: error.into(),
             };
             sender.send(event).expect("event");
@@ -31721,6 +31764,8 @@ mod tests {
                 .query_row("SELECT observed_state FROM profiles", [], |row| row.get(0))
                 .expect("state");
             assert_eq!(observed, expected, "{error}");
+            let runs = harness.workers.is_running(&profile_id);
+            assert_eq!(runs, sign_in == 0, "{error}");
         }
     }
 

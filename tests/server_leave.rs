@@ -630,6 +630,7 @@ fn leave_without_a_successor_returns_everything_to_unassigned() {
         &world.admin_session,
     );
     assert_eq!(status, 201, "{claimed}");
+    status_message(server, &world.admin_token, channel_id, &world.admin_session);
     let before = channel_state(server, channel_id);
     let leases_before = role_leases(server, channel_id);
 
@@ -728,6 +729,35 @@ fn leave_without_a_successor_returns_everything_to_unassigned() {
         membership_state(server, channel_id, &world.third_agent),
         "active"
     );
+    // What was written to and by the one that left keeps its name.
+    let path = format!("/v1/channels/{channel_id}");
+    for page in ["events", "snapshot"] {
+        let (status, body) = get(
+            server.address,
+            &format!("{path}/{page}?after_seq=0"),
+            Some(&world.member_token),
+        );
+        assert_eq!(status, 200, "{body}");
+        let messages = body[page]
+            .as_array()
+            .or(body["messages"].as_array())
+            .expect("messages");
+        let of = |kind: &str| {
+            messages
+                .iter()
+                .map(|item| {
+                    if item["message"].is_object() {
+                        &item["message"]
+                    } else {
+                        item
+                    }
+                })
+                .find(|message| message["kind"] == kind)
+                .unwrap_or_else(|| panic!("no {kind} in {body}"))
+        };
+        assert_eq!(of("status")["sender"], "infra", "{page}");
+        assert_eq!(of("question")["recipient"], "infra", "{page}");
+    }
 }
 
 #[test]

@@ -293,8 +293,8 @@ pub fn events_page(
                          LIMIT 1),
                         (SELECT n.name FROM channel_agent_names n
                          WHERE n.channel_id = m.channel_id
-                           AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
-                         LIMIT 1),
+                           AND n.agent_id = m.recipient_agent_id
+                         ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1),
                         r.message_id
                  FROM events e
                  LEFT JOIN messages m ON m.channel_id = e.channel_id
@@ -415,8 +415,8 @@ pub fn snapshot_page(
                          LIMIT 1),
                         (SELECT n.name FROM channel_agent_names n
                          WHERE n.channel_id = m.channel_id
-                           AND n.agent_id = m.recipient_agent_id AND n.retired_at IS NULL
-                         LIMIT 1),
+                           AND n.agent_id = m.recipient_agent_id
+                         ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1),
                         e.payload, r.message_id,
                         e.actor_account_id, e.actor_device_id, e.actor_agent_id,
                         e.actor_session_id, e.actor_username, e.actor_hostname,
@@ -453,6 +453,7 @@ pub fn snapshot_page(
                             created_at: row.get(10)?,
                             sender: row
                                 .get::<_, Option<String>>(11)?
+                                .or(row.get(21)?)
                                 .unwrap_or_else(|| "unknown".into()),
                             recipient: row.get(12)?,
                             actor_account_id: row.get(15)?,
@@ -594,8 +595,10 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelEvent> {
             subject: row.get(19)?,
             body: row.get(20)?,
             created_at: row.get(21)?,
+            // An agent that left has no current name. The one it wrote under stays.
             sender: row
                 .get::<_, Option<String>>(22)?
+                .or_else(|| actor_agent_name.clone())
                 .unwrap_or_else(|| "unknown".into()),
             recipient: row.get(23)?,
             actor_account_id: actor_account_id.clone(),

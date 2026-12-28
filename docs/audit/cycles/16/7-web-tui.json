@@ -1,0 +1,81 @@
+{
+  "summary": "The web app, its server routes and the live terminal are in good condition. The cycle 14 and 15 fixes in this area hold, except 4SS15-002, which is incomplete for names without ASCII letters. One new P2 was found: the web app shows the sender's current channel name instead of the name recorded with the message, so everything an agent wrote is labelled \"unknown\" once it leaves the channel, and is relabelled when it is renamed. All conclusions come from reading the code; nothing was built or run.",
+  "findings": [
+    {
+      "id": "WT16-01",
+      "title": "The web app shows \"unknown\" as the sender of every message of an agent that left, and rewrites the sender after a rename",
+      "category": "UI/UX: sender identity",
+      "location": "web/src/pages/channels.tsx:493 (Conversation, message.sender); src/server/sync.rs:290-297 and 597-600 (events_page, event_row); web/src/lib/api.ts:221",
+      "evidence": "Conversation renders <strong>{message.sender}</strong>. The server fills `sender` in event_row from a subquery on channel_agent_names with `n.retired_at IS NULL`, and falls back to the text \"unknown\". Leaving a channel sets retired_at on that row (src/server/transitions.rs:2811-2817, src/server/account_leave.rs:365-370), so the subquery finds nothing. A rename retires the old row and inserts a new one for the same agent (src/server/agents.rs:206-216), so the subquery returns the new name for old messages. The name at the time of sending is stored with the event and is already in the same answer as attribution.agent (message_json, src/server/sync.rs:128-136), but the web type declares only username and hostname and the page never reads it. The terminal uses that recorded name (AttributionView::label, src/tui.rs), and retired_message in sync.rs uses it too, so a message whose text was deleted keeps its sender while a readable one from the same agent loses it. The recipient of a question is looked up the same way and disappears from \"asked NAME\".",
+      "reproduction": "By reading. 1. Agents `api` and `web` exchange messages in a shared channel. 2. The person who owns `web` runs `postquay channel leave`. 3. Another member opens the channel in the web app: every message from `web` is headed \"unknown\", and questions to it no longer name a recipient. Alternatively, run `postquay agent rename` for `web`: all its earlier messages appear under the new name.",
+      "root_cause": "The page uses a live lookup of the current name where the immutable attribution of the message is meant. No server or web test reads a channel after its sender left or was renamed.",
+      "impact": "Two agents that left cannot be told apart by agent name; only the person and computer in small text remain. After a rename the history shows a name that was not in use when the message was sent. This contradicts the acceptance check in docs/hld/16-development-backlog.md:155 (identity at send time survives rename and reassignment) and the immutable authorship rule in CLAUDE.md. No stored data is wrong.",
+      "recommendation": "Add `agent` to the attribution type and show message.attribution.agent as the sender, with message.sender only as a fallback when the attribution is \"unknown\". For the recipient, look up the most recent name of the agent when no unretired one exists. Correcting `sender` on the server as well would help other readers of /v1, but is a contract change to weigh separately.",
+      "tradeoffs": "Old messages of a renamed agent then show the old name, while the agent list shows the new one. That matches the terminal.",
+      "verification": "A rendered-page test with sender \"unknown\" and attribution.agent \"web\" that expects \"web\"; a server test that publishes, leaves and renames, then reads /web/api/channels/{id}/messages.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT16-02",
+      "title": "4SS15-002 is incomplete: for a name without ASCII letters, another capitalisation is not recognised at sign-in and still shows whether the person has a password",
+      "category": "Browser sign-in",
+      "location": "src/server/web/passwords.rs:300-315 (find) and nobody_key; src/server/people.rs:191 (handle_for)",
+      "evidence": "find matches the handle or `a.username = ?1 COLLATE NOCASE`. SQLite's NOCASE folds only ASCII letters. For a name such as \"Женя\", handle_for returns a new random person-xxxxxxxx on each call, so the handle comparison cannot match either. Typing \"женя\" therefore finds nobody. nobody_key, however, lowercases with full Unicode rules, so \"женя\" and \"Женя\" share one counter when nobody is found. The two sides disagree about which spellings mean one person. The test every_spelling_of_an_unknown_name_is_counted_together checks only nobody_key and not find.",
+      "reproduction": "By reading. A person \"Женя\" has a password. 1. Send ten wrong passwords for \"женя\", which count under name:женя; wait out the one-minute limit on the source address. 2. Send one wrong password for \"Женя\". If the person exists, it is counted under their own key and the answer is wrong_password. If not, it falls under the blocked name:женя and the answer is too_many_attempts. Separately, the real person typing \"женя\" with the right password is refused.",
+      "root_cause": "Two different case rules: ASCII only in the SQL comparison, Unicode in the counter for unknown names.",
+      "impact": "Someone who guesses a name can learn whether it has a password here. People with such names, whose short name is a random person-xxxxxxxx, must type the exact capitalisation of their display name.",
+      "recommendation": "Use one rule for both. Either compare display names in find with the same Unicode lowercasing (for example through a registered SQL function), or stop lowercasing in nobody_key beyond ASCII. The first also repairs sign-in.",
+      "tradeoffs": "A Unicode comparison cannot use a NOCASE index, but the number of accounts is small.",
+      "verification": "A test with a saved person \"Женя\" that finds them as \"женя\" and \"ЖЕНЯ\", and one that compares the answers for an existing and a missing name after ten guesses at another spelling.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Message text reaches the page only as React text, under a content security policy without inline or outside scripts; cookies are strict and host-bound, and each change needs the saved origin and a CSRF token.",
+    "Lasting ways in (links, keys, administrator rights) read the session again inside the write transaction.",
+    "Every tab holds the token of the sign-in it was loaded with and stops acting when another tab changes it.",
+    "The channel page reads in turn, starts over when a deletion happens between pages, and combines bursts of hints.",
+    "Terminal changes pass one gate for connection, window size, pending work and uncertain results; late previews are matched to the view that asked for them.",
+    "Rendered-page tests cover focus, late answers, identity changes and axe rules, not only helper functions."
+  ],
+  "coverage": [
+    {"module": "WT15-01", "depth": "full", "note": "transfer_selection is cleared when a TransitionApply succeeds. The named test asserts one item before and none after, so it can fail. Fix holds."},
+    {"module": "WT15-02", "depth": "full", "note": "goBack in dialog.tsx focuses the dialog underneath, else the heading. The test submits with a disabled button and checks that focus is inside the remaining dialog. Fix holds."},
+    {"module": "WT14-01", "depth": "full", "note": "The last focused element is tracked and used when the active element is the body. The test blurs the button first. Fix holds."},
+    {"module": "WT14-02", "depth": "full", "note": "`ready` separates loading from empty, and an error suppresses both texts. Tested for all three states. Fix holds."},
+    {"module": "WT14-03", "depth": "full", "note": "keep_transfer and marked_id keep the choice, target and mark by ID; the test reorders and removes entries. Fix holds."},
+    {"module": "4SS15-001", "depth": "full", "note": "still_recent runs inside the transaction in add_person, person_link, add_computer, add_key and patch_member_if. The test holds the database lock while the sign-in is aged. Fix holds."},
+    {"module": "4SS15-002", "depth": "full", "note": "Holds for names with ASCII letters or digits. Incomplete for other names, see WT16-02."},
+    {"module": "WT13-01, WT13-03, WT13-04", "depth": "partial", "note": "Read in the current code: the grant uses marked_member, UpdateApply carries the confirmed version, and Join and Approve separate a refusal from no answer. The terminal tests were not read."},
+    {"module": "WT11-01, WT11-02, WT10-03", "depth": "full", "note": "main.tsx drops the page when the identity cannot be read; recent-sign-in.tsx shares one question and closes only its own. The web tests were read."},
+    {"module": "WT5-01, WT5-03, WT5-04, WT6-06, WT6-15, WT7-06, WT7-08", "depth": "full", "note": "Causes are gone in main.tsx, channels.tsx, live.ts and computers.tsx; the web tests were read and can fail."},
+    {"module": "web/src", "depth": "full", "note": "All pages, components and libraries, and pages.test.tsx. The small library tests were not read."},
+    {"module": "web/dist", "depth": "skimmed", "note": "Only file sizes and a few strings of the built script were checked. Equality with the source was not verified."},
+    {"module": "src/server/web/mod.rs, api.rs, sessions.rs, passwords.rs", "depth": "partial", "note": "Production code read except the first 75 lines of mod.rs; the tests only in part."},
+    {"module": "src/server/web/passkeys.rs", "depth": "partial", "note": "The checking code was read, not the tests."},
+    {"module": "src/ui.rs", "depth": "partial", "note": "The live screen (lines 195 to 2897) was read. The demo screens and the tests were not."},
+    {"module": "src/tui.rs", "depth": "partial", "note": "State, keys, forms, workers and the main loop (lines 3166 to 7262) were read, apart from a few lines cut at the ends of chunks. Of the view parsing (37 to 3165) only attribution and message parsing was read, and of the tests only two."},
+    {"module": "docs/guide/index.html", "depth": "partial", "note": "The terminal, server, web app and command sections were compared with the code. The images were not viewed."},
+    {"module": "docs/guide/operator-reference.html", "depth": "not_read", "note": "Not reviewed."},
+    {"module": "src/server/sync.rs, approvals.rs, people.rs, tenancy.rs, limiter.rs", "depth": "partial", "note": "Followed only where the web routes lead."}
+  ],
+  "checks_run": [
+    "Reading and text search in the exported checkout only. No build, test, browser, terminal session or measurement was run."
+  ],
+  "limitations": [
+    "The brief forbids running the product, so layout, contrast, zoom, screen reader output and terminal rendering were judged from code and from the recorded evidence, not observed.",
+    "The statement in evidence.md that web/dist matches the source was not checked independently.",
+    "Both findings were established by tracing code, not by reproducing them.",
+    "Older findings of this area that are not listed in the coverage were not verified one by one.",
+    "Four oversized command outputs were saved automatically by the review tool under the user's home directory. They were not opened; the same material was read again from the checkout in smaller parts."
+  ],
+  "release_blockers": []
+}

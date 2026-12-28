@@ -218,7 +218,8 @@ export interface Message {
   subject: string
   body: string
   created_at: string
-  attribution: { username: string; hostname: string }
+  /** Who wrote it, as recorded when it was sent. */
+  attribution: { agent: string; username: string; hostname: string }
   attachments: Attachment[]
   retired?: boolean
 }

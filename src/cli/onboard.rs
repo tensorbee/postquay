@@ -547,6 +547,8 @@ struct FolderBinding {
     agent: String,
     /// The server the channel is on; `None` means it is only on this computer.
     profile: Option<String>,
+    /// Somebody stopped the channel, so nothing arrives.
+    stopped: bool,
     /// This folder or the nearest parent that is set up.
     folder: PathBuf,
 }
@@ -565,6 +567,7 @@ fn read_binding(found: &Value) -> Option<FolderBinding> {
             .get("profile")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        stopped: text(binding, "desired") == "stopped",
         folder: PathBuf::from(text(binding, "folder")),
     })
 }
@@ -675,6 +678,22 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
                     "That channel is only on this computer. To use your server: postquay here --channel {}",
                     binding.channel
                 );
+            }
+            if binding.stopped {
+                let own = binding.profile.as_deref();
+                if !(interactive
+                    && ask_yes("That channel is stopped, so nothing arrives. Start it?"))
+                {
+                    let server = own
+                        .map(|name| format!(" --profile {name}"))
+                        .unwrap_or_default();
+                    println!(
+                        "That channel is stopped, so nothing arrives. Start it with: postquay channel start {}{server}",
+                        binding.channel
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                data(service::start_folder_channel(&binding.channel, own))?;
             }
             println!("Start your agent with: postquay run claude");
             return Ok(ExitCode::SUCCESS);

@@ -304,13 +304,31 @@ pub fn find(
 ) -> Result<Vec<Saved>, AuthError> {
     let typed = typed.trim();
     let handle = people::handle_for(typed);
+    let names = meant_names(connection, typed).map_err(|_| AuthError::Internal)?;
     select(
         connection,
-        "(a.subject IN (?1, ?2) OR a.username = ?1 COLLATE NOCASE)
+        "(a.subject IN (?1, ?2)
+          OR a.username IN (SELECT value FROM json_each(?4)))
          AND (?3 IS NULL OR p.org_id = ?3)",
-        &[&typed, &handle, &org_id],
+        &[&typed, &handle, &org_id, &names],
         "a.subject = ?1 DESC, a.subject = ?2 DESC",
     )
+}
+
+/// The display names that `typed` means, as a JSON list. The rule is the one that
+/// counts the guesses at names nobody has.
+fn meant_names(connection: &Connection, typed: &str) -> rusqlite::Result<String> {
+    let wanted = nobody_key(typed);
+    let mut names: Vec<String> = connection
+        .prepare(
+            "SELECT DISTINCT a.username FROM passwords p
+             JOIN accounts a ON a.account_id = p.account_id
+             WHERE a.username IS NOT NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    names.retain(|name| nobody_key(name) == wanted);
+    Ok(serde_json::json!(names).to_string())
 }
 
 /// The password of somebody who is already signed in.

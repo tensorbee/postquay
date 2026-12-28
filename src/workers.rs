@@ -20,6 +20,7 @@ use crate::profiles::{ProfileRow, RuntimeProfile};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -445,6 +446,8 @@ pub enum WorkerEvent {
     /// only this profile; the worker does not reconnect until re-login.
     StreamAuth {
         profile_id: String,
+        /// Which sign-in it is about. The profile may have a newer one by now.
+        sign_in: u64,
         error: String,
     },
     /// One bounded hydration progress update. It carries only IDs and an offset;
@@ -903,8 +906,9 @@ struct TokenCache {
 }
 
 /// The sign-in shared by the threads of one worker.
-#[derive(Default)]
 struct SignIn {
+    /// Tells this sign-in from an earlier one of the same profile.
+    number: u64,
     /// The newest access token. A renewal holds this lock from reading the
     /// stored secret to storing its successor: each secret works once, and
     /// using one twice signs the computer out.
@@ -919,7 +923,9 @@ type SharedToken = Arc<SignIn>;
 
 impl SignIn {
     fn new(token: Option<Zeroizing<String>>) -> SharedToken {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
+            number: LAST.fetch_add(1, Ordering::Relaxed) + 1,
             token: Mutex::new(token),
             ended: Mutex::new(false),
         })
@@ -1274,6 +1280,13 @@ impl WorkerRegistry {
     /// before the thread exits; the caller never blocks on it. Afterwards the
     /// old threads leave the stored secret alone, so stop the worker before
     /// storing or deleting one.
+    /// Whether the profile has signed in again since that sign-in.
+    pub fn has_newer(&self, profile_id: &str, sign_in: u64) -> bool {
+        self.workers
+            .get(profile_id)
+            .is_some_and(|worker| worker.sign_in.number > sign_in)
+    }
+
     pub fn stop(&mut self, profile_id: &str) {
         self.workers.remove(profile_id);
     }
@@ -1436,7 +1449,7 @@ fn run_worker(
                     match error.failure {
                         ws::StreamFailure::Auth { code } => {
                             paused = true;
-                            note_stream_auth(&events, &identity.profile_id, code);
+                            note_stream_auth(&events, &identity, &cache, code);
                         }
                         ws::StreamFailure::TokenExpired => {
                             // The server closed because the access token
@@ -1550,7 +1563,7 @@ fn try_open_stream(
         }
         Some(Err(error)) => match error.failure {
             ws::StreamFailure::Auth { code } => {
-                note_stream_auth(events, &identity.profile_id, code);
+                note_stream_auth(events, identity, cache, code);
                 StreamOpen::Paused
             }
             ws::StreamFailure::TokenExpired => {
@@ -1583,14 +1596,20 @@ fn try_open_stream(
     }
 }
 
-fn note_stream_auth(events: &Sender<WorkerEvent>, profile_id: &str, code: &'static str) {
+fn note_stream_auth(
+    events: &Sender<WorkerEvent>,
+    identity: &WorkerIdentity,
+    cache: &TokenCache,
+    code: &'static str,
+) {
     let _ = events.send(WorkerEvent::StreamAuth {
-        profile_id: profile_id.to_owned(),
+        profile_id: identity.profile_id.clone(),
+        sign_in: cache.shared.number,
         error: code.to_owned(),
     });
     // The socket is down; the polling fallback and the profile pause follow.
     let _ = events.send(WorkerEvent::Stream {
-        profile_id: profile_id.to_owned(),
+        profile_id: identity.profile_id.clone(),
         state: StreamState::Polling,
         backoff_ms: 0,
     });
@@ -5075,7 +5094,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct NeverRemote;
 
@@ -5114,10 +5133,8 @@ mod tests {
             (id, Some(format!("https://comms.example.test/approve/{id}"))),
             ("\u{1b}[2J", None),
         ] {
-            let mut cache = TokenCache::new(
-                Some(Zeroizing::new("synthetic".into())),
-                SharedToken::default(),
-            );
+            let mut cache =
+                TokenCache::new(Some(Zeroizing::new("synthetic".into())), SignIn::new(None));
             let answer = call_with_token(
                 &mut cache,
                 &identity(),
@@ -5366,7 +5383,7 @@ mod tests {
                 files,
                 events_tx,
                 initial_token.map(Zeroizing::new),
-                SharedToken::default(),
+                SignIn::new(None),
                 SessionCache::default(),
                 job_rx,
             );
@@ -5880,7 +5897,7 @@ mod tests {
             downloads,
             uploads,
             histories,
-            sign_in: SharedToken::default(),
+            sign_in: SignIn::new(None),
         };
         for request in [
             WorkerRequest::Logout,
@@ -6113,7 +6130,7 @@ mod tests {
         let remote = RefreshOnce::default();
         let mut cache = TokenCache::new(
             Some(Zeroizing::new("pqa_OLD".to_owned())),
-            SharedToken::default(),
+            SignIn::new(None),
         );
         let identity = identity();
         let response = call_with_token(&mut cache, &identity, &store, &remote, |token| {
@@ -6138,7 +6155,7 @@ mod tests {
         let remote = AlwaysUnauthorized;
         let mut cache = TokenCache::new(
             Some(Zeroizing::new("pqa_OLD".to_owned())),
-            SharedToken::default(),
+            SignIn::new(None),
         );
         let identity = identity();
         let failure = match call_with_token(&mut cache, &identity, &store, &remote, |token| {
@@ -7534,7 +7551,7 @@ mod tests {
         }
         let mut cache = TokenCache::new(
             Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
-            SharedToken::default(),
+            SignIn::new(None),
         );
         end_session(
             &mut cache,
@@ -7559,7 +7576,7 @@ mod tests {
         (
             TokenCache::new(
                 Some(Zeroizing::new("pqa_SYNTHETIC".to_owned())),
-                SharedToken::default(),
+                SignIn::new(None),
             ),
             SessionCache::default(),
         )
@@ -8381,7 +8398,7 @@ mod tests {
         };
         let mut cache = TokenCache::new(
             Some(Zeroizing::new("synthetic-token".to_owned())),
-            SharedToken::default(),
+            SignIn::new(None),
         );
         let store = crate::client::credential::MemoryStore::new();
         store

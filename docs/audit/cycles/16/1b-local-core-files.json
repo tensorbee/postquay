@@ -1,0 +1,268 @@
+{
+ "summary": "The earlier fixes in this half of the local core hold in the current code, and I found none that is wrong. One defect remains: adopting a membership does not handle an agent name that another agent ID still holds locally. This can happen after a server restore with a data gap; the join is then not recorded and `channel list --all` keeps failing. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC16B-001",
+   "title": "Joining a channel again under the same agent name cannot be recorded here after a server restore, and then blocks `channel list --all`",
+   "category": "reliability and recovery / messaging integrity (domains 2, 5)",
+   "location": "src/bindings.rs `adopt_remote_channel` (membership INSERT in the `for (agent_id, agent_name) in agents` loop); src/schema.sql:47 `UNIQUE (channel_id, display_name)`; callers src/service.rs `complete_join` (18668) and `apply_reconcile` (15770, error returned at 15844 and 16054)",
+   "evidence": "The insert handles only `ON CONFLICT(channel_id, agent_id)`. `memberships` also has `UNIQUE (channel_id, display_name)`, so a new agent ID with a name that another local row still holds raises a constraint error, mapped to `journal_error`, and the transaction is rolled back. Other writers of the same table do guard this: `ensure_actor` stores a stand-in name when the name is taken, and `set_name` (used by renames and by `follow_owners` for a snapshot) makes the old holder give way. Adoption does neither. In normal operation the server never gives a name to a second agent (`channel_agent_names`, `agent_name_taken`), but a restored server has forgotten names given out after the backup. The operator reference describes a restore with a data gap as a supported case in which clients are ahead of the server.",
+   "reproduction": "Traced in code, not run. 1. Back up the server; Bob's account and channel `pilot` exist, Bob is not in the channel. 2. Bob joins `pilot` as `infra` (agent A1); his computer stores (channel, A1, 'infra', remote_self). 3. Restore the backup; the server no longer knows A1. 4. Bob signs in again. The server answers 404 for the channel, and `apply_tombstone` marks it `membership_revoked`, stopped. 5. An administrator invites Bob again as `infra`; the server accepts it, because the name is free there, and creates agent A2. 6. `complete_join` calls `adopt_remote_channel` with A2, 'infra'. The channel row exists, the membership insert violates the name constraint, and the join answers `local_record_failed`. 7. That message says to run `postquay channel list --all`. `remote_ids` leaves out channels that are `membership_revoked`, so the worker returns the roster with A2, the same insert fails, `apply_reconcile` returns the error (only `channel_exists` and `invalid_name` are skipped), and the command fails with `journal_error`. It does so every time, and channels after this one in the list are not adopted.",
+   "root_cause": "Adoption assumes that a name in a channel always belongs to the same agent ID. That holds for one uninterrupted server history only, and the rule that a stale holder gives way lives in private functions of src/sync.rs that adoption does not use.",
+   "impact": "After disaster recovery a person who had joined since the backup is a member on the server but cannot use the channel here. The advice in the error does not help, and the full channel list fails for every profile until the state changes. No messages are lost. Starting the channel may repair it, because a rebuild from a snapshot goes through `follow_owners`; nothing tells the person so, and I did not verify that path to the end. No security effect found.",
+   "recommendation": "In `adopt_remote_channel`, within its transaction and before the insert, let another row of the channel that holds the name give way, as `set_name` does (make that helper `pub(crate)`). Also let `apply_reconcile` record the error of one channel and go on with the others.",
+   "tradeoffs": "The old agent is shown here as `infra~<id>`, as already happens for renames. Its row still counts as the person's own agent until a snapshot or departure corrects it; consider whether adoption with a roster should correct that too. Continuing after an error must not hide a journal that cannot be written at all.",
+   "verification": "Unit test in src/bindings.rs: adopt r1 with (A1, 'infra'), set `membership_revoked`, adopt r1 with (A2, 'infra'); expect success, A2 named 'infra' as `remote_self`, A1 under a stand-in name and the revoked state lifted. A service test in which one channel cannot be adopted and the next one still is. Without the fix the first test fails with `journal_error`.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Each migration runs in one transaction, and tests cover upgrades, incomplete schemas and rollback for most versions.",
+  "Local trims work thread by thread, protect every kind of unsettled work by a named reason, and report a partial result.",
+  "Spool files are reserved in the journal before they are copied, and startup removes what a crash left.",
+  "Detach, purge and export keep unsent work or refuse until the person decides."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full, including its tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full. Windows is not supported in this release and nothing was compiled or run."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only to follow calls: startup, accept loop, hydration settlement, uploads, detach and reattach, history preview, apply and policy, join, reconcile, tombstones. The rest was not read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Name and ownership handling, regression, snapshot entry and rehydration only."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Cache, eviction and hydration state functions used by the area."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only the functions called from the area."
+  },
+  {
+   "module": "src/names.rs",
+   "depth": "partial",
+   "note": "Name rules."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "schema.sql and migrations 7-9, 11-15 and 20; the others only where a query or test needed them."
+  },
+  {
+   "module": "src/server/agents.rs, src/server/membership.rs",
+   "depth": "partial",
+   "note": "Name reservation, rename and joining, for LC16B-001."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Only the functions that retention uses."
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "Relevant parts of removal.md, retention.md, system.md and the operator reference."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Cache files are collected for removal only when `cache_cleared`. Cause gone. No test of its own, as findings.md says."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Tuple order and JSON keys of `roster` match; the test checks both values and can fail."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Export includes quarantined rows, discard deletes them, cache removal is refused while they exist, and staged files they name are kept. The test covers export and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "A private second folder is tried in the same order by both sides; the test with a taken name is meaningful."
+  },
+  {
+   "module": "PQ-014 (L4)",
+   "depth": "full",
+   "note": "`local_only_history` protects every message of an attached share that the share does not hold; the test covers absent, pending and published rows."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Reads wake in 100 ms slices within one budget for the whole message; tests for the missed wake-up and for slow input are present."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "`collect_parent` protects the parent thread of queued, uncertain and held replies."
+  },
+  {
+   "module": "LC2-07 / LC3-05",
+   "depth": "full",
+   "note": "`set_resolved_state` keeps what the server said and returns the stored state; table test present."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "full",
+   "note": "Detach is refused while an operation is being sent."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "full",
+   "note": "Wakes are cancelled only after the detach succeeded."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "full",
+   "note": "Only unresolved uncertain effects protect a thread."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "`free_the_name` moves a deleted channel's row aside; the test can fail. The same care is missing for agent names, see LC16B-001."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "`is_gone` detects a caller that hung up; test present."
+  },
+  {
+   "module": "LC8-01 / LC9-03",
+   "depth": "full",
+   "note": "`resting_remote_channel` is used when a channel is created again; no gap found."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "`read_chunk` reports a change only for a missing or shortened file, otherwise an I/O error."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Exported files are flushed before the originals can be deleted."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "The export folder and new folders above it are flushed. No test, as stated."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "The service refuses a relative export path."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Startup removes all pending spool rows and their files; the sweep test asserts it."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "The table of server errors is compared with the server's own list and the exit codes by a test."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "Reattach without a name uses the only own agent and lists several."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "`stopped` carries the partial result, and both callers finish the files and counts for it. The unit test can fail; the callers have no test, as stated."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Reattach checks the current name through `is_own_agent`."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only a folder made by the export gets 0700; the test checks both cases."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "`bind_resolved` refuses a detached channel inside its transaction, and reattach enables an existing binding."
+  }
+ ],
+ "checks_run": [
+  "Static reading of the snapshot with grep, sed, cat and wc.",
+  "Traced the join and reconcile paths from src/service.rs through src/workers.rs and src/bindings.rs to the schema constraint, and the server's name rules.",
+  "Parsed this report as JSON."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product, network, git, docker or processes. LC16B-001 is confirmed by reading only.",
+  "Whether the regression tests fail without their fixes was judged by reading them.",
+  "Windows code was only read.",
+  "Whether starting the channel repairs the state in LC16B-001 was not traced to the end."
+ ],
+ "release_blockers": []
+}

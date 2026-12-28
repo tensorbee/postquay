@@ -234,8 +234,25 @@ const written = (seq: number, body: string) => ({
   subject: `Synthetic ${seq}`,
   body,
   created_at: '2026-01-01T00:00:00Z',
-  attribution: { username: 'alex', hostname: 'synthetic' },
+  attribution: { agent: 'web', username: 'alex', hostname: 'synthetic' },
   attachments: [],
+})
+
+test('a message keeps the name its agent had when it wrote', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 1, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [{ ...written(1, 'kept words'), sender: 'renamed-since' }],
+    next_after_seq: 1,
+    visible_from_seq: 1,
+    head_seq: 1,
+    retention_revision: 0,
+    has_more: false,
+  })
+  render(<Channels />)
+  await screen.findByText('kept words')
+  expect(screen.queryByText('web')).not.toBeNull()
+  expect(screen.queryByText('renamed-since')).toBeNull()
 })
 
 test('a deletion between two pages leaves nothing of the first one', async () => {

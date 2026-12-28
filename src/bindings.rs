@@ -1093,7 +1093,7 @@ impl Context {
 pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Value, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT b.binding_id, c.name, m.display_name, p.name
+            "SELECT b.binding_id, c.name, m.display_name, p.name, c.desired_state
              FROM bindings b
              JOIN channels c ON c.channel_id = b.channel_id
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
@@ -1113,6 +1113,7 @@ pub fn for_folder(connection: &Connection, path: &std::path::Path) -> Result<Val
                     "channel": row.get::<_, String>(1)?,
                     "agent": row.get::<_, String>(2)?,
                     "profile": row.get::<_, Option<String>>(3)?,
+                    "desired": row.get::<_, String>(4)?,
                     "folder": folder,
                 }))
             })
@@ -1748,6 +1749,10 @@ pub fn adopt_remote_channel(
                 params![agent_id, agent_name],
             )
             .map_err(|_| journal_error())?;
+        // A server that was restored from a backup may have given the name again.
+        if !crate::sync::is_member(&transaction, &channel_id, agent_id)? {
+            crate::sync::free_agent_name(&transaction, &channel_id, agent_id, agent_name)?;
+        }
         transaction
             .execute(
                 "INSERT INTO memberships
@@ -2293,6 +2298,32 @@ mod tests {
                 .expect("state");
             assert_eq!(state, (after.to_owned(), None), "{observed}");
         }
+    }
+
+    /// A server restored from a backup has forgotten the first agent.
+    #[test]
+    fn a_name_that_the_server_gave_again_moves_to_the_new_agent() {
+        let mut journal = crate::journal::Journal::open_in_memory().expect("journal");
+        let connection = journal.connection_mut();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("no profile is needed");
+        let agents = [(); 2].map(|()| Uuid::new_v4().to_string());
+        for agent in &agents {
+            let own = [(agent.clone(), "infra".to_owned())];
+            adopt_remote_channel(connection, "p1", "r1", "pilot", 1, 4, &own).expect("joined");
+        }
+        let name = |agent: &str| -> String {
+            connection
+                .query_row(
+                    "SELECT display_name FROM memberships WHERE agent_id = ?1",
+                    [agent],
+                    |row| row.get(0),
+                )
+                .expect("member")
+        };
+        assert_eq!(name(&agents[1]), "infra");
+        assert!(name(&agents[0]).starts_with("infra~"));
     }
 
     /// The server gave the name of a deleted channel to a new one while this

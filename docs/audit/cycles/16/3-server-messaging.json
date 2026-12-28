@@ -1,0 +1,533 @@
+{
+ "summary": "The server's messaging area is sound at this commit. All earlier fixes in the area were looked for in the current code. One, 3SM15-02, is incomplete: the operator's local transition command still takes and forwards two fields the server now refuses. No shipped caller sends them, so it is P4. A fresh pass over ordering, idempotency, claims, transfers, uploads, live events, the writer and shutdown gave no other finding. No reason was found to challenge a rejection or deferral. Everything rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "3SM16-01",
+   "title": "Fix 3SM15-02 is incomplete: the operator's transition command still accepts a lease and forwards it to a server that now refuses it",
+   "category": "functional correctness",
+   "location": "src/service.rs:14305-14323 and 14395-14425 (transition_operator_command); src/server/routes/transitions.rs parse_apply",
+   "evidence": "The row of 3SM15-02 says both fields are refused as unknown, by the service and the server. The server's parse_apply no longer lists lease_id and fencing, and the agent's command (transition_apply_command) does not either. transition_operator_command still lists both in reject_fields, checks that they come together and that fencing is at least 1 for accept, decline and cancel, and copies them into the body of WorkerRequest::TransitionApply (body[\"lease_id\"], body[\"fencing\"]).",
+   "reproduction": "Not run, traced only. Send the local service the operator command `transition` with profile, channel, action accept, a preview_id, a proposal_id, a valid lease_id and fencing 1. Local validation passes, the request is queued for the worker, and parse_apply on the server answers invalid_payload because of the two unknown keys. The same command without them works.",
+   "root_cause": "The two fields were taken out of the agent command and the server route, but not out of the separate operator command.",
+   "impact": "No shipped caller is affected: the terminal, the only caller of service::transition_operator, never sends these fields (src/tui.rs OperatorAction::TransitionApply and ProposalRespond). What remains is a local command that documents and validates two inputs that can only make it fail, after a round trip and with a less clear error.",
+   "recommendation": "Remove lease_id and fencing from the allowed list, their parsing, both checks and the forwarding in transition_operator_command, so the service refuses them at once as it does for agents.",
+   "tradeoffs": "None of substance. A private client that sent the fields already fails at the server.",
+   "verification": "A service test that sends lease_id and fencing with the operator command `transition` and expects invalid_request before anything is given to the worker. It fails today.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A message, its event and its receipt are written in one immediate transaction, and hints are published only after the commit.",
+  "Upload file work and the database agree after a crash at each step that was traced: the stored offset wins, stages are put back, and lost stages lead to a clean restart.",
+  "Every way a session ends (device, account, archive, leave) ends its claims and holds unfinished effects as uncertain.",
+  "The stop order is right: workers, sockets, readers, then the writer with time of its own."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "check_quota also runs when an ended reservation is started again; test restarting_a_cancelled_upload_is_held_to_the_limits exists, not read."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "complete() puts the stage file back unless the row says complete; a missing stage expires the upload so it can start again."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream asks sessions::goes_on for a browser session; test present."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "full",
+   "note": "Receipts are scoped to channel and agent."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "full",
+   "note": "attribution_as uses the agent of the session."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "Claims and effects are looked at for the whole thread."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "receipt_id and stored receipts, also when nothing changed."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "close_open_proposals is called by both archive and restore, inside their transactions."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "approved_sides and can_take_work check the present person, organisation and channel membership."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "require_can_answer at preview and commit."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Receipts name their events; lists are cut into parts of 500."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "full",
+   "note": "The view has a budget, counts what is omitted and lists effects first."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "Notices are marked only for the event IDs of the page that was returned."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "A failed read of attachments fails the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "apply_sweep takes the upload's lock and asks the database again before deleting a stage file; test read, it fails without the second look."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "remove_unrecorded_blobs, only after 24 hours and only when the database says there is no record."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "full",
+   "note": "Sends to a socket have a time limit of 10 s."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "The server's own faults close with 1011, not as a refusal."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Roster is limited to MAX_SESSIONS and says when it is cut. The client's limit was not read; its test was only located."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "full",
+   "note": "create, join, redeem and assign publish members_changed after the commit, not for a replay."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "full",
+   "note": "Reads and file work run on blocking threads; background workers are in a JoinSet that is ended before the writer."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "Stored receipts in place."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "complete, commit_chunk and discard call require_active_member and require_open_channel in the transaction."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "State is read again under the lock before the stage is opened. No test, as the row says."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "end_claims_of_closed_sessions is used for device, account and archive; a claim past its time becomes expired, others revoked, and effects are held."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "Budget and omitted counts seen."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Receipt events seen."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "serve_async stops the hub and workers, waits up to 500 ms for goodbyes, closes the readers, then stops the writer."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "Hidden channels are remembered and forgotten on members_changed, lag or recheck; delivery has a time limit."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "A completion that is too early is refused before the stage is touched."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "As PQ-044."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "A rename checks for revoked membership."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "caller_channel_agents covers every active agent of the account."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "A stored receipt is answered before the state checks; require_open_channel guards the rest."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "A session that went offline is closed and replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "unreconciled_effect_of_agent is asked by both ways of leaving."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Chunks of 500 seen."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "deliver() ends when the server stops, also with a full queue; test located."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "is_open_to_others in place."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "abandoned_effect is used by the view and by resolve."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "require_heard also guards upload reservations."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "One queue per organisation in the hub."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "uploads::growing refuses before the stage is opened; cancel is refused in an archive and allowed after a restore."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "The lock moves into settle(), which outlives the request; test read and able to fail."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Client side: test read, it would fail without the stand-in. The surrounding code in src/sync.rs was not read in full."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "reply_recipient seen."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Effects are listed first, up to 100."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Lists of 500 seen."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "roster_part returns truncated and the route passes it on."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "saturating_add seen."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "reply_recipient seen."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "item_to_close seen."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "in_order seen."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "MAX_NAMED_ITEMS = 500 cuts the list in src/server/error.rs."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and pending invitations, with 10,000 ever; expired invitations are swept first."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "serve_async selects on writer.ended(); test read and able to fail."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "is_open_to_others covers follow-ups; test located."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "Test-only row; the changed test was not read again."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "reply_recipient seen."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "reply_recipient seen."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "is_uuid needs 36 characters; test read."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "newest_open seen."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes before sync_all; test read and able to fail."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "The test drops each index in turn, so a missing one is found."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over ends after four waits of 30 s or when access is lost; test read and able to fail."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "uploads_by_blob and claim_effects_by_lease are in schema 018 and its check."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "The same effect ID with another lease or reference is InvalidEffectState."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "The route opens one read transaction around the whole view."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "commit_leave writes separate events for checked and unchecked work, so the mark stays. The test uses one of each and would fail with a single event."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "INCOMPLETE, see 3SM16-01. Server route and agent command refuse the fields; the operator command does not."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Production code read. Of the tests only those named under the fixes."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer loop, readers, shutdown and client read; the uniform try_* wrappers (about 1615-2895) only listed."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/routes/{messages,sessions,transitions,uploads,claims,coordination}.rs",
+   "depth": "full",
+   "note": "Production code read."
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "Handlers read; the end of the query parsing not."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Create, invite, redeem, join, list and all helpers read; list_invitations not."
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "partial",
+   "note": "Removal, disabling and device revocation, and how they end sessions and claims."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "archive and restore only."
+  },
+  {
+   "module": "src/server/retention.rs, src/server/purge.rs",
+   "depth": "partial",
+   "note": "Only how a thread is retired; every deleted message gets a retirement row, which snapshot_page relies on."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the transition commands."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "The rules, about the first 420 lines."
+  },
+  {
+   "module": "src/server/schema/*.sql",
+   "depth": "partial",
+   "note": "005, 006, 008, 009, 010, 013 and 018 read, and all index definitions; the others not."
+  }
+ ],
+ "checks_run": [
+  "Static reading and searching only (sed, awk, grep) of the exported checkout.",
+  "Traced the callers of service::transition_operator and the fields they send.",
+  "Checked that this report parses and has the fields of the schema."
+ ],
+ "limitations": [
+  "Nothing was built and no test was run, as the brief requires. That a regression test can fail was judged by reading it, and only for the tests described so in the coverage; the others were located or not looked at.",
+  "No load, timing or power-loss behaviour was measured.",
+  "The modules marked partial were read only where the area's paths lead into them.",
+  "One slip against the rule to write only this report: a command of mine created an empty file /tmp/.nul. It was removed at once."
+ ],
+ "release_blockers": []
+}

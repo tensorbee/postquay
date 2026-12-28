@@ -206,6 +206,17 @@ fn a_new_person_needs_one_link_and_two_commands() {
     );
     let again = text(&sam.run(&["here", "--yes"]));
     assert!(again.contains("already set up"), "{again}");
+    assert!(again.contains("postquay run claude"), "{again}");
+    text(&sam.run(&["channel", "stop", "checkout"]));
+    let stopped = text(&sam.run(&["here", "--yes"]));
+    let start = stopped
+        .split_once("Start it with: postquay ")
+        .expect("how to start it")
+        .1;
+    assert!(!stopped.contains("postquay run claude"), "{stopped}");
+    text(&sam.run(&start.split_whitespace().collect::<Vec<_>>()));
+    let again = text(&sam.run(&["here", "--yes"]));
+    assert!(again.contains("postquay run claude"), "{again}");
 
     // The agent starts with its own identity and its output is left alone.
     let echoed = text(&sam.run(&["run", "sh", "-c", "echo started"]));

@@ -1301,6 +1301,15 @@ fn a_restart_resumes_deleting_without_a_second_tombstone() {
             )
             .expect("resume checkpoint");
     });
+    // A backup that began meanwhile still finds the files.
+    let file = directory.join("files").join(&channel_id).join("kept.bin");
+    std::fs::create_dir_all(file.parent().expect("folder")).expect("channel folder");
+    std::fs::write(&file, b"synthetic").expect("file");
+    wait_for_phase(&server, &token, &job_id, |body| {
+        body["checkpoint"]["table"].as_str() == Some("files")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(file.exists(), "a backup is running");
     remove_lease(&directory, "restart");
 
     let completed = wait_for_phase(&server, &token, &job_id, |body| {

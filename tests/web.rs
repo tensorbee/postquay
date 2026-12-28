@@ -555,6 +555,69 @@ fn a_link_or_key_needs_a_recent_sign_in() {
     }
 }
 
+/// SQLite compares only ASCII letters without regard to capitals.
+#[test]
+fn a_name_in_any_alphabet_signs_in_in_any_capitals() {
+    let server = start();
+    let password = "a synthetic pass phrase";
+    let made = operator(
+        server.address,
+        &["invite", "\u{416}\u{435}\u{43d}\u{44f}", "--admin"],
+    );
+    let link = made["link"].as_str().expect("link").to_owned();
+    let code = link.rsplit('/').next().expect("code");
+    let joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": code, "password": password}),
+    );
+    assert_eq!(joined.status, 204, "{}", joined.body);
+    for (name, status) in [
+        ("\u{436}\u{435}\u{43d}\u{44f}", 204),
+        ("\u{416}\u{415}\u{41d}\u{42f}", 204),
+        ("\u{436}\u{435}\u{43d}", 401),
+    ] {
+        let entered = open_post(
+            &server,
+            "/sign-in/password",
+            json!({"name": name, "password": password}),
+        );
+        assert_eq!(entered.status, status, "{name} {}", entered.body);
+    }
+
+    // The second person of a name, after the first was removed.
+    let admin = password_browser(&server, &joined);
+    for (returning, password) in [
+        (None, "the first synthetic phrase"),
+        (Some("new"), "the second synthetic phrase"),
+    ] {
+        if returning.is_some() {
+            operator(server.address, &["remove", "sam-lee"]);
+        }
+        let made = admin.post(
+            "/web/api/people",
+            json!({"name": "Sam Lee", "admin": false, "returning": returning}),
+        );
+        assert_eq!(made.status, 200, "{}", made.body);
+        let link = made.body["link"].as_str().expect("link").to_owned();
+        let code = link.rsplit('/').next().expect("code");
+        let joined = open_post(
+            &server,
+            "/join/password",
+            json!({"code": code, "password": password}),
+        );
+        assert_eq!(joined.status, 204, "{}", joined.body);
+        for name in ["Sam Lee", "sam-lee", "SAM.LEE"] {
+            let entered = open_post(
+                &server,
+                "/sign-in/password",
+                json!({"name": name, "password": password}),
+            );
+            assert_eq!(entered.status, 204, "{name} {}", entered.body);
+        }
+    }
+}
+
 /// A request that waited behind other writes acts for the session as it is then.
 #[test]
 fn a_sign_in_that_ended_while_a_request_waited_gives_nothing() {

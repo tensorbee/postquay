@@ -2607,6 +2607,18 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 }
             }
             PurgeStepAction::DeleteFiles { channel_id } => {
+                // A backup may have started after the drain. What it has read
+                // still names these files.
+                let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
+                let directory = data_dir.to_path_buf();
+                let (held_backups, _) =
+                    tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
+                        .await
+                        .unwrap_or((0, None));
+                if held_backups > 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
                 let directory = data_dir.to_path_buf();
                 let outcome = tokio::task::spawn_blocking(move || {
                     delete_channel_files(&directory, &channel_id)

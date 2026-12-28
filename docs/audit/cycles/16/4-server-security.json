@@ -1,0 +1,428 @@
+{
+ "summary": "The server side of sign-in, membership, approvals and deletion holds up well in the code read. Two findings remain: the bearer administrator routes skip the recent sign-in the browser asks for (P3), and the fix for 4SS15-002 is incomplete (P4). Everything was found by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "4SS16-001",
+   "title": "A computer's saved sign-in can still make somebody an administrator or turn a person on again",
+   "category": "identity and authorisation",
+   "location": "src/server/routes/admin.rs:79 patch_member and add_member; src/server/tenancy.rs:328 patch_member (`|_| Ok(())`); src/server/http.rs:216-240; compare src/server/web/api.rs:922 change_person",
+   "evidence": "In the browser, `change_person` calls `sessions::still_recent` inside the transaction when a change gives the administrator role or turns a person on (4SS10-001, 4SS15-001). `PATCH /v1/admin/members/{account_id}` makes the same change through `tenancy::patch_member`, whose extra check is `|_| Ok(())`; only `require_admin_transaction` runs. `POST /v1/admin/members` likewise accepts role `admin`. Both take any bearer access token of an administrator, also one made from the refresh credential of a computer or from a script key. No approval is involved, only an audit row. docs/hld/17-keys-and-web-app.md says a `postquay web` session cannot change or add anything because 'a stolen credential could give itself that power', and that making somebody an administrator or turning a person on needs a sign-in of the last 10 minutes. Its Limits section does not name this exception; docs/digitalocean.md:84-85 lists the routes only as 'Tenant admin'. A search of src/ found no caller of these routes, only tests.",
+   "reproduction": "Read from the code, not run. 1. An administrator connects a computer. 2. A program running as that user takes the saved refresh credential and calls POST /v1/auth/refresh for an access token. 3. It sends PATCH /v1/admin/members/ACCOUNT with {\"role\":\"admin\"} for an ordinary member it works with, or {\"state\":\"active\"} for a person who was turned off. Expected answer: 200. 4. The administrator disconnects the computer. The new administrator keeps the role.",
+   "root_cause": "The rule about a recent sign-in was put into the browser handlers only. The older bearer routes make the same change without it.",
+   "impact": "A short theft of one administrator computer's credential, or a misbehaving program there, becomes a lasting administrator right that survives revoking the computer. That administrator can then reset other people's sign-in and, where a second approver is set, act as the second one. It needs an administrator's credential and a second account, and it is in the activity list, so it is limited.",
+   "recommendation": "Refuse in the bearer routes what the browser asks a recent sign-in for: role `admin` in PATCH and POST, and state `active` in PATCH. Taking rights away can stay. If automation needs it, use the existing approval by a person instead. If it is meant to stay open, say so under Limits in docs/hld/17-keys-and-web-app.md.",
+   "tradeoffs": "Scripts that promote members through the API stop working, and several server tests set up a second administrator this way and need another way. The documented wire contract changes.",
+   "verification": "A test with an administrator's access token: PATCH role admin, PATCH state active and POST role admin are refused and the rows do not change; PATCH role member and state disabled still work. The browser tests in tests/web.rs stay green.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "4SS16-002",
+   "title": "Two spellings of a name still show whether that person has a password (4SS15-002 is incomplete)",
+   "category": "privacy, account enumeration",
+   "location": "src/server/web/passwords.rs:282 nobody_key and :300 find; src/server/people.rs:191 handle_for; test at src/server/web/passwords.rs:558",
+   "evidence": "`nobody_key` counts guesses at an unknown name without ASCII letters or digits under `typed.to_lowercase()`, which folds all alphabets. `find` compares `a.username = ?1 COLLATE NOCASE`, which folds ASCII only, and `handle_for` returns a new random `person-...` for such a name, so it cannot match either. For an existing 'Женя' the spelling 'ЖЕНЯ' therefore finds nobody and is counted apart from the person. For a name that nobody has, both spellings share one count. The new test asserts that shared count, but never compares it with what happens for a person who exists. The same difference exists for a second person of one name after the first was removed: 'Sam Lee' finds `sam-lee-2` by the display name, while 'sam-lee' finds nobody, though both spellings of an unknown name share `name:sam-lee`.",
+   "reproduction": "Read from the code, not run. 1. Send ten wrong passwords for 'Женя'. 2. Wait a minute, because of the limit for each address; the count for a name lasts 15 minutes. 3. Send one for 'ЖЕНЯ'. If that person has a password the answer is `wrong_password`; if nobody has that name it is `too_many_attempts`.",
+   "root_cause": "The key for unknown names and the lookup of known names use different rules for which spellings are the same.",
+   "impact": "Somebody without an account can learn whether a guessed name has a password on the server, against the documented promise that an unknown name gets the same answers. It gives no access. Also, a person with such a name cannot sign in with other capitals.",
+   "recommendation": "Use one rule for both. Simplest for names without a short form: compare and count them with ASCII folding only (`to_ascii_lowercase`). For the removed first person, count every guess, found or not, also under the key of the typed name, and refuse when either is full; that removes the difference for all spellings.",
+   "tradeoffs": "With ASCII folding only, other capitals of such a name stay a different name at sign-in. Counting under both keys lets guesses at one name pause a namesake, and a new password must also clear the second count.",
+   "verification": "Through the sign-in route, for an existing and an unknown name: ten wrong guesses at one spelling, then one at the other, must give the same code in both cases. Use 'Женя'/'ЖЕНЯ', and 'Sam Lee'/'sam-lee' with the first Sam Lee removed.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Each request reads membership, computer grant and session again, and changes check rights again inside the write transaction",
+  "Trim, purge and policy grants need a person's approval bound to a digest of the exact action",
+  "Policy jobs check their grantor, the policy, its expiry and its age before each batch",
+  "File deletion runs outside transactions, and rows go only after their files are gone",
+  "Browser changes need Origin, a CSRF token, a strict cookie and a strong session; message text is shown as plain text",
+  "Attachments are sent as downloads with nosniff and no-store, and access is checked again during a download"
+ ],
+ "coverage": [
+  {
+   "module": "src/server/web/",
+   "depth": "partial",
+   "note": "Production code of sessions, passwords, api and mod read in full; passkeys.rs to about line 290"
+  },
+  {
+   "module": "src/server/auth/",
+   "depth": "partial",
+   "note": "mod, extractor, config and tokens.rs to line 820 read"
+  },
+  {
+   "module": "src/server/people.rs",
+   "depth": "partial",
+   "note": "Read to line 1010"
+  },
+  {
+   "module": "src/server/{tenancy,approvals,limiter,context,http,invitations,membership,lifecycle,purge}.rs",
+   "depth": "full",
+   "note": "Production code read"
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "partial",
+   "note": "Preview, trim, cancel, retiring, reclaiming, feed, policies and scheduler read; a few row loaders skipped"
+  },
+  {
+   "module": "src/server/{config,error}.rs",
+   "depth": "partial",
+   "note": "config.rs to about line 330; only the start of error.rs"
+  },
+  {
+   "module": "src/server/routes/{admin,lifecycle,messages,sessions,org}.rs",
+   "depth": "full",
+   "note": "Handlers and body parsers read"
+  },
+  {
+   "module": "src/server/routes/{uploads,retention,invitations,channels}.rs",
+   "depth": "partial",
+   "note": "Nearly all read; the last parsers and some of the download stream not"
+  },
+  {
+   "module": "src/server/routes/{claims,coordination,transitions}.rs",
+   "depth": "not_read",
+   "note": "Belongs mostly to the messaging pass"
+  },
+  {
+   "module": "src/server/{uploads,sync,stream}.rs",
+   "depth": "partial",
+   "note": "uploads.rs to line 900 and the sweep plan; nearly all production code of sync.rs and stream.rs"
+  },
+  {
+   "module": "web/src",
+   "depth": "partial",
+   "note": "App, api, session, passkeys, live, threads, sign-in components and all pages read; shared ui components and most tests not"
+  },
+  {
+   "module": "deploy/Caddyfile, deny.toml, web/package.json",
+   "depth": "partial",
+   "note": "Start of the Caddyfile, the advisory exceptions and direct web dependencies read; lockfiles not audited"
+  },
+  {
+   "module": "4SS15-001",
+   "depth": "full",
+   "note": "still_recent runs inside the transaction for computer links, keys, people, links and rights; the test holds the write lock and ages the session, so it fails without the fix. The bearer routes are a separate gap, 4SS16-001"
+  },
+  {
+   "module": "4SS15-002",
+   "depth": "full",
+   "note": "Incomplete, see 4SS16-002. The unit test checks only the key of unknown names"
+  },
+  {
+   "module": "4SS14-001",
+   "depth": "full",
+   "note": "IPv4-mapped loopback is recognised as the proxy; the test covers it"
+  },
+  {
+   "module": "4SS13-001",
+   "depth": "partial",
+   "note": "A reader answers first in exchange, refresh and logout; only the start of the test was read"
+  },
+  {
+   "module": "4SS12-001",
+   "depth": "partial",
+   "note": "The sweep takes files of deleted messages also from an archive; code read, test found by name"
+  },
+  {
+   "module": "4SS12-002",
+   "depth": "partial",
+   "note": "Only the finding was read, not the route test"
+  },
+  {
+   "module": "4SS10-001",
+   "depth": "full",
+   "note": "Fixed for the browser; the bearer route is open, see 4SS16-001"
+  },
+  {
+   "module": "4SS9-001",
+   "depth": "partial",
+   "note": "Incoming frames limited to 4 KiB and data ends the connection; code read, test not"
+  },
+  {
+   "module": "4SS9-002",
+   "depth": "partial",
+   "note": "Recent sign-in needed for links, keys and passkeys; code read"
+  },
+  {
+   "module": "4SS9-003",
+   "depth": "partial",
+   "note": "Purge asks for a human; test found by name"
+  },
+  {
+   "module": "4SS8-001",
+   "depth": "partial",
+   "note": "Passkey removal ends computer links; code read"
+  },
+  {
+   "module": "4SS8-002",
+   "depth": "full",
+   "note": "The expiry is in the condition of each policy batch and in the test"
+  },
+  {
+   "module": "4SS8-003",
+   "depth": "partial",
+   "note": "The grant condition is in the device lists of trim and lifecycle; test not read"
+  },
+  {
+   "module": "4SS7-001",
+   "depth": "full",
+   "note": "A finished job keeps the pause reason; the test covers it"
+  },
+  {
+   "module": "4SS7-002",
+   "depth": "full",
+   "note": "The longer age is part of the batch condition; the test covers it"
+  },
+  {
+   "module": "4SS7-003",
+   "depth": "partial",
+   "note": "The sweep blanks name and checksum; code read"
+  },
+  {
+   "module": "4SS7-004",
+   "depth": "partial",
+   "note": "A password change ends computer links; code read"
+  },
+  {
+   "module": "4SS6-001",
+   "depth": "full",
+   "note": "Items of an ended policy are skipped, and a failed job can be cancelled except one replaced by a restore"
+  },
+  {
+   "module": "4SS6-002",
+   "depth": "partial",
+   "note": "A paused policy is not run by the scheduler; the restore code in backup.rs was not read"
+  },
+  {
+   "module": "4SS6-003",
+   "depth": "full",
+   "note": "Blocked keys stay in a full table; the test covers it"
+  },
+  {
+   "module": "4SS6-004",
+   "depth": "full",
+   "note": "The constant is 90 days"
+  },
+  {
+   "module": "4SS6-005",
+   "depth": "partial",
+   "note": "Name and checksum are blanked when files are done; test found by name"
+  },
+  {
+   "module": "4SS6-006",
+   "depth": "partial",
+   "note": "Redemption code read"
+  },
+  {
+   "module": "4SS2-002",
+   "depth": "partial",
+   "note": "Cancel and failure announce once under the next revision; code read"
+  },
+  {
+   "module": "4SS3-003",
+   "depth": "partial",
+   "note": "The administrator row is chosen first among several agents; code read"
+  },
+  {
+   "module": "4SS11-001",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS11-002",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS11-003",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS10-002",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS10-003",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS2-001",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS2-003",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS2-004",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS3-001",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "4SS3-002",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-012",
+   "depth": "full",
+   "note": "complete_through_revision is limited to the published revision; the test covers it"
+  },
+  {
+   "module": "PQ-029",
+   "depth": "partial",
+   "note": "A resumed job takes the current revision; code read"
+  },
+  {
+   "module": "PQ-031",
+   "depth": "partial",
+   "note": "The approved end date is the one saved; code read"
+  },
+  {
+   "module": "PQ-040",
+   "depth": "partial",
+   "note": "Another organisation gets the uniform 404 before anything is said about a purge; code read"
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "check_quota also runs for a restarted upload; code read"
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "The stage is put back if the commit fails, and a missing stage expires the upload; code read"
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "The download carries the session hash to its recheck; the recheck query was not read"
+  },
+  {
+   "module": "WT12-01",
+   "depth": "partial",
+   "note": "Session code read; test found by name"
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "A restart removes the stage only under the lock and if the offset is unchanged; the sweep's deletion step was not read"
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "The rename sets the file time for the grace period; the sweep's deletion step was not read"
+  },
+  {
+   "module": "PQ-033",
+   "depth": "partial",
+   "note": "The page holds its own token, moves it only on a 204 answer and refuses when another tab changed it; code read, tests not"
+  },
+  {
+   "module": "WT2-01",
+   "depth": "partial",
+   "note": "The page holds its own token, moves it only on a 204 answer and refuses when another tab changed it; code read, tests not"
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "A withdrawn channel clears its messages and leaves the list; code read"
+  },
+  {
+   "module": "WT5-01",
+   "depth": "partial",
+   "note": "The signed-in tree is keyed by person and organisation; code read"
+  },
+  {
+   "module": "WT6-14",
+   "depth": "partial",
+   "note": "The page asks first; code read, tests not"
+  },
+  {
+   "module": "WT8-06",
+   "depth": "partial",
+   "note": "The page asks first; code read, tests not"
+  },
+  {
+   "module": "WT11-01",
+   "depth": "partial",
+   "note": "A failed reload clears the page; code read"
+  },
+  {
+   "module": "WT11-02",
+   "depth": "partial",
+   "note": "Two actions share one question, and a late answer closes only its own; code read"
+  },
+  {
+   "module": "PQ-013",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-026",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-027",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-030",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-034",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "PQ-035",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "partial",
+   "note": "The cause is gone in the current code; regression test not read"
+  }
+ ],
+ "checks_run": [
+  "Read-only shell commands (sed, grep, awk, cat, find, ls, wc) in the checkout",
+  "The report was parsed and its keys and enums compared with schema.json by a short script"
+ ],
+ "limitations": [
+  "No builds, tests, network, git or product runs, as the brief demands; both findings are traced in code and not reproduced",
+  "No vulnerability data was available, and the Rust and npm lockfiles were not audited",
+  "For earlier findings marked partial, the regression test or a part of the code was not read",
+  "Rows of cycles 8 and 9 in review-context/findings.md were seen only by search for this area",
+  "A few oversized command outputs were saved by the tool outside the checkout; they were not opened, and the files were read again in parts"
+ ],
+ "release_blockers": []
+}
