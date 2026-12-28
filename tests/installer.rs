@@ -1303,6 +1303,45 @@ fn a_lower_release_seq_needs_allow_downgrade_and_a_replay_is_refused() {
     );
 }
 
+/// What a first try leaves behind must not stand in the way of the next one.
+#[test]
+fn a_first_install_that_was_cut_off_can_be_run_again() {
+    let directory = temp_home();
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let fake = fake_binary(&directory, &directory.join("uninstall-called"));
+    let expires = "2099-01-01T00:00:00Z";
+    build_release(&mirror, target(), "0.1.1", 2, &fake, &key, expires);
+    let mut args = mirror_args(&mirror, &public);
+    args.push("--yes".to_owned());
+    let root = install_root(&directory);
+
+    // Another program has the name: nothing is written.
+    let command = bin_dir(&directory).join("postquay");
+    fs::create_dir_all(bin_dir(&directory)).expect("bin");
+    fs::write(&command, b"another program").expect("command");
+    let output = run_install_args(&directory, &args);
+    assert_error(&output, "install_conflict", 6);
+    assert!(!root.exists());
+    fs::remove_file(&command).expect("remove");
+
+    // The record cannot be written, as with a full disk.
+    let shim = directory.join("shim");
+    let body = "#!/bin/sh\ncase \"$*\" in *install.json*) exit 1 ;; esac\nexec /bin/mv \"$@\"\n";
+    write_shim(&shim, "mv", body);
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_install_with_path(&directory, &words, &shim);
+    assert_error(&output, "write_failed", 4);
+    assert!(root.join("current").exists() && !root.join("install.json").exists());
+    let old = root.join("releases/0.0.9");
+    fs::create_dir(&old).expect("release of an earlier try");
+
+    let output = run_install_args(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(root.join("install.json").exists());
+    assert!(!old.exists() && !root.join(".unfinished-install").exists());
+}
+
 #[test]
 fn install_conflict_and_corrupt_record_are_refused() {
     let directory = temp_home();

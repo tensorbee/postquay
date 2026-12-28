@@ -121,7 +121,7 @@ fn ended_by_server(row: &ProfileRow) -> bool {
     row.observed_state == REAUTH_REQUIRED
         && !matches!(
             row.last_error.as_deref(),
-            None | Some("credential_not_found" | "worker_panic")
+            None | Some("credential_not_found" | "credential_store_unavailable" | "worker_panic")
         )
 }
 
@@ -653,6 +653,7 @@ mod tests {
             ("device_revoked", true),
             ("invalid_token", true),
             ("worker_panic", false),
+            ("credential_store_unavailable", false),
         ] {
             let mut journal = journal();
             let row = upsert_signed_in(journal.connection_mut(), &profile("engineering"))

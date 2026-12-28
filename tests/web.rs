@@ -7,7 +7,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::server::{
-    OrganisationSeed, TestServer, agent, config_text, invite, operator, post, private_tempdir,
+    OrganisationSeed, TestServer, agent, config_text, get, invite, operator, post, private_tempdir,
     wait_until_ready,
 };
 
@@ -834,7 +834,11 @@ fn a_secret_that_is_over_never_reaches_the_writer() {
     let signed_out = sign_in("sam");
     assert_eq!(call("logout", &signed_out).0, 200);
     let reused = sign_in("robin");
-    assert_eq!(call("refresh", &reused).0, 200);
+    let (status, renewed) = call("refresh", &reused);
+    assert_eq!(status, 200, "{renewed}");
+    // The answer arrived, so the next use of the old secret is no repetition.
+    let token = renewed["access_token"].as_str().expect("token");
+    assert_eq!(get(server.address, "/v1/session", Some(token)).0, 200);
     let (_, first) = call("refresh", &reused);
     assert_eq!(first["error"]["code"], "refresh_reuse", "{first}");
     let busy = rusqlite::Connection::open(server.database()).expect("database");

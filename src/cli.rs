@@ -3913,8 +3913,23 @@ fn print_failure(envelope: &serde_json::Value) {
     if for_a_person() {
         eprintln!("{}", explain(envelope));
     } else {
-        println!("{envelope}");
+        println!("{}", printable(&envelope.to_string()));
     }
+}
+
+/// JSON for an output that may be a terminal. Its writer leaves some characters
+/// as they are that control one. Written as `\uXXXX` they mean the same.
+fn printable(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for character in json.chars() {
+        // Line ends are the layout of the JSON itself.
+        if character != '\n' && crate::tui::controls_the_screen(character) {
+            out.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 /// One refusal in plain words, with its code for looking it up.
@@ -5283,9 +5298,9 @@ fn service_result(result: Result<serde_json::Value, service::ServiceError>) -> E
 fn print_service_value(value: &serde_json::Value) -> ExitCode {
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
         if for_a_person() {
-            println!("{value:#}");
+            println!("{}", printable(&format!("{value:#}")));
         } else {
-            println!("{value}");
+            println!("{}", printable(&value.to_string()));
         }
         return ExitCode::SUCCESS;
     }
@@ -6049,8 +6064,8 @@ All commands:
                                 remote call is made.
   postquay queue resubmit OPERATION_ID --json
                                 Reconcile a held draft or queued row, then
-                                queue it again; an attachment keeps its
-                                operation ID and resumes.
+                                queue it again with the same operation ID; an
+                                attachment resumes where it stopped.
   postquay device set-label --profile NAME --label LABEL --json
                                 Edit the enrolled device alias (owner or admin).
   postquay agent rename --profile NAME --channel NAME --agent-id UUID
@@ -6256,9 +6271,8 @@ unexpired `maintenance/lease-<id>.json` blocks blob reclamation (S5-R6).
 `queue list` shows queued, uncertain, held and recently expired drafts without
 bodies, subjects or payloads; `queue discard` removes a held draft or queued row locally;
 `queue resubmit` reconciles first, rechecks server-observed barriers and queues
-the stored payload; a plain row gets a fresh operation ID, while an attachment
-row keeps its operation ID and durable progress so the transfer resumes from
-the server's offset. A revoked grant, revoked
+the stored payload; the row keeps its operation ID, and an attachment also its
+durable progress, so the transfer resumes from the server's offset. A revoked grant, revoked
 membership, logged-out profile or stale generation holds a replay as a draft
 with `grant_revoked`, `membership_revoked`, `profile_logged_out` or
 `stale_generation`; it is never retried automatically.
@@ -6995,6 +7009,17 @@ mod tests {
                 Route::Failure(error) => assert_eq!(error.code, "operator_forbidden"),
                 _ => panic!("expected operator_forbidden for {values:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn printed_json_cannot_control_the_terminal() {
+        let value = json!({"name": "a\u{9b}2J\u{7f}\u{202e}b\nc é"});
+        for text in [value.to_string(), format!("{value:#}")] {
+            let printed = printable(&text);
+            assert!(!printed.contains(['\u{9b}', '\u{7f}', '\u{202e}']));
+            let read: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+            assert_eq!(read, value, "a program reads the same");
         }
     }
 

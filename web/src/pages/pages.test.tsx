@@ -337,6 +337,61 @@ test('what cannot be undone is asked first and says what stops', async () => {
   await isAccessible()
 })
 
+test('an administrator is asked before giving up their own rights', async () => {
+  let admin = true
+  answers['GET /state'] = () => ({ ...state, me: { ...me, admin } })
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'a1',
+        handle: 'alex',
+        name: 'Alex',
+        role: admin ? 'admin' : 'member',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: true,
+        workload: false,
+      },
+    ],
+  })
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['PATCH /people/a1'] = () => {
+    admin = false
+    return {}
+  }
+  history.pushState(null, '', '/people')
+  render(<App />)
+  fireEvent.keyDown(await screen.findByRole('button', { name: 'Change Alex' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Make a member' }))
+  await screen.findByRole('dialog', { name: 'Make yourself a member?' })
+  expect(asked).not.toContain('PATCH /people/a1')
+  await isAccessible()
+  press('Make me a member')
+  // The page then offers nothing that would be refused.
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Add person' })).toBeNull())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  history.pushState(null, '', '/')
+})
+
+test('many agents are a number that opens the list', async () => {
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({
+    ...channel,
+    head_seq: 0,
+    agents: Array.from({ length: 40 }, (_, index) => ({
+      agent_id: `g${index}`,
+      name: `agent-${index}`,
+      person: 'Alex',
+      state: 'active',
+    })),
+  })
+  answers['GET /channels/c1/messages'] = () => ({ messages: [] })
+  render(<Channels />)
+  fireEvent.click(await screen.findByText('40 agents'))
+  expect(screen.getByRole('group', { name: 'Agents' }).textContent).toContain('agent-39 (Alex)')
+  await isAccessible()
+})
+
 test('a page that nobody sees gives its connection back', async () => {
   answers['GET /channels'] = () => ({ channels: [channel] })
   answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 0, agents: [] })

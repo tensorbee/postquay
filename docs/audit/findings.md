@@ -219,7 +219,7 @@ These six passes finish cycle 1. The table keeps the reviewer's own ids and seve
 | 3SM2-05 | P2 | The coordination view of a crowded channel could be larger than a client reads | server messaging | independently verified | every part counts towards the limit and the answer says what was left out; `a_crowded_view_still_fits_what_a_client_reads` |
 | 3SM2-06 | P2 | The receipt of a large leave lost its revisions, and a person with about 100 agents could not leave | server messaging | independently verified | `leaving_works_however_much_is_held_and_replays_exactly`, `a_person_with_many_agents_can_leave` |
 | 3SM2-07 | P2 | Open sockets and background workers went on while the server closed its database. This replaces the part of CONC-04 that was rejected in cycle 1 | server messaging | independently verified | workers are stopped first and sockets are closed with a restart code; `a_stopping_server_says_goodbye_to_open_sockets` |
-| 3SM2-08 | P3 | The live feed of the web app had no limit for a slow reader and asked the database about every hidden channel each time | server messaging | fixed pending review | `an_open_page_only_hears_about_visible_channels`. The limit for slow readers has no test |
+| 3SM2-08 | P3 | The live feed of the web app had no limit for a slow reader and asked the database about every hidden channel each time | server messaging | independently verified | `an_open_page_only_hears_about_visible_channels`. The limit for slow readers has no test |
 | 3SM2-09 | P3 | Completing an upload too early threw away what had been sent | server messaging | independently verified | it is refused and nothing is lost; `an_upload_survives_a_failure_while_it_is_being_completed` |
 | 4SS2-001 | P2 | The second of two people with the same name could not sign in with it, and their attempts counted against the first | server security | independently verified | short and display names are looked up together; `people_with_the_same_name_can_each_sign_in_with_it` |
 | 4SS2-002 | P2 | Cancelling a trim halfway did not tell the clients what was already deleted. The same was true for one that failed halfway (own check) | server security | independently verified | both announce it once under the next revision; `a_trim_that_resumes_after_another_uses_a_new_revision` covers both |
@@ -288,7 +288,7 @@ A full review of `f4b879a` by Neon, eight passes. The reports are in [cycles/3](
 | 3SM3-01 | P3 | An accepted operation ID of 36 bytes that is no UUID gave an internal error | server messaging | independently verified | `any_accepted_operation_id_can_be_remembered` |
 | 3SM3-02 | P3 | Renaming an agent that left gave an internal error | server messaging | independently verified | it is refused as `membership_revoked`; `an_agent_that_left_keeps_its_name` |
 | 3SM3-03 | P2 | A person with several agents in a channel saw and settled only what belongs to the oldest | server messaging | independently verified | `the_view_covers_every_agent_the_account_runs`, `any_agent_of_an_account_resolves_what_it_recorded_itself` |
-| 3SM3-04 | P2 | Sessions and claims could still change in an archived channel, and an archive left them open | server messaging | fixed pending review | an archive ends them, and nothing changes afterwards; `a_session_in_a_closed_channel_is_left_alone`, `a_claim_in_an_archived_channel_is_not_released`, the archive test in `tests/server_lifecycle.rs`. A message sent before still gets its receipt; `a_replay_answers_after_a_generation_change` |
+| 3SM3-04 | P2 | Sessions and claims could still change in an archived channel, and an archive left them open | server messaging | independently verified | an archive ends them, and nothing changes afterwards; `a_session_in_a_closed_channel_is_left_alone`, `a_claim_in_an_archived_channel_is_not_released`, the archive test in `tests/server_lifecycle.rs`. A message sent before still gets its receipt; `a_replay_answers_after_a_generation_change` |
 | 3SM3-05 | P2 | A silent session was revived and could take a role with a lease that had run out | server messaging | independently verified | it is ended and replaced; `a_silent_session_is_replaced_and_a_live_one_keeps_its_new_tool`, `a_silent_session_cannot_take_the_role`. One older test had expected the fault and was corrected |
 | 3SM3-06 | P2 | An agent could leave while an action it recorded on an open question was unsettled | server messaging | independently verified | `an_agent_settles_its_own_actions_before_it_leaves`, and for accounts in `tests/server_account_leave.rs` |
 | 3SM3-07 | P3 | Leaving with very much work made events and answers too large to read | server messaging | independently verified | events name at most 500 items and the client reads larger answers; `leaving_works_however_much_is_held_and_replays_exactly` |
@@ -312,7 +312,7 @@ A full review of `f4b879a` by Neon, eight passes. The reports are in [cycles/3](
 | WT3-04 | P3 | The detach screen said that nothing is written | web and TUI | independently verified | corrected |
 | WT3-05 | P3 | The channels page had no heading when its list failed to load | web and TUI | independently verified | `a list of channels that failed to load still has a heading` |
 | ARCH3-001 | P2 | Said that finding the newest message of a busy agent reads the whole channel | architecture | rejected with evidence | measured: the same number of steps for 4,000 and 16,000 messages, because SQLite stops at the newest match. The limits of `an_inbox_stays_cheap_in_a_busy_channel` are fixed numbers now and cover this query |
-| ARCH3-002 | P2 | A queue asked a server that did not answer again for each message, up to 30 seconds each | architecture | fixed pending review | it asks once and keeps the rest; `a_queue_asks_an_unreachable_server_only_once`. Rejected: a limit on fetching history behind an upload, since files are limited to 256 MiB |
+| ARCH3-002 | P2 | A queue asked a server that did not answer again for each message, up to 30 seconds each | architecture | independently verified | it asks once and keeps the rest; `a_queue_asks_an_unreachable_server_only_once`. Rejected: a limit on fetching history behind an upload, since files are limited to 256 MiB |
 | ARCH3-003 | P2 | Each batch of a trim read the whole channel, and so did the removal of each thread, which cost far more (1,287,000 steps for a batch among 2,100 messages, now 23,900) | architecture | independently verified | only the batch is read, and messages are found by the index; restoring deletions uses the same code; `a_batch_of_a_trim_reads_only_its_own_threads` |
 | ARCH3-004 | P2 | Each live connection kept a database connection open | architecture | independently verified | it borrows one for each check; `quiet_sockets_keep_no_database_open`. Rejected: a limit for the whole server, since accounts are invited and each may have at most 100 |
 | ARCH3-005 | P3 | A send with files read them before it was refused because too many were waiting | architecture | independently verified | it is refused first; `a_full_service_refuses_before_it_starts_remote_work` |
@@ -374,7 +374,7 @@ A review of `40fdc1a` in seven of eight areas: local core by Neon, the others by
 | SC5-006 | P2 | A queue with many messages waited half a minute for each one that got no answer, and everything else of the profile with it | sync client | independently verified | a pass ends after 10 s or one unanswered send and goes on later; `a_queue_pass_ends_after_an_unanswered_send_or_its_time` |
 | SC5-007 | P2 | Programs that a wake launcher left behind were never stopped | sync client | independently verified | `what_a_launcher_leaves_behind_is_stopped_with_it` |
 | 3SM5-01 | P1 | An upload that timed out for its client could change while the server still finished it | server messaging | independently verified | `a_request_that_timed_out_keeps_its_upload_until_the_writer_answered` |
-| 3SM5-02 | P2 | A reply to an agent that moved to another account was dropped if the thread began before that account could read it | server messaging | fixed pending review | an empty stand-in for what may not be read; `a_reply_to_an_unreadable_message_still_reaches_its_agent` |
+| 3SM5-02 | P2 | A reply to an agent that moved to another account was dropped if the thread began before that account could read it | server messaging | independently verified | an empty stand-in for what may not be read; `a_reply_to_an_unreadable_message_still_reaches_its_agent` |
 | 3SM5-03 | P2 | After a handover, asking back went to the first recipient, and the new holder could not ask | server messaging | independently verified | `who_holds_the_work_now_asks_back_and_is_asked`, `returned_work_is_open_to_everybody_but_its_requester` |
 | 3SM5-04 | P2 | In a crowded view, an abandoned action was neither shown nor counted | server messaging | independently verified | they come first, up to 100, oldest first, and the rest is counted; `a_crowded_view_still_fits_what_a_client_reads`. No separate page: settling some brings up the next |
 | 3SM5-05 | P2 | Leaving with very much work gave answers too long for the client | server messaging | independently verified | lists end after 500 with exact counts beside them; the events name every item; `leaving_works_however_much_is_held_and_replays_exactly` |
@@ -382,7 +382,7 @@ A review of `40fdc1a` in seven of eight areas: local core by Neon, the others by
 | 3SM5-07 | P3 | The largest cursor caused an overflow | server messaging | independently verified | `the_largest_cursor_is_simply_past_the_end` |
 | C5-OPS-001 | P1 | A rollback could discard a message accepted just before the service stopped | operations | independently verified | the journal is compared again under the lock of the service |
 | C5-OPS-002 | P2 | An update went on although a running service gave no answer | operations | independently verified | the lock decides, and is held while programs are replaced |
-| C5-OPS-003 | P2 | When an update in use could not be recorded, it was cleaned up as failed | operations | fixed pending review | `an_update_in_use_is_finished_later_when_it_cannot_be_recorded` |
+| C5-OPS-003 | P2 | When an update in use could not be recorded, it was cleaned up as failed | operations | independently verified | `an_update_in_use_is_finished_later_when_it_cannot_be_recorded` |
 | C5-OPS-004 | P2 | The updater could leave the service stopped or paused | operations | independently verified | it clears what it set itself; `tests/self_update.rs` |
 | C5-OPS-005 | P2 | The health check of an update accepted an incomplete report | operations | independently verified | `doctor_check_bounds` |
 | C5-OPS-006 | P2 | A service could start during an uninstall | operations | independently verified | the lock is held; the install script checks once more before it erases |
@@ -393,7 +393,7 @@ A review of `40fdc1a` in seven of eight areas: local core by Neon, the others by
 | CLI5-001 | P1 | In a folder whose name is not UTF-8, `here` connected another folder | CLI and agents | independently verified | it is refused; `tests/onboard.rs` |
 | CLI5-002 | P2 | Flags meant for a wake launcher were taken as our own | CLI and agents | independently verified | tests of `own_words` |
 | CLI5-003 | P2 | The guide asked a question before the second computer was connected | CLI and agents | independently verified | section 7.9 rewritten |
-| CLI5-004 | P3 | A link in a folder that is not ours stopped the skill commands | CLI and agents | fixed pending review | `update_and_uninstall_do_not_look_at_folders_that_are_not_ours` |
+| CLI5-004 | P3 | A link in a folder that is not ours stopped the skill commands | CLI and agents | independently verified | `update_and_uninstall_do_not_look_at_folders_that_are_not_ours` |
 | CLI5-005 | P2 | An interrupted first install of the skills could not be repeated | CLI and agents | independently verified | `an_interrupted_first_install_can_be_repeated` |
 | CLI5-006 | P3 | A browser that did not open was not noticed | CLI and agents | independently verified | `a_browser_that_did_not_open_is_noticed` |
 | CLI5-007 | P3 | Help and guide named flags that do not exist or left some out | CLI and agents | independently verified | help and docs corrected |
@@ -404,7 +404,7 @@ A review of `40fdc1a` in seven of eight areas: local core by Neon, the others by
 | WT5-04 | P2 | The channels page could say Live and miss a message from the moment it connected | web and TUI | independently verified | `a page catches up when it connects, and once for a burst of hints` |
 | WT5-05 | P2 | In a window too small to show it, F could remove local text | web and TUI | independently verified | `a_hidden_view_does_not_arm_the_local_removal` |
 | WT5-06 | P3 | A late receipt was shown in another view | web and TUI | independently verified | `a_receipt_is_shown_only_where_it_was_asked_for` |
-| WT5-07 | P2 | The confirmation of a transfer did not name who gets what | web and TUI | fixed pending review | `a_transfer_preview_opens_a_typed_confirmation_and_an_apply_re_reads` |
+| WT5-07 | P2 | The confirmation of a transfer did not name who gets what | web and TUI | independently verified | `a_transfer_preview_opens_a_typed_confirmation_and_an_apply_re_reads` |
 | WT5-08 | P2 | A trim that needed an approval could not be sent again after it | web and TUI | independently verified | `an_approved_trim_is_sent_again_with_the_same_preview` |
 | WT5-09 | P2 | The web app said that a deletion was done when it had only begun | web and TUI | independently verified | `isJob` in `approve.tsx` |
 | WT5-10 | P3 | A late refusal appeared in the next dialog | web and TUI | independently verified | `a refusal that comes late does not appear in the next dialog` |
@@ -421,25 +421,25 @@ A review of `52e7bbe` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC6-01 | P2 | A journal that could not be written while an answer was applied left a channel without messages until a restart | local core | fixed pending review | the channel is freed first, and failed passes are repeated; `a_failed_pass_over_the_queue_is_made_again`. Each place where a write can fail has no test of its own |
+| LC6-01 | P2 | A journal that could not be written while an answer was applied left a channel without messages until a restart | local core | independently verified | the channel is freed first, and failed passes are repeated; `a_failed_pass_over_the_queue_is_made_again`. Each place where a write can fail has no test of its own |
 | LC6-02 | P2 | An action whose record the server refused still could not be settled | local core | independently verified | `an_action_the_server_does_not_know_can_be_settled` |
 | LC6-03 | P3 | A settled action kept its thread from being cleaned up for ever | local core | fixed pending review | `a_settled_action_does_not_protect_a_thread` |
 | SC6-001 | P2 | A fetch that failed while the connection was up was not repeated | sync client | independently verified | `a_failed_fetch_is_repeated_less_and_less_often` |
 | SC6-002 | P2 | A short fault of the server failed an upload and deleted its files | sync client | independently verified | tests of `is_passing` and of the upload in `src/service.rs` |
-| SC6-003 | P2 | A queued message was given up when the server was only busy | sync client | fixed pending review | same |
+| SC6-003 | P2 | A queued message was given up when the server was only busy | sync client | independently verified | same |
 | SC6-004 | P2 | A pass over the queue that met a fault was not repeated | sync client | independently verified | `a_failed_pass_over_the_queue_is_made_again` |
 | SC6-005 | P3 | No live connection to a server with an IPv6 address | sync client | independently verified | `an_ipv6_address_can_be_reached` |
 | SC6-006 | P3 | A message that came through a repair woke nobody | sync client | independently verified | `a_repair_wakes_an_agent_for_what_it_missed` |
 | 3SM6-01 | P2 | After a handover, asking back on the earlier answer still went to the first recipient | server messaging | fixed pending review | tests in `src/threads.rs` |
 | 3SM6-02 | P3 | An offer with the coordinator role could not be closed once the role was vacant | server messaging | independently verified | `a_proposal_can_be_closed_after_the_coordinator_left` |
-| 3SM6-03 | P3 | Leaving depended on the order of the named items | server messaging | fixed pending review | `the_order_in_which_items_are_named_does_not_matter` |
+| 3SM6-03 | P3 | Leaving depended on the order of the named items | server messaging | independently verified | `the_order_in_which_items_are_named_does_not_matter` |
 | 3SM6-04 | P4 | A refusal listed every held item, too much for a client to read | server messaging | independently verified | at most 500 (`MAX_NAMED_ITEMS`) |
 | 4SS6-001 | P2 | A failed cleanup went on deleting after its policy was revoked, and could not be cancelled | server security | fixed pending review | `a_job_removes_nothing_more_once_its_policy_has_ended`, `a_failed_trim_can_be_cancelled_before_it_is_tried_again` |
-| 4SS6-002 | P2 | A restored server deleted again under a policy that may have been revoked | server security | fixed pending review | policies wait for an administrator; `a_restored_policy_waits_for_an_administrator` |
+| 4SS6-002 | P2 | A restored server deleted again under a policy that may have been revoked | server security | independently verified | policies wait for an administrator; `a_restored_policy_waits_for_an_administrator` |
 | 4SS6-003 | P3 | Many made-up names pushed out the count of wrong passwords for a real one | server security | independently verified | `invented_names_do_not_make_room_for_more_guesses`, `a_full_table_does_not_let_go_of_who_is_blocked` |
 | 4SS6-004 | P3 | The default age of a server policy was 30 days, not the documented 90 | server security | independently verified | the constant |
-| 4SS6-005 | P3 | Names and checksums of deleted files stayed in the database | server security | fixed pending review | `a_removed_file_leaves_neither_its_name_nor_its_checksum`; schema 18 clears the old ones |
-| 4SS6-006 | P4 | Using an old invitation after leaving gave an internal error | server security | fixed pending review | `leaving_and_joining_again_gives_access_from_the_new_start` |
+| 4SS6-005 | P3 | Names and checksums of deleted files stayed in the database | server security | independently verified | `a_removed_file_leaves_neither_its_name_nor_its_checksum`; schema 18 clears the old ones |
+| 4SS6-006 | P4 | Using an old invitation after leaving gave an internal error | server security | independently verified | `leaving_and_joining_again_gives_access_from_the_new_start` |
 | C6-OPS-001 | P2 | A failed write of the update journal could keep the service from starting | operations | fixed pending review | `staged_files_outlive_a_journal_that_cannot_be_written`, `an_update_goes_on_only_over_the_release_it_knows` |
 | C6-OPS-002 | P2 | A backup of a busy server could start again without end | operations | independently verified | `a_backup_ends_while_others_keep_writing` |
 | C6-OPS-003 | P2 | The Linux release build would stop at `git log` | operations | fixed pending review | `safe.directory` in the workflow. Only a run on GitHub can prove it, and this branch has had none |
@@ -450,13 +450,13 @@ A review of `52e7bbe` in all eight areas by Claude subagents. The reports are in
 | C6-OPS-008 | P3 | A download longer than 60 seconds was stopped | operations | independently verified | limits for connecting and for standing still. There is no limit in total, because the signed size already ends it. No test: it would take a minute |
 | C6-OPS-009 | P4 | A full backup disk was reported as damaged data | operations | independently verified | `a_full_backup_disk_is_not_reported_as_damaged_data` |
 | CLI6-009 | P2 | Same as 4SS6-004 | CLI and agents | independently verified | with 4SS6-004 |
-| CLI6-001 | P3 | A server policy could not be updated from the command line | CLI and agents | fixed pending review | `--update`; `a_policy_can_be_updated_and_a_local_one_takes_no_server_options` |
+| CLI6-001 | P3 | A server policy could not be updated from the command line | CLI and agents | independently verified | `--update`; `a_policy_can_be_updated_and_a_local_one_takes_no_server_options` |
 | CLI6-002 | P3 | A local policy took server options and ignored them | CLI and agents | independently verified | same test |
 | CLI6-003 | P3 | An unknown channel ended with exit code 2, not 3 | CLI and agents | independently verified | `tests/service.rs` |
 | CLI6-004 | P3 | The skill told agents to claim every message, which fails on one computer | CLI and agents | independently verified | only where the channel offers claims |
 | CLI6-005 | P3 | An argument that is not text crashed the program | CLI and agents | independently verified | `an_argument_that_is_not_text_is_refused` |
 | CLI6-006 | P3 | Text of a server could control the terminal | CLI and agents | fixed pending review | `a_refusal_cannot_control_the_terminal` |
-| CLI6-007 | P3 | `docs/agents.md` named commands that do not exist | CLI and agents | fixed pending review | corrected |
+| CLI6-007 | P3 | `docs/agents.md` named commands that do not exist | CLI and agents | independently verified | corrected |
 | CLI6-008 | P4 | `postquay history` and `postquay wake` alone did not show their help | CLI and agents | independently verified | `a_policy_can_be_updated_and_a_local_one_takes_no_server_options` |
 | WT6-01 | P2 | A change that timed out was shown as a plain failure | web and TUI | fixed pending review | `a_change_that_timed_out_says_that_it_may_have_happened`, `a_change_that_timed_out_is_uncertain` |
 | WT6-02 | P2 | A read that ended let the next change start while one was running | web and TUI | independently verified | `a_change_waits_for_the_change_before_it` |
@@ -472,11 +472,11 @@ A review of `52e7bbe` in all eight areas by Claude subagents. The reports are in
 | WT6-12 | P3 | Q left in the middle of an update | web and TUI | independently verified | `nobody_leaves_in_the_middle_of_an_update` |
 | WT6-13 | P3 | The lines of keys were cut in narrow windows | web and TUI | independently verified | `every_key_bar_fits_into_a_narrow_window` |
 | WT6-14 | P3 | One click turned off a key or removed a passkey | web and TUI | fixed pending review | `what cannot be undone is asked first and says what stops` |
-| WT6-15 | P3 | On plain http, a few tabs used every connection of the browser | web and TUI | fixed pending review | `a page that nobody sees gives its connection back` |
+| WT6-15 | P3 | On plain http, a few tabs used every connection of the browser | web and TUI | independently verified | `a page that nobody sees gives its connection back` |
 | WT6-16 | P3 | A role was reported as a transfer | web and TUI | independently verified | `a_role_is_not_reported_as_a_transfer` |
 | WT6-17 | P4 | The page promised that a new link reconnects a browser | web and TUI | independently verified | wording for browsers of their own |
 | ARCH6-001 | P1 | Behind a proxy, a short restart of the server deleted a message with files | architecture | independently verified | with SC6-002 |
-| ARCH6-002 | P2 | Same as SC6-003 | architecture | fixed pending review | with SC6-003 |
+| ARCH6-002 | P2 | Same as SC6-003 | architecture | independently verified | with SC6-003 |
 | ARCH6-003 | P2 | Same as SC6-004 | architecture | independently verified | with SC6-004 |
 | ARCH6-004 | P2 | One failed accept ended the local service | architecture | independently verified | `a_client_that_is_gone_does_not_end_the_listener` |
 
@@ -490,39 +490,76 @@ A review of `86eb2f5` in all eight areas by Claude subagents. The reports are in
 | LC7-02 | P2 | An import failed for ever when one step had more files than the file workers take at once | local core | fixed pending review | the others follow when there is room; `an_import_with_many_small_files_finishes` |
 | LC7-03 | P2 | A channel deleted on the server kept its name on a computer where it was stopped, so its successor could not be joined | local core | fixed pending review | the name goes to the channel that has it on the server, and one channel that cannot be stored does not stop the others; `a_new_channel_takes_the_name_of_a_deleted_one` |
 | LC7-04 | P3 | After a resubmit, a repeated send delivered the message twice | local core | fixed pending review | the operation ID stays; `resubmit_keeps_the_payload_and_the_operation_id` |
-| LC7-05 | P3 | A wait whose caller had gone kept its place | local core | fixed pending review | `a_client_that_left_is_told_from_one_that_still_listens`. That the wait asks this has no test of its own |
+| LC7-05 | P3 | A wait whose caller had gone kept its place | local core | independently verified | `a_client_that_left_is_told_from_one_that_still_listens`. That the wait asks this has no test of its own |
 | LC7-06 | P3 | A failed export did not always say that the channel was stopped | local core | fixed pending review | both remaining places say so. No test: it needs a disk that fails in the middle |
 | SC7-001 | P3 | A direct send that may be queued was given up when the sign-in was lost | sync client | fixed pending review | `a_message_that_may_wait_survives_a_lost_sign_in` |
-| 3SM7-01 | P2 | Agents that left used up the places of a channel | server messaging | fixed pending review | only active agents and open invitations count, with a limit of 10,000 for all there ever were; `the_simple_bounds_apply_to_creation_and_joining` |
+| 3SM7-01 | P2 | Agents that left used up the places of a channel | server messaging | independently verified | only active agents and open invitations count, with a limit of 10,000 for all there ever were; `the_simple_bounds_apply_to_creation_and_joining` |
 | 3SM7-02 | P3 | Without its writer thread the server stayed up and refused every change | server messaging | fixed pending review | it ends, and systemd starts it again; `a_writer_that_ends_by_itself_is_noticed` |
-| 3SM7-03 | P3 | Follow-ups to a broadcast question that went back to the queue could not be answered | server messaging | fixed pending review | `what_was_added_for_an_agent_that_left_is_open_to_others` |
-| 3SM7-04 | P4 | The test for 3SM6-03 could not fail | server messaging | fixed pending review | it now leaves with the items named in both orders, and fails without the fix |
-| 4SS7-001 | P2 | A paused policy became active again when its old job ended | server security | fixed pending review | `a_job_removes_nothing_more_once_its_policy_has_ended`, `a_restored_policy_waits_for_an_administrator` |
+| 3SM7-03 | P3 | Follow-ups to a broadcast question that went back to the queue could not be answered | server messaging | independently verified | `what_was_added_for_an_agent_that_left_is_open_to_others` |
+| 3SM7-04 | P4 | The test for 3SM6-03 could not fail | server messaging | independently verified | it now leaves with the items named in both orders, and fails without the fix |
+| 4SS7-001 | P2 | A paused policy became active again when its old job ended | server security | independently verified | `a_job_removes_nothing_more_once_its_policy_has_ended`, `a_restored_policy_waits_for_an_administrator` |
 | 4SS7-002 | P3 | A longer age did not hold back the job that had begun | server security | fixed pending review | `a_job_removes_nothing_more_once_its_policy_has_ended` |
-| 4SS7-003 | P3 | The file sweep kept names and checksums of deleted messages | server security | fixed pending review | `a_reclaimed_complete_upload_is_expired_and_a_publish_is_refused` |
+| 4SS7-003 | P3 | The file sweep kept names and checksums of deleted messages | server security | independently verified | `a_reclaimed_complete_upload_is_expired_and_a_publish_is_refused` |
 | 4SS7-004 | P3 | A link to connect a computer survived a new password | server security | fixed pending review | `changing_a_password_needs_the_old_one_and_signs_out_other_browsers` |
-| 4SS7-005 | P3 | Same as 3SM7-01 | server security | fixed pending review | with 3SM7-01 |
+| 4SS7-005 | P3 | Same as 3SM7-01 | server security | independently verified | with 3SM7-01 |
 | C7-OPS-001 | P2 | An interrupted rollback could not be repaired | operations | fixed pending review | `an_interrupted_rollback_is_recorded_at_the_next_start` |
-| C7-OPS-002 | P2 | The installer broke a profile without a last line end | operations | fixed pending review | `same_version_path_repair_preserves_record_identity` |
-| C7-OPS-003 | P3 | An update in use that no longer verifies kept the service from starting | operations | fixed pending review | `an_update_that_cannot_be_verified_any_more_ends` |
-| C7-OPS-004 | P3 | Two error paths left the service stopped | operations | fixed pending review | both start it again. No test: they need a disk that fails in the middle |
-| C7-OPS-005 | P3 | No uninstall when the profile is a link | operations | fixed pending review | `the_lines_of_the_installer_are_removed_from_every_file` |
-| C7-OPS-006 | P3 | The firewall was gone after a restart, and nothing said so | operations | fixed pending review | `deploy/README.md`, `deploy/provision.sh` and the operator reference say how to keep it |
-| C7-OPS-007 | P3 | Join codes could reach the error log of Caddy | operations | fixed pending review | that log leaves out address and headers; `tests/deploy.rs` checks the template, and both versions of Caddy were run with it |
-| CLI7-001 | P3 | `postquay web` opened whatever the server named | CLI and agents | fixed pending review | only https, or http on this computer; `only_a_web_page_is_opened`. Not limited to the address of the profile, because a server may have a public one as well |
+| C7-OPS-002 | P2 | The installer broke a profile without a last line end | operations | independently verified | `same_version_path_repair_preserves_record_identity` |
+| C7-OPS-003 | P3 | An update in use that no longer verifies kept the service from starting | operations | independently verified | `an_update_that_cannot_be_verified_any_more_ends` |
+| C7-OPS-004 | P3 | Two error paths left the service stopped | operations | independently verified | both start it again. No test: they need a disk that fails in the middle |
+| C7-OPS-005 | P3 | No uninstall when the profile is a link | operations | independently verified | `the_lines_of_the_installer_are_removed_from_every_file` |
+| C7-OPS-006 | P3 | The firewall was gone after a restart, and nothing said so | operations | independently verified | `deploy/README.md`, `deploy/provision.sh` and the operator reference say how to keep it |
+| C7-OPS-007 | P3 | Join codes could reach the error log of Caddy | operations | independently verified | that log leaves out address and headers; `tests/deploy.rs` checks the template, and both versions of Caddy were run with it |
+| CLI7-001 | P3 | `postquay web` opened whatever the server named | CLI and agents | independently verified | only https, or http on this computer; `only_a_web_page_is_opened`. Not limited to the address of the profile, because a server may have a public one as well |
 | CLI7-002 | P3 | `channel leave` and the approval link printed server text as it came | CLI and agents | fixed pending review | `an_approval_address_is_built_here`; `channel leave` has no test of its own for this |
-| CLI7-003 | P3 | A change without an answer was called a read to repeat | CLI and agents | fixed pending review | `a_client_timeout_explains_background_completion_and_how_to_check` |
-| CLI7-004 | P3 | The phrase for a server policy was not in the help | CLI and agents | fixed pending review | the help shows it, and the refusal points there |
-| CLI7-005 | P4 | `server setup --address` was dropped without a word | CLI and agents | fixed pending review | `setup_refuses_an_address_that_the_configuration_overrides` |
-| WT7-01 | P2 | A confirmation could name one recipient and send to another | web and TUI | fixed pending review | `a_transfer_is_confirmed_only_with_its_own_preview` |
+| CLI7-003 | P3 | A change without an answer was called a read to repeat | CLI and agents | independently verified | `a_client_timeout_explains_background_completion_and_how_to_check` |
+| CLI7-004 | P3 | The phrase for a server policy was not in the help | CLI and agents | independently verified | the help shows it, and the refusal points there |
+| CLI7-005 | P4 | `server setup --address` was dropped without a word | CLI and agents | independently verified | `setup_refuses_an_address_that_the_configuration_overrides` |
+| WT7-01 | P2 | A confirmation could name one recipient and send to another | web and TUI | independently verified | `a_transfer_is_confirmed_only_with_its_own_preview` |
 | WT7-02 | P3 | After a failed join, pasting an invitation quit the program | web and TUI | fixed pending review | the field opens again; `a_failed_join_drops_the_invitation_and_preview` |
 | WT7-03 | P3 | A read hid that a change had failed | web and TUI | fixed pending review | `a_change_that_may_have_happened_stays_told_until_a_key` |
-| WT7-04 | P3 | The form for a local policy failed when two channels had one name | web and TUI | fixed pending review | `a_local_policy_names_its_channel_by_id` |
-| WT7-05 | P3 | A channel added again from outside stayed hidden | web and TUI | fixed pending review | `a_channel_that_comes_back_is_shown_again` |
-| WT7-06 | P3 | A page shown again said Live before it was connected | web and TUI | fixed pending review | `a page that nobody sees gives its connection back` |
-| WT7-07 | P3 | The refusal to remove a passkey was dropped | web and TUI | fixed pending review | `a passkey that could not be removed is named after its dialog was closed` |
-| WT7-08 | P4 | A new key was never shown when its dialog was closed | web and TUI | fixed pending review | `a new key is shown although its dialog was closed` |
-| WT7-09 | P3 | Some changes that timed out were called a failed read | web and TUI | fixed pending review | the list has no default now; `a_change_that_timed_out_says_that_it_may_have_happened` |
+| WT7-04 | P3 | The form for a local policy failed when two channels had one name | web and TUI | independently verified | `a_local_policy_names_its_channel_by_id` |
+| WT7-05 | P3 | A channel added again from outside stayed hidden | web and TUI | independently verified | `a_channel_that_comes_back_is_shown_again` |
+| WT7-06 | P3 | A page shown again said Live before it was connected | web and TUI | independently verified | `a page that nobody sees gives its connection back` |
+| WT7-07 | P3 | The refusal to remove a passkey was dropped | web and TUI | independently verified | `a passkey that could not be removed is named after its dialog was closed` |
+| WT7-08 | P4 | A new key was never shown when its dialog was closed | web and TUI | independently verified | `a new key is shown although its dialog was closed` |
+| WT7-09 | P3 | Some changes that timed out were called a failed read | web and TUI | independently verified | the list has no default now; `a_change_that_timed_out_says_that_it_may_have_happened` |
 | ARCH7-001 | P3 | A channel started while all slots were taken got no messages | architecture | fixed pending review | `a_job_that_finds_no_room_does_not_block_its_channel` |
-| ARCH7-002 | P3 | A paused service with an upload used the processor | architecture | fixed pending review | `a_paused_upload_rests` |
-| ARCH7-003 | P4 | A command not begun when the service stopped looked like a fault | architecture | fixed pending review | it is answered that nothing was changed. No test: the moment cannot be hit reliably |
+| ARCH7-002 | P3 | A paused service with an upload used the processor | architecture | independently verified | `a_paused_upload_rests` |
+| ARCH7-003 | P4 | A command not begun when the service stopped looked like a fault | architecture | independently verified | it is answered that nothing was changed. No test: the moment cannot be hit reliably |
+
+## Cycle 8
+
+A review of `c82d776` in all eight areas by Claude subagents. The reports are in [cycles/8](cycles/8).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC8-01 | P3 | The name of a deleted channel stayed taken on a computer where it was archived | local core | fixed pending review | the server is asked when the name is wanted, and the answer frees it; `a_name_kept_by_an_archived_channel_is_asked_about` |
+| LC8-02 | P3 | A full disk while a send was being held ended the upload | local core | fixed pending review | `an_upload_waits_for_a_journal_that_cannot_be_written` |
+| LC8-03 | P3 | A copy that could not be read for a moment was given up as changed | local core | fixed pending review | `a_copy_that_cannot_be_read_for_a_moment_is_kept` |
+| LC8-04 | P3 | An agent given to another person could not be used by them | local core | fixed pending review | `an_assigned_agent_belongs_to_its_new_person` |
+| LC8-05 | P3 | A failed freeze left a stopped channel recorded as running | local core | fixed pending review | `a_freeze_that_failed_leaves_the_channel_recorded_as_stopped`. The time limit uses the same function and has no test of its own |
+| SC8-001 | P2 | A lost answer to a renewal signed the computer out | sync client | fixed pending review | the same secret works again for an hour while nobody used what the answer carried; `a_renewal_whose_answer_was_lost_can_be_repeated` |
+| SC8-002 | P2 | An upload that the server never took was tried for ever | sync client | fixed pending review | `a_status_without_progress_does_not_start_the_attempts_again` |
+| SC8-003 | P2 | A locked keychain was recorded as a sign-in that the server ended | sync client | fixed pending review | `a_locked_store_found_by_the_open_connection_ends_no_sign_in` |
+| SC8-004 | P3 | Retrieved history could bring back what the server had removed | sync client | fixed pending review | `a_message_the_server_removed_stays_a_placeholder_after_a_retrieve`. The check of the revision for an answer that was under way has no test of its own |
+| 3SM8-01 | P2 | A clarification had nobody to go to although its author was still there | server messaging | fixed pending review | the test of `reply_recipient` in `src/threads.rs` |
+| 3SM8-02 | P3 | The answer to a question of an earlier holder went to the wrong agent | server messaging | fixed pending review | the test of `reply_recipient` in `src/threads.rs` |
+| 3SM8-03 | P4 | Other spellings of an ID ended as an internal error | server messaging | fixed pending review | `an_id_is_taken_only_as_the_tables_keep_it` |
+| 4SS8-001 | P3 | A link to connect a computer survived the removal of a passkey and the sign-out of a browser | server security | fixed pending review | `the_last_passkey_cannot_be_removed` |
+| 4SS8-002 | P3 | A running job went on after its policy had expired | server security | fixed pending review | `a_job_removes_nothing_more_once_its_policy_has_ended` |
+| 4SS8-003 | P4 | Previews listed computers that were never connected to the organisation | server security | fixed pending review | `only_computers_that_were_connected_here_may_hold_a_copy`. The list for archiving has the same condition and no test of its own |
+| C8-OPS-001 | P1 | On macOS an installed program did not know its own install, so it could not update or remove itself | operations | fixed pending review | `the_command_on_the_path_can_update_and_remove_its_install` |
+| C8-OPS-002 | P2 | What the updater left behind kept a removed program from being installed again | operations | fixed pending review | with C8-OPS-001 |
+| C8-OPS-003 | P2 | A first install that was cut off could not be run again | operations | fixed pending review | `a_first_install_that_was_cut_off_can_be_run_again` |
+| C8-OPS-004 | P3 | A rollback cut off between its two records stayed half recorded | operations | fixed pending review | `an_interrupted_rollback_is_recorded_at_the_next_start` |
+| C8-OPS-005 | P3 | A service that stopped too late stayed off | operations | fixed pending review | it may start again, and the message says so. No test: it needs a service that takes longer than the limit |
+| CLI8-001 | P3 | Help and guides said that a resubmit gets a new operation ID | CLI and agents | fixed pending review | corrected in four places |
+| CLI8-002 | P4 | Printed JSON could carry characters that control the terminal | CLI and agents | fixed pending review | `printed_json_cannot_control_the_terminal` |
+| WT8-01 | P2 | A change that ended late moved the screen that was open by then | web and TUI | fixed pending review | `a_change_that_ends_elsewhere_only_tells_its_result` |
+| WT8-02 | P3 | Pasting an invitation could still quit the program | web and TUI | fixed pending review | `a_mutation_block_on_join_confirm_keeps_the_question_open` |
+| WT8-03 | P3 | A failed read hid that a change may have happened | web and TUI | fixed pending review | `a_change_that_may_have_happened_stays_told_until_a_key` |
+| WT8-04 | P3 | The list of successors did not come back | web and TUI | fixed pending review | `the_successors_come_back_after_a_departure_was_called_off` |
+| WT8-05 | P3 | Many channels or agents pushed the conversations off the page | web and TUI | fixed pending review | both lists have a limited height and scroll; `many agents are a number that opens the list`. The height is checked in a browser |
+| WT8-06 | P3 | One click took away a person's own administration | web and TUI | fixed pending review | `an administrator is asked before giving up their own rights` |
+| ARCH8-001 | P3 | Background requests to a server that hangs piled up in front of a person's own | architecture | fixed pending review | `only_a_background_read_becomes_overdue` |
+| ARCH8-002 | P3 | Same as LC8-02 | architecture | fixed pending review | with LC8-02 |

@@ -134,7 +134,7 @@ function SignedIn({
   const approval = /^\/approve\/([^/]+)$/.exec(path)?.[1]
   const channel = /^\/channels\/([^/]+)$/.exec(path)?.[1]
   const pages: Record<string, () => React.ReactNode> = {
-    '/people': () => <People me={me} />,
+    '/people': () => <People me={me} onChanged={onChanged} />,
     '/computers': () => <Computers me={me} />,
     '/settings': () => <Settings me={me} state={state} onChanged={onChanged} />,
     '/': () => <Channels />,

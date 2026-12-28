@@ -9,11 +9,11 @@
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
+use crate::server::is_uuid;
 use crate::server::membership;
 use crate::server::sessions::{self, SessionStatus, device_suffix, display_label};
 use rusqlite::{Connection, params};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 /// Display caps for untrusted labels.
 pub const MAX_AGENT_DISPLAY: usize = 32;
@@ -80,7 +80,7 @@ pub fn roster_part(
     now: SystemTime,
     limit: usize,
 ) -> Result<(Vec<RosterRow>, bool), AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let channel = membership::resolve_channel(connection, &context.org.org_id, channel_id)?
@@ -209,6 +209,7 @@ mod tests {
     };
     use crate::server::test_support::FixedClock;
     use rusqlite::Connection;
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
     const T0: u64 = 1_000_000;

@@ -998,8 +998,45 @@ fn an_interrupted_rollback_is_recorded_at_the_next_start() {
     let state = read_json(&root.join("updates/state.json"));
     assert_eq!(state["current_version"], "0.1.0", "{state}");
     assert_eq!(state["previous_version"], "0.1.1", "{state}");
-    let record = read_json(&root.join("install.json"));
+    let path = root.join("install.json");
+    let mut record = read_json(&path);
     assert_eq!(record["release_version"], "0.1.0", "{record}");
+
+    // The same when it was cut off after the first of the two records.
+    record["release_version"] = "0.1.1".into();
+    fs::write(&path, record.to_string()).expect("record");
+    fs::write(root.join("updates/pending.json"), pending.to_string()).expect("pending");
+    let guard = start_service(&directory);
+    stop_service(&directory, guard);
+    let record = read_json(&path);
+    assert_eq!(record["release_version"], "0.1.0", "{record}");
+}
+
+/// People start the program by the link on their `PATH`, and may want it back
+/// after they removed it.
+#[test]
+fn the_command_on_the_path_can_update_and_remove_its_install() {
+    let directory = temp_home();
+    let (key, public, mirror, binary) = prepare(&directory);
+    promote_011(&mirror, &key, &binary);
+    let link = install_root(&directory).join("install.json");
+    let command =
+        PathBuf::from(read_json(&link)["bin_dir"].as_str().expect("bin")).join("postquay");
+    let run = |args: &[&str]| {
+        let output = Command::new(&command)
+            .args(args)
+            .env("HOME", &*directory)
+            .env("POSTQUAY_HOME", state_dir(&directory))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run by the link");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+    };
+    run(&["self", "update", "--yes", "--json"]);
+    run(&["uninstall", "--yes", "--json"]);
+    assert!(!install_root(&directory).exists(), "something was left");
+    let output = install(&directory, &mirror, &public);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 /// A rollback that finds no usable copy of the journal changes nothing, and that

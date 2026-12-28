@@ -1,0 +1,364 @@
+{
+ "summary": "Four findings: three P2 and one P3. The earlier fixes in this area hold by reading, except SC6-002, which is incomplete: an upload that fails on the server while its status can still be read is repeated every 250 ms without end. Two recovery gaps need a new sign-in after a passing fault: a lost answer to a token renewal, and a keychain that was locked when the live connection needed it. Everything was found by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "SC8-001",
+   "title": "A lost answer to a token renewal signs the computer out: the client repeats the used secret and the server treats that as theft",
+   "category": "reliability/recovery",
+   "location": "src/workers.rs refresh (about 2812-2869); src/server/auth/tokens.rs refresh (261-343) and refusal (124-126); src/client/http.rs 207-210",
+   "evidence": "The server marks the refresh secret consumed and commits before it answers (tokens.rs 286-341). On any transport error the worker returns WorkerFailure::Unavailable and leaves the old secret in the credential store. Nothing records that the secret may be used up, so the next job, heartbeat or stream reconnect loads the same secret and sends it again. The server then finds consumed_at set and returns RefreshReuse with revokes and revokes_grant both true: the grant and all credentials of the device are revoked. remote_failure maps refresh_reuse to GrantRevoked. The comment on client::http::refresh says 'Retry must not be automatic: a consumed secret is treated as reuse and revokes the device', but the worker does retry automatically. The same happens when store.store fails after the server rotated the secret: Locked is returned and the store still holds the consumed value.",
+   "reproduction": "1. Sign in and let the 15 minute access token run out. 2. Let POST /v1/auth/refresh reach the server and commit, but lose the answer (connection dropped, laptop suspended, proxy restarted, or the server stopped between commit and answer). 3. The worker reports offline. 4. The next heartbeat or reconnect sends the same secret and gets 401 refresh_reuse. The device grant is revoked. Traced in code; not run.",
+   "root_cause": "Single-use rotation has no way to repeat a request whose answer was lost, and the client cannot tell that case from a request that never arrived.",
+   "impact": "A short network fault at the wrong moment ends the sign-in for good. Every channel of the profile stops, queued messages are held as grant_revoked, pending agent wakes are cancelled, and a new link or key is needed. An unattended computer stays down. The chance is taken at every renewal, about every 15 minutes for each profile. No message is lost.",
+   "recommendation": "Make the renewal repeatable on the server: when the secret presented is the one just consumed, its successor has never been used, and only a short time has passed, revoke that unused successor and issue a new pair. Keep the present revocation for every other reuse.",
+   "tradeoffs": "For a short time a stolen copy of the last secret could be exchanged once, but the real computer's successor would then fail and show the theft. Limit the time to a few minutes and allow it only while the successor is unused.",
+   "verification": "Server test: refresh, discard the answer, refresh again with the same secret: it succeeds; use the successor and then the old secret: refresh_reuse. Worker test: a remote whose first refresh consumes the secret and returns a transport error must end Connected after the next job.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  },
+  {
+   "id": "SC8-002",
+   "title": "SC6-002 is incomplete: an upload whose chunks keep failing on the server is retried every 250 ms without end",
+   "category": "reliability/resource",
+   "location": "src/service.rs PendingUpload::handle_report, UploadStatus branch (4898), and resume_after_break (5103-5132)",
+   "evidence": "resume_after_break counts attempts, sets the phase to Status and waits 250 ms times 2^(attempts-1). The next step asks for the upload's status. When that is answered, the UploadStatus branch sets self.attempts = 0 even though the offset did not move. The next chunk fails, attempts becomes 1 again, and the delay is again 250 ms. MAX_UPLOAD_ATTEMPTS (12) and UPLOAD_COOLDOWN (60 s) are therefore never reached. SC6-002 made internal_error a passing failure; upload_chunk answers internal_error for errors opening, writing or syncing the staged file, and the completion does so when it cannot read the file, while the status route only reads the database and keeps working. The existing test a_waiting_upload_rests_between_attempts_after_a_long_outage drops every worker answer, so no status is ever answered in it and it cannot see this.",
+   "reproduction": "1. Start a remote send with a file. 2. Let the server's upload directory return I/O errors, or fill its disk after the reservation, so each PUT of a chunk answers 500 internal_error while GET /v1/uploads/{id} answers 200. 3. The client loops: status 200, chunk 500, 250 ms, status 200, chunk 500. Traced in code; not run.",
+   "root_cause": "A status answer is counted as progress. Only an offset that moved, or a completed step, is progress.",
+   "impact": "The computer sends up to 1 MiB about every 250 ms plus the round trip for as long as the fault lasts, to a server that is already in trouble. A failing completion makes the server hash up to 256 MiB each time. The upload keeps one of the 16 upload places and the profile's single upload thread busy, so other uploads are slowed, and a send without allow_queue never reaches an end.",
+   "recommendation": "Do not reset attempts in the UploadStatus branch unless the reported offset is greater than the one known before, or the state became complete. Keep the resets after an accepted chunk and a completed upload.",
+   "tradeoffs": "None of note. A link that breaks in every chunk but still moves the offset keeps its fresh count.",
+   "verification": "Script a worker that answers every status with 200 at the same offset and every chunk with internal_error. With allow_queue the upload must end as Waiting after 12 repeats, and without it the send must fail; the delay must grow. The same for a completion that always fails.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "SC8-003",
+   "title": "The fix of SC4-001 goes too far: a locked keychain seen by the live connection is stored as an ended sign-in, and unlocking or restarting does not bring it back",
+   "category": "reliability/recovery",
+   "location": "src/workers.rs stream_error (1602-1605); src/service.rs drain_worker_events, StreamAuth (19580-19601); src/profiles.rs ended_by_server (120-126) and restore (335)",
+   "evidence": "When the credential store cannot be read, a normal job reports WorkerStatus::Locked, which restore looks at again on the next start. The stream reports the same condition as StreamFailure::Auth with code credential_store_unavailable, and the service applies every StreamAuth as ReauthRequired{error}. The row then holds observed_state = reauth_required and last_error = credential_store_unavailable. ended_by_server treats every error except credential_not_found and worker_panic as the server's decision, so restore keeps reauth_required without looking at the store. The stream is the usual place to meet it: the server closes the socket when the access token runs out, and the worker reconnects at once and needs the stored secret. A missing secret has a similar loss: stream_error turns it into invalid_token, which is also final, while a job reports credential_not_found.",
+   "reproduction": "1. Sign in with a running channel. 2. Lock the login keychain or stop the Secret Service. 3. Wait until the 15 minute access token ends; the socket closes with 4001 and the worker reconnects. 4. The profile becomes reauth_required with credential_store_unavailable. 5. Unlock the keychain and restart the service: the profile is still reauth_required. Traced in code; not run.",
+   "root_cause": "One event type carries both a refusal by the server and a local store that cannot be read, and restore decides from the error text which of them it was.",
+   "impact": "A temporary lock on the user's own computer ends remote messaging for that profile until someone gets a new link, although the stored secret is still valid. The guide tells the user to unlock the keychain (docs/guide/index.html, credential_store_unavailable), which does not help here. Queued messages stay, but may expire.",
+   "recommendation": "Let the service apply a StreamAuth with credential_store_unavailable as WorkerStatus::Locked, and report a missing secret as credential_not_found. Add credential_store_unavailable to the errors that ended_by_server looks at again, so rows already stored that way recover. Better still, look at a locked store again from time to time so that no restart is needed.",
+   "tradeoffs": "Looking again may show a keychain prompt on some desktops, so do it rarely or only on a user's command.",
+   "verification": "Worker and service test: lock the MemoryStore, let the token expire on the stream, drain the events: the profile is locked, not reauth_required. Add ('credential_store_unavailable', false) to restore_remembers_that_the_server_ended_a_sign_in.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "SC8-004",
+   "title": "A history retrieval that overlaps a server deletion can put the deleted text back",
+   "category": "privacy/integrity",
+   "location": "src/service.rs DeferredKind::HistoryRetrieve result (17217-17240); src/sync.rs rehydrate_thread (2255-2282); src/workers.rs read_thread (4621-4651)",
+   "evidence": "Event and snapshot pages are applied only after the check parsed.retention_revision > applied (service.rs 19233 and 19405), so a deletion is handled before a page. A retrieved thread has no such check: read_thread keeps only the events and drops the page's retention_revision, and the service checks only whether the channel is purged or the membership revoked. rehydrate_thread then writes subject and body into any placeholder whose incoming copy is not marked retired, including one with eviction_reason server_retirement, and clears that reason. Retrievals run on their own thread for up to 40 s, so the deletion feed can be fetched and applied meanwhile. retirement_applied_revision has then passed the deletion, so the feed does not remove the text again.",
+   "reproduction": "1. A thread is evicted locally. 2. Start history retrieve for a long thread; its first pages are read with the text. 3. A server trim of that thread completes, and the client applies the deletion feed while later pages are still being read. 4. The retrieval ends and rehydrate_thread writes the text back. Traced in code; the timing was not run.",
+   "root_cause": "The retrieval is not tied to the retention revision it was read at.",
+   "impact": "Text that the organisation deleted stays readable on this computer until a local trim. It needs a retrieval and a deletion of the same thread within seconds, so it is rare.",
+   "recommendation": "In rehydrate_thread never fill a placeholder whose eviction_reason is server_retirement. A row the server removed cannot come back. For rows that are not present, compare the lowest retention_revision of the pages with retirement_applied_revision and read again when it is older.",
+   "tradeoffs": "After a server is restored from an older backup, a message deleted before could not be retrieved until the regression path has cleared the reason. Check that case.",
+   "verification": "Test: placeholder with server_retirement plus an incoming event that is not retired: body stays NULL and the reason is unchanged. A locally evicted placeholder is still filled.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An uncertain send is settled only by its receipt, also when the worker dies or the service stops.",
+  "A stopped worker cannot read, replace or delete the secret of a newer sign-in.",
+  "Purge and deletion checks come before replay and before pages are applied.",
+  "Downloads, uploads and history reads have their own threads, so slow transfers do not delay messages.",
+  "Queues, frames per visit, pending jobs and retries have explicit limits."
+ ],
+ "coverage": [
+  {
+   "module": "SC2-001",
+   "depth": "full",
+   "note": "An upload unknown to the server is reserved again once, then held. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "full",
+   "note": "while_current and end keep a stopped worker away from a newer secret; logout checks the sign-in number. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "full",
+   "note": "Administrator refusals map to GrantRevoked and hold the queue; other expiries do not. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-004",
+   "depth": "partial",
+   "note": "Read with LC2-04: a send that got no answer becomes uncertain and only its receipt settles it; nothing contrary seen. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-005",
+   "depth": "partial",
+   "note": "Same as LC2-08, which belongs to the local core pass; only its use in the traced paths was read; nothing contrary seen. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "full",
+   "note": "A lost sign-in resets the download; a timeout leaves it running. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "full",
+   "note": "The wake thread parks without children and is unparked by launch, cancel and stop. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "full",
+   "note": "account_disabled and refused_twice end the sign-in. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "full",
+   "note": "See SC2-002; one lock covers load and store. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "full",
+   "note": "add_upload refuses a second upload of one operation. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "full",
+   "note": "An uncertain upload is left to its receipt. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "full",
+   "note": "The 60 s rest works when no answer arrives at all. It is never reached in the case of SC8-002. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "full",
+   "note": "Renewal runs under the starting lock. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "full",
+   "note": "Deleting a channel cancels its launches; the regression test exists. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "full",
+   "note": "A refused session renewal goes through held_reason and holds the rest of the channel queue. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "full",
+   "note": "A reconnect during a fetch asks for another one. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "full",
+   "note": "An open connection holds the queue and restore remembers the reason. It now remembers too much: a locked keychain counts as a decision of the server, see SC8-003. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "full",
+   "note": "See SC3-001. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "full",
+   "note": "quarantine_regression rewinds the cursor and both retention revisions in one transaction. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "full",
+   "note": "An unanswered publish becomes uncertain. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "full",
+   "note": "end_retirement_pass starts from the recorded revision. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "partial",
+   "note": "The client side resets both revisions, see SC4-003. How the server numbers on after a restore was not read; nothing contrary seen. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "full",
+   "note": "apply_worker_status ignores later reports after a revocation. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "full",
+   "note": "See SC3-001. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "full",
+   "note": "Queued rows with files are left to uploads. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "Rows without an answer go last. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "full",
+   "note": "Programs a launcher leaves behind are kept, limited and killed with the group. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "full",
+   "note": "Passing fetch failures are repeated with a growing delay. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "full",
+   "note": "Incomplete: see SC8-002. The attempt count is reset by each status answer. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "full",
+   "note": "A message that may wait stays queued when the sign-in is lost. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "full",
+   "note": "A failed queue pass is made again after 30 s. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "full",
+   "note": "Brackets of an IPv6 address are removed before connecting. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "full",
+   "note": "Snapshot arrivals are recorded and wake each agent once. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "full",
+   "note": "A direct send with allow_queue stays queued on passing failures. Checked by reading, not by running tests."
+  },
+  {
+   "module": "LC-001",
+   "depth": "full",
+   "note": "pause and resume leave purged, revoked, archived, detached and provisioning channels alone. The separate recovery gap is SC8-003. Checked by reading, not by running tests."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "full",
+   "note": "A failed journal write makes the upload wait. Checked by reading, not by running tests."
+  },
+  {
+   "module": "ARCH7-001",
+   "depth": "full",
+   "note": "give_up frees the sync place. Checked by reading, not by running tests."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "full",
+   "note": "A paused upload rests 500 ms. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "full",
+   "note": "Downloads renew a refused token once and do not write error bodies to the file. Checked by reading, not by running tests."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "full",
+   "note": "A closed session is renewed instead of failing the row. Checked by reading, not by running tests."
+  },
+  {
+   "module": "PQ-017 / PQ-022 / PQ-024",
+   "depth": "full",
+   "note": "Frames per visit are limited, the socket is served between jobs, and it is polled every 1 ms. Checked by reading, not by running tests."
+  },
+  {
+   "module": "PQ-041 / PQ-056",
+   "depth": "full",
+   "note": "Receipts are looked up by channel and agent; list pages may be 1 MiB. Checked by reading, not by running tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "All production code from line 795 read; request types and tests mostly by name."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "All production code read; tests by name."
+  },
+  {
+   "module": "src/client/",
+   "depth": "partial",
+   "note": "ws.rs and mod.rs read; http.rs core helpers and main calls; credential.rs first 200 lines."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "partial",
+   "note": "All production code and the restore tests read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "partial",
+   "note": "First 480 lines read; the later roster, thread and budget helpers were not."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Production code read; tests not."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Production code read; tests not."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Production code read; tests not."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Daemon loop, uploads, downloads, worker reports, sign-in, publish, receipt, queue, sync and retrieval parts read; other commands not."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only the queue and upload helpers used by the traced paths."
+  },
+  {
+   "module": "src/server/ (auth/tokens.rs, uploads.rs, routes/uploads.rs, sessions.rs, error.rs)",
+   "depth": "partial",
+   "note": "Only what the client paths depend on."
+  }
+ ],
+ "checks_run": [
+  "Read the source and followed each reported path from trigger to effect, including the server side.",
+  "Searched for guards, documented limits and earlier decisions for each finding.",
+  "Searched by name for the regression tests cited in the findings list for this area; all exist. Only some were read.",
+  "Checked that this report parses and has the fields and values the schema asks for."
+ ],
+ "limitations": [
+  "No build, test, program, network, git or docker was run, as the brief requires. No finding was reproduced at run time.",
+  "Most regression tests were found by name only, so whether each can fail was not established for all of them.",
+  "How the real macOS keychain and Secret Service answer when locked was taken from the error mapping in credential.rs, not observed.",
+  "Parts of snapshot.rs, service.rs, messages.rs and client/http.rs were not read; see coverage."
+ ],
+ "release_blockers": []
+}

@@ -17,6 +17,7 @@
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::membership::{self, ChannelState, require_active_member, resolve_channel};
 use crate::server::work;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -153,10 +154,6 @@ pub struct MutationReceipt {
     pub kind: String,
     pub result: Value,
     pub created_at: String,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 fn is_phase(value: &str) -> bool {

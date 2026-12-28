@@ -24,6 +24,7 @@ use crate::server::context::AuthContext;
 use crate::server::coordination::{digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::lifecycle::{
     LifecycleInput, consume_ticket, earliest_purge_at, lifecycle_digest, load_phase, load_ticket,
     validate_lifecycle, write_audit,
@@ -342,10 +343,7 @@ pub(crate) fn is_purge_operator_for_channel(
 }
 
 fn validate_approve(input: &PurgeApproveInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err()
-        || Uuid::parse_str(&input.operation_id).is_err()
-        || Uuid::parse_str(&input.ticket_id).is_err()
-    {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.operation_id) || !is_uuid(&input.ticket_id) {
         return Err(AuthError::InvalidPayload);
     }
     Ok(())
@@ -701,7 +699,7 @@ pub fn job_status(
     context: &AuthContext,
     job_id: &str,
 ) -> Result<Value, AuthError> {
-    if Uuid::parse_str(job_id).is_err() {
+    if !is_uuid(job_id) {
         return Err(AuthError::NotFound);
     }
     let row: Option<JobStatusValues> = connection
@@ -1953,9 +1951,9 @@ fn reconcile_message_retired(
     record_job_id: &str,
 ) -> Result<(), AuthError> {
     if retention_revision < 1
-        || Uuid::parse_str(message_id).is_err()
-        || Uuid::parse_str(thread_id).is_err()
-        || Uuid::parse_str(record_job_id).is_err()
+        || !is_uuid(message_id)
+        || !is_uuid(thread_id)
+        || !is_uuid(record_job_id)
     {
         return Err(AuthError::Internal);
     }

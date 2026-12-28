@@ -467,9 +467,9 @@ fn forget_ways_in(
     end_browsers(transaction, org_id, account_id, None, now_text)
 }
 
-/// Whoever knew the old password may have made a link that connects a computer
-/// as this person, and may still use it.
-fn end_computer_links(
+/// Whoever had the old password, passkey or browser may have made a link that
+/// connects a computer as this person, and may still use it.
+pub(crate) fn end_computer_links(
     transaction: &Transaction<'_>,
     org_id: &str,
     account_id: &str,
@@ -1022,6 +1022,12 @@ pub fn remove_passkey(
         "UPDATE web_sessions SET revoked_at = ?1 WHERE passkey_id = ?2 AND revoked_at IS NULL",
         params![now_text, passkey_id],
     ))?;
+    end_computer_links(
+        &transaction,
+        &context.org.org_id,
+        &context.account_id,
+        &now_text,
+    )?;
     tenancy::write_audit(
         &transaction,
         &context.org.org_id,
@@ -1186,12 +1192,33 @@ mod tests {
             "a browser left open cannot add one"
         );
         let second = add(&mut connection, &me, &new, at(4)).expect("second");
+        let link = |connection: &Connection| {
+            let sql = "INSERT INTO invites (invite_id, code_hash, org_id, account_id, purpose, created_at,
+                         created_by_account_id, expires_at)
+                       SELECT lower(hex(randomblob(18))), randomblob(32), org_id, account_id, 'computer', created_at,
+                         created_by_account_id, '2099-01-01T00:00:00.000Z' FROM invites LIMIT 1";
+            assert_eq!(connection.execute(sql, []).expect("link"), 1);
+        };
+        let open_links = |connection: &Connection| -> i64 {
+            let sql = "SELECT count(*) FROM invites
+                       WHERE purpose = 'computer' AND revoked_at IS NULL";
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("links")
+        };
+        link(&connection);
         assert!(remove_passkey(&mut connection, &context, &first, at(5)).is_ok());
+        assert_eq!(open_links(&connection), 0, "a link made with it ends too");
         // Only the browser opened with the removed passkey is signed out.
         assert!(lookup(&connection, &session.session, at(6)).is_err());
         assert!(lookup(&connection, &second.session, at(6)).is_ok());
         assert!(enter(&mut connection, &old).is_err());
         assert!(enter(&mut connection, &new).is_ok());
+        // Signing out the browsers on the page of computers ends them as well.
+        link(&connection);
+        tenancy::revoke_device(&mut connection, &context, &context.device_id, at(7))
+            .expect("sign out");
+        assert_eq!(open_links(&connection), 0);
     }
 
     /// The same account can belong to two organisations. Each one's

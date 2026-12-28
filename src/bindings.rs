@@ -1371,6 +1371,24 @@ fn free_the_name(
     Ok(())
 }
 
+/// The archived remote channel that has this name here, if there is one.
+pub fn archived_remote_channel(
+    connection: &Connection,
+    profile_id: &str,
+    name: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND name = ?2 AND remote_channel_id IS NOT NULL
+               AND observed_state = 'archived'",
+            params![profile_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
 /// Insert the local provisioning row before the remote create request. The
 /// operation ID is persisted first so a retry after a lost response replays the
 /// same server operation. A retry for the same name and profile reuses the

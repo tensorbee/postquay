@@ -18,6 +18,7 @@ use crate::server::context::AuthContext;
 use crate::server::coordination::{self, digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::{self, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{
     ChannelState, append_error, require_active_member, require_channel_admin, resolve_channel_any,
 };
@@ -157,7 +158,7 @@ pub struct LifecycleStatus {
 }
 
 pub(crate) fn validate_lifecycle(input: &LifecycleInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.operation_id).is_err() || Uuid::parse_str(&input.ticket_id).is_err() {
+    if !is_uuid(&input.operation_id) || !is_uuid(&input.ticket_id) {
         return Err(AuthError::InvalidPayload);
     }
     if input.confirm.is_empty() || input.confirm.len() > 128 {
@@ -300,7 +301,11 @@ fn impact(
                 "SELECT DISTINCT d.device_id, d.last_seen_at
                  FROM devices d
                  JOIN channel_memberships m ON m.account_id = d.account_id
+                 JOIN channels c ON c.channel_id = m.channel_id
                  WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+                   -- One disconnected from the organisation may still hold a copy.
+                   AND EXISTS(SELECT 1 FROM device_org_grants g
+                              WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
                  ORDER BY d.last_seen_at, d.device_id LIMIT 100",
             )
             .map_err(|_| AuthError::Internal)?;
@@ -409,7 +414,7 @@ pub fn preview(
     now: SystemTime,
     settings: &LifecycleConfig,
 ) -> Result<PreviewOutcome, AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err() {
+    if !is_uuid(&input.channel_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -1015,7 +1020,7 @@ pub fn status(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<LifecycleStatus, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let Some(channel) = resolve_channel_any(connection, &context.org.org_id, channel_id)? else {
@@ -1343,7 +1348,11 @@ fn devices_read(
             "SELECT DISTINCT d.device_id, d.last_seen_at
              FROM devices d
              JOIN channel_memberships m ON m.account_id = d.account_id
+             JOIN channels c ON c.channel_id = m.channel_id
              WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+               -- One disconnected from the organisation may still hold a copy.
+               AND EXISTS(SELECT 1 FROM device_org_grants g
+                          WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
              ORDER BY d.last_seen_at, d.device_id LIMIT 100",
         )
         .map_err(|_| AuthError::Internal)?;

@@ -7,6 +7,7 @@
 use crate::server::auth::config::{
     AuthConfig, DEFAULT_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
 };
+use crate::server::is_uuid;
 use crate::server::people::MAX_PERSON_NAME;
 use crate::server::tenancy::{MAX_ORG_NAME, OrganisationSeed};
 use serde::Deserialize;
@@ -353,7 +354,7 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
     let mut organisations = Vec::with_capacity(config.organisations.len());
     let mut ids = HashSet::new();
     for entry in config.organisations {
-        if uuid::Uuid::parse_str(&entry.id).is_err() {
+        if !is_uuid(&entry.id) {
             return Err(ConfigError::Invalid("Each organisation id must be a UUID."));
         }
         if !ids.insert(entry.id.clone()) {

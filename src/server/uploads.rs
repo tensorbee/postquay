@@ -14,6 +14,7 @@ use crate::attachments;
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::membership::{ChannelState, require_active_member, resolve_channel};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -147,10 +148,7 @@ struct UploadRow {
 /// Validate one reservation body before any lookup. A UUID, manifest index,
 /// portable name and 64-character hex digest are required.
 pub fn validate_reservation(input: &ReservationInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.operation_id).is_err()
-        || Uuid::parse_str(&input.message_id).is_err()
-        || Uuid::parse_str(&input.session_id).is_err()
-    {
+    if !is_uuid(&input.operation_id) || !is_uuid(&input.message_id) || !is_uuid(&input.session_id) {
         return Err(AuthError::InvalidPayload);
     }
     if input.generation < 1
@@ -167,7 +165,7 @@ pub fn validate_reservation(input: &ReservationInput) -> Result<(), AuthError> {
 
 /// Validate one published manifest entry.
 pub fn validate_attachment(input: &AttachmentInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.upload_id).is_err()
+    if !is_uuid(&input.upload_id)
         || input.manifest_index < 1
         || input.manifest_index > MAX_MESSAGE_FILES as i64
         || input.size_bytes > MAX_FILE_BYTES
@@ -214,7 +212,7 @@ pub fn reserve(
     headroom: Option<Headroom>,
 ) -> Result<ReservationResult, AuthError> {
     validate_reservation(input)?;
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     if headroom.is_some_and(headroom_refuses) {
@@ -513,7 +511,7 @@ fn load_owned(
     context: &AuthContext,
     upload_id: &str,
 ) -> Result<UploadRow, AuthError> {
-    if Uuid::parse_str(upload_id).is_err() {
+    if !is_uuid(upload_id) {
         return Err(AuthError::NotFound);
     }
     let row: Option<UploadRow> = connection
@@ -721,7 +719,7 @@ pub fn complete(
     blob_id: &str,
     now: SystemTime,
 ) -> Result<CompleteResult, AuthError> {
-    if Uuid::parse_str(blob_id).is_err() {
+    if !is_uuid(blob_id) {
         return Err(AuthError::InvalidPayload);
     }
     let now_text = rfc3339_utc(now);
@@ -978,10 +976,7 @@ pub fn download_record(
     message_id: &str,
     attachment_index: i64,
 ) -> Result<DownloadRecord, AuthError> {
-    if Uuid::parse_str(channel_id).is_err()
-        || Uuid::parse_str(message_id).is_err()
-        || attachment_index < 1
-    {
+    if !is_uuid(channel_id) || !is_uuid(message_id) || attachment_index < 1 {
         return Err(AuthError::NotFound);
     }
     let transaction = connection

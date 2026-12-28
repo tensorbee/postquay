@@ -16,6 +16,7 @@ use crate::server::context::AuthContext;
 use crate::server::coordination::{digest as coordination_digest, stored_receipt, write_receipt};
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::lifecycle::load_phase;
 use crate::server::membership::{
     require_active_member, require_channel_admin, require_human_member, resolve_channel_any,
@@ -44,7 +45,7 @@ pub struct HistoryPreviewInput {
 /// Validate the body before any lookup. Exactly one time selector is required
 /// and the relative age is bounded by the engine's maximum.
 pub fn validate(input: &HistoryPreviewInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err() {
+    if !is_uuid(&input.channel_id) {
         return Err(AuthError::NotFound);
     }
     if input.scope != "server" {
@@ -520,7 +521,11 @@ fn devices(
             "SELECT DISTINCT d.device_id, d.last_seen_at
              FROM devices d
              JOIN channel_memberships m ON m.account_id = d.account_id
+             JOIN channels c ON c.channel_id = m.channel_id
              WHERE m.channel_id = ?1 AND m.state = 'active' AND d.revoked_at IS NULL
+               -- One disconnected from the organisation may still hold a copy.
+               AND EXISTS(SELECT 1 FROM device_org_grants g
+                          WHERE g.device_id = d.device_id AND g.org_id = c.org_id)
              ORDER BY d.last_seen_at, d.device_id LIMIT 100",
         )
         .map_err(|_| AuthError::Internal)?;
@@ -737,7 +742,7 @@ pub fn status(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<Value, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let transaction = connection
@@ -1149,10 +1154,7 @@ fn operator_qualifies(
 }
 
 fn validate_trim(input: &TrimRequest) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err()
-        || Uuid::parse_str(&input.operation_id).is_err()
-        || Uuid::parse_str(&input.preview_id).is_err()
-    {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.operation_id) || !is_uuid(&input.preview_id) {
         return Err(AuthError::InvalidPayload);
     }
     if input.confirm.is_empty() || input.confirm.len() > 128 {
@@ -1616,7 +1618,7 @@ pub fn trim_cancel(
     now: SystemTime,
     hints: Option<&StreamHub>,
 ) -> Result<TrimCancelOutcome, AuthError> {
-    if Uuid::parse_str(&input.job_id).is_err() || Uuid::parse_str(&input.operation_id).is_err() {
+    if !is_uuid(&input.job_id) || !is_uuid(&input.operation_id) {
         return Err(AuthError::InvalidPayload);
     }
     let now_text = rfc3339_utc(now);
@@ -2016,11 +2018,12 @@ fn retire_batch(
                      SELECT 1 FROM trim_jobs j
                      JOIN retention_policies p ON p.channel_id = j.channel_id
                      WHERE j.job_id = ?1 AND p.enabled = 1 AND p.revoked_at IS NULL
+                       AND p.expires_at > ?2
                        AND p.granted_at <= j.created_at
                        -- Nor does it go on with what a longer age now protects.
                        AND unixepoch(j.cutoff)
                            <= unixepoch(j.created_at) - p.min_age_seconds)",
-                params![&job.job_id],
+                params![&job.job_id, now_text],
             )
             .map_err(|_| AuthError::Internal)?;
     }
@@ -2610,7 +2613,7 @@ pub fn trim_job_status(
     context: &AuthContext,
     job_id: &str,
 ) -> Result<Value, AuthError> {
-    if Uuid::parse_str(job_id).is_err() {
+    if !is_uuid(job_id) {
         return Err(AuthError::NotFound);
     }
     let row: Option<TrimJobStatusTuple> = connection
@@ -3056,15 +3059,15 @@ pub fn retirements_feed(
     after_revision: i64,
     after_message_id: Option<&str>,
 ) -> Result<Value, AuthError> {
-    if uuid::Uuid::parse_str(channel_id).is_err() || after_revision < 0 {
-        return Err(if uuid::Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) || after_revision < 0 {
+        return Err(if !is_uuid(channel_id) {
             AuthError::NotFound
         } else {
             AuthError::InvalidRequest
         });
     }
     if let Some(message_id) = after_message_id
-        && uuid::Uuid::parse_str(message_id).is_err()
+        && !is_uuid(message_id)
     {
         return Err(AuthError::InvalidRequest);
     }
@@ -3393,8 +3396,7 @@ pub fn policy_phrase(
 }
 
 fn validate_policy(input: &PolicyInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err() || Uuid::parse_str(&input.operation_id).is_err()
-    {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.operation_id) {
         return Err(AuthError::InvalidPayload);
     }
     if !matches!(input.action.as_str(), "grant" | "update" | "revoke") {
@@ -3855,7 +3857,7 @@ pub fn policy_status(
     now: SystemTime,
     settings: &LifecycleConfig,
 ) -> Result<Value, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -3993,7 +3995,7 @@ pub fn policy_run(
     settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
 ) -> Result<PolicyRunOutcome, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Ok(PolicyRunOutcome::Skipped);
     }
     let now_text = rfc3339_utc(now);
@@ -5679,6 +5681,57 @@ mod tests {
             .expect("head");
     }
 
+    /// A computer that was only connected to another organisation never had a
+    /// copy. One that was disconnected from this one may still have it.
+    #[test]
+    fn only_computers_that_were_connected_here_may_hold_a_copy() {
+        let (connection, channel_id, here, _context, _now) = fixture();
+        let at = "2026-01-01T00:00:00Z";
+        let membership = "INSERT OR IGNORE INTO channel_memberships
+            (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+            SELECT channel_id, agent_id, account_id, (SELECT device_id FROM devices LIMIT 1),
+                   'member', 1, 'active', created_at
+            FROM channel_agents WHERE account_id = ?1";
+        connection.execute(membership, [ACCOUNT]).unwrap();
+        connection
+            .execute("DELETE FROM device_org_grants", [])
+            .unwrap();
+        let other = Uuid::new_v4().to_string();
+        let sql = "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'Other', ?2)";
+        connection.execute(sql, params![other, at]).unwrap();
+        let add = |org_id: &str, state: &str| {
+            let device_id = Uuid::new_v4().to_string();
+            let sql = "INSERT INTO devices
+                       (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+                       VALUES (?1, ?2, 'synthetic', ?3, ?3, ?3)";
+            connection
+                .execute(sql, params![device_id, ACCOUNT, at])
+                .unwrap();
+            let sql = "INSERT INTO device_org_grants
+                       (grant_id, device_id, org_id, account_id, state, created_at)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+            let grant_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    sql,
+                    params![grant_id, device_id, org_id, ACCOUNT, state, at],
+                )
+                .unwrap();
+            device_id
+        };
+        let mut expected = vec![add(&here, "active"), add(&here, "revoked")];
+        add(&other, "active");
+        let transaction = connection.unchecked_transaction().unwrap();
+        let found = devices(&transaction, &channel_id, at).unwrap();
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|device| device["device_id"].as_str().unwrap().to_owned())
+            .collect();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
+
     /// Change a policy the way a person does: ask, approve, then ask again.
     fn approved_change(
         connection: &mut Connection,
@@ -6578,6 +6631,7 @@ mod tests {
             "DELETE FROM retention_policies",
             // A longer age protects what the job had found.
             "UPDATE retention_policies SET min_age_seconds = 3000000000",
+            "UPDATE retention_policies SET expires_at = granted_at",
         ] {
             let (mut connection, channel_id, org_id, context, now) = fixture();
             granted_policy(&mut connection, &channel_id, &context, now);

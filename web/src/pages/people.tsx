@@ -23,6 +23,7 @@ type Open =
   | { kind: 'link'; title: string; description: string; link: string }
   | { kind: 'returning' }
   | { kind: 'remove'; person: Person }
+  | { kind: 'step-down'; person: Person }
 
 function detail(person: Person): string {
   const parts = [
@@ -34,7 +35,7 @@ function detail(person: Person): string {
   return parts.join(', ')
 }
 
-export function People({ me }: { me: Me }) {
+export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<void> }) {
   const people = useData<{ people: Person[] }>('/people')
   const [open, setOpen] = useState<Open>()
   const [name, setName] = useState('')
@@ -125,11 +126,15 @@ export function People({ me }: { me: Me }) {
                       <MenuItem onSelect={() => link(person, 'passkey')}>Reset sign-in</MenuItem>
                     ) : null}
                     <MenuItem
-                      onSelect={() =>
+                      onSelect={() => {
+                        if (person.account_id === me.account_id && person.role === 'admin') {
+                          show({ kind: 'step-down', person })
+                          return
+                        }
                         change(person, {
                           role: person.role === 'admin' ? 'member' : 'admin',
                         })
-                      }
+                      }}
                     >
                       {person.role === 'admin' ? 'Make a member' : 'Make an administrator'}
                     </MenuItem>
@@ -219,6 +224,34 @@ export function People({ me }: { me: Me }) {
           </Button>
           <Button variant="outline" disabled={busy} onClick={() => add('restore')}>
             Bring them back
+          </Button>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={open?.kind === 'step-down'}
+        onClose={() => show()}
+        title="Make yourself a member?"
+        description="You can no longer add people or change settings here. Only another administrator can undo this."
+      >
+        <Problem>{error}</Problem>
+        <div className="flex gap-3">
+          <Button
+            disabled={busy}
+            onClick={() => {
+              if (open?.kind !== 'step-down') return
+              const { person } = open
+              act(`Change ${person.name}`, async () => {
+                await api('PATCH', `/people/${person.account_id}`, { role: 'member' })
+                setOpen((now) => (now === open ? undefined : now))
+                await onChanged()
+              })
+            }}
+          >
+            Make me a member
+          </Button>
+          <Button variant="outline" onClick={() => show()}>
+            Stay administrator
           </Button>
         </div>
       </Dialog>

@@ -1032,6 +1032,31 @@ impl WorkerHandle {
 struct WorkerJob {
     request: WorkerRequest,
     reply: Sender<WorkerReport>,
+    since: Instant,
+}
+
+impl WorkerJob {
+    fn new(request: WorkerRequest, reply: Sender<WorkerReport>) -> Self {
+        Self {
+            request,
+            reply,
+            since: Instant::now(),
+        }
+    }
+
+    /// A read that the service asks for by itself, and by now asks for again.
+    /// While a server hangs, these would pile up in front of everything else.
+    fn is_overdue(&self) -> bool {
+        self.since.elapsed() >= WORKER_RESULT_TIMEOUT
+            && matches!(
+                self.request,
+                WorkerRequest::HeartbeatSession { .. }
+                    | WorkerRequest::FetchEvents { .. }
+                    | WorkerRequest::FetchSnapshot { .. }
+                    | WorkerRequest::FetchTombstone { .. }
+                    | WorkerRequest::FetchRetirements { .. }
+            )
+    }
 }
 
 /// One worker per signed-in profile. The registry lives on the service thread.
@@ -1151,7 +1176,7 @@ impl WorkerRegistry {
             .name(format!("postquay-{kind}-{}", identity.name))
             .spawn(move || {
                 let mut cache = TokenCache::new(None, shared);
-                for WorkerJob { request, reply } in receiver {
+                for WorkerJob { request, reply, .. } in receiver {
                     let report = guard(|| {
                         run_job(
                             &mut cache,
@@ -1180,7 +1205,7 @@ impl WorkerRegistry {
         request: WorkerRequest,
     ) -> Option<Receiver<WorkerReport>> {
         let (reply, receiver) = mpsc::channel();
-        let job = WorkerJob { request, reply };
+        let job = WorkerJob::new(request, reply);
         let identity = self.workers.get(profile_id)?.identity.clone();
         let handle = self.workers.get(profile_id)?;
         match handle.queue(&job.request).send(job) {
@@ -1209,10 +1234,7 @@ impl WorkerRegistry {
         let (reply, _receiver) = mpsc::channel();
         handle
             .sender
-            .send(WorkerJob {
-                request: WorkerRequest::OpenStream,
-                reply,
-            })
+            .send(WorkerJob::new(WorkerRequest::OpenStream, reply))
             .is_ok()
     }
 
@@ -1260,7 +1282,10 @@ fn run_worker(
     loop {
         match receiver.recv_timeout(WORKER_SOCKET_POLL) {
             Ok(job) => {
-                let WorkerJob { request, reply } = job;
+                if job.is_overdue() {
+                    continue;
+                }
+                let WorkerJob { request, reply, .. } = job;
                 if matches!(request, WorkerRequest::OpenStream) {
                     paused = false;
                     if stream.is_none() {
@@ -1603,8 +1628,11 @@ fn stream_error(failure: WorkerFailure) -> ws::StreamError {
             ClientError::CredentialStoreUnavailable,
             "credential_store_unavailable",
         ),
-        WorkerFailure::ReauthRequired | WorkerFailure::MissingSecret => {
+        WorkerFailure::ReauthRequired => {
             ws::StreamError::auth(ClientError::InvalidToken, "invalid_token")
+        }
+        WorkerFailure::MissingSecret => {
+            ws::StreamError::auth(ClientError::InvalidToken, "credential_not_found")
         }
         WorkerFailure::GrantRevoked => {
             ws::StreamError::auth(ClientError::InvalidToken, "grant_revoked")
@@ -2321,6 +2349,7 @@ fn run_job(
             after_seq,
         } => {
             let mut events: Vec<Value> = Vec::new();
+            let mut revision: Option<i64> = None;
             let outcome = read_thread(
                 &mut events,
                 after_seq,
@@ -2336,12 +2365,17 @@ fn run_job(
                             &thread_id,
                         )
                     })
+                    .inspect(|page| {
+                        let of_page = page["retention_revision"].as_i64();
+                        revision = revision.or(of_page).min(of_page.or(revision));
+                    })
                 },
             );
             match outcome {
                 Ok(()) => WorkerReport {
                     outcome: WorkerOutcome::HistoryRetrieved(serde_json::json!({
                         "events": events,
+                        "retention_revision": revision,
                     })),
                     status: WorkerStatus::Connected,
                     last_sync: Some(now_text()),
@@ -5239,11 +5273,8 @@ mod tests {
 
     fn submit_stream_open(jobs: &Sender<WorkerJob>) {
         let (reply, reply_rx) = mpsc::channel();
-        jobs.send(WorkerJob {
-            request: WorkerRequest::OpenStream,
-            reply,
-        })
-        .expect("open stream job");
+        jobs.send(WorkerJob::new(WorkerRequest::OpenStream, reply))
+            .expect("open stream job");
         assert!(
             reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "the worker did not answer OpenStream"
@@ -5252,11 +5283,8 @@ mod tests {
 
     fn submit_logout(jobs: &Sender<WorkerJob>) {
         let (reply, reply_rx) = mpsc::channel();
-        jobs.send(WorkerJob {
-            request: WorkerRequest::Logout,
-            reply,
-        })
-        .expect("logout job");
+        jobs.send(WorkerJob::new(WorkerRequest::Logout, reply))
+            .expect("logout job");
         assert!(
             reply_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
             "the worker stopped serving jobs"
@@ -5308,11 +5336,8 @@ mod tests {
         let mut hinted = false;
         while !hinted && started.elapsed() < Duration::from_secs(5) {
             for _ in 0..50 {
-                jobs.send(WorkerJob {
-                    request: WorkerRequest::Logout,
-                    reply: reply.clone(),
-                })
-                .expect("job");
+                jobs.send(WorkerJob::new(WorkerRequest::Logout, reply.clone()))
+                    .expect("job");
             }
             thread::sleep(Duration::from_millis(1));
             hinted = events
@@ -5743,7 +5768,7 @@ mod tests {
         ] {
             let (reply, _) = mpsc::channel();
             let queue = handle.queue(&request);
-            queue.send(WorkerJob { request, reply }).expect("send");
+            queue.send(WorkerJob::new(request, reply)).expect("send");
         }
         assert!(matches!(
             work.try_recv().expect("work").request,
@@ -5754,6 +5779,24 @@ mod tests {
         assert!(sent.try_recv().is_ok());
         assert!(sent.try_recv().is_err());
         assert!(read.try_recv().is_ok());
+    }
+
+    #[test]
+    fn only_a_background_read_becomes_overdue() {
+        let heartbeat = || WorkerRequest::HeartbeatSession {
+            channel_id: String::new(),
+            agent_id: String::new(),
+        };
+        let (reply, _receiver) = mpsc::channel();
+        for (request, age, overdue) in [
+            (heartbeat(), 0, false),
+            (heartbeat(), 76, true),
+            (WorkerRequest::Logout, 76, false),
+        ] {
+            let mut job = WorkerJob::new(request, reply.clone());
+            job.since -= Duration::from_secs(age);
+            assert_eq!(job.is_overdue(), overdue);
+        }
     }
 
     #[test]

@@ -90,6 +90,12 @@ impl Readiness {
     }
 }
 
+/// An ID as the tables keep it. The parser also knows spellings without hyphens,
+/// in braces and as a URN, which would fail only when they are stored.
+pub(crate) fn is_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
+}
+
 /// Runtime authentication dependencies. The clock is shared with server state
 /// so credential expiry uses the injected time source.
 pub struct AuthRuntime {
@@ -976,6 +982,20 @@ mod tests {
             migrate::SCHEMA_VERSION,
             Arc::new(test_support::FixedClock::at(0)),
         )
+    }
+
+    #[test]
+    fn an_id_is_taken_only_as_the_tables_keep_it() {
+        let id = "00000000-0000-4000-8000-0000000000a1";
+        assert!(is_uuid(id));
+        for other in [
+            id.replace('-', ""),
+            format!("{{{id}}}"),
+            format!("urn:uuid:{id}"),
+            String::new(),
+        ] {
+            assert!(!is_uuid(&other), "{other}");
+        }
     }
 
     #[test]

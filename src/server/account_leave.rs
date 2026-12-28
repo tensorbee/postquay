@@ -16,6 +16,7 @@ use crate::server::coordination::{
 };
 use crate::server::error::AuthError;
 use crate::server::events::{self, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::require_active_member;
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -23,7 +24,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::SystemTime;
-use uuid::Uuid;
 
 pub const KIND_ACCOUNT_LEAVE: &str = "account_leave";
 /// How many agent IDs fit in a receipt of 4 KiB with room to spare.
@@ -48,11 +48,11 @@ pub struct AccountLeaveOutcome {
 }
 
 fn validate(input: &AccountLeaveInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.operation_id).is_err() {
+    if !is_uuid(&input.operation_id) {
         return Err(AuthError::InvalidPayload);
     }
     if let Some(target) = &input.transfer_admin_to_agent_id
-        && Uuid::parse_str(target).is_err()
+        && !is_uuid(target)
     {
         return Err(AuthError::InvalidPayload);
     }

@@ -1290,6 +1290,44 @@ fn own_agents(connection: &Connection, channel_id: &str) -> Result<Vec<String>, 
         .map_err(|_| journal_error())
 }
 
+/// An agent changed hands. Only the person it belongs to may bind and use it, and
+/// which agents these are is known here from `origin`.
+fn follow_assignment(
+    connection: &Connection,
+    channel_id: &str,
+    own: &[String],
+    payload: &str,
+) -> Result<(), ErrorBody> {
+    let Ok(payload) = serde_json::from_str::<Value>(payload) else {
+        return Ok(());
+    };
+    let (Some(agent_id), Some(account_id)) =
+        (payload["agent_id"].as_str(), payload["account_id"].as_str())
+    else {
+        return Ok(());
+    };
+    let name = payload["agent"].as_str().unwrap_or_default();
+    ensure_actor(connection, channel_id, own, agent_id, name)?;
+    connection
+        .execute(
+            "UPDATE memberships
+             SET origin = CASE WHEN (SELECT p.account_id = ?3 FROM channels c
+                                     JOIN profiles p ON p.profile_id = c.profile_id
+                                     WHERE c.channel_id = ?1)
+                               THEN 'remote_self' ELSE 'remote_peer' END,
+                 visible_from_seq = COALESCE(?4, visible_from_seq)
+             WHERE channel_id = ?1 AND agent_id = ?2 AND origin LIKE 'remote_%'",
+            params![
+                channel_id,
+                agent_id,
+                account_id,
+                payload["visible_from_seq"].as_i64()
+            ],
+        )
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
 /// Ensure the local actor rows for one ingested remote actor. A peer is
 /// `remote_peer`; the profile's own membership is left as `remote_self`.
 fn ensure_actor(
@@ -1523,7 +1561,7 @@ pub fn ingest_events_notifying(
             got: page.next_after_seq,
         });
     }
-    let own = own_agents(connection, channel_id)?;
+    let mut own = own_agents(connection, channel_id)?;
     let mut addressed: Vec<AddressedItem> = Vec::new();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     // Recheck inside the applying transaction so a detach cannot land between
@@ -1562,6 +1600,10 @@ pub fn ingest_events_notifying(
                 ],
             )
             .map_err(|_| journal_error())?;
+        if event.kind == "agent_assigned" {
+            follow_assignment(&transaction, channel_id, &own, &event.payload)?;
+            own = own_agents(&transaction, channel_id)?;
+        }
         if let Some(message) = &event.message {
             let inserted = insert_message(
                 &transaction,
@@ -2231,18 +2273,20 @@ pub fn rehydrate_thread(
             continue;
         }
         let seq = event.get("seq").and_then(Value::as_i64);
-        let existing: Option<Option<String>> = transaction
+        let existing: Option<(Option<String>, bool)> = transaction
             .query_row(
-                "SELECT evicted_at FROM messages
+                "SELECT evicted_at, COALESCE(eviction_reason, '') = 'server_retirement'
+                 FROM messages
                  WHERE channel_id = ?1 AND message_id = ?2 AND sender_agent_id <> ?3",
                 params![channel_id, parsed.message_id, UNKNOWN_AGENT],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|_| journal_error())?;
         match existing {
-            // The server removed this message for good. It stays a placeholder.
-            Some(Some(_)) if parsed.retired => {
+            // The server removed this message for good. It stays a placeholder,
+            // also when this page was read just before.
+            Some((Some(_), removed)) if removed || parsed.retired => {
                 transaction
                     .execute(
                         "UPDATE messages SET eviction_reason = 'server_retirement',
@@ -2252,7 +2296,7 @@ pub fn rehydrate_thread(
                     )
                     .map_err(|_| journal_error())?;
             }
-            Some(Some(_)) => {
+            Some((Some(_), _)) => {
                 transaction
                     .execute(
                         "UPDATE messages
@@ -2280,7 +2324,7 @@ pub fn rehydrate_thread(
                 result.updated += 1;
                 result.already_present = false;
             }
-            Some(None) => {
+            Some((None, _)) => {
                 if let Some(seq) = seq {
                     transaction
                         .execute(
@@ -2435,18 +2479,38 @@ pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, Error
 
 /// One running remote channel by local ID, when its profile is signed in.
 pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTarget>, ErrorBody> {
+    target_where(connection, channel_id, "c.desired_state = 'running'")
+}
+
+/// The same for the question whether a channel was deleted, which is also asked
+/// about an archived one.
+pub fn purge_target(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<SyncTarget>, ErrorBody> {
+    let wanted = "(c.desired_state = 'running' OR c.observed_state = 'archived')";
+    target_where(connection, channel_id, wanted)
+}
+
+fn target_where(
+    connection: &Connection,
+    channel_id: &str,
+    wanted: &str,
+) -> Result<Option<SyncTarget>, ErrorBody> {
     connection
         .query_row(
-            "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
+            &format!(
+                "SELECT c.channel_id, c.profile_id, p.device_id, c.remote_channel_id,
                     EXISTS(SELECT 1 FROM bindings b
                            WHERE b.channel_id = c.channel_id AND b.enabled = 1)
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              WHERE c.channel_id = ?1
-               AND c.desired_state = 'running'
+               AND {wanted}
                AND c.remote_channel_id IS NOT NULL
                AND p.device_id IS NOT NULL
-               AND p.desired_state = 'signed_in'",
+               AND p.desired_state = 'signed_in'"
+            ),
             params![channel_id],
             |row| {
                 Ok(SyncTarget {
@@ -3533,6 +3597,39 @@ mod tests {
             visible_from_seq: 1,
             has_more: false,
             retention_revision: 0,
+        }
+    }
+
+    /// The agent of somebody else becomes ours, and later goes back.
+    #[test]
+    fn an_assigned_agent_belongs_to_its_new_person() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute("UPDATE profiles SET account_id = 'me'", [])
+            .unwrap();
+        let agent_id = Uuid::new_v4().to_string();
+        for (seq, account, origin) in [(1, "me", "remote_self"), (2, "other", "remote_peer")] {
+            let payload = json!({
+                "agent_id": agent_id, "agent": "scout", "account_id": account,
+                "visible_from_seq": 5,
+            });
+            let event = lifecycle_event(seq, "agent_assigned", &payload.to_string());
+            let mut page = lifecycle_page(1, event);
+            page.next_after_seq = seq;
+            page.head_seq = seq;
+            ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page).unwrap();
+            let stored: (String, String, i64) = journal
+                .connection()
+                .query_row(
+                    "SELECT origin, display_name, visible_from_seq FROM memberships
+                     WHERE agent_id = ?1",
+                    [&agent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, (origin.to_owned(), "scout".to_owned(), 5));
         }
     }
 
@@ -4771,6 +4868,19 @@ mod tests {
             .unwrap();
         assert!(evicted.is_some(), "an empty message must not look restored");
         assert_eq!(reason.as_deref(), Some("server_retirement"));
+        // Nor does a page that was read before the removal bring it back.
+        let mut events = events;
+        events[0]["message"]["retired"] = json!(false);
+        events[0]["message"]["body"] = json!("removed text");
+        rehydrate_thread(connection, &channel_id, &message_id, &events).unwrap();
+        let body: String = connection
+            .query_row(
+                "SELECT body FROM messages WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, "");
     }
 
     /// One cached thread root with a cached attachment and one queued reply.

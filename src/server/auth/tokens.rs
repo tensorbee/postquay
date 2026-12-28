@@ -89,6 +89,79 @@ struct Refusal {
     revokes_grant: bool,
 }
 
+/// How long a secret that was just used may be sent again.
+const REPEAT_WINDOW: Duration = Duration::from_secs(3600);
+
+/// The credentials that a request came with since this server started. Whoever
+/// uses the new access token has received the answer that brought it.
+static ARRIVED: std::sync::Mutex<Option<Arrived>> = std::sync::Mutex::new(None);
+
+struct Arrived {
+    since: std::time::Instant,
+    now: std::collections::HashSet<String>,
+    /// Those of the window before, so that each is known for a whole one.
+    before: std::collections::HashSet<String>,
+}
+
+fn arrived() -> std::sync::MutexGuard<'static, Option<Arrived>> {
+    ARRIVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn note_arrival(grant_id: &str) {
+    let mut guard = arrived();
+    let arrived = guard.get_or_insert_with(|| Arrived {
+        since: std::time::Instant::now(),
+        now: Default::default(),
+        before: Default::default(),
+    });
+    if arrived.since.elapsed() > REPEAT_WINDOW {
+        arrived.since = std::time::Instant::now();
+        arrived.before = std::mem::take(&mut arrived.now);
+    }
+    if !arrived.now.contains(grant_id) {
+        arrived.now.insert(grant_id.to_owned());
+    }
+}
+
+/// The answer to a renewal can be lost, and then the computer has only the used
+/// secret to ask with. That is no theft while nobody has used what the answer
+/// brought. Its successor ends then, so whoever has it is found out as before.
+fn is_repeat(
+    connection: &Connection,
+    row: &RefreshRow,
+    now: SystemTime,
+) -> Result<bool, AuthError> {
+    let Some(consumed_at) = &row.consumed_at else {
+        return Ok(false);
+    };
+    let earliest = rfc3339_utc(
+        now.checked_sub(REPEAT_WINDOW)
+            .unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    if row.revoked_at.is_some() || *consumed_at < earliest {
+        return Ok(false);
+    }
+    let unused: Option<String> = connection
+        .query_row(
+            "SELECT n.grant_id FROM refresh_credentials r
+             JOIN refresh_credentials n ON n.grant_id = r.replaced_by
+             WHERE r.grant_id = ?1 AND n.consumed_at IS NULL AND n.revoked_at IS NULL",
+            params![row.grant_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    let guard = arrived();
+    let used = |grant_id: &String| {
+        guard.as_ref().is_some_and(|arrived| {
+            arrived.now.contains(grant_id) || arrived.before.contains(grant_id)
+        })
+    };
+    Ok(unused.is_some_and(|grant_id| !used(&grant_id)))
+}
+
 fn refusal(row: &RefreshRow, now_text: &str) -> Option<Refusal> {
     let only = |error| {
         Some(Refusal {
@@ -145,9 +218,12 @@ pub fn settled_refresh(
     refresh_secret: &str,
     now: SystemTime,
 ) -> Result<Option<AuthError>, AuthError> {
-    let Some(row) = refresh_row(connection, refresh_secret)? else {
+    let Some(mut row) = refresh_row(connection, refresh_secret)? else {
         return Ok(Some(AuthError::InvalidToken));
     };
+    if is_repeat(connection, &row, now)? {
+        row.consumed_at = None;
+    }
     let Some(refusal) = refusal(&row, &rfc3339_utc(now)) else {
         return Ok(None);
     };
@@ -257,7 +333,8 @@ fn refresh_row(
 }
 
 /// Rotate a refresh secret. A consumed or revoked secret revokes every active
-/// credential and access token for the device before returning an error.
+/// credential and access token for the device before returning an error, unless
+/// it only repeats a request whose answer was lost.
 pub fn refresh(
     connection: &mut Connection,
     refresh_secret: &str,
@@ -270,7 +347,11 @@ pub fn refresh(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
 
-    let row = refresh_row(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
+    let mut row = refresh_row(&transaction, refresh_secret)?.ok_or(AuthError::InvalidToken)?;
+    let repeat = is_repeat(&transaction, &row, now)?;
+    if repeat {
+        row.consumed_at = None;
+    }
     if let Some(refusal) = refusal(&row, &now_text) {
         if refusal.revokes_grant {
             revoke_grant(&transaction, &row.device_id, &row.org_id, &now_text)?;
@@ -282,13 +363,26 @@ pub fn refresh(
         return Err(refusal.error);
     }
 
-    let new_grant_id = Uuid::new_v4().to_string();
+    if repeat {
+        for table in ["access_tokens", "refresh_credentials"] {
+            transaction
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET revoked_at = ?1
+                         WHERE revoked_at IS NULL AND grant_id =
+                             (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?2)"
+                    ),
+                    params![now_text, row.grant_id],
+                )
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
     let updated = transaction
         .execute(
             "UPDATE refresh_credentials
-             SET consumed_at = ?1, replaced_by = ?2
-             WHERE grant_id = ?3 AND consumed_at IS NULL",
-            params![now_text, new_grant_id, row.grant_id],
+             SET consumed_at = COALESCE(consumed_at, ?1)
+             WHERE grant_id = ?2 AND (consumed_at IS NULL OR ?3)",
+            params![now_text, row.grant_id, repeat],
         )
         .map_err(|_| AuthError::Internal)?;
     if updated == 0 {
@@ -338,6 +432,12 @@ pub fn refresh(
         &row.authenticated_at,
         row.key_id.as_deref().zip(row.key_expires_at.as_deref()),
     )?;
+    transaction
+        .execute(
+            "UPDATE refresh_credentials SET replaced_by = ?1 WHERE grant_id = ?2",
+            params![credentials.grant_id, row.grant_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
     Ok(credentials)
 }
@@ -447,6 +547,7 @@ pub fn lookup_context(
         .as_deref()
         .and_then(OrgKind::parse)
         .ok_or(AuthError::Internal)?;
+    note_arrival(&row.credential_id);
     Ok(Some(AuthContext {
         account_id: row.account_id,
         device_id: row.device_id,
@@ -1086,6 +1187,51 @@ mod tests {
         )
         .expect_err("revoked");
         assert_eq!(error, AuthError::GrantRevoked);
+    }
+
+    #[test]
+    fn a_renewal_whose_answer_was_lost_can_be_repeated() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let issued = connect(&mut connection, 1_000, None).expect("exchange");
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let ttl = Duration::from_secs(900);
+        let mut renew = |secret: &str, seconds| {
+            let settled = settled_refresh(&connection, secret, at(seconds)).expect("reader");
+            let result = refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+            assert_eq!(settled.is_none(), result.is_ok() || settled.is_none());
+            result
+        };
+        let lost = renew(&issued.refresh_secret, 1_100).expect("renewal");
+        let second = renew(&issued.refresh_secret, 1_130).expect("repeated");
+        // The chain goes on from the answer that arrived.
+        let third = renew(&second.refresh_secret, 2_000).expect("next");
+        // Used again after that, it was copied.
+        assert_eq!(
+            renew(&issued.refresh_secret, 2_010).unwrap_err(),
+            AuthError::RefreshReuse
+        );
+        assert!(renew(&third.refresh_secret, 2_020).is_err());
+
+        // Whoever got the answer that seemed lost is found out by using it.
+        let issued = connect(&mut connection, 3_000, None).expect("exchange");
+        let mut renew =
+            |secret: &str, seconds| refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+        let taken = renew(&issued.refresh_secret, 3_100).expect("renewal");
+        let kept = renew(&issued.refresh_secret, 3_110).expect("repeated");
+        assert!(renew(&taken.refresh_secret, 3_120).is_err());
+        assert!(renew(&kept.refresh_secret, 3_130).is_err());
+
+        // And after an hour it is too late.
+        let issued = connect(&mut connection, 5_000, None).expect("exchange");
+        let mut renew =
+            |secret: &str, seconds| refresh(&mut connection, secret, at(seconds), ttl, ttl * 9_999);
+        renew(&issued.refresh_secret, 5_100).expect("renewal");
+        assert_eq!(
+            renew(&issued.refresh_secret, 8_701).unwrap_err(),
+            AuthError::RefreshReuse
+        );
+        drop(lost);
     }
 
     #[test]

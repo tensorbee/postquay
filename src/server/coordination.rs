@@ -25,6 +25,7 @@ use crate::server::error::AuthError;
 use crate::server::events::{
     AppendedEvent, AttributionSnapshot, append_in_transaction, rfc3339_utc,
 };
+use crate::server::is_uuid;
 use crate::server::membership::{
     self, ChannelRole, ChannelState, append_error, caller_channel_agent, require_active_member,
     resolve_channel,
@@ -199,10 +200,6 @@ struct LeaseRow {
     device_id: String,
     fencing: i64,
     expires_at: String,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 fn valid_self_request(value: i64) -> bool {

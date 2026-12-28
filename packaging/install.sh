@@ -416,11 +416,36 @@ verify_archive() {
   fi
 }
 
+# Refuse before anything is written, not after half of the work.
+check_bin_link() {
+  bin_link=$BIN_DIR/$PROGRAM
+  if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
+    if [ -L "$bin_link" ]; then
+      target=$(readlink "$bin_link" 2>/dev/null || true)
+      case $target in
+        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
+        *) fail install_conflict 6 "an unmanaged file already exists at the bin path" ;;
+      esac
+    else
+      fail install_conflict 6 "an unmanaged file already exists at the bin path"
+    fi
+  fi
+}
+
+# A first install that was cut off: it leaves this mark, or an empty folder.
+is_unfinished() {
+  if [ -e "$INSTALL_ROOT/install.json" ] || [ -L "$INSTALL_ROOT/install.json" ]; then
+    return 1
+  fi
+  [ -f "$INSTALL_ROOT/.unfinished-install" ] || [ -z "$(ls -A "$INSTALL_ROOT")" ]
+}
+
 check_install_state() {
   if [ -e "$INSTALL_ROOT" ] || [ -L "$INSTALL_ROOT" ]; then
     if [ ! -d "$INSTALL_ROOT" ] || [ -L "$INSTALL_ROOT" ]; then
       fail install_conflict 6 "the install directory is not a directory"
     fi
+    if is_unfinished; then return 0; fi
     record=$INSTALL_ROOT/install.json
     if [ ! -f "$record" ] || [ -L "$record" ]; then
       fail install_conflict 6 "the install directory is not managed by Postquay; it is never overwritten"
@@ -750,6 +775,14 @@ extract_and_install() {
   if [ ! -f "$candidate" ]; then
     fail release_unverified 8 "the archive does not contain the expected executable"
   fi
+  # A later try finds this mark and writes over what this one left.
+  if [ ! -f "$INSTALL_ROOT/install.json" ]; then
+    { mkdir -p "$INSTALL_ROOT" && : > "$INSTALL_ROOT/.unfinished-install"; } ||
+      fail write_failed 4 "could not create the install directories"
+    for dir in "${INSTALL_ROOT:?}"/releases/*; do
+      if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
+    done
+  fi
   mkdir -p "$INSTALL_ROOT/releases" "$INSTALL_ROOT/trust" || fail write_failed 4 "could not create the install directories"
   release_dir=$INSTALL_ROOT/releases/$manifest_version
   mkdir -p "$release_dir" || fail write_failed 4 "could not create the release directory"
@@ -792,18 +825,7 @@ swap_current() {
 
 link_bin() {
   mkdir -p "$BIN_DIR" || fail write_failed 4 "could not create the bin directory"
-  bin_link=$BIN_DIR/$PROGRAM
-  if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
-    if [ -L "$bin_link" ]; then
-      target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
-        *) fail install_conflict 6 "an unmanaged file already exists at the bin path" ;;
-      esac
-    else
-      fail install_conflict 6 "an unmanaged file already exists at the bin path"
-    fi
-  fi
+  check_bin_link
   tmp_bin=$BIN_DIR/.postquay.tmp.$$
   ln -s "$INSTALL_ROOT/current/$PROGRAM" "$tmp_bin" || fail write_failed 4 "could not create the bin link"
   mv -f "$tmp_bin" "$bin_link" || { rm -f "$tmp_bin"; fail write_failed 4 "could not install the bin link"; }
@@ -1021,6 +1043,13 @@ fallback_uninstall() {
     done
     rmdir "$INSTALL_ROOT/releases" 2>/dev/null || true
   fi
+  # The updater's own notes, as `postquay uninstall` does it.
+  for name in .unfinished-install updates/update.lock updates/state.json updates/pending.json; do
+    rm -f "${INSTALL_ROOT:?}/${name:?}"
+  done
+  for dir in "${INSTALL_ROOT:?}"/updates/staging-*; do
+    if [ -d "$dir" ]; then rm -rf "${dir:?}"; fi
+  done
   for dir in trust updates; do
     rmdir "$INSTALL_ROOT/$dir" 2>/dev/null || true
   done
@@ -1255,6 +1284,7 @@ main() {
   fi
   check_runtime
   check_install_state
+  check_bin_link
   if [ -n "$TRUST_KEY" ]; then
     TRUST_KEY=$(abspath "$TRUST_KEY")
     [ -f "$TRUST_KEY" ] || fail invalid_request 2 "the trust key file is missing"
@@ -1339,6 +1369,7 @@ main() {
   apply_path
   preserve_path_edit
   write_install_record
+  rm -f "${INSTALL_ROOT:?}/.unfinished-install"
   finish
   exit 0
 }

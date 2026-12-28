@@ -13,6 +13,7 @@ use crate::server::coordination::{
 };
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::is_uuid;
 use crate::server::membership::require_active_member;
 #[cfg(test)]
 use rusqlite::OptionalExtension;
@@ -46,10 +47,6 @@ pub struct DutyOutcome {
     pub revision: i64,
     #[serde(default)]
     pub replayed: bool,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 /// NFC plus Unicode lowercase folding, the collision key for active duties.

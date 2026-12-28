@@ -16,6 +16,7 @@
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::events::{append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{
     ChannelState, append_error, require_active_member, resolve_channel,
 };
@@ -26,7 +27,6 @@ use crate::threads::{self, ThreadMessage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 /// The event kind appended for a committed message.
 pub const MESSAGE_PUBLISHED: &str = "message_published";
@@ -84,22 +84,22 @@ pub struct ReceiptRecord {
 /// Validate the documented request shape before any lookup. Caller identity
 /// fields are rejected by the route parser, not here.
 pub fn validate_input(input: &PublishInput) -> Result<(), AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err()
-        || Uuid::parse_str(&input.message_id).is_err()
-        || Uuid::parse_str(&input.operation_id).is_err()
-        || Uuid::parse_str(&input.session_id).is_err()
+    if !is_uuid(&input.channel_id)
+        || !is_uuid(&input.message_id)
+        || !is_uuid(&input.operation_id)
+        || !is_uuid(&input.session_id)
     {
         return Err(AuthError::InvalidPayload);
     }
     if let Some(reply_to) = &input.reply_to
-        && Uuid::parse_str(reply_to).is_err()
+        && !is_uuid(reply_to)
     {
         return Err(AuthError::InvalidPayload);
     }
     match (&input.lease_id, input.fencing) {
         (None, None) => {}
         (Some(lease_id), Some(fencing)) => {
-            if Uuid::parse_str(lease_id).is_err() || fencing < 1 {
+            if !is_uuid(lease_id) || fencing < 1 {
                 return Err(AuthError::InvalidPayload);
             }
             if input.kind == threads::QUESTION || input.reply_to.is_none() {
@@ -468,6 +468,12 @@ pub fn publish_with_hints(
                 &agent_id,
                 work_holder.as_deref(),
                 returned,
+                returned
+                    && !crate::server::membership::can_take_work(
+                        &transaction,
+                        &channel.channel_id,
+                        &parent.sender_agent_id,
+                    )?,
             ),
         )
     } else {
@@ -790,7 +796,7 @@ pub fn receipt(
     operation_id: &str,
     scope: &ReceiptScope,
 ) -> Result<ReceiptRecord, AuthError> {
-    if Uuid::parse_str(operation_id).is_err() {
+    if !is_uuid(operation_id) {
         return Err(AuthError::NotFound);
     }
     connection
@@ -905,6 +911,7 @@ mod tests {
     use crate::server::membership::{ChannelVisibility, CreateChannelInput, HistoryPolicy};
     use crate::server::sessions::{CreateSessionInput, SessionRecord};
     use crate::server::test_support::{FixedClock, migrated_connection};
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
     const T0: u64 = 1_000_000;

@@ -18,12 +18,12 @@ use crate::server::context::AuthContext;
 use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{self, append_error, constraint_contains, require_active_member};
 use crate::server::sessions::{self, AGENT_ASSIGNED, AGENT_RENAMED, validate_operation_id};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameAgentInput {
@@ -54,7 +54,7 @@ pub struct AssignResult {
 /// The key of a receipt in the shared table, which only holds UUIDs. These two
 /// requests have always accepted other operation IDs as well.
 fn receipt_id(operation_id: &str) -> String {
-    if operation_id.len() == 36 && Uuid::parse_str(operation_id).is_ok() {
+    if is_uuid(operation_id) {
         return operation_id.to_owned();
     }
     let digest = Sha256::digest(operation_id.as_bytes());
@@ -73,7 +73,7 @@ pub fn rename(
     input: &RenameAgentInput,
     now: SystemTime,
 ) -> Result<RenameResult, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() || Uuid::parse_str(agent_id).is_err() {
+    if !is_uuid(channel_id) || !is_uuid(agent_id) {
         return Err(AuthError::NotFound);
     }
     if !sessions::valid_agent_name(&input.name) {
@@ -267,10 +267,7 @@ pub fn assign(
     input: &AssignAgentInput,
     now: SystemTime,
 ) -> Result<AssignResult, AuthError> {
-    if Uuid::parse_str(channel_id).is_err()
-        || Uuid::parse_str(agent_id).is_err()
-        || Uuid::parse_str(&input.account_id).is_err()
-    {
+    if !is_uuid(channel_id) || !is_uuid(agent_id) || !is_uuid(&input.account_id) {
         return Err(AuthError::NotFound);
     }
     validate_operation_id(&input.operation_id)?;
@@ -293,15 +290,18 @@ pub fn assign(
         return Err(AuthError::Forbidden);
     }
 
-    let agent: Option<String> = transaction
+    let agent: Option<(String, String)> = transaction
         .query_row(
-            "SELECT account_id FROM channel_agents WHERE agent_id = ?1 AND channel_id = ?2",
+            "SELECT a.account_id, COALESCE((SELECT n.name FROM channel_agent_names n
+                 WHERE n.channel_id = a.channel_id AND n.agent_id = a.agent_id
+                   AND n.retired_at IS NULL), '')
+             FROM channel_agents a WHERE a.agent_id = ?1 AND a.channel_id = ?2",
             params![agent_id, channel.channel_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| AuthError::Internal)?;
-    let Some(previous_account_id) = agent else {
+    let Some((previous_account_id, agent_name)) = agent else {
         return Err(AuthError::NotFound);
     };
 
@@ -471,6 +471,9 @@ pub fn assign(
         "agent_id": agent_id,
         "previous_account_id": previous_account_id,
         "account_id": input.account_id,
+        // The computers of its new person may never have heard of this agent.
+        "agent": agent_name,
+        "visible_from_seq": visible_from_seq,
         "operation_id": input.operation_id,
         "digest": digest,
     })
@@ -554,6 +557,7 @@ mod tests {
     };
     use crate::server::sessions::MAX_OPERATION_ID;
     use crate::server::test_support::{FixedClock, migrated_connection};
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
     const T0: u64 = 1_000_000;

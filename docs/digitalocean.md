@@ -119,7 +119,7 @@ The F-022 client consumes only these routes; it adds no server endpoint. F-064 e
 | POST /v1/auth/invite | Pre-auth; describe an invite code without using it: the person, organisation, expiry and whether it can still connect a computer |
 | POST /v1/auth/exchange | Pre-auth; swap an invite code for access and refresh credentials, or a script key for an access token |
 | POST /v1/auth/web-link | Tenant; return a one-use link, valid for 60 seconds, that opens the web app signed in to look around |
-| POST /v1/auth/refresh | Pre-auth; consume and rotate a refresh secret, detect reuse and revoke the device |
+| POST /v1/auth/refresh | Pre-auth; consume and rotate a refresh secret. The same secret works again for an hour while nothing used what the first answer carried, because that answer may have been lost; any other reuse revokes the device |
 | POST /v1/auth/logout | Pre-auth; revoke the device grant from the refresh secret, idempotent for a revoked secret |
 | GET /v1/session | Tenant; verify the pinned organisation, device grant, membership and expiry; return account, device, org `{id, name, role, kind}` and expiry, with no secrets |
 | GET /v1/org | Tenant; return only the caller's organisation ID, name, role and kind |

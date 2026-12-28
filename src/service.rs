@@ -733,11 +733,15 @@ fn daemon_loop(
                 && Instant::now() >= pending_cutovers[cutover_index].deadline
             {
                 pending_cutovers[cutover_index].timed_out = true;
-                pending_cutovers[cutover_index].fail(ErrorBody::new(
-                    "service_busy",
-                    true,
-                    "The legacy cutover step did not finish in time; re-run it; the next run continues from the persisted state.",
-                ));
+                let error = pending_cutovers[cutover_index].stopped_error(
+                    journal,
+                    ErrorBody::new(
+                        "service_busy",
+                        true,
+                        "The legacy cutover step did not finish in time; re-run it; the next run continues from the persisted state.",
+                    ),
+                );
+                pending_cutovers[cutover_index].fail(error);
                 if let Some(connection) = pending_cutovers[cutover_index].connection.take()
                     && let Some(outcome) = pending_cutovers[cutover_index].outcome.take()
                 {
@@ -998,7 +1002,7 @@ fn daemon_loop(
 
         if last_heartbeat.elapsed() >= SESSION_HEARTBEAT {
             last_heartbeat = Instant::now();
-            for deferred in background_heartbeats(journal, profiles, workers) {
+            for deferred in background_heartbeats(journal, profiles, workers, pending) {
                 if pending.len() < MAX_PENDING_REMOTE {
                     pending.push(PendingRemote {
                         deferred,
@@ -3492,7 +3496,10 @@ enum DeferredKind {
         after_revision: i64,
         after_message_id: Option<String>,
     },
-    Session,
+    Session {
+        /// The agent, for a heartbeat. The next one waits for this one.
+        agent_id: Option<String>,
+    },
     Sync {
         channel_id: String,
         device_id: String,
@@ -4506,6 +4513,11 @@ impl PendingUpload {
                     self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
                     return false;
                 }
+                Ok(Err(FileFailure::Io)) => {
+                    // The copy may be intact, as when too many files are open.
+                    self.chunk_receiver = None;
+                    return self.resume_after_break(journal, files, spool_dir);
+                }
                 Ok(Err(_)) => {
                     self.chunk_receiver = None;
                     self.fail(journal, files, spool_dir, "attachment_changed");
@@ -4855,7 +4867,7 @@ impl PendingUpload {
                     return true;
                 }
                 entry.upload_id = Some(upload_id.clone());
-                entry.offset = offset;
+                let known = std::mem::replace(&mut entry.offset, offset);
                 entry.state = state.clone();
                 entry.expires_at = expires_at.clone();
                 if state == "expired" {
@@ -4895,7 +4907,11 @@ impl PendingUpload {
                     self.wait_for_journal();
                     return true;
                 }
-                self.attempts = 0;
+                // That the server answers this does not show that it takes the
+                // file. Only progress ends the row of failures.
+                if state == "complete" || offset > known {
+                    self.attempts = 0;
+                }
                 self.phase = if state == "complete" || entry.finished() {
                     UploadPhase::Complete
                 } else {
@@ -5245,15 +5261,21 @@ impl PendingUpload {
     }
 
     fn hold(&mut self, journal: &mut Journal, reason: &str, archived: bool) {
-        if let Ok(Some(entry)) = messages::queue_entry(journal.connection(), &self.operation_id) {
+        let Ok(entry) = messages::queue_entry(journal.connection(), &self.operation_id) else {
+            self.wait_for_journal();
+            return;
+        };
+        if let Some(entry) = entry {
             let held = if archived {
                 messages::hold_draft_archived(journal.connection_mut(), &entry)
             } else {
                 messages::hold_draft(journal.connection_mut(), &entry, reason)
             };
-            if held.is_ok() {
-                // The held draft keeps the spool copy and upload_progress so a
-                // resubmit resumes from the durable offset (S5-R4).
+            // The held draft keeps the spool copy and upload_progress so a
+            // resubmit resumes from the durable offset (S5-R4).
+            if held.is_err() {
+                self.wait_for_journal();
+                return;
             }
         }
         self.phase = UploadPhase::Done;
@@ -5394,7 +5416,17 @@ fn resume_uploads(
             continue;
         }
         let mut upload = PendingUpload::from_operation(operation, progress);
-        if retry_at.is_some() {
+        let may_wait = |upload: &PendingUpload| {
+            messages::waiting_upload(
+                journal.connection(),
+                &upload.channel_id,
+                &upload.agent_id,
+                &upload.operation_id,
+            )
+            .is_ok_and(|waiting| waiting.is_some_and(|waiting| waiting.allow_queue))
+        };
+        // One that may not be queued waited for the journal, not for the server.
+        if retry_at.is_some() && may_wait(&upload) {
             // One attempt shows whether the outage is over.
             upload.attempts = MAX_UPLOAD_ATTEMPTS;
         }
@@ -6243,7 +6275,7 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
         | DeferredKind::JobStatus { .. }
         | DeferredKind::Tombstone { .. }
         | DeferredKind::Retirements { .. }
-        | DeferredKind::Session
+        | DeferredKind::Session { .. }
         | DeferredKind::Sync { .. }
         | DeferredKind::ReconcileBackground => false,
     }
@@ -10130,6 +10162,32 @@ enum CutoverPhase {
 }
 
 impl PendingCutover {
+    /// A freeze or an export has stopped the channel by the time it can fail.
+    /// The channel is recorded as stopped, and the caller is told.
+    fn stopped_error(&self, journal: &Journal, error: ErrorBody) -> ErrorBody {
+        match self.action {
+            CutoverAction::Freeze => {
+                let _ = journal.connection().execute(
+                    "UPDATE legacy_attachments
+                     SET state = 'idle', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE channel_id = ?1",
+                    [&self.channel_id],
+                );
+                let _ = bindings::set_channel_state(
+                    journal.connection(),
+                    &self.channel,
+                    None,
+                    "stopped",
+                );
+                channel_stopped_error(error)
+            }
+            CutoverAction::RollbackExport if self.phase != CutoverPhase::Validate => {
+                channel_stopped_error(error)
+            }
+            _ => error,
+        }
+    }
+
     /// Advance the cutover step by one stage. Returns true when the final
     /// envelope is ready. A failed step leaves the last committed state.
     fn poll(
@@ -10224,11 +10282,7 @@ impl PendingCutover {
                     let scan = match result {
                         Ok(scan) => scan,
                         Err(error) => {
-                            let error = if matches!(self.action, CutoverAction::RollbackExport) {
-                                channel_stopped_error(error)
-                            } else {
-                                error
-                            };
+                            let error = self.stopped_error(journal, error);
                             self.outcome = Some(failure(self.request_id.clone(), error));
                             self.phase = CutoverPhase::Done;
                             return true;
@@ -10297,6 +10351,7 @@ impl PendingCutover {
                                     ));
                                 }
                                 Err(error) => {
+                                    let error = self.stopped_error(journal, error);
                                     self.outcome = Some(failure(self.request_id.clone(), error));
                                 }
                             }
@@ -10590,7 +10645,7 @@ fn remote_command(
     sessions: &mut Sessions,
     session_token: &str,
     coordination: &mut snapshot::CoordinationCache,
-    sync_runtime: &SyncRuntime,
+    sync_runtime: &mut SyncRuntime,
 ) -> Option<DispatchResult> {
     match command {
         "receipt" if session_token.is_empty() => Some(receipt_operator_command(
@@ -10719,7 +10774,12 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "channel_create_remote" => Some(channel_create_remote_command(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         "channel_join_preview" => Some(channel_join_preview_command(
             value, request_id, journal, profiles, workers,
@@ -11026,6 +11086,7 @@ fn channel_create_remote_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DeferredRemote, ErrorBody> {
         reject_fields(
@@ -11061,6 +11122,18 @@ fn channel_create_remote_command(
         let row = profile_access(journal, profiles, workers, profile)?;
         let visibility = if team_open { "team_open" } else { "private" };
         let operation_id = Uuid::new_v4().to_string();
+        // An archived channel is asked about only when it is started. Its name is
+        // free once it was deleted, so this computer has to find out.
+        if let Some(archived) =
+            bindings::archived_remote_channel(journal.connection(), &row.profile_id, channel)?
+        {
+            sync_runtime.require_purge_check(&archived);
+            return Err(ErrorBody::new(
+                "channel_exists",
+                true,
+                "This computer still keeps an archived channel with that name, and asks the server now whether it was deleted. Try again in a few seconds. If this answer stays, the channel can still be restored and keeps its name.",
+            ));
+        }
         // Persist the provisioning request before any network call. A retry
         // after a lost response reuses this exact operation ID and body.
         let pending = bindings::pending_remote_channel(
@@ -16519,7 +16592,7 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::Session => {
+        DeferredKind::Session { .. } => {
             for (profile_id, report) in reports {
                 let _ = apply_worker_status_guarded(
                     journal,
@@ -17219,6 +17292,26 @@ fn resolve_deferred(
                         Ok(Some(error)) => return failure(request_id, error),
                         Err(error) => return failure(request_id, error),
                         Ok(None) => {}
+                    }
+                    // A deletion that was applied while the pages were read is
+                    // not in all of them.
+                    match sync::local_retirement_applied_revision(journal.connection(), &channel_id)
+                    {
+                        Ok(applied)
+                            if value["retention_revision"].as_i64().unwrap_or(applied)
+                                < applied =>
+                        {
+                            return failure(
+                                request_id,
+                                ErrorBody::new(
+                                    "service_busy",
+                                    true,
+                                    "Messages were removed on the server while this conversation was read. Try again.",
+                                ),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => return failure(request_id, error),
                     }
                     let events = value
                         .get("events")
@@ -18715,7 +18808,7 @@ fn session_background_for(
     let receiver = workers.submit(profile_id, request)?;
     Some(DeferredRemote {
         request_id: domain::request_id(),
-        kind: DeferredKind::Session,
+        kind: DeferredKind::Session { agent_id: None },
         replies: vec![PendingReply {
             profile_id: profile_id.clone(),
             receiver,
@@ -18947,12 +19040,21 @@ fn background_heartbeats(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    pending: &[PendingRemote],
 ) -> Vec<DeferredRemote> {
     let Ok(targets) = bindings::running_remote_targets(journal.connection()) else {
         return Vec::new();
     };
     let mut jobs = Vec::new();
     for (profile_id, remote_channel_id, agent_id) in targets {
+        // While a server hangs, more of them would only wait behind each other.
+        let unanswered = pending.iter().any(|entry| {
+            matches!(&entry.deferred.kind, DeferredKind::Session { agent_id: Some(waiting) }
+                if *waiting == agent_id)
+        });
+        if unanswered {
+            continue;
+        }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
             continue;
         };
@@ -18974,14 +19076,16 @@ fn background_heartbeats(
             &profile_id,
             WorkerRequest::HeartbeatSession {
                 channel_id: remote_channel_id,
-                agent_id,
+                agent_id: agent_id.clone(),
             },
         ) else {
             continue;
         };
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
-            kind: DeferredKind::Session,
+            kind: DeferredKind::Session {
+                agent_id: Some(agent_id),
+            },
             replies: vec![PendingReply {
                 profile_id,
                 receiver,
@@ -19588,7 +19692,12 @@ fn drain_worker_events(
                     profiles,
                     sync_runtime,
                     &profile_id,
-                    &WorkerStatus::ReauthRequired { error },
+                    // A locked store ends no sign-in, whoever finds it locked.
+                    &if error == "credential_store_unavailable" {
+                        WorkerStatus::Locked
+                    } else {
+                        WorkerStatus::ReauthRequired { error }
+                    },
                     None,
                     wake,
                 );
@@ -19995,8 +20104,8 @@ fn background_purge_checks(
         {
             continue;
         }
-        let Ok(Some(target)) = sync::target(journal.connection(), &channel_id) else {
-            // Not a running remote target: nothing can replay from it.
+        let Ok(Some(target)) = sync::purge_target(journal.connection(), &channel_id) else {
+            // It neither runs nor was archived: nothing can replay from it.
             sync_runtime.mark_purge_checked(&channel_id);
             continue;
         };
@@ -22706,7 +22815,7 @@ mod tests {
         let sent = operations_being_sent(std::slice::from_ref(&replay), &[]);
         assert!(sent.contains("a"), "it still may be sent");
         assert!(keep_for_a_late_result(&journal, &mut replay).is_none());
-        let mut read = pending(DeferredKind::Session);
+        let mut read = pending(DeferredKind::Session { agent_id: None });
         assert!(keep_for_a_late_result(&journal, &mut read).is_none());
     }
 
@@ -24490,6 +24599,14 @@ mod tests {
         assert_eq!(fixture.upload.end, UploadEnd::Waiting);
         assert_eq!(fixture.outbox_state().0, "queued");
         assert_eq!(harness_count(&fixture.journal, "spool_files"), 1);
+        // The same when a person has to decide.
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let trigger = "CREATE TRIGGER full BEFORE INSERT ON held_drafts
+                       BEGIN SELECT RAISE(ABORT, 'synthetic'); END";
+        fixture.journal.connection().execute_batch(trigger).unwrap();
+        assert!(fixture.fail_with(WorkerFailure::Remote("account_disabled".into())));
+        assert_eq!(fixture.upload.end, UploadEnd::Waiting);
+        assert_eq!(fixture.outbox_state().0, "queued");
     }
 
     #[test]
@@ -24597,6 +24714,69 @@ mod tests {
         messages::discard(fixture.journal.connection_mut(), &fixture.operation_id).unwrap();
         assert!(resume(&mut fixture).is_none());
         assert!(fixture.sync_runtime.upload_retry_at.is_empty());
+    }
+
+    /// The server still says where the upload is, but takes no more of it.
+    #[test]
+    fn a_status_without_progress_does_not_start_the_attempts_again() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let answer = |fixture: &mut UploadFixture, offset| {
+            let report = WorkerReport {
+                outcome: WorkerOutcome::UploadStatus {
+                    upload_id: "00000000-0000-4000-8000-0000000000e9".into(),
+                    offset,
+                    state: "uploading".into(),
+                    size_bytes: 8,
+                    sha256: fixture.upload.entries[0].sha256.clone(),
+                    expires_at: None,
+                },
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            };
+            fixture.upload.handle_report(
+                &mut fixture.journal,
+                &fixture.files,
+                &fixture.spool_dir,
+                report,
+            )
+        };
+        for _ in 0..MAX_UPLOAD_ATTEMPTS {
+            assert!(!fixture.fail_with(WorkerFailure::Remote("internal_error".into())));
+            assert!(!answer(&mut fixture, 0));
+        }
+        assert_eq!(fixture.upload.attempts, MAX_UPLOAD_ATTEMPTS);
+        assert!(!answer(&mut fixture, 4));
+        assert_eq!(fixture.upload.attempts, 0, "it moves again");
+        for _ in 0..MAX_UPLOAD_ATTEMPTS {
+            assert!(!fixture.fail_with(WorkerFailure::Remote("internal_error".into())));
+            assert!(!answer(&mut fixture, 4));
+        }
+        assert!(fixture.fail_with(WorkerFailure::Remote("internal_error".into())));
+        assert_eq!(fixture.upload.end, UploadEnd::Waiting);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_for_a_moment_is_kept() {
+        for (failure, state) in [
+            (FileFailure::Io, "queued"),
+            (FileFailure::Changed, "failed"),
+        ] {
+            let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+            let (sender, receiver) = mpsc::channel();
+            sender.send(Err(failure)).expect("chunk");
+            fixture.upload.chunk_receiver = Some(receiver);
+            assert_eq!(fixture.poll(), state == "failed");
+            assert_eq!(fixture.outbox_state().0, state);
+        }
+        // Which of the two it is.
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("copy");
+        let read = |path: &Path| RealFs.read_chunk(path, 0, 8).err();
+        assert!(matches!(read(&path), Some(FileFailure::Changed)));
+        std::fs::write(&path, b"short").expect("copy");
+        assert!(matches!(read(&path), Some(FileFailure::Changed)));
+        #[cfg(unix)]
+        assert!(matches!(read(folder.path()), Some(FileFailure::Io)));
     }
 
     #[test]
@@ -30463,7 +30643,7 @@ mod tests {
             _ => panic!("the detach must release the active claim like a stop"),
         }
         match &background[1].kind {
-            DeferredKind::Session => {}
+            DeferredKind::Session { .. } => {}
             _ => panic!("the detach must end the remote session like a stop"),
         }
         let (desired, observed, detached_at): (String, String, Option<String>) = harness
@@ -30613,6 +30793,118 @@ mod tests {
         receipt["operation_id"] = json!(operation);
         let known = harness.dispatch(&receipt);
         assert!(known.error.is_none(), "{known:?}");
+    }
+
+    #[test]
+    fn a_freeze_that_failed_leaves_the_channel_recorded_as_stopped() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.local_capabilities(workspace.path());
+        let connection = harness.journal.connection();
+        let running = "UPDATE channels SET desired_state = 'running'";
+        connection.execute(running, []).expect("running");
+        let channel_id: String = connection
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        let (sender, scan) = mpsc::channel();
+        sender.send(Err(service_busy())).expect("scan");
+        let mut cutover = PendingCutover {
+            request_id: Uuid::new_v4().to_string(),
+            connection: None,
+            deadline: Instant::now() + IMPORT_TIMEOUT,
+            timed_out: false,
+            channel_id,
+            channel: "local".into(),
+            action: CutoverAction::Freeze,
+            attachment: None,
+            cutover_id: None,
+            out: None,
+            accept_unresolved: None,
+            scan: Some(scan),
+            scan_handle: None,
+            validate: None,
+            validate_handle: None,
+            export_plan: None,
+            export: None,
+            export_handle: None,
+            outcome: None,
+            phase: CutoverPhase::Scan,
+        };
+        assert!(cutover.poll(&mut harness.journal, &harness.spool_dir, None, None));
+        let error = cutover.outcome.and_then(|outcome| outcome.error);
+        let details = error.expect("refused").details.expect("details");
+        assert_eq!(details["channel_stopped"], true);
+        let state: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT desired_state FROM channels", [], |row| row.get(0))
+            .expect("state");
+        assert_eq!(state, "stopped");
+    }
+
+    /// The name may be free on the server by now, so it is asked.
+    #[test]
+    fn a_name_kept_by_an_archived_channel_is_asked_about() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let connection = harness.journal.connection();
+        let archived = "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'";
+        connection.execute(archived, []).expect("archived");
+        let channel_id: String = connection
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        let mut value = request("channel_create_remote");
+        value["channel"] = json!("remote");
+        value["profile"] = json!("engineering");
+        value["agent"] = json!("infra");
+        let refused = harness.dispatch(&value).error.expect("refused");
+        assert_eq!((refused.code, refused.retryable), ("channel_exists", true));
+        assert!(harness.sync_runtime.purge_due.contains(&channel_id));
+        let target = sync::purge_target(harness.journal.connection(), &channel_id);
+        assert!(target.expect("target").is_some());
+        assert!(
+            sync::target(harness.journal.connection(), &channel_id)
+                .expect("target")
+                .is_none(),
+            "nothing else is asked about it"
+        );
+    }
+
+    #[test]
+    fn a_locked_store_found_by_the_open_connection_ends_no_sign_in() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let connection = harness.journal.connection();
+        let profile_id: String = connection
+            .query_row("SELECT profile_id FROM profiles", [], |row| row.get(0))
+            .expect("profile");
+        for (error, expected) in [
+            ("credential_store_unavailable", profiles::LOCKED),
+            ("grant_revoked", profiles::REAUTH_REQUIRED),
+        ] {
+            let (sender, receiver) = mpsc::channel();
+            let event = WorkerEvent::StreamAuth {
+                profile_id: profile_id.clone(),
+                error: error.into(),
+            };
+            sender.send(event).expect("event");
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &receiver,
+                &mut harness.sync_runtime,
+                None,
+            );
+            let observed: String = harness
+                .journal
+                .connection()
+                .query_row("SELECT observed_state FROM profiles", [], |row| row.get(0))
+                .expect("state");
+            assert_eq!(observed, expected, "{error}");
+        }
     }
 
     /// Moving back to the old program stops the channel, and with it the wakes.

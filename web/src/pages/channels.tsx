@@ -265,6 +265,9 @@ export function Channels({ channelId }: { channelId?: string }) {
   )
 }
 
+/** More agents than this are shown as a number that opens the list. */
+const SHOWN_AGENTS = 6
+
 function ChannelView({
   channelId,
   channels,
@@ -296,6 +299,17 @@ function ChannelView({
     if (reading) pane.current?.focus()
     else pressed.current?.focus()
   }, [reading])
+  const agents = (detail.data?.agents ?? [])
+    .filter((agent) => agent.state === 'active')
+    .map((agent) => `${agent.name} (${agent.person})`)
+  // A long list of channels scrolls by itself. The open one is in view.
+  const list = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const open = list.current?.querySelector<HTMLElement>('[aria-current]')
+    if (open && list.current) {
+      list.current.scrollTop = open.offsetTop - list.current.offsetTop
+    }
+  }, [channelId])
   // Losing the channel is seen here first. The list then takes the page away.
   const lost = Boolean(detail.error) && !detail.data
   const listChanged = useRef(onListChanged)
@@ -316,12 +330,16 @@ function ChannelView({
   })
 
   return (
-    <div className="grid h-full md:grid-cols-[20rem_1fr] md:grid-rows-[auto_1fr]">
+    <div className="grid h-full md:grid-cols-[20rem_1fr] md:grid-rows-[auto_minmax(12rem,1fr)]">
       <h1 className="sr-only">
         {channels.find((channel) => channel.channel_id === channelId)?.name ?? 'Channel'}
       </h1>
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-line bg-white px-5 py-4 md:col-span-2">
-        <nav aria-label="Channels" className="flex flex-wrap gap-1">
+        <nav
+          ref={list}
+          aria-label="Channels"
+          className="flex max-h-28 flex-wrap gap-1 overflow-y-auto"
+        >
           {channels.map((channel) => (
             <Link
               key={channel.channel_id}
@@ -337,14 +355,22 @@ function ChannelView({
             </Link>
           ))}
         </nav>
-        {detail.data ? (
-          <p className="text-sm text-quiet">
-            {detail.data.agents
-              .filter((agent) => agent.state === 'active')
-              .map((agent) => `${agent.name} (${agent.person})`)
-              .join(', ')}
-          </p>
-        ) : null}
+        {agents.length > SHOWN_AGENTS ? (
+          <details className="text-sm text-quiet">
+            <summary className="cursor-pointer">{agents.length} agents</summary>
+            <p
+              className="max-h-28 overflow-y-auto"
+              // Without a link inside, the keyboard could not scroll it.
+              tabIndex={0}
+              role="group"
+              aria-label="Agents"
+            >
+              {agents.join(', ')}
+            </p>
+          </details>
+        ) : (
+          <p className="text-sm text-quiet">{agents.join(', ')}</p>
+        )}
         <p className="ml-auto text-sm text-quiet" role="status">
           {live}
         </p>

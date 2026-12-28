@@ -19,6 +19,7 @@ use crate::server::events::{
     append_in_transaction, rfc3339_utc,
 };
 use crate::server::invitations::{self, INVITE_TTL_SECONDS};
+use crate::server::is_uuid;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
@@ -760,7 +761,7 @@ pub fn preview(
     public_origin: Option<&str>,
     now: SystemTime,
 ) -> Result<JoinPreview, AuthError> {
-    if !invitations::is_well_formed_secret(secret) || Uuid::parse_str(invite_id).is_err() {
+    if !invitations::is_well_formed_secret(secret) || !is_uuid(invite_id) {
         return Err(AuthError::InviteNotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -851,7 +852,7 @@ pub fn redeem(
     secret: &str,
     now: SystemTime,
 ) -> Result<ChannelMembershipResult, AuthError> {
-    if !invitations::is_well_formed_secret(secret) || Uuid::parse_str(invite_id).is_err() {
+    if !invitations::is_well_formed_secret(secret) || !is_uuid(invite_id) {
         return Err(AuthError::InviteNotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -1240,7 +1241,7 @@ pub fn channel_detail(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<ChannelAccess, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     require_channel_member_read(connection, context, channel_id)?;
@@ -1258,7 +1259,7 @@ pub fn roster(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<Vec<RosterEntry>, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     require_channel_member_read(connection, context, channel_id)?;
@@ -1304,7 +1305,7 @@ pub fn list_invitations(
     context: &AuthContext,
     channel_id: &str,
 ) -> Result<Vec<InvitationMetadata>, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) {
         return Err(AuthError::NotFound);
     }
     let channel =

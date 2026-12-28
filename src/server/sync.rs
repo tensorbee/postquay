@@ -20,10 +20,10 @@
 
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
+use crate::server::is_uuid;
 use crate::server::membership::{self, ChannelEvent, MAX_EVENT_PAGE, MessageRecord};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 /// The retained floor used by the running server until S08 implements
 /// retention. Unit tests inject a higher value to exercise `cursor_expired`.
@@ -172,8 +172,8 @@ pub fn events_page(
     retained_from_seq: i64,
     thread_id: Option<&str>,
 ) -> Result<EventsPage, AuthError> {
-    if Uuid::parse_str(channel_id).is_err() || after_seq < 0 {
-        return Err(if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) || after_seq < 0 {
+        return Err(if !is_uuid(channel_id) {
             AuthError::NotFound
         } else {
             AuthError::InvalidRequest
@@ -194,7 +194,7 @@ pub fn events_page(
     let first = after_seq.saturating_add(1).max(membership.visible_from_seq);
     let floor = retained_from_seq.max(membership.visible_from_seq);
     if let Some(thread_id) = thread_id {
-        if Uuid::parse_str(thread_id).is_err() {
+        if !is_uuid(thread_id) {
             return Err(AuthError::InvalidRequest);
         }
         // The thread filter must not bypass visibility or the retained floor: a
@@ -346,11 +346,8 @@ pub fn snapshot_page(
     generation: Option<i64>,
     retained_from_seq: i64,
 ) -> Result<SnapshotPage, AuthError> {
-    if Uuid::parse_str(channel_id).is_err()
-        || after_seq < 0
-        || snapshot_head.is_some_and(|head| head < 0)
-    {
-        return Err(if Uuid::parse_str(channel_id).is_err() {
+    if !is_uuid(channel_id) || after_seq < 0 || snapshot_head.is_some_and(|head| head < 0) {
+        return Err(if !is_uuid(channel_id) {
             AuthError::NotFound
         } else {
             AuthError::InvalidRequest
@@ -650,6 +647,7 @@ mod tests {
     use crate::server::membership::{self, ChannelVisibility, CreateChannelInput, HistoryPolicy};
     use crate::server::test_support::{FixedClock, migrated_connection};
     use rusqlite::Connection;
+    use uuid::Uuid;
 
     const ISSUER: &str = "https://id.example.test";
 

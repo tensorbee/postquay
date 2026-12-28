@@ -1,0 +1,401 @@
+{
+ "summary": "Two P3 findings, no release blocker. The division of work is sound: one journal owner, slow work on other threads, and limits on most queues. The gaps are heartbeats that pile up while a server hangs, and one upload path missed by the LC7-01 repair. All results come from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "ARCH8-001",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "Session heartbeats pile up in a profile's unbounded worker queue while its server hangs",
+   "category": "performance / bounded queues",
+   "location": "src/service.rs:18946 (background_heartbeats), src/service.rs:999-1011; src/workers.rs:1078, 1178-1200, 3575-3610; src/client/http.rs:14",
+   "evidence": "Every 30 s background_heartbeats submits one HeartbeatSession per running remote channel. It skips only REAUTH_REQUIRED and LOCKED profiles, and never asks whether the previous heartbeat of the channel was answered. The profile's main queue is an unbounded mpsc::channel read by one thread. A session older than 20 s makes a network call, which may take HTTP_TIMEOUT (30 s). The service drops its pending entry after 75 s (WORKER_RESULT_TIMEOUT), but the job stays in the worker's queue and is still run. No in-flight guard, deadline or abandoned-job check was found on this path. ARCH7-001 covered a full pending list, not this queue.",
+   "reproduction": "By reading, not run. 1. Run two or more remote channels on one profile. 2. Let the server or VPN accept or drop packets without answering (a refused connection does not trigger it). 3. At least two jobs arrive per 30 s while at most about one is finished, so the queue grows for the whole outage. 4. A command that needs this worker waits behind the backlog and ends at the 75 s limit. Up to about three heartbeats per channel are pending at once, so roughly 22 channels can fill the 64 places (MAX_PENDING_REMOTE), and then remote commands of every profile get service_busy.",
+   "root_cause": "A periodic job is submitted by time alone, into a queue with no limit, and giving up in the service does not cancel the job.",
+   "impact": "During a hanging outage, commands of that profile wait 75 s instead of about 30 s, the daemon stays on its 10 ms poll because pending is never empty, and memory grows slowly. With many channels, other healthy profiles are refused too. No data is lost. After recovery the queue should drain quickly, because a renewed session is fresh.",
+   "recommendation": "Do not submit a heartbeat for a channel whose last one is unanswered in the worker, even after the service gave up on it. Alternatively give jobs a deadline and let the worker drop an expired background read before running it. The same deadline would also cover repeated Sync and Retirements jobs.",
+   "tradeoffs": "An in-flight mark must be cleared on answer, panic and worker replacement, or heartbeats would stop for good. A deadline on the job avoids that state.",
+   "verification": "Test with a remote fake that blocks: call the heartbeat tick several times and assert that the worker holds at most one heartbeat per channel; release it and assert that the next tick submits again."
+  },
+  {
+   "id": "ARCH8-002",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "LC7-01 is incomplete: an upload that cannot be moved to the held drafts restarts at once, without a pause",
+   "category": "resource lifecycle / incomplete fix",
+   "location": "src/service.rs:5247-5261 (PendingUpload::hold), callers 4564 and 5018; 5416 (note_upload_end); 5341 (resume_uploads)",
+   "evidence": "hold ignores a failed write: `if held.is_ok() { /* comment only */ }`, then sets phase = Done and leaves `end` at Settled. note_upload_end therefore removes the retry time. The outbox row is still queued with its progress, so resume_uploads starts the same upload again. fail and the progress writes call wait_for_journal(), which gives the 60 s UPLOAD_COOLDOWN; hold was missed. The test an_upload_waits_for_a_journal_that_cannot_be_written covers progress, outbox state and fail, but no refusal that holds the message.",
+   "reproduction": "By reading, not run. 1. Queue a remote message with a file. 2. Make the journal unwritable for the move, for example a full disk. 3. Let the server refuse with a code that held_reason maps, such as a retired thread, or let the local barrier apply. 4. hold_draft fails, the upload ends as Settled, and the next loop pass starts it again. With a server refusal this is one request per round trip; with the local barrier it repeats on the service loop without a request.",
+   "root_cause": "The error branch of hold was left empty when the other journal writes of the upload were repaired.",
+   "impact": "Needless CPU, journal and server load for as long as the journal cannot be written. The message and its files are kept.",
+   "recommendation": "In hold, call self.wait_for_journal() when queue_entry or the hold itself returns an error.",
+   "tradeoffs": "The message may be held up to 60 s after the disk is usable again, as for the other journal failures.",
+   "verification": "Extend the existing test with a trigger that aborts INSERT on held_drafts and a refusal that held_reason maps. Expect UploadEnd::Waiting, a queued row and kept files. It must fail on the current code."
+  }
+ ],
+ "strengths": [
+  "The journal thread hands reading clients, answering them, file work and network calls to other threads.",
+  "Most service lists have explicit limits, checked before work starts.",
+  "The server has one writer with a bounded queue, pooled readers and an ordered shutdown.",
+  "The workflows pin actions and the toolchain, and check that the built web files match the source."
+ ],
+ "coverage": [
+  {
+   "module": "ARCH7-001",
+   "depth": "partial",
+   "note": "Fixed. A background job that finds no room goes through give_up, which clears the in-flight mark and plans a retry. The test calls give_up directly and would not notice if the loop stopped calling it."
+  },
+  {
+   "module": "ARCH7-002",
+   "depth": "partial",
+   "note": "Fixed. A paused upload waits 500 ms and counts as resting; the test can fail."
+  },
+  {
+   "module": "ARCH7-003",
+   "depth": "partial",
+   "note": "Fixed. Calls left at shutdown get an answer saying nothing was changed. No test exists."
+  },
+  {
+   "module": "ARCH6-001",
+   "depth": "partial",
+   "note": "Fixed. Uncoded 408, 429, 500 and 502-504 count as passing, for uploads and the queue pass."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "Fixed. Uncoded 408, 429, 500 and 502-504 count as passing, for uploads and the queue pass."
+  },
+  {
+   "module": "ARCH6-002",
+   "depth": "partial",
+   "note": "Fixed. Uncoded 408, 429, 500 and 502-504 count as passing, for uploads and the queue pass."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "Fixed. Uncoded 408, 429, 500 and 502-504 count as passing, for uploads and the queue pass."
+  },
+  {
+   "module": "ARCH6-003",
+   "depth": "partial",
+   "note": "Fixed. An interrupted queue pass is planned again after 30 s."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "Fixed. An interrupted queue pass is planned again after 30 s."
+  },
+  {
+   "module": "ARCH6-004",
+   "depth": "partial",
+   "note": "Fixed. Aborted or failed accepts no longer end the accept loop."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "partial",
+   "note": "Fixed. Slow answers queue for attendant threads; at most 128 calls. Tests can fail."
+  },
+  {
+   "module": "ARCH5-002",
+   "depth": "partial",
+   "note": "Fixed. A queue pass ends after 10 s or one unanswered send."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "Fixed. A queue pass ends after 10 s or one unanswered send."
+  },
+  {
+   "module": "ARCH5-003",
+   "depth": "partial",
+   "note": "Fixed. Histories have their own thread with 40 s and 32 MiB limits."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "partial",
+   "note": "Fixed in docs/audit/bench.py: it looks for the sent message id, counts late ones apart and stops when a send fails. Not run."
+  },
+  {
+   "module": "ARCH2-008",
+   "depth": "partial",
+   "note": "Fixed in docs/audit/bench.py: it looks for the sent message id, counts late ones apart and stops when a send fails. Not run."
+  },
+  {
+   "module": "ARCH4-004",
+   "depth": "partial",
+   "note": "Rejections accepted on the recorded measurements, which I did not repeat."
+  },
+  {
+   "module": "ARCH3-001",
+   "depth": "partial",
+   "note": "Rejections accepted on the recorded measurements, which I did not repeat."
+  },
+  {
+   "module": "ARCH3-002",
+   "depth": "partial",
+   "note": "Fixed. An unreachable server stops further lookups in the pass."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "Fixed. Sockets borrow a pooled reader for each check."
+  },
+  {
+   "module": "ARCH2-006",
+   "depth": "partial",
+   "note": "Fixed. Sockets borrow a pooled reader for each check."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "Fixed. Sockets borrow a pooled reader for each check."
+  },
+  {
+   "module": "PERF-03",
+   "depth": "partial",
+   "note": "Fixed. Sockets borrow a pooled reader for each check."
+  },
+  {
+   "module": "ARCH3-005",
+   "depth": "partial",
+   "note": "Fixed. Capacity flags are computed before a request starts work."
+  },
+  {
+   "module": "PQ-062",
+   "depth": "partial",
+   "note": "Fixed. Capacity flags are computed before a request starts work."
+  },
+  {
+   "module": "ARCH2-001",
+   "depth": "partial",
+   "note": "Fixed. Reading and answering clients happen off the journal thread, 32 threads each."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "partial",
+   "note": "Fixed. Reading and answering clients happen off the journal thread, 32 threads each."
+  },
+  {
+   "module": "ARCH2-002",
+   "depth": "partial",
+   "note": "Fixed. Downloads, uploads and histories have separate threads."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "Fixed. Downloads, uploads and histories have separate threads."
+  },
+  {
+   "module": "CONC-03",
+   "depth": "partial",
+   "note": "Fixed. Downloads, uploads and histories have separate threads."
+  },
+  {
+   "module": "ARCH2-003",
+   "depth": "partial",
+   "note": "Fixed. Workers and streams stop first, the writer last."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Fixed. Workers and streams stop first, the writer last."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Fixed. Workers and streams stop first, the writer last."
+  },
+  {
+   "module": "ARCH2-004",
+   "depth": "partial",
+   "note": "Fixed. Checksums run on the file pool with a deadline."
+  },
+  {
+   "module": "LC2-08",
+   "depth": "partial",
+   "note": "Fixed. Checksums run on the file pool with a deadline."
+  },
+  {
+   "module": "CONC-02",
+   "depth": "partial",
+   "note": "Fixed. Checksums run on the file pool with a deadline."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Fixed. Checksums run on the file pool with a deadline."
+  },
+  {
+   "module": "ARCH2-009",
+   "depth": "partial",
+   "note": "Present in the workflows. The release path can be proven only on GitHub."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "partial",
+   "note": "Present in the workflows. The release path can be proven only on GitHub."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "partial",
+   "note": "Present in the workflows. The release path can be proven only on GitHub."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "partial",
+   "note": "Present in the workflows. The release path can be proven only on GitHub."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "Present in the workflows. The release path can be proven only on GitHub."
+  },
+  {
+   "module": "PERF-02",
+   "depth": "partial",
+   "note": "Fixed. The HTTP agent is kept for 10 s."
+  },
+  {
+   "module": "PERF-04",
+   "depth": "partial",
+   "note": "Fixed. Idle poll 100 ms, targets read once per round, prepared statements."
+  },
+  {
+   "module": "PQ-018",
+   "depth": "partial",
+   "note": "Fixed. Idle poll 100 ms, targets read once per round, prepared statements."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Fixed by reading: a writer that ends leads to an ordered stop. The test covers only the notification."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "Fixed. The event stream uses a small bounded queue and a delivery timeout."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Fixed. The event stream uses a small bounded queue and a delivery timeout."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "Incomplete, see ARCH8-002."
+  },
+  {
+   "module": "LC7-02",
+   "depth": "partial",
+   "note": "Fixed for imports, which submit when the pool has room. Legacy ingest still submits all files at once, but a message has at most 16 and the pool takes 20, so it can succeed on a later retry."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "partial",
+   "note": "By reading, sound on Linux and macOS."
+  },
+  {
+   "module": "WT7-06",
+   "depth": "partial",
+   "note": "Fixed. A hidden page closes its stream and shows Connecting."
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "Reasons for deferral accepted."
+  },
+  {
+   "module": "PQ-079",
+   "depth": "partial",
+   "note": "Reasons for deferral accepted."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "not_read",
+   "note": "Not checked."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "evidence, baseline and coverage in full; findings except a short gap in the cycle 5 table; changes.diff not read"
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "no defect found"
+  },
+  {
+   "module": ".github/workflows/, scripts/verify.py, Cargo.toml, build.rs, deny.toml, web/vite.config.ts, web/package.json",
+   "depth": "full",
+   "note": "no defect found"
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "daemon loop, attendants, uploads, attachments, ingest, imports, background jobs, sync answers, local policy; most command handlers not read"
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "registry, worker loops, sessions, streams, transfers"
+  },
+  {
+   "module": "src/sync.rs, src/file_io.rs, src/ipc/unix.rs, src/client/http.rs, src/messages.rs",
+   "depth": "partial",
+   "note": "runtime state, file pool, socket handling, timeouts, upload and hold queries"
+  },
+  {
+   "module": "src/server/ (db, mod, shutdown, stream, limiter, http, web/api)",
+   "depth": "partial",
+   "note": "shutdown, stream and limiter in full"
+  },
+  {
+   "module": "src/server/ purge, retention, uploads",
+   "depth": "skimmed",
+   "note": "only where blocking work is moved off the async threads"
+  },
+  {
+   "module": "src/tui.rs, src/wake.rs, src/legacy/adapter.rs, src/journal.rs",
+   "depth": "skimmed",
+   "note": "polling, retry and connection settings only"
+  },
+  {
+   "module": "web/src/lib/live.ts, session.ts",
+   "depth": "full",
+   "note": "no defect found"
+  },
+  {
+   "module": "web/src/pages/channels.tsx",
+   "depth": "partial",
+   "note": "message loading and the channel list"
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "part of legacy_import.rs and searches for skipped tests; no review of flakiness or isolation"
+  },
+  {
+   "module": "src/snapshot.rs, src/supervisor.rs, tests/support",
+   "depth": "not_read",
+   "note": ""
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, cat and grep",
+  "Traced both findings through their callers and looked for guards",
+  "Parsed this report and checked it against the schema's keys and allowed values"
+ ],
+ "limitations": [
+  "Product, tests, benchmark, git, docker and network were not used, as the brief requires.",
+  "The recorded test and benchmark results are the implementer's; I did not reproduce them.",
+  "Queue growth and the channel count in ARCH8-001 are calculated from constants, not measured.",
+  "Large parts of service.rs, tests/ and some server modules were not read; see coverage."
+ ],
+ "release_blockers": []
+}

@@ -243,11 +243,18 @@ impl FileOps for RealFs {
         offset: u64,
         length: u64,
     ) -> Result<ChunkResult, FileFailure> {
-        let mut file = File::open(path).map_err(|_| FileFailure::Io)?;
+        // Only a copy that is gone or too short is no longer what was sent.
+        let failed = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof => {
+                FileFailure::Changed
+            }
+            _ => FileFailure::Io,
+        };
+        let mut file = File::open(path).map_err(failed)?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|_| FileFailure::Io)?;
         let mut bytes = vec![0u8; length as usize];
-        file.read_exact(&mut bytes).map_err(|_| FileFailure::Io)?;
+        file.read_exact(&mut bytes).map_err(failed)?;
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         Ok(ChunkResult { bytes, sha256 })
     }

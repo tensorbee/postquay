@@ -618,13 +618,16 @@ pub(crate) fn revoke_device_transaction(
         )
         .map_err(|_| AuthError::Internal)?;
     end_device_sessions(transaction, org_id, device_id, now_text)?;
-    let owner: String = transaction
+    let (owner, browsers): (String, bool) = transaction
         .query_row(
-            "SELECT account_id FROM devices WHERE device_id = ?1",
+            "SELECT account_id, COALESCE(platform, '') = 'web' FROM devices WHERE device_id = ?1",
             params![device_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| AuthError::Internal)?;
+    if browsers {
+        crate::server::web::sessions::end_computer_links(transaction, org_id, &owner, now_text)?;
+    }
     write_audit(
         transaction,
         org_id,

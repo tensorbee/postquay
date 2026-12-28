@@ -30,6 +30,7 @@ use crate::server::coordination::{
 };
 use crate::server::error::AuthError;
 use crate::server::events::{self, AppendedEvent, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{append_error, caller_channel_agent, require_active_member};
 use crate::server::sessions;
 use crate::server::stream::StreamHub;
@@ -323,10 +324,6 @@ struct ProposalRow {
     state: String,
     expires_at: String,
     override_id: Option<String>,
-}
-
-fn is_uuid(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok()
 }
 
 fn is_agent_action(action: &str) -> bool {

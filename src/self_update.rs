@@ -124,7 +124,8 @@ impl UninstallReport {
 }
 
 /// The managed install root containing the running executable, if its path is
-/// `releases/<version>/postquay` or `current/postquay` with an `install.json`.
+/// `releases/<version>/postquay` or `current/postquay` with an `install.json`,
+/// or a link to one of these, such as the one on the `PATH`.
 pub fn managed_install_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     install_root_for_exe(&exe)
@@ -142,6 +143,20 @@ pub fn login_executable(exe: &Path) -> PathBuf {
 }
 
 pub fn install_root_for_exe(exe: &Path) -> Option<PathBuf> {
+    // macOS names a program as it was called, so by the link of the installer.
+    // One link at a time keeps the path as the installer wrote it.
+    let mut exe = exe.to_path_buf();
+    for _ in 0..8 {
+        if let Some(root) = root_above(&exe) {
+            return Some(root);
+        }
+        let target = fs::read_link(&exe).ok()?;
+        exe = exe.parent()?.join(target);
+    }
+    None
+}
+
+fn root_above(exe: &Path) -> Option<PathBuf> {
     if exe.file_name().and_then(|name| name.to_str()) != Some(BIN_NAME) {
         return None;
     }
@@ -801,6 +816,12 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     for path in owned {
         fs::remove_file(&path).map_err(|_| ErrorBody::uninstall_conflict())?;
         removed_files += 1;
+    }
+    // The updater's own notes are about an install that is gone, and would keep
+    // the installer from using this folder again.
+    let _ = cleanup_staging(&root);
+    for name in [UPDATE_LOCK, UPDATE_STATE, UPDATE_PENDING] {
+        let _ = fs::remove_file(root.join(name));
     }
     remove_empty_directories(&root);
     fs::remove_file(root.join(INSTALL_RECORD)).map_err(|_| ErrorBody::uninstall_conflict())?;
@@ -1941,6 +1962,11 @@ fn finish_rollback(
             &active,
             &pending.prior_service_state,
         )?;
+    } else if active_release(root).as_ref() == Some(&state.current_version)
+        && record.release_version != state.current_version
+    {
+        // It was cut off between the two records.
+        record_release(root, &state)?;
     }
     let prior = &pending.prior_service_state;
     let _ = restart_prior_service(prior, prior == "paused", spawn_service);
@@ -3099,14 +3125,14 @@ fn stop_service_and_hold(state_dir: &Path) -> Result<Option<fs::File>, ErrorBody
     let asked_before = crate::lifecycle::Lifecycle::load(state_dir)
         .is_ok_and(|lifecycle| lifecycle.preferences().manual_stop);
     let _ = service::stop();
-    let lock = wait_until_stopped(state_dir, STOP_TIMEOUT)?;
+    let lock = wait_until_stopped(state_dir, STOP_TIMEOUT);
     // This stop is not the user's wish: a login item may start the service
     // again when this process does not get to it.
     if !asked_before {
         let _ = crate::lifecycle::Lifecycle::load(state_dir)
             .and_then(|mut lifecycle| lifecycle.set_manual_stop(false));
     }
-    Ok(Some(lock))
+    lock.map(Some)
 }
 
 fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<fs::File, ErrorBody> {
@@ -3121,7 +3147,7 @@ fn wait_until_stopped(state_dir: &Path, limit: Duration) -> Result<fs::File, Err
                 return Err(ErrorBody::new(
                     "service_still_running",
                     true,
-                    "The local service did not stop in time, so nothing was changed. Run `postquay service stop`, then try again.",
+                    "The local service did not stop in time, so no program was changed. It may still stop: look with `postquay service status`, start it again if you need it, and try again later.",
                 ));
             }
         }

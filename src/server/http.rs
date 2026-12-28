@@ -14,6 +14,7 @@ use crate::server::auth::tokens::{self, IssuedCredentials};
 use crate::server::db::WriterError;
 use crate::server::error::AuthError;
 use crate::server::events::EventError;
+use crate::server::is_uuid;
 use crate::server::limiter;
 use crate::server::people::{self, DeviceInput, KEY_PREFIX};
 use crate::server::routes;
@@ -1074,7 +1075,7 @@ fn parse_exchange(value: &Value) -> Result<Exchange, AuthError> {
     let device_id = match device.get("device_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => {
-            if uuid::Uuid::parse_str(value).is_err() {
+            if !is_uuid(value) {
                 return Err(AuthError::InvalidPayload);
             }
             Some(value.clone())

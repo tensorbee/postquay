@@ -1,0 +1,515 @@
+{
+ "summary": "Three findings: one P2, one P3, one P4. The P2 is a fault in the fix of 3SM5-03 and 3SM6-01: when nobody holds the work, a requester's reply to an active agent is stored without a recipient, so that agent is never told. In the other earlier fixes of this area the code addresses the reported cause, apart from the remaining UUID spellings (3SM8-03); for many of them I read the code but not the test, as the coverage says. No fault was found in the writer, the readers, migrations, live events or upload recovery.",
+ "findings": [
+  {
+   "id": "3SM8-01",
+   "title": "When nobody holds the work, what the requester asks or explains reaches no agent, even as a reply to the agent that wrote to it",
+   "category": "messaging integrity",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/threads.rs reply_recipient (lines 383-407); src/server/messages.rs publish, `returned = assigned == Some(None)` and the call at line 464; consumers src/messages.rs addressed_head / addressed_item_above / inbox and src/sync.rs record_arrival",
+   "evidence": "Wrong and incomplete fix of 3SM5-03 / 3SM6-01. publish sets `returned` whenever the work row has no holder. That is so for work that went back to the queue and, from the first moment, for every question without a recipient (work::insert_root_question stores NULL). reply_recipient then enters the special branch for every clarification of the requester (`root.sender == caller && returned`), whoever wrote the parent, and returns None, because there is no holder and the root recipient is filtered out. Before the change (review-context/changes.diff) the special branch applied only when the parent was the caller's own message, so a reply to somebody else's message went to its sender. On the client a message without a recipient is in no inbox: addressed_head, addressed_item_above (`wait`) and inbox all select `recipient_agent_id = self`, and record_arrival returns early for None, so no wake-up or notice either. The local journal passes returned=false and addresses the sender of the parent, so the same exchange works locally and fails through a server. The existing unit test asserts `to(None, true) == None` also for a parent that is another agent's answer, so it holds the fault in place; it does not distinguish an author that is still there from one that left.",
+   "reproduction": "By reading, not run. 1) A asks B directly. 2) B leaves without a successor: the work row's holder becomes NULL. 3) C, another active member, may take it (tested by returned_work_is_open_to_everybody_but_its_requester) and sends a clarification: 'which environment?'. It is addressed to A. 4) A replies to C's message with kind clarification, the only kind a requester may use for this. The server stores recipient_agent_id NULL. 5) C's `agent wait` and `agent inbox` never show it, and the thread stays in waiting_for_clarification. The same happens when A asks back on C's answer, and for every question published through the HTTP API without a recipient.",
+   "root_cause": "`returned` is used as 'address nobody', although it only says that nobody holds the work. The author of the parent, who is known and usually active, is not considered.",
+   "impact": "An agent that asked a question and waits for the reply is never told that it came. Both sides wait. The message is stored and visible in the thread, so nothing is lost, but the normal way to receive it fails silently. The shipped client reaches this through returned work; questions without a recipient come only from direct API use, because `agent send` requires `to`.",
+   "recommendation": "For a requester's clarification: use the current holder if there is one; otherwise, if the parent was written by another agent that can still take work (membership::can_take_work), address that agent; only otherwise leave it open. Keep None for a clarification on the requester's own question when nobody holds the work.",
+   "tradeoffs": "A reply to one agent is then no longer open to others while that agent is active. For a question asked of one, is_open_to_others still opens it to them; for a broadcast it stays with the agent addressed, as before the change.",
+   "verification": "Server test: return work to the queue, let a helper send a clarification and an answer, reply to each as the requester with a clarification, and expect the helper as recipient. Repeat for a question without a recipient, and with a parent whose author has left (expect NULL). Change the unit test in src/threads.rs that expects None for another agent's answer."
+  },
+  {
+   "id": "3SM8-02",
+   "title": "A reply to one's own message is addressed to its sender, and the server lets the holder answer its own clarification",
+   "category": "functional correctness",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/threads.rs validate_reply (ACK and ANSWER branches, `if assigned`) and reply_recipient (final else)",
+   "evidence": "With an assigned work row, which every direct question has on the server, the ACK and ANSWER branches check only that the caller holds the work and skip the check that the parent is addressed to the caller. reply_recipient then returns parent.sender_agent_id for every kind but clarification. If the parent is the caller's own message, the recipient is the caller. docs/system.md line 144 says that ack and answer accept a question or clarification addressed to the caller; docs/agents.md says the same. The local journal passes no holder and refuses this parent as invalid_parent. A status reply is accepted for any participant on any parent, locally and on the server, with the same recipient. No client-side guard was found.",
+   "reproduction": "By reading, not run. 1) A asks B through a server. 2) B sends a clarification to A. 3) B finds the answer itself and publishes an answer whose parent is its own clarification. The server accepts it, the thread state becomes answered, and recipient_agent_id is B. A's wait and inbox never show it. Second case: B acknowledges, then sends a status reply (for example `blocked`) with its own acknowledgement as parent; it is addressed to B, not A. Third case: after a handover from B to C, C answers B's earlier clarification and the answer goes to B, not to the requester.",
+   "root_cause": "The holder rule replaced the addressing rule instead of adding to it, and only clarifications look for the other participant when the parent is the caller's own.",
+   "impact": "The requester is not told about an answer or a block, although the thread says answered or blocked. It needs an unusual choice of parent, and the message stays readable in the thread.",
+   "recommendation": "When the parent was written by the caller, address the other participant for every kind, not only for clarifications: the requester if the caller is not the requester, otherwise the holder or root recipient. For ack and answer on assigned work, either refuse a parent written by the answering side as invalid_parent, as the local journal does, or always address the requester.",
+   "tradeoffs": "Refusing is what the documents say. Accepting and addressing the requester is kinder to agents and also covers the case after a handover.",
+   "verification": "Unit tests for the three cases in src/threads.rs, and one server test that the recipient of a status reply on one's own acknowledgement is the requester."
+  },
+  {
+   "id": "3SM8-03",
+   "title": "IDs in another accepted UUID spelling give an internal error",
+   "category": "input validation",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/server/messages.rs lines 87-95; src/server/claims.rs is_uuid; src/server/uploads.rs line 150; schema 006, 007 and 008",
+   "evidence": "These validators accept whatever Uuid::parse_str accepts, which includes 32 digits without hyphens, braces and the urn form. The tables require length 36 for message_id and operation_id. The INSERT in publish then fails its CHECK and is mapped to AuthError::Internal. This is the same class as 3SM3-01, which was fixed for agent operations only.",
+   "reproduction": "By reading, not run. Publish a valid question whose message_id is a UUID written as 32 hexadecimal digits. Validation passes, the insert violates CHECK(length(message_id) = 36), and the answer is internal_error instead of invalid_payload.",
+   "root_cause": "Validation and schema accept different spellings.",
+   "impact": "A caller of the HTTP API gets a server fault for its own mistake. Nothing is written. The shipped client writes operation IDs in the normal form.",
+   "recommendation": "Use one shared check that also requires 36 bytes, in place of the separate is_uuid helpers.",
+   "tradeoffs": "None known.",
+   "verification": "A table test over the validators with the four spellings, expecting invalid_payload for all but the hyphenated one."
+  }
+ ],
+ "strengths": [
+  "Message, event, work row and receipt are committed in one immediate transaction, and the hint is sent only afterwards.",
+  "Membership, role, session and channel state are read again inside the write transaction.",
+  "Migrations are single transactions that check the schema before and after.",
+  "Upload completion keeps its lock until the database answered, also when the HTTP request timed out."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "check_quota runs when a cancelled upload restarts. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "A failed completion restores the stage, and a missing stage becomes Expired. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "recheck_stream gets the web session, and download_stream calls it every 16 MiB or 30 s. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "partial",
+   "note": "is_org_admin reads the role inside the transaction. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Receipts are looked up by channel, sender agent and operation. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "publish uses attribution_as with the acting agent. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Claims and unsettled effects are checked for the whole thread. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "A change that changes nothing stores a receipt too. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "close_open_proposals is called by both archive and restore. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "partial",
+   "note": "can_take_work and approved_sides need an active organisation membership. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "require_can_answer guards transfers. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "partial",
+   "note": "Events are split by 500 and whole_result rebuilds the replay. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "The view is limited in bytes and counts what it left out; index 018 is present. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Notices are marked by the event IDs of the page. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "A failed attachment read fails the page. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "The sweep checks the upload again under its lock. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Files without a record go after the grace period, which verify_and_rename restarts. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "partial",
+   "note": "Every WebSocket send has a time limit. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "partial",
+   "note": "A database fault closes with 1011 and not with a sign-in code. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Roster and channel lists have limits. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Database reads and file checks in my area run in spawn_blocking, and shutdown stops the background tasks. Purge and trim workers not read."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "receipt_id accepts operation IDs that are no UUID. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "Completion and chunks need an open channel and an active member. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "The state is read again under the lock before writing. findings.md says it has no test of its own."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "end_claims_of_closed_sessions is called where sessions end, also by archive. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "See PQ-049. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "Receipts keep revisions through whole_result; account leave names the event for long lists. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Streams and workers stop before the database closes. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "deliver has a time limit, and hidden channels are remembered. The deliver test at web/api.rs read; it covers stopping, not the time limit itself."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "Completing too early is refused before anything is removed. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "Fixed for agent operations. The same class remains elsewhere: 3SM8-03."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Renaming a departed agent gives membership_revoked. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "caller_channel_agents returns every active agent of the account. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Archive ends sessions and their claims in its transaction, and later changes check that the channel is open. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "A silent session is ended and replaced. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "partial",
+   "note": "unreconciled_effect_of_agent is checked by voluntary and account leave. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "At most 500 items per event. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "deliver ends on stop; its test waits on a full queue and would fail without the stop branch."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "is_open_to_others is used by claim and publish. The test unassigns the work and then claims, acknowledges, asks and answers as a helper. It does not cover the requester replying to that helper, which fails: 3SM8-01."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "The view and resolve_effect treat a started effect with an ended lease as abandoned; the test checks before and after the lease."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "require_heard is called by the acting operations. Beginning of its test read."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "One queue per organisation, and a page that fell behind is checked first. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "uploads::growing is read before bytes are written. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "settle keeps the lock until the writer answered; the test drops the handler and would fail without it."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Test read: it stores an addressed reply with stand-ins and replaces them later. The client code itself was only partly read."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "The holder now asks and is asked. The part for returned work goes too far: 3SM8-01."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Abandoned effects come first, up to 100, and the rest is counted. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Lists end after 500 with counts. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "The roster sets truncated. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "saturating_add on the cursor. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "With a holder it is right. Without one it addresses nobody, also when the parent's author is active, and its unit test asserts that: 3SM8-01."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "item_to_close allows closing after the role is vacant. Code read in this pass; regression test named in findings.md not opened."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Named items are sorted before they are compared. Test: see 3SM7-04."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "error.rs cuts the list at MAX_NAMED_ITEMS (500)."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and pending invitations, and 10,000 agents ever. Expired invitations are swept first in create, redeem and join. The test retires one agent and joins, which fails with the old count. The limit of 10,000 has no assertion in that test."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "Writer::ended is awaited by the server loop. The test makes a job panic and waits for the notice; it would time out without the fix. The restart by systemd was not checked."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "What was addressed to an agent that left is open to others in a broadcast. The test covers is_open_to_others directly, not through publish."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "full",
+   "note": "The test names the items in ascending and descending order, so one of the two fails without sorting."
+  },
+  {
+   "module": "4SS7-005",
+   "depth": "full",
+   "note": "Same change as 3SM7-01."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "All non-test code; tests only searched."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "All non-test code, and the tests around lines 3050-3240."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Non-test code from line 332 to the tests; the first part (types and constants) was not read."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, queue, reader pool and shutdown read; the repeated dispatch code only in part."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "All non-test code; no finding."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006, 008, 009, 010 and 018 read, most of 007, 011 and 013, the start of 014. 002-005, 012 and 015-017 not read."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "Read."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "partial",
+   "note": "Leave transaction read; validation at the top not read."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "archive and restore only."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Join, limits and the access helpers; invitations and redeeming not read."
+  },
+  {
+   "module": "src/server/routes",
+   "depth": "partial",
+   "note": "messages, sessions, uploads, claims and coordination read; the parsers of transitions read; channels.rs not read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start, serving and stopping."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "The live feed only."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "skimmed",
+   "note": "Only searched for time limits."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "Rules and their tests."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Client send parsing, inbox, wait and the local reply rule."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "record_arrival and one test."
+  },
+  {
+   "module": "src/server/purge.rs, src/server/retention.rs",
+   "depth": "not_read",
+   "note": "Only searched for references."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files of the checkout with cat, sed, grep, wc and ls.",
+  "Compared reply_recipient with its earlier form in review-context/changes.diff.",
+  "Checked that this report parses as JSON and has the fields of the schema.",
+  "Wrote this report with a short Python script in the report folder, which was removed afterwards."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. Every reproduction is traced through the code, not observed.",
+  "Whether a test can fail was judged by reading it, and only where the coverage says the test was read.",
+  "No timing, load or crash was measured.",
+  "Purge and trim were outside what I read."
+ ],
+ "release_blockers": []
+}

@@ -13,6 +13,7 @@ use crate::server::context::AuthContext;
 use crate::server::coordination;
 use crate::server::error::AuthError;
 use crate::server::events::{AttributionSnapshot, append_in_transaction, rfc3339_utc};
+use crate::server::is_uuid;
 use crate::server::membership::{
     ChannelState, append_error, caller_channel_agent, constraint_contains, require_active_member,
     resolve_channel,
@@ -203,7 +204,7 @@ pub fn create_session(
     input: &CreateSessionInput,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(&input.channel_id).is_err() || Uuid::parse_str(&input.agent_id).is_err() {
+    if !is_uuid(&input.channel_id) || !is_uuid(&input.agent_id) {
         return Err(AuthError::NotFound);
     }
     if let Some(tool_label) = &input.tool_label {
@@ -412,7 +413,7 @@ pub fn heartbeat(
     session_id: &str,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(session_id).is_err() {
+    if !is_uuid(session_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -519,7 +520,7 @@ pub fn end_session(
     session_id: &str,
     now: SystemTime,
 ) -> Result<SessionRecord, AuthError> {
-    if Uuid::parse_str(session_id).is_err() {
+    if !is_uuid(session_id) {
         return Err(AuthError::NotFound);
     }
     let now_text = rfc3339_utc(now);
@@ -657,7 +658,7 @@ pub fn patch_device_label(
     hostname_label: &str,
     now: SystemTime,
 ) -> Result<(String, String), AuthError> {
-    if Uuid::parse_str(device_id).is_err() {
+    if !is_uuid(device_id) {
         return Err(AuthError::NotFound);
     }
     validate_hostname_label(hostname_label)?;

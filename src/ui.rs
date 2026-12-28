@@ -581,7 +581,7 @@ fn view_keys(state: &crate::tui::LiveState, wide: bool) -> (&'static str, &'stat
             "  Exact items, revisions and approvals are shown before TRANSFER",
         ),
         crate::tui::LiveView::Join => (
-            "  Tab Field   Enter Preview   Esc Close   Q Detach",
+            "  Tab Field   Enter Preview   Esc Close",
             "  The invitation is masked and never rendered",
         ),
         crate::tui::LiveView::Departure => (
@@ -686,8 +686,16 @@ fn view_header(state: &crate::tui::LiveState, lines: &mut Vec<Line<'static>>) ->
         lines.push(Line::from("Reading coordination…".fg(MUTED)));
     }
     if let Some(error) = &state.coord_error {
-        lines.push(Line::from(format!("Read failed · {error}").fg(ROSE)));
-        return false;
+        // A refused preview leaves what was read before it as it is.
+        let what = if state.coord.is_some() {
+            "Preview"
+        } else {
+            "Read"
+        };
+        lines.push(Line::from(format!("{what} failed · {error}").fg(ROSE)));
+        if state.coord.is_none() {
+            return false;
+        }
     }
     match &state.coord {
         Some(coord) => {

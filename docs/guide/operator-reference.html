@@ -356,7 +356,7 @@ postquay doctor --require-service</pre>
 postquay uninstall --yes --purge-data
 sh packaging/install.sh --uninstall --yes</pre>
 
-<p>Uninstall removes only the paths recorded as owned by <code>install.json</code>, the <code>current</code> link, the bin symlink, empty release/trust/update directories and the marked PATH block. It first stops a running daemon owned by this install and removes the owned systemd user unit or launchd plist only when it carries the Postquay marker and points at this install; an unrelated or user-edited unit is left in place. A digest mismatch or unmanaged target refuses <code>uninstall_conflict</code> (exit 6) and writes nothing. Local data stays unless <code>--purge-data</code> is explicit and confirmed with the exact <code>DELETE</code> phrase on a terminal or <code>--yes</code> noninteractively.</p>
+<p>Uninstall removes only the paths recorded as owned by <code>install.json</code>, the <code>current</code> link, the bin symlink, the updater's own files, empty release/trust/update directories and the marked PATH block. It first stops a running daemon owned by this install and removes the owned systemd user unit or launchd plist only when it carries the Postquay marker and points at this install; an unrelated or user-edited unit is left in place. A digest mismatch or unmanaged target refuses <code>uninstall_conflict</code> (exit 6) and writes nothing. Local data stays unless <code>--purge-data</code> is explicit and confirmed with the exact <code>DELETE</code> phrase on a terminal or <code>--yes</code> noninteractively.</p>
 </section>
 
 <section id="startup">
