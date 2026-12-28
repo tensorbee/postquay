@@ -424,25 +424,10 @@ fn run_daemon(
     // tombstone probe before any replay on this start (F-042, S7-R8).
     mark_purge_checks(&journal, &mut sync_runtime);
     // Promote interrupted effect intents before any new claim can repeat the
-    // external action. Then renew every lease the daemon still believes active;
-    // a failed renewal marks it locally instead of reviving it.
+    // external action. Leases that ran out long ago end here. The service loop
+    // renews the others; a failed renewal marks one locally instead of reviving it.
     let _ = crate::claims::mark_interrupted_uncertain(journal.connection());
-    for deferred in background_lease_renewals(&journal, &profiles, &mut workers) {
-        pending.push(PendingRemote {
-            deferred,
-            connection: None,
-            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-            waited_longer: false,
-        });
-    }
-    for deferred in background_effect_reports(&journal, &profiles, &mut workers) {
-        pending.push(PendingRemote {
-            deferred,
-            connection: None,
-            deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-            waited_longer: false,
-        });
-    }
+    let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
     let _ = messages::doubt_queued(journal.connection());
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
@@ -510,6 +495,8 @@ fn run_daemon(
         });
     }
 
+    // A trim that was cut off would keep its channel closed for an import.
+    let _ = retention::abandon_interrupted_trims(journal.connection());
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
     let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now(), &HashSet::new());
@@ -683,6 +670,11 @@ fn daemon_loop(
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
+    // What was open when the service started. It takes its places like any other
+    // work of the service, so a silent server leaves some for the others.
+    let mut renewals_due = crate::claims::active_leases(journal.connection()).unwrap_or_default();
+    let mut effects_due =
+        crate::claims::uncertain_effects(journal.connection()).unwrap_or_default();
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
     let mut last_wake_check = Instant::now();
@@ -1054,6 +1046,27 @@ fn daemon_loop(
             sync_runtime,
             Room::left(pending),
         ) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                waited_longer: false,
+            });
+        }
+
+        for deferred in
+            background_lease_renewals(journal, profiles, workers, pending, &mut renewals_due)
+        {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                waited_longer: false,
+            });
+        }
+        for deferred in
+            background_effect_reports(journal, profiles, workers, pending, &mut effects_due)
+        {
             pending.push(PendingRemote {
                 deferred,
                 connection: None,
@@ -7032,7 +7045,7 @@ fn dispatch_async(
                         "ttl_seconds",
                     ],
                 )?;
-                let binding_id = field(value, "binding_id")?;
+                let binding_id = &*standard_id(field(value, "binding_id")?);
                 let ttl_seconds = match value.get("ttl_seconds") {
                     Some(ttl) => ttl.as_u64().ok_or_else(ErrorBody::invalid_ttl)?,
                     None => session::DEFAULT_TTL_SECONDS,
@@ -7092,7 +7105,7 @@ fn dispatch_async(
                     value,
                     &["version", "request_id", "command", "session_id", "ended"],
                 )?;
-                let session_id = field(value, "session_id")?;
+                let session_id = &*standard_id(field(value, "session_id")?);
                 let ended = value.get("ended").and_then(Value::as_bool) == Some(true);
                 let binding = sessions.binding_for(session_id);
                 let changed = sessions.revoke(session_id)?;
@@ -7214,7 +7227,7 @@ fn dispatch_async(
                 }
                 let channel = field(value, "channel")?;
                 let map_text = field(value, "map")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 if resolved.profile_id.is_some() || resolved.remote_channel_id.is_some() {
                     return Err(ErrorBody::legacy_not_isolated("remote", None));
                 }
@@ -7290,7 +7303,7 @@ fn dispatch_async(
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 // F-055: detaching an adapter during an import would race the
                 // deferred chunks and the plan's provenance.
                 if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
@@ -7328,8 +7341,11 @@ fn dispatch_async(
                         rusqlite::params![resolved.channel_id],
                     )
                     .map_err(|_| bindings::journal_error())?;
-                let _ =
-                    bindings::set_channel_state(journal.connection(), channel, None, "stopped")?;
+                let _ = bindings::set_resolved_state(
+                    journal.connection(),
+                    resolved.clone(),
+                    "stopped",
+                )?;
                 Ok(json!({
                     "channel_id": resolved.channel_id,
                     "channel": resolved.name,
@@ -7366,7 +7382,7 @@ fn dispatch_async(
                 let map_text = field(value, "map")?;
                 let dry_run = optional_switch(value, "dry_run")?;
                 let role_map = crate::legacy::adapter::RoleMap::parse_cli(map_text)?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 if resolved.profile_id.is_some() || resolved.remote_channel_id.is_some() {
                     return Err(ErrorBody::legacy_not_isolated("remote", None));
                 }
@@ -7452,7 +7468,7 @@ fn dispatch_async(
             let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 let Some(attachment) =
                     crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                 else {
@@ -7513,7 +7529,7 @@ fn dispatch_async(
             let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 if crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                     .is_none()
                 {
@@ -7600,7 +7616,7 @@ fn dispatch_async(
             let result = (|| -> Result<Box<PendingImport>, ErrorBody> {
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 if crate::legacy::adapter::attachment(journal.connection(), &resolved.channel_id)?
                     .is_none()
                 {
@@ -7692,7 +7708,7 @@ fn dispatch_async(
             let result = (|| -> Result<Box<PendingCutover>, ErrorBody> {
                 reject_fields(value, &["version", "request_id", "command", "channel"])?;
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 let Some(row) = crate::legacy::cutover::open_cutover(
                     journal.connection(),
                     &resolved.channel_id,
@@ -7766,7 +7782,7 @@ fn dispatch_async(
                     Some(number) => Some(number.as_u64().ok_or_else(invalid_request)?),
                 };
                 let channel = field(value, "channel")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 let Some(row) = crate::legacy::cutover::open_cutover(
                     journal.connection(),
                     &resolved.channel_id,
@@ -7830,7 +7846,7 @@ fn dispatch_async(
                 )?;
                 let channel = field(value, "channel")?;
                 let out = field(value, "out")?;
-                let resolved = bindings::resolve_channel(journal.connection(), channel, None)?;
+                let resolved = bindings::resolve_legacy_channel(journal.connection(), channel)?;
                 let Some(row) = crate::legacy::cutover::open_cutover(
                     journal.connection(),
                     &resolved.channel_id,
@@ -10413,12 +10429,7 @@ impl PendingCutover {
                      WHERE channel_id = ?1",
                     [&self.channel_id],
                 );
-                let _ = bindings::set_channel_state(
-                    journal.connection(),
-                    &self.channel,
-                    None,
-                    "stopped",
-                );
+                let _ = bindings::stop_legacy_channel(journal.connection(), &self.channel);
                 channel_stopped_error(error)
             }
             CutoverAction::RollbackExport if self.phase != CutoverPhase::Validate => {
@@ -10474,12 +10485,8 @@ impl PendingCutover {
                         self.phase = CutoverPhase::Done;
                         return true;
                     }
-                    let stopped = bindings::set_channel_state(
-                        journal.connection(),
-                        &self.channel,
-                        None,
-                        "stopped",
-                    );
+                    let stopped =
+                        bindings::stop_legacy_channel(journal.connection(), &self.channel);
                     if let Err(error) = stopped {
                         let error = ErrorBody::legacy_export_failed_after_stop(
                             error
@@ -11421,11 +11428,20 @@ fn channel_create_remote_command(
             bindings::resting_remote_channel(journal.connection(), &row.profile_id, channel)?
         {
             sync_runtime.require_purge_check(&resting);
+            let archived: bool = journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state = 'archived' FROM channels WHERE channel_id = ?1",
+                    [&resting],
+                    |row| row.get(0),
+                )
+                .map_err(|_| bindings::journal_error())?;
             return Err(ErrorBody::new(
                 "channel_exists",
                 true,
                 "This computer already has a channel with that name, and asks the server now whether it was deleted. Try again in a few seconds. If this answer stays, the channel still exists and keeps its name.",
-            ));
+            )
+            .with_details(json!({"archived": archived})));
         }
         // Persist the provisioning request before any network call. A retry
         // after a lost response reuses this exact operation ID and body.
@@ -13119,7 +13135,7 @@ fn channel_lifecycle_action_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let ticket = field(value, "ticket")?;
+        let ticket = &*standard_id(field(value, "ticket")?);
         let confirm = field(value, "confirm")?;
         let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
         let row = profile_access(journal, profiles, workers, profile)?;
@@ -13190,7 +13206,7 @@ fn channel_purge_approve_command(
         )?;
         let profile = field(value, "profile")?;
         let channel = field(value, "channel")?;
-        let ticket = field(value, "ticket")?;
+        let ticket = &*standard_id(field(value, "ticket")?);
         let resolved = resolve_lifecycle_channel(journal.connection(), channel, profile)?;
         let row = profile_access(journal, profiles, workers, profile)?;
         let remote_channel_id = resolved
@@ -19311,23 +19327,53 @@ fn session_background_for(
     })
 }
 
-/// One startup renewal per locally active lease. The worker reuses or renews
-/// the server session; a failed renewal marks the lease locally.
+/// Whether an event moves work, duties or the coordinator, or changes who is there.
+fn changes_coordination(kind: &str) -> bool {
+    matches!(
+        kind,
+        "coordinator_changed"
+            | "member_left"
+            | "account_left"
+            | "member_joined"
+            | "work_transferred"
+            | "proposal_closed"
+    )
+}
+
+/// One renewal for each lease that was active at the start, as places come free.
+/// The worker reuses or renews the server session; a failed renewal marks the
+/// lease locally.
 fn background_lease_renewals(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    pending: &[PendingRemote],
+    due: &mut Vec<crate::claims::LeaseRow>,
 ) -> Vec<DeferredRemote> {
-    let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
+    if due.is_empty() {
         return Vec::new();
-    };
+    }
+    let mut room = Room::left(pending);
+    if room.is_full() {
+        return Vec::new();
+    }
     let mut jobs = Vec::new();
-    for lease in leases {
+    for lease in std::mem::take(due) {
+        // It may have ended while it waited for a place.
+        if !crate::claims::find_lease(journal.connection(), &lease.lease_id)
+            .is_ok_and(|now| now.is_some_and(|now| now.state == crate::claims::ACTIVE))
+        {
+            continue;
+        }
         let Ok(Some((profile_id, remote_channel_id, _agent_id))) =
             bindings::remote_session_target(journal.connection(), &lease.channel_id)
         else {
             continue;
         };
+        if !room.has(&profile_id) {
+            due.push(lease);
+            continue;
+        }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
             continue;
         };
@@ -19358,6 +19404,7 @@ fn background_lease_renewals(
         ) else {
             continue;
         };
+        room.take(&profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::RenewLease {
@@ -19426,7 +19473,8 @@ fn release_leases_for(
         return Vec::new();
     }
     let mut jobs = Vec::new();
-    for lease in leases {
+    // The newest first. One that is not released runs out on the server by itself.
+    for lease in leases.iter().rev().take(MAX_PROFILE_BACKGROUND) {
         let operation_id = domain::request_id();
         let Some(receiver) = workers.submit(
             profile_id,
@@ -19463,12 +19511,26 @@ fn background_effect_reports(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    pending: &[PendingRemote],
+    due: &mut Vec<crate::claims::EffectRow>,
 ) -> Vec<DeferredRemote> {
-    let Ok(effects) = crate::claims::uncertain_effects(journal.connection()) else {
+    if due.is_empty() {
         return Vec::new();
-    };
+    }
+    let mut room = Room::left(pending);
+    if room.is_full() {
+        return Vec::new();
+    }
     let mut jobs = Vec::new();
-    for effect in effects {
+    for effect in std::mem::take(due) {
+        // Somebody may have settled it while it waited for a place.
+        if !crate::claims::find_effect(journal.connection(), &effect.effect_id).is_ok_and(|now| {
+            now.is_some_and(|now| {
+                now.phase == crate::claims::PHASE_UNCERTAIN && now.resolution.is_none()
+            })
+        }) {
+            continue;
+        }
         let Ok(Some(lease)) = crate::claims::find_lease(journal.connection(), &effect.lease_id)
         else {
             continue;
@@ -19481,6 +19543,10 @@ fn background_effect_reports(
         else {
             continue;
         };
+        if !room.has(&profile_id) {
+            due.push(effect);
+            continue;
+        }
         let Ok(Some(row)) = profiles::find_by_id(journal.connection(), &profile_id) else {
             continue;
         };
@@ -19513,6 +19579,7 @@ fn background_effect_reports(
         ) else {
             continue;
         };
+        room.take(&profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::EffectRecord {
@@ -19847,16 +19914,11 @@ fn apply_events_page(
             }
             // A catch-up page that carries a coordination change invalidates the
             // cached read: the terminal must re-fetch before it mutates (F-038).
-            if parsed.events.iter().any(|event| {
-                matches!(
-                    event.kind.as_str(),
-                    "coordinator_changed"
-                        | "member_left"
-                        | "member_joined"
-                        | "work_transferred"
-                        | "proposal_closed"
-                )
-            }) {
+            if parsed
+                .events
+                .iter()
+                .any(|event| changes_coordination(&event.kind))
+            {
                 coordination.invalidate(channel_id);
             }
             sync_runtime.record_head(channel_id, parsed.head_seq, last_sync.to_owned());
@@ -23030,6 +23092,73 @@ mod tests {
         pending.extend(waiting("third", MAX_PROFILE_BACKGROUND));
         assert!(Room::left(&pending).is_full());
         assert!(pending.len() < MAX_PENDING_REMOTE, "commands still go");
+    }
+
+    #[test]
+    fn whoever_leaves_makes_the_coordination_view_old() {
+        for kind in [
+            crate::server::events::MEMBER_LEFT,
+            crate::server::events::ACCOUNT_LEFT,
+        ] {
+            assert!(changes_coordination(kind), "{kind}");
+        }
+        assert!(!changes_coordination("message_created"));
+    }
+
+    /// What was open at the start waits for a place like other work.
+    #[test]
+    fn leases_from_before_the_start_leave_places_for_the_others() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let connection = harness.journal.connection();
+        let count = MAX_PROFILE_BACKGROUND + 4;
+        for n in 0..count {
+            let id = |kind: &str| format!("00000000-0000-4000-8000-{kind}{n:08}");
+            let (lease, message) = (id("000a"), id("000b"));
+            crate::claims::record_grant(
+                connection,
+                &lease,
+                &channel_id,
+                &message,
+                1,
+                &agent_id,
+                &id("000c"),
+                &id("000d"),
+                "2099-01-01T00:00:00Z",
+            )
+            .expect("lease");
+            crate::claims::record_effect(
+                connection,
+                &id("000e"),
+                &lease,
+                &channel_id,
+                &message,
+                crate::claims::PHASE_INTENT,
+                "synthetic",
+            )
+            .expect("effect");
+        }
+        crate::claims::mark_interrupted_uncertain(connection).expect("uncertain");
+        let mut leases = crate::claims::active_leases(connection).expect("leases");
+        let mut effects = crate::claims::uncertain_effects(connection).expect("effects");
+        assert_eq!((leases.len(), effects.len()), (count, count));
+        let (journal, profiles) = (&harness.journal, &harness.runtime);
+        let workers = &mut harness.workers;
+        let jobs = background_lease_renewals(journal, profiles, workers, &[], &mut leases);
+        assert_eq!((jobs.len(), leases.len()), (MAX_PROFILE_BACKGROUND, 4));
+        let jobs = background_effect_reports(journal, profiles, workers, &[], &mut effects);
+        assert_eq!((jobs.len(), effects.len()), (MAX_PROFILE_BACKGROUND, 4));
+        // One that ended meanwhile is not asked about.
+        crate::claims::set_state(connection, &leases[0].lease_id, crate::claims::RELEASED)
+            .expect("released");
+        let jobs = background_lease_renewals(journal, profiles, workers, &[], &mut leases);
+        assert_eq!((jobs.len(), leases.len()), (3, 0));
+        // Nor does stopping the channel ask for more than that at once.
+        let jobs = release_channel_leases(journal, profiles, workers, &channel_id);
+        assert_eq!(jobs.len(), MAX_PROFILE_BACKGROUND);
+        harness.workers.stop_all();
     }
 
     #[test]
@@ -32159,6 +32288,8 @@ mod tests {
         value["agent"] = json!("infra");
         let refused = harness.dispatch(&value).error.expect("refused");
         assert_eq!((refused.code, refused.retryable), ("channel_exists", true));
+        let details = json!({"archived": observed == "archived"});
+        assert_eq!(refused.details, Some(details));
         assert!(harness.sync_runtime.purge_due.contains(&channel_id));
         let target = sync::purge_target(harness.journal.connection(), &channel_id);
         assert!(target.expect("target").is_some());

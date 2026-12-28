@@ -266,6 +266,8 @@ pub fn insert_batch(
     plan: &ImportPlan,
     batch_id: &str,
 ) -> Result<(), ErrorBody> {
+    // One that could not write its end must not keep this channel closed.
+    crate::retention::abandon_interrupted_trims(connection)?;
     connection
         .execute(
             "INSERT INTO legacy_import_batches
@@ -2056,13 +2058,10 @@ mod tests {
         let stopped = commit(&mut journal);
         assert!(stopped.stopped);
         assert_eq!(messages(&journal), 0);
-        journal
-            .connection()
-            .execute(
-                "DELETE FROM local_trims WHERE channel_id = ?1",
-                params![CHANNEL],
-            )
-            .unwrap();
+        // One that was cut off does not keep the channel closed for ever.
+        let ended = crate::retention::abandon_interrupted_trims(journal.connection()).unwrap();
+        assert_eq!(ended, 1);
+        assert!(channel_is_importable(journal.connection(), CHANNEL).unwrap());
 
         // A running legacy adapter (the channel was started) stops the batch.
         journal

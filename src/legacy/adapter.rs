@@ -2433,7 +2433,7 @@ pub fn ensure_role_memberships(
 pub fn status_value(connection: &Connection, channel: Option<&str>) -> Result<Value, ErrorBody> {
     let rows = match channel {
         Some(name) => {
-            let resolved = crate::bindings::resolve_channel(connection, name, None)?;
+            let resolved = crate::bindings::resolve_legacy_channel(connection, name)?;
             match attachment(connection, &resolved.channel_id)? {
                 Some(row) => vec![row],
                 None => return Err(ErrorBody::legacy_conflict("not_attached")),

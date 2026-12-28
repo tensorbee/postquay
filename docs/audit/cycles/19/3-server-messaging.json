@@ -1,0 +1,493 @@
+{
+ "summary": "The server messaging area is sound in what I read. The three fixes of cycle 18 and 15 that awaited review (3SM18-01, 3SM18-02, 3SM15-02) hold. One new finding, P4: a client-side gap reached by following the event of a person leaving.",
+ "findings": [
+  {
+   "id": "3SM19-01",
+   "title": "The terminal's coordination view is not marked stale when a person leaves the channel",
+   "category": "functional correctness",
+   "location": "src/service.rs, apply_events_page (about lines 19847-19861); event written in src/server/account_leave.rs",
+   "evidence": "apply_events_page invalidates the cached read for coordinator_changed, member_left, member_joined, work_transferred and proposal_closed. account_leave writes only `account_left`, plus coordinator_changed when the person held the role. It returns the person's work and duties to unassigned, retires their agents and closes their memberships. `account_left` is in no other place of src/ outside the server. docs/system.md line 164 says the block is stale after a catch-up event that moves work or closes a membership. The channel generation does not change, so `invalidate_generation` does not help.",
+   "reproduction": "By reading, not run: 1. Person A opens the coordination view, which fills the cache. 2. Within 30 seconds person B, who holds a question but not the coordinator role, runs `channel account-leave`. 3. A's service applies the page with `account_left`. 4. The channel's coordination block still has `stale: false` and the old counts until the read is 30 seconds old. If B's agent leaves with `channel leave` instead, `member_left` marks it stale at once.",
+   "root_cause": "The list of event kinds in the client was not extended when the separate event for a person leaving was added.",
+   "impact": "Small. For at most 30 seconds the terminal shows an outdated state as current. No wrong change results: the server checks revisions, holders and membership again.",
+   "recommendation": "Add `account_left` to the list in apply_events_page.",
+   "tradeoffs": "None beyond one more read after such an event.",
+   "verification": "Test that fills the cache, applies an events page with one `account_left` event and expects `stale: true`; it must fail without the change.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Messages, their event and their receipt are committed in one transaction, and the notice to listeners follows the commit.",
+  "One writer checks membership, session, revision and lease again inside each transaction.",
+  "Replays are bound to a digest and keyed by account or by channel and sender.",
+  "Hints carry no content, so a lost or late one costs only time.",
+  "Each migration and its version are committed together, and an incomplete schema is refused before anything is changed."
+ ],
+ "coverage": [
+  {
+   "module": "3SM18-01",
+   "depth": "full",
+   "note": "`coordination override-preview` goes from src/cli.rs through src/service.rs to the server. The answer gets the phrase in `confirm`; a request carrying an agent session is refused before dispatch; the server refuses a session and non-administrators. tests/onboard.rs makes a preview and completes the override with it, so it would fail without the command."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "`proposal_holders` is used for both the committed and the expired case. `an_override_tells_everyone_it_takes_work_from` covers two holders in both."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "The field list in routes/transitions.rs `parse_apply` no longer has the lease or number, so they are refused. `apply_digest` keeps two constant placeholders, so older receipts still match. No test of its own, as stated."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "`commit_leave` writes separate events for unchecked and checked work. Leaving as an account writes no transfer event, so the latest mark stays there too."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `receipt_id` derives the key."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. Open channel and active person are checked for chunks and completion."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. State is read again under the upload lock. The race still has no test."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "Fix seen in the current code. `end_claims_of_closed_sessions`."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "Fix seen in the current code. `bounded_push` and `omitted`."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Fix seen in the current code. `whole_result` rebuilds what the receipt leaves out."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "Fix seen in the current code. The stream stops with a restart close code."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "Fix seen in the current code. The offset is checked before completing."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `receipt_id`."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. Answers `membership_revoked`."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. All agents of the account are covered."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Fix seen in the current code. Open channel checks; an archive ends sessions and claims."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "Fix seen in the current code. A silent session is closed and replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Fix seen in the current code. `unreconciled_effect_of_agent`, also in account_leave.rs."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "Fix seen in the current code. 500 items per event."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `work::is_open_to_others`."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. `abandoned_effect`."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. `require_heard`."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "Fix seen in the current code. One hint queue per organisation."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "Fix seen in the current code. The channel is checked before bytes are written."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `settle` keeps the lock until the writer answers."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. The holder rule in src/threads.rs and work.rs."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "Fix seen in the current code. Unsettled effects come first and the rest is counted."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Fix seen in the current code. Lists end at 500 with exact counts."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "Fix seen in the current code. The roster route returns `truncated`."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Fix seen in the current code. Saturating addition."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `reply_recipient` prefers the current holder."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. `item_to_close`."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. `in_order`."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. The writer guard signals `ended`."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "Fix seen in the current code. `work::is_open_to_others`."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `author_left` in `reply_recipient`."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. An answer to an earlier holder's question goes to the requester."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `newest_open`."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `finish_writes`."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. The version 18 check names every index that 018 creates."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. `hand_over` ends after four waits of 30 seconds."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "Fix seen in the current code. Refused with `InvalidEffectState`."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "Fix seen in the current code. The coordination route reads inside one transaction."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "skimmed",
+   "note": "Only checked that the named test exists; the fix lies wholly or partly in code outside what I read."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "skimmed",
+   "note": "Only checked that the named test exists; the fix lies wholly or partly in code outside what I read."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "skimmed",
+   "note": "Only checked that the named test exists; the fix lies wholly or partly in code outside what I read."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "skimmed",
+   "note": "Not verified on its own in this pass."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "skimmed",
+   "note": "Only checked that the named test exists; the fix lies wholly or partly in code outside what I read."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "skimmed",
+   "note": "Not verified on its own in this pass."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "skimmed",
+   "note": "Only checked that the named test exists; the fix lies wholly or partly in code outside what I read."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "skimmed",
+   "note": "Both indexes are in schema 018 and in the schema check, and the named test exists. The trim code was not read."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "skimmed",
+   "note": "Not verified on its own in this pass."
+  },
+  {
+   "module": "PQ-028 (3SM-04)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-041 (3SM-01)",
+   "depth": "partial",
+   "note": "A named regression test exists. The client side was not read."
+  },
+  {
+   "module": "PQ-042 (3SM-02)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-043 (3SM-03)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-044 (3SM-05)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-045 (3SM-06)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-046 (3SM-07)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-047 (3SM-08)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-048 (3SM-09)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-049 (3SM-10)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-050 (3SM-11)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-051 (3SM-12)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-052 (3SM-13)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-053 (3SM-14)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-054 (3SM-15)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-055 (3SM-16)",
+   "depth": "partial",
+   "note": "A named regression test exists. The server file of the fix was read in the review and showed no regression; the test itself was not read line by line."
+  },
+  {
+   "module": "PQ-056 (3SM-17)",
+   "depth": "partial",
+   "note": "A named regression test exists. The client side was not read."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Code outside the test module, except a short stretch near the top (declarations, about lines 1-340 and 545-560)."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "All code outside the test modules."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Connections, reader pool, writer loop and dispatch, start and shutdown, client wrappers. The request types were only looked over; tests not read."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "All code outside the tests."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "006, 008, 009 and 018 in full, 010 in part. The others were not read."
+  },
+  {
+   "module": "src/server/routes",
+   "depth": "partial",
+   "note": "uploads, messages, sessions, claims, transitions and coordination in full, without all their tests; channels.rs except its first lines (create and list). Other route files belong to other areas and were not read."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "`validate_reply` and `reply_recipient`."
+  },
+  {
+   "module": "src/server/{lifecycle,membership,retention,purge}.rs",
+   "depth": "skimmed",
+   "note": "Only the paths that touch sessions, claims, proposals and membership checks."
+  },
+  {
+   "module": "src/snapshot.rs, src/service.rs, src/tui.rs",
+   "depth": "skimmed",
+   "note": "Only the coordination cache and the override commands."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the exported checkout with sed, grep, cat, wc and ls",
+  "Checked that this report parses and has the fields of the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, network, git or docker. All conclusions come from reading.",
+  "Races and crash recovery were reasoned about, not provoked.",
+  "changes.diff was not opened; the fixes were checked in the current code instead.",
+  "Some earlier findings were checked only in part; see coverage."
+ ],
+ "release_blockers": []
+}

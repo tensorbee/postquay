@@ -1,0 +1,88 @@
+{
+ "summary": "The non-test code of src/messages.rs and src/service.rs was read and the earlier fixes of this area were checked in it. The send, queue, upload, sync and shutdown paths hold up. Two earlier fixes are incomplete: the choice of a local channel beside a shared one of the same name (CLI17-002) never reached the legacy commands, and IDs in capital letters (LC18-01) are still not found by four kinds of command. Nothing was run.",
+ "findings": [
+  {
+   "id": "LC19-01",
+   "title": "Every legacy command is refused for a local channel when a shared channel has the same name (CLI17-002 incomplete)",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "functional correctness",
+   "location": "src/service.rs:7217, 7293, 7332, 7369, 7455, 7516, 7603, 7695, 7769, 7833, 10416, 10477; src/legacy/cutover.rs:374, 873; src/legacy/adapter.rs:2436",
+   "evidence": "legacy_attach, legacy_detach, legacy_import and the cutover commands call bindings::resolve_channel(connection, channel, None). Without a profile that function selects local and shared channels alike, and only_channel answers ambiguous_channel for more than one row. A legacy channel is always local: attach and import refuse any other with legacy_not_isolated. The fix of CLI17-002 added bindings::resolve_local_channel and the `local` flag, but only named_channel uses them, for start, stop and bind. The legacy commands accept neither `--local` nor `--profile`, and resolve_channel does not accept the channel's UUID. The same lookup by name is used by the steps that stop the channel in detach, freeze and rollback, although the channel ID is known there; stopped_error discards its error.",
+   "reproduction": "By reading, not run. 1. Create the local channel `ops` and attach a legacy share to it. 2. Create, join or list a shared channel that is also called `ops`; adopt_remote_channel stores it, because the name is unique per profile only. 3. Run `postquay legacy detach --channel ops --json`, or `legacy cutover plan|freeze|import-delta|parity|activate|status --channel ops --json`. Each answers ambiguous_channel.",
+   "root_cause": "The legacy commands look a channel up among all channels, although only a local one can be meant.",
+   "impact": "Moving from a legacy share to a shared channel of the same name is a natural course. From the moment the shared channel appears, the adapter can be neither detached nor cut over, also in the middle of a cutover. The error text advises --profile, which these commands refuse. `channel stop --local` still stops the adapter, and no message is lost.",
+   "recommendation": "Use bindings::resolve_local_channel in the legacy commands and in both status_value functions, and stop the channel by its ID with set_resolved_state or an equivalent. Keep the legacy_not_isolated answer for a name that only a shared channel has.",
+   "tradeoffs": "No new flag is needed. A name that only a shared channel has must be looked up a second time to keep today's more helpful refusal.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "A test with a local and a shared channel of one name that attaches, plans, freezes and detaches, and checks that only the local channel is stopped. It must fail on the present code with ambiguous_channel."
+  },
+  {
+   "id": "LC19-02",
+   "title": "Lifecycle tickets, session launch and session revoke still do not find an ID typed in capital letters (LC18-01 incomplete)",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "functional correctness",
+   "location": "src/service.rs:7035, 7095, 13122, 13193",
+   "evidence": "These four places take the ID with field() and do not pass it through standard_id, unlike all other ID fields of the file. bindings::binding_context compares binding_id as text, Sessions::revoke looks session_id up in a map keyed by the lower-case ID, and the ticket goes to the server unchanged. There is_uuid accepts capital letters, and src/server/lifecycle.rs:543 and src/server/purge.rs:389 compare ticket_id as text with the lower-case ID that was stored. The command line checks the binding with Uuid::parse_str only and does not check the ticket.",
+   "reproduction": "By reading, not run. Take the ticket of `postquay channel preview` and give it in capital letters to `channel archive --ticket`; the server finds no such ticket. Or launch an agent session with the binding ID in capital letters; the answer is that the binding is unknown.",
+   "root_cause": "LC18-01 was fixed field by field, and its test covers the helpers optional_uuid, uuid_array and given_evidence rather than the commands.",
+   "impact": "A valid ID is accepted as well formed and then reported as unknown. Nothing wrong is changed. IDs are normally pasted in lower case, so this is rare.",
+   "recommendation": "Pass binding_id, session_id and both ticket fields through standard_id.",
+   "tradeoffs": "None of note; text that is not a UUID passes through standard_id unchanged.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Extend the test to dispatch session_launch and session_revoke with capital letters, and check the ticket in the request that the archive and purge-approve commands hand to the worker."
+  }
+ ],
+ "strengths": [
+  "A send without a clear answer becomes uncertain on every path read (timeout, panic, shutdown, unreadable success), and its receipt is asked for before anything is sent again.",
+  "Outbox updates are guarded by state, so a late result cannot turn an accepted message back.",
+  "Replay waits for the tombstone probe and the retirement feed, and an inconclusive answer to either never releases it.",
+  "Reports of an earlier sign-in cannot end a revocation, and a stopped worker cannot use or replace the stored secret of a newer one.",
+  "Remote work, uploads, downloads, imports and client threads all have limits that are checked before the work starts."
+ ],
+ "coverage": [
+  {"module": "src/messages.rs", "depth": "full", "note": "Non-test code, lines 1-4151; a few constant and field lists near the top were only skimmed. Tests were not read in full."},
+  {"module": "src/service.rs", "depth": "full", "note": "Non-test code, lines 1-21596. Of the tests only those named for earlier fixes were looked at."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Registry, worker loop, publish, publish recovery, queue pass, failure classes and logout, to follow calls."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Channel lookup, session context, lifecycle state, pending and adopted remote channels."},
+  {"module": "src/session.rs, src/legacy/, src/server/lifecycle.rs, src/server/purge.rs, src/cli.rs", "depth": "partial", "note": "Only the places the two findings depend on."},
+  {"module": "other files", "depth": "not_read", "note": "Not part of this pass."},
+  {"module": "LC-001, LC-002, LC-007, LC-009, LC-011, LC17B-01", "depth": "not_read", "note": "Their fixes are in profiles.rs, bindings.rs, ipc or sync.rs, outside this pass."},
+  {"module": "LC-003", "depth": "full", "note": "An upload without a sign-in stays stored and rests until the next one; the named test checks that nothing is lost."},
+  {"module": "LC-004", "depth": "full", "note": "Checksums run on the file pool with a deadline and the request's own ID; the named test would fail if the command answered on the service thread."},
+  {"module": "LC-005", "depth": "full", "note": "An unanswered publish becomes uncertain and a reconciliation is scheduled; the test checks both."},
+  {"module": "LC-006", "depth": "full", "note": "Limits are checked before the row changes or work starts. No test of its own."},
+  {"module": "LC-008", "depth": "full", "note": "binding_count uses local_channel_id. No test of its own."},
+  {"module": "LC-010", "depth": "full", "note": "The limit is compared with the uploads that run. No test of its own."},
+  {"module": "LC-012", "depth": "full", "note": "Waiting clients are answered at the end of the loop and unanswered sends are marked uncertain."},
+  {"module": "CONC-01", "depth": "partial", "note": "Replaced by ARCH2-001: requests and answers have threads of their own, with limits, in service.rs. The ipc code was not read."},
+  {"module": "SYNC-009", "depth": "full", "note": "Download progress is matched by the local channel ID and only for a row that is still hydrating."},
+  {"module": "SYNC-010", "depth": "partial", "note": "The part in service.rs is in place."},
+  {"module": "SYNC-014", "depth": "full", "note": "Unreadable tombstone and retirement answers are tried again after 30 seconds."},
+  {"module": "PERF-04", "depth": "partial", "note": "Targets are read once per round. Nothing was measured, and the legacy worker was not read."},
+  {"module": "LC18-01", "depth": "full", "note": "Incomplete, see LC19-02."},
+  {"module": "LC18B-01", "depth": "not_read", "note": "A change of documents; not checked in this pass."},
+  {"module": "LC18B-02", "depth": "full", "note": "operation_conflict keeps the pending row with the first request, channel_exists removes it; the test covers both."},
+  {"module": "SC18-001", "depth": "partial", "note": "The `removed` field and the filter of `inbox --open` in messages.rs are right. The terminal view was not read."},
+  {"module": "SC18-002", "depth": "partial", "note": "service.rs wakes only for the addressed items that sync returns. The filter is in sync.rs and was not read; the named test exists."},
+  {"module": "SC18-003", "depth": "full", "note": "A send that an earlier run may have made is recorded as uncertain when it gives up; the test covers the three cases."},
+  {"module": "SC17-003, ARCH18-001", "depth": "partial", "note": "poll_sync and follow_up_sync respect retry_ready. The bookkeeping in sync.rs was not read; the ARCH18-001 test exists."},
+  {"module": "CLI17-002", "depth": "full", "note": "Right for start, stop and bind; the legacy commands were left out, see LC19-01."},
+  {"module": "3SM15-02", "depth": "partial", "note": "transition_apply refuses the lease fields as unknown. The server side was not read."}
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, awk, grep and a file viewer.",
+  "Parsed this report as JSON and compared its keys and enum values with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires, so both findings rest on reading.",
+  "The statements about tests come from reading them; none was run with its fix removed.",
+  "Fixes listed as independently verified were seen while reading but not checked again one by one."
+ ],
+ "release_blockers": []
+}

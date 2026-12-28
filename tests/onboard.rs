@@ -13,6 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use support::server::{
     OrganisationSeed, TestServer, config_text, invite_link, operator, private_tempdir,
     wait_until_ready,
@@ -584,6 +585,39 @@ fn a_person_who_left_a_channel_can_join_it_again() {
     ];
     let made = ask(&["coordination", "override"], &confirm);
     assert_eq!(made["state"], "approved", "{made}");
+
+    // This computer recorded that somebody archived the channel. A folder there
+    // is not ready, and the way back is told.
+    text(&sam.run(&["service", "stop"]));
+    rusqlite::Connection::open(sam.home.path().join("journal.sqlite"))
+        .expect("journal")
+        .execute(
+            "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
+            [],
+        )
+        .expect("archived");
+    // The service that was stopped may still answer for a moment.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (named, told) = loop {
+        let named = sam.run(&["here", "--channel", "checkout", "--yes"]);
+        let told = format!(
+            "{}{}",
+            String::from_utf8_lossy(&named.stdout),
+            String::from_utf8_lossy(&named.stderr)
+        );
+        if !told.contains("service_unavailable") || Instant::now() > deadline {
+            break (named, told);
+        }
+    };
+    assert!(!named.status.success(), "{told}");
+    assert!(told.contains("is archived"), "{told}");
+    assert!(!told.contains("Ready"), "{told}");
+    let again = text(&sam.run(&["here", "--yes"]));
+    let start = format!(
+        "postquay channel start checkout --profile {}",
+        profile.as_str().expect("profile")
+    );
+    assert!(again.contains(&start), "{again}");
 }
 
 /// Two organisations share one server. A key does not say which one it is for,
@@ -643,4 +677,9 @@ fn a_key_connects_to_its_own_organisation() {
     connected.sort();
     let expected = ["acme-tools", "second-works"].map(|name| (name.into(), "connected".into()));
     assert_eq!(connected, expected);
+
+    // Which of them to use does not matter to a folder that uses none.
+    text(&script.run(&["here", "--local", "--channel", "notes", "--yes"]));
+    let again = text(&script.run(&["here", "--yes"]));
+    assert!(again.contains("Start your agent with"), "{again}");
 }

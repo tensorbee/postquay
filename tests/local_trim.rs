@@ -415,9 +415,29 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
     // A restart keeps the content-free placeholders, does not re-download the
     // evicted body and runs the startup sweep without resurrecting the file.
     stop(&home, guard);
+    // A trim that was cut off is ended, so it does not keep its channel closed.
+    open(&database)
+        .execute(
+            "INSERT INTO local_trims
+             (trim_id, channel_id, scope, trigger, cutoff, high_water_seq, generation,
+              state, counts_json, error_class, created_at, updated_at, completed_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f7', ?1, 'local', 'manual', '2030-01-01T00:00:00Z', 3, 1,
+                     'rows_done', '{}', NULL, '2026-01-01T00:00:00Z',
+                     '2026-01-01T00:00:00Z', NULL)",
+            rusqlite::params![CHANNEL_ID],
+        )
+        .expect("interrupted trim");
     let guard = start(&home);
     wait_ready(&home);
     assert!(!cache_file(&home, QUESTION_ID).exists());
+    let ended: String = open(&database)
+        .query_row(
+            "SELECT state || ' ' || error_class FROM local_trims WHERE trim_id = '00000000-0000-4000-8000-0000000000f7'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("interrupted trim");
+    assert_eq!(ended, "failed interrupted");
     {
         let connection = open(&database);
         let cleared: i64 = connection
@@ -440,7 +460,8 @@ fn trim_offline_and_restart_while_another_device_keeps_its_history() {
         assert_eq!(attachments, 0);
         let state: String = connection
             .query_row(
-                "SELECT state FROM local_trims WHERE channel_id = ?1",
+                "SELECT state FROM local_trims
+                 WHERE channel_id = ?1 AND error_class IS NULL",
                 rusqlite::params![CHANNEL_ID],
                 |row| row.get(0),
             )

@@ -245,7 +245,7 @@ fn a_session_reaches_commands_of_programs_that_close_the_handle() {
     assert!(without.contains("session_required"), "{without}");
 
     // The number is no secret. It opens nothing to a program from elsewhere.
-    let session = SessionHandle::launch(&home, &binding, 60);
+    let session = SessionHandle::launch(&home, &binding.to_uppercase(), 60);
     let launcher = session.child.id().to_string();
     let stranger = |arguments: &[&str]| {
         let mut stranger = command(&home, arguments);
@@ -739,7 +739,9 @@ fn session_expiry_and_revocation_fail_closed() {
     expiring.finish();
 
     let revoked = SessionHandle::launch(&home, &binding, 60);
-    let revoke = run(&home, &["session", "revoke", &revoked.session_id]);
+    // An ID typed in capital letters is the same one.
+    let typed = revoked.session_id.to_uppercase();
+    let revoke = run(&home, &["session", "revoke", &typed]);
     assert!(revoke.status.success());
     assert_eq!(envelope(&revoke)["data"]["changed"].as_bool(), Some(true));
     let response = raw_request(

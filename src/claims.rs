@@ -182,6 +182,26 @@ pub fn set_state(connection: &Connection, lease_id: &str, state: &str) -> Result
     Ok(())
 }
 
+/// How long after its end a lease is still asked about. The clock of the server
+/// may be behind the one here.
+const LAPSED_AFTER_SECONDS: i64 = 600;
+
+/// End the leases whose time is long over. Most belong to work that was
+/// finished, which nobody releases. Their open effects become uncertain.
+pub fn end_lapsed(connection: &Connection, now: std::time::SystemTime) -> Result<(), ErrorBody> {
+    let now = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    for lease in active_leases(connection)? {
+        if crate::release::parse_rfc3339(&lease.expires_at)
+            .is_some_and(|end| end + LAPSED_AFTER_SECONDS < now)
+        {
+            set_state(connection, &lease.lease_id, EXPIRED)?;
+        }
+    }
+    Ok(())
+}
+
 /// Record a successful renewal. Only an active lease is extended.
 pub fn renew(connection: &Connection, lease_id: &str, expires_at: &str) -> Result<(), ErrorBody> {
     connection
@@ -436,6 +456,33 @@ mod tests {
                 .state,
             EXPIRED
         );
+    }
+
+    #[test]
+    fn a_lease_whose_time_is_long_over_ends_here() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        let effect_id = "00000000-0000-4000-8000-0000000000ee";
+        record_effect(
+            connection,
+            effect_id,
+            LEASE,
+            CHANNEL,
+            MESSAGE,
+            PHASE_INTENT,
+            "deploy-1",
+        )
+        .expect("intent");
+        let end = crate::release::parse_rfc3339("2026-01-01T00:02:00Z").expect("time") as u64;
+        let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        // The clock of the server may be behind.
+        end_lapsed(connection, at(end + 60)).expect("early");
+        assert_eq!(active_leases(connection).expect("leases").len(), 1);
+        end_lapsed(connection, at(end + 3600)).expect("late");
+        let lease = find_lease(connection, LEASE).expect("find").expect("lease");
+        assert_eq!(lease.state, EXPIRED);
+        assert!(uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
     }
 
     #[test]

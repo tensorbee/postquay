@@ -3075,9 +3075,9 @@ fn cursor_sequence(cursor: &str, context: &Context) -> Result<i64, ErrorBody> {
 }
 
 /// `inbox --open --limit N --cursor C`: addressed summaries ordered by committed
-/// event sequence. `--open` excludes only resolved threads; a reply awaiting
-/// verification stays visible. The cursor continues after the last returned
-/// addressed item, and the response carries the caller's addressed `head_seq`
+/// event sequence. `--open` excludes resolved threads and messages that are gone;
+/// a reply awaiting verification stays visible. The cursor continues after the
+/// last returned addressed item, and the response carries the caller's addressed `head_seq`
 /// so `wait --after-seq` can start at the head (F-049).
 pub fn inbox(
     connection: &Connection,

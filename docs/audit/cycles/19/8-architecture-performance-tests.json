@@ -1,0 +1,76 @@
+{
+ "summary": "One P3 finding. The earlier fixes of this area that were traced are in place. ARCH17-001 is incomplete: the renewals and effect reports made when the service starts bypass the per-profile and background limits, and their number grows with every claim that was not explicitly released, because nothing ends a finished or lapsed lease in the local journal. Everything here is from reading the code; nothing was built, run or measured.",
+ "findings": [
+  {
+   "id": "ARCH19-001",
+   "title": "Start-up lease renewals ignore the limits of ARCH17-001, and finished claims are never ended locally, so one silent server can block remote commands of every profile",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "performance, resource lifecycle",
+   "location": "src/service.rs:430-445 (daemon start), 570-622 (limits and Room), 6460-6507 (changes_the_server), 6514 (keep_for_a_late_result), 19316 (background_lease_renewals), 19462 (background_effect_reports); src/claims.rs:147 (active_leases), 168 (set_state); src/workers.rs:1061 (is_overdue)",
+   "evidence": "At start, background_lease_renewals makes one job for every claim_leases row in state 'active', and background_effect_reports one for every unresolved uncertain effect on such a lease. The caller pushes them all into `pending` without Room::left, unlike the purge checks, retirement checks, sync, queue passes and heartbeats. A local lease leaves 'active' only through set_state, and its only callers outside tests handle the answers to a renewal and to a release (service.rs:17065-17159). Neither a reply, a resolution nor the passing of expires_at ends it, although a server lease lasts 120 s (src/server/claims.rs:31). The agent skill asks to release only 'unfinished claims' (skills/postquay/SKILL.md:21), so every finished claim made since the last start is still 'active' at the next one. sync_runtime.remote_full becomes true at 64 pending jobs, and dispatch then answers every command that needs a remote slot with service_busy, whichever profile it is for. RenewLease and EffectRecord count as changes, so keep_for_a_late_result holds them for another 600 s after the first 75 s. is_overdue covers neither of them, so the worker still sends each one, up to HTTP_TIMEOUT (30 s) at a time, on the queue shared with commands.",
+   "reproduction": "By reading, not run. 1. In a remote channel, claim and answer 64 or more messages without `agent release`, over any length of time in which the service is not restarted. 2. Restart the service while that profile's server accepts connections but does not answer. 3. `pending` holds at least 64 renewals at once. Remote commands of all profiles, including those on healthy servers, get service_busy, and Room::left has no free place, so their catch-up, heartbeats and queue passes stop too. This lasts until enough renewals have failed after 30 s each or, at the latest, about 675 s after the start. With fewer leases the limit is not reached, but commands of that profile still wait behind one 30 s attempt for each old lease.",
+   "root_cause": "The start-up jobs were left out when Room was introduced for ARCH17-001, and the local projection of a lease has no end of its own: expires_at is stored but never used to choose which leases to renew.",
+   "impact": "After a restart during a server fault, one profile can deny remote commands and background work to all others for minutes, which ARCH17-001 was meant to prevent. With a healthy server every start sends one useless request for each finished claim. A lease whose renewal is refused with a code other than lease_expired, lease_superseded or session_closed, for example because its channel is archived, stays active and is asked about again at every start.",
+   "recommendation": "Renew at start only leases whose expires_at has not passed, with a margin for clock differences, and end the others locally through set_state so that their open effects still become uncertain. Keep the remaining renewals and effect reports in a due list and submit them only while Room::has allows it, as heartbeats_due does.",
+   "tradeoffs": "Ending a lease locally relies on this computer's clock; the server stays the authority and refuses an ended lease anyway, so a generous margin is enough. Effects of a lease that is ended locally are not reported by background_effect_reports, which skips leases that are not active; that is already so for leases the server has refused, but it should be decided on purpose.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "A unit test with the existing Harness: record 70 active leases for one profile, most of them past expires_at, and run the start-up step. Expect no more than MAX_PROFILE_BACKGROUND jobs, the lapsed leases ended with their started effects uncertain, and Room::left(&pending).has(\"other\") still true. A second pass with free places must submit what was left."
+  }
+ ],
+ "strengths": [
+  "One thread writes the local journal, and slow network, file and program work happens on other threads that report back to it.",
+  "Apart from the start-up jobs in ARCH19-001, the queues and pending lists that were read have explicit limits, and refusals happen before a worker starts.",
+  "Server upload steps hold a per-upload lock until the database commit is known, and the sweep looks again under that lock before it deletes a stage file.",
+  "Trim and purge workers do their file work outside writer transactions and record a failure instead of retrying in a tight loop.",
+  "The regression tests read for the scheduling fixes check both the blocked and the allowed case."
+ ],
+ "coverage": [
+  {"module": "ARCH18-001", "depth": "full", "note": "Fixed. Only a wait of the client's own is dropped on reconnect; one the server asked for stays. Test a_reconnect_forgets_the_own_wait_but_not_the_one_the_server_asked_for covers both and would fail without the fix."},
+  {"module": "ARCH17-001", "depth": "full", "note": "Incomplete. Room limits the work of the running loop and its tests are sound, but start-up lease renewals and effect reports bypass it: ARCH19-001."},
+  {"module": "ARCH17-002", "depth": "partial", "note": "Stream events carry the sign-in number and older ones are dropped. Test not read."},
+  {"module": "ARCH16-001", "depth": "partial", "note": "Four uploads per profile, enforced where uploads are resumed and where they are added. Test not read."},
+  {"module": "ARCH13-001", "depth": "partial", "note": "Seen in code: attach and stop can be given up. Test not read."},
+  {"module": "ARCH13-002", "depth": "partial", "note": "Seen in code: calls not begun are answered when the loop ends and after accepting stops. Test not read."},
+  {"module": "ARCH13-003", "depth": "partial", "note": "Seen in code: an unreadable publish answer becomes uncertain. Test not read."},
+  {"module": "ARCH12-001", "depth": "full", "note": "Fixed. follow_up_sync schedules a retry when a lookup fails; a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up asserts it."},
+  {"module": "SC17-003", "depth": "full", "note": "Fixed. poll_sync needs retry_ready; polling_waits_as_long_as_the_server_asked checks the waiting and the ready case."},
+  {"module": "ARCH7-002", "depth": "partial", "note": "A paused upload rests and does not keep the loop on its short poll. Test not read."},
+  {"module": "ARCH5-001", "depth": "partial", "note": "Attendant threads and seat limit seen in code. Test not read."},
+  {"module": "ARCH2-001", "depth": "partial", "note": "Same mechanism as ARCH5-001, seen in code. Test not read."},
+  {"module": "ARCH5-005", "depth": "partial", "note": "bench.py looks for the identifier of the message it sent and counts late ones apart. Read, not run."},
+  {"module": "ARCH2-008", "depth": "partial", "note": "bench.py stops on failed sends. Read, not run."},
+  {"module": "ARCH3-004", "depth": "partial", "note": "Server sockets borrow a pooled reader for each check only."},
+  {"module": "ARCH2-006", "depth": "partial", "note": "The web event stream wakes for a hint, a stop or a recheck only."},
+  {"module": "3SM18-01", "depth": "partial", "note": "The override preview is in the client read timeout, legacy refusal and remote command lists. Test not read."},
+  {"module": "SC18-001", "depth": "partial", "note": "Removed messages are marked and left out of the open inbox without a query per row. Test not read."},
+  {"module": "SC18-003", "depth": "partial", "note": "Fix present. a_send_that_gives_up_says_when_an_earlier_run_may_have_sent_it covers an upload that gives up, for doubted and undoubted sends."},
+  {"module": "ARCH-01", "depth": "partial", "note": "Deferred: service.rs is one very large module. Nothing seen makes the reason for deferring it wrong."},
+  {"module": "PQ-079", "depth": "partial", "note": "Deferred. Nothing seen makes the reason wrong."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Read: start, main loop, limits, accept and answer threads, dispatch gate, sync scheduling, uploads, late results, leases, overrides. The file has about 33,860 lines; other commands were not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Read: worker loops, queue passes, token and session handling, downloads, background reads and streams."},
+  {"module": "src/sync.rs, src/file_io.rs, src/claims.rs, src/wake.rs, src/messages.rs, src/legacy/adapter.rs", "depth": "partial", "note": "The scheduling, file pool, lease, launcher and queue parts were read; the rest was not."},
+  {"module": "src/server", "depth": "partial", "note": "Read: start and stop, stream, much of http, db and sync, web live feed, upload routes, sweep, trim and purge workers, policy scheduler, lease renewal."},
+  {"module": "web/src", "depth": "skimmed", "note": "live.ts in full and the start of api.ts; no components."},
+  {"module": "src/tui.rs", "depth": "skimmed", "note": "Only the refresh and poll intervals."},
+  {"module": "docs/audit/bench.py", "depth": "full", "note": "Read, not run."},
+  {"module": ".github/workflows", "depth": "full", "note": "preview.yml and release.yml read, not run."},
+  {"module": "tests", "depth": "skimmed", "note": "Files listed and most of tests/support/server.rs read. No integration test body was read. No ignored test was found by search."},
+  {"module": "packaging, deploy", "depth": "not_read", "note": "Listed only."}
+ ],
+ "checks_run": [
+  "Read-only shell commands: sed, grep, ls, wc, cat and one short inline Python that sized the sections of the diff.",
+  "This report was parsed as JSON and compared with the required keys and allowed values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, benchmark, workflows, server or client. ARCH19-001 is proven from the code, not reproduced.",
+  "No performance was measured. The durations in ARCH19-001 come from constants in the code.",
+  "Test results in the review context are the implementer's and were not repeated.",
+  "changes.diff is cumulative and was not read, so the changes of cycle 18 were looked at in the current code only.",
+  "The rows of cycles 1 to 13 outside this area were not read, and not every earlier fix of the area was traced; the coverage names those that were.",
+  "The review tool saved a few oversized outputs of its own under a home directory and showed a short preview of them. Those files were not opened; the source was read again in smaller parts where it was needed."
+ ],
+ "release_blockers": []
+}

@@ -1474,10 +1474,12 @@ fn follow_departure(
     payload: &str,
 ) -> Result<(), ErrorBody> {
     let payload = serde_json::from_str::<Value>(payload).unwrap_or_default();
-    match payload["agent_id"].as_str() {
-        Some(agent_id) => crate::messages::give_up_agent(connection, channel_id, agent_id),
-        None => Ok(()),
+    // One agent left, or a person with all of theirs.
+    let all = payload["agent_ids"].as_array().into_iter().flatten();
+    for agent_id in all.chain([&payload["agent_id"]]).filter_map(Value::as_str) {
+        crate::messages::give_up_agent(connection, channel_id, agent_id)?;
     }
+    Ok(())
 }
 
 /// An agent joined or changed hands. Only the person it belongs to may bind and use it, and
@@ -1795,7 +1797,7 @@ pub fn ingest_events_notifying(
                 own = own_agents(&transaction, channel_id)?;
             }
             "agent_renamed" => follow_rename(&transaction, channel_id, &event.payload)?,
-            "member_left" => {
+            "member_left" | "account_left" => {
                 follow_departure(&transaction, channel_id, &event.payload)?;
                 own = own_agents(&transaction, channel_id)?;
             }
@@ -3882,9 +3884,12 @@ mod tests {
             "agent_id": agent_id, "agent": "scout", "account_id": "me", "visible_from_seq": 1,
         });
         let left = json!({"agent_id": agent_id, "work_count": 0});
+        let all_left = json!({"account_id": "me", "agent_ids": [agent_id]});
         for (seq, kind, payload, origin) in [
-            (1, "member_joined", joined, "remote_self"),
+            (1, "member_joined", joined.clone(), "remote_self"),
             (2, "member_left", left, "remote_peer"),
+            (3, "member_joined", joined, "remote_self"),
+            (4, "account_left", all_left, "remote_peer"),
         ] {
             let event = lifecycle_event(seq, kind, &payload.to_string());
             let mut page = lifecycle_page(1, event);

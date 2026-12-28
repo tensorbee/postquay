@@ -1,0 +1,423 @@
+{
+ "summary": "Two P3 findings. The fixes for going back to a release that can read the journal do not cover an interrupted first update, because the old release's limits are then taken from the new program. Running provision.sh again silently replaces the operator's server.toml, including a legal hold. The other earlier fixes that I checked are in the code. I ran nothing, and some modules listed in the coverage were not read.",
+ "findings": [
+  {
+   "id": "C19-OPS-001",
+   "title": "The first update, when it is interrupted, still does not know what the old release can read (C17-OPS-001 and C18-OPS-001 fixed only once updates/state.json exists)",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "reliability and recovery",
+   "location": "src/self_update.rs: UpdateState::from_record (1301-1320), read_update_state (3090-3106), recover_pending_locked (PHASE_REPLACED arm, about 1997), readable_before, put_previous_back (2411), finish_replacement (previous_schema_max), has_newer_writes (2731)",
+   "evidence": "updates/state.json is written only by record_release, finish_replacement and rollback, all at the end of an operation. The installer does not write it. So during the first `self update` after an installation the file does not exist, and read_update_state answers from_record, which sets current_schema_max and previous_schema_max to journal::SCHEMA_VERSION of the program that is running. In an uninterrupted update that is the old program, which is right. After the phase `replaced` the link `current` names the new program, so a resume by `service start` or `self update` runs the new program, and from_record then claims that the old release reads the new schema. pending.json holds only local_schema_min/max of the new manifest, so nothing on disk contradicts it. I looked for another guard and found none. The test an_update_that_was_almost_recorded_knows_what_the_old_release_reads builds an UpdateState by hand and does not go through from_record; the process tests use the same schema on both sides.",
+   "reproduction": "By reading, not run. 1. Install release A (journal schema 20) with the installer; never update. 2. `self update` to release B whose schema is 21. 3. Cut the power after pending.json says replaced or service_started and the journal was migrated. 4. Start the service: B runs recover_pending_locked with no state.json, so readable_before gives 21. 5a. If B fails its check, `schema_now > readable_schema` is 21 > 21, false: neither the check for new writes nor restore_snapshot runs, and restore_current puts A back with a journal of schema 21. 5b. If B passes, state.json records previous_schema_max 21 for A; a later `self rollback` sees no need for the snapshot and has_newer_writes does not refuse when the fingerprint is unknown.",
+   "root_cause": "The limits of the old release are derived from the constant of whichever program happens to read them, not recorded by the old release before it is replaced.",
+   "impact": "5a: the old release is active and cannot open the journal, so the service does not start, although the snapshot made for this case is there. 5b: a rollback stops the service, activates a release that cannot read the journal, fails its check and goes back. No messages are lost. It cannot happen until a release raises the journal schema above 20, but the pending record of that update is written by the release under review, so a later release cannot repair it for people who update from this one.",
+   "recommendation": "Before replacing the program, let the running release write down its own limits: either write updates/state.json at the start of the update when it is missing, or add from_schema_min, from_schema_max and from_protocol_major to pending.json. Use them on resume. When neither exists, treat the old release's limits as unknown, which means restoring the snapshot or keeping the new release, never as the constant of the running program.",
+   "tradeoffs": "Adding fields to pending.json needs its reader to accept older files without them. Writing state.json early needs no format change.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "A unit test with an install record, no state.json, a pending update in phase replaced whose recorded old limit is one below journal::SCHEMA_VERSION, a journal at SCHEMA_VERSION and a snapshot: after a failed resumed check the snapshot must be back before `current` names the old release. A second one: after a resumed success previous_schema_max is the old limit."
+  },
+  {
+   "id": "C19-OPS-002",
+   "title": "Running provision.sh again resets the server's settings, including a legal hold, without saying so",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "operations",
+   "location": "deploy/provision.sh:164-179 and 226-227, 244-245; deploy/server.toml.template [lifecycle]; deploy/README.md:17",
+   "evidence": "The script renders server.toml from the template and substitutes only the public origin. Line 227 installs it over /etc/postquay/server.toml whenever it runs, and line 245 restarts the server. The template sets legal_hold = false, retention_seconds = 0, second_approver = false and restore_window_seconds = 604800. These settings are read only from this file (src/server/config.rs:340); src/server/purge.rs:549 refuses a purge on settings.legal_hold. README calls the script idempotent, and its own comments say that it may have to run twice and that a repeated run must use the new program and settings. The only trace is server.toml.previous. No message names the change, and I found no warning in deploy/README.md, deploy/rollback.md or section 2.5 of the operator reference. The test a_repeated_setup_keeps_the_version_before covers only that copy.",
+   "reproduction": "By reading, not run. 1. Provision a host. 2. Set legal_hold = true and second_approver = true in /etc/postquay/server.toml and restart. 3. Run the same provision.sh command again, for example with a new --binary or a new --admin-cidr. 4. The file has legal_hold = false and second_approver = false, the server runs with them, and the script reports `Provisioning complete`.",
+   "root_cause": "The script treats server.toml as its own output, while the template and the documents present it as the operator's configuration.",
+   "impact": "A legal hold, a retention floor or the rule of a second approver ends silently. An administrator can then purge a channel that had to be kept, and a purge cannot be undone except from a backup. It needs an operator to rerun the script and a person to request and approve a purge, so it is not automatic.",
+   "recommendation": "When /etc/postquay/server.toml exists, keep it, check it with the new program, and refuse if its public_origin differs from --domain. Replace it only with an explicit option. At the least, stop and show the differing keys before anything is changed. Say in README what a repeated run replaces.",
+   "tradeoffs": "New keys in a later template no longer reach an existing host by themselves; the parser's defaults already cover missing keys.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Extend the test in tests/deploy.rs: with an existing server.toml that has legal_hold = true, a repeated run leaves that value or stops before replacing any file."
+  }
+ ],
+ "strengths": [
+  "Release files are checked by signature, size and checksum before use, and rotations are applied only when a release is kept.",
+  "The snapshot is restored before the old program becomes current, so a failure there leaves a readable state.",
+  "provision.sh validates the program, configuration and proxy file before it replaces anything.",
+  "Workflow actions and images are pinned by digest, and all locked packages come from the two public registries.",
+  "The shared-folder writer uses a role lock, synced files and a rename, and recognises its own message after a crash."
+ ],
+ "coverage": [
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "Code read; the cause is gone. doctor uses the managed install root for its records."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "Code read; the cause is gone. doctor_check_bounds reads `data`; the test covers bad reports."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "Code read; the cause is gone. the current version is reported only after verification."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "Code read; the cause is gone. login_executable follows `current`."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. peer_role answers both roles; test a_status_from_either_role_goes_to_the_other is present."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "Code read; the cause is gone. path edit, sequence floor and URL character limits are present."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "Code read; the cause is gone. the record is read again after recovery."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "Code read; the cause is gone. 30 s busy limit and renewal every minute."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "Code read; the cause is gone. pilot check says 18; check.rs uses SCHEMA_VERSION."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "Code read; the cause is gone. actions and images pinned by digest, rustup by checksum."
+  },
+  {
+   "module": "OPS-11",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. events_work_transferred is in the checked list of migrate.rs."
+  },
+  {
+   "module": "BUILD-01",
+   "depth": "full",
+   "note": "Code read; the cause is gone. publishing needs the check job."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "full",
+   "note": "Code read; the cause is gone. superseded updates are recognised."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "full",
+   "note": "Code read; the cause is gone. follow_installer and the installer replay checks are present."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "full",
+   "note": "Code read; the cause is gone. doctor reports an unfinished update."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "full",
+   "note": "Code read; the cause is gone. code present as described."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "full",
+   "note": "Code read; the cause is gone. checksum before the journal is replaced."
+  },
+  {
+   "module": "OPS2-07, OPS4-03, C5-OPS-006",
+   "depth": "full",
+   "note": "Code read; the cause is gone. the lock is held during uninstall."
+  },
+  {
+   "module": "OPS2-08",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. build_export sends a message only after its parent and thread; the test covers it."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "full",
+   "note": "Code read; the cause is gone. compiler and cargo-deny pinned."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "full",
+   "note": "Code read; the cause is gone. rotation is applied only at the end."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "Code read; the cause is gone. claims and leases end on restore."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "Code read; the cause is gone. consent is asked first."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "full",
+   "note": "Code read; the cause is gone. the exact program is compared."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "full",
+   "note": "Code read; the cause is gone. holds_state is present."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "full",
+   "note": "Code read; the cause is gone. recovery ends the pause."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "full",
+   "note": "Code read; the cause is gone. build_export skips messages by the same evidence as the check."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "full",
+   "note": "Code read; the cause is gone. expires_at is updated."
+  },
+  {
+   "module": "OPS4-05, C5-OPS-009",
+   "depth": "full",
+   "note": "Code read; the cause is gone. publishing keeps rotation.json and asks Pages to build."
+  },
+  {
+   "module": "C5-OPS-001, -002, -003, -004, -005, -007, -008, -010",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C6-OPS-001, -002, -004, -005, -006, -007, -008, -009",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. safe.directory is set; only a run on GitHub can prove it."
+  },
+  {
+   "module": "C7-OPS-001 to -007",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C8-OPS-001 to -005",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C9-OPS-001 to -003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "full",
+   "note": "Code read; the cause is gone. publish_one takes an identical published folder as its own."
+  },
+  {
+   "module": "C10-OPS-001 to -003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C11-OPS-001, -003, -004",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C11-OPS-002",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. enqueue_publication returns early for a retired attachment; test present."
+  },
+  {
+   "module": "C12-OPS-001, -003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C12-OPS-002",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. shutdown drops the event receiver, so the thread cannot stay blocked; test present."
+  },
+  {
+   "module": "C13-OPS-001",
+   "depth": "partial",
+   "note": "Code read; the cause is gone. reserved file names are quarantined and refused by the writer."
+  },
+  {
+   "module": "C13-OPS-002, -004, -005, -006",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C14-OPS-001 to -003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. each described change is present."
+  },
+  {
+   "module": "C15-OPS-001, -002",
+   "depth": "full",
+   "note": "Code read; the cause is gone. fetch_rotation beside stable, and key_words, are present."
+  },
+  {
+   "module": "C16-OPS-001",
+   "depth": "full",
+   "note": "Code read; the cause is gone. DeleteFiles looks for a lease again before deleting. The test starts from `deleting` with a lease and a file, so it can fail."
+  },
+  {
+   "module": "C17-OPS-002, C17-OPS-003",
+   "depth": "full",
+   "note": "Code read; the cause is gone. trimmed evidence and the lock message are present in cutover.rs."
+  },
+  {
+   "module": "C17-OPS-001",
+   "depth": "full",
+   "note": "Right when updates/state.json exists. Incomplete for the first update: C19-OPS-001. Its test uses a state made by hand."
+  },
+  {
+   "module": "C18-OPS-001",
+   "depth": "full",
+   "note": "The journal is restored first, and the new release stays if that fails. The same first-update gap skips the restore: C19-OPS-001."
+  },
+  {
+   "module": "C13-OPS-003",
+   "depth": "not_read",
+   "note": "The deployment page was only searched, not compared with the finding."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Including its unit tests."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Lines 1-2622, all code outside tests; tests not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Lines 1-1395, outside tests."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Lines 1-352, outside tests."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Lines 60-900: parsing, trust, rotation and verification. The rest not read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "macOS and Linux code; Linux tests not read."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Lines 1-1500 and 1560-2390; tests not read, except by name."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Runtime, scan, publish and most journal helpers (about 250-1750 and 1830-2300); the rest and tests not read."
+  },
+  {
+   "module": "src/legacy/writer.rs",
+   "depth": "partial",
+   "note": "All code outside tests."
+  },
+  {
+   "module": "src/legacy/{import,inventory,mod,protocol,share}.rs",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "partial",
+   "note": "Only the drain, the lease state, the file deletion step and the legal hold."
+  },
+  {
+   "module": "src/lifecycle.rs, src/service.rs",
+   "depth": "partial",
+   "note": "Lines 1-200 and 200-420."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files."
+  },
+  {
+   "module": "scripts/verify.py, scripts/release.py",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/{host_pilot,sprint_workflow,sync_agent_skills}.py",
+   "depth": "not_read",
+   "note": "Not read."
+  },
+  {
+   "module": ".github/workflows/, build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Both workflows read in full."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Only sources and counts: 376 crates, all from crates.io; 243 npm packages, all from registry.npmjs.org with an integrity value. No advisory data."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Sections 2.2 to 2.5 and the start of 3.1."
+  },
+  {
+   "module": "tests/self_update.rs, tests/deploy.rs, tests/server_purge.rs",
+   "depth": "partial",
+   "note": "Only selected tests."
+  },
+  {
+   "module": "tests/installer.rs, review-context/changes.diff",
+   "depth": "not_read",
+   "note": "Not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the snapshot with cat, sed, grep, awk, wc and ls.",
+  "Counted package sources in Cargo.lock and web/package-lock.json.",
+  "Parsed this report as JSON and compared its fields with the schema's list."
+ ],
+ "limitations": [
+  "No build, test, script or product run; both findings are proven by reading only.",
+  "No advisory database was used, so known vulnerabilities in dependencies were not checked.",
+  "The workflows, systemd, launchd, Caddy and GitHub Pages behaviour could not be exercised.",
+  "The results in review-context/evidence.md were not reproduced.",
+  "The modules marked not_read or partial in the coverage may hold defects that I did not see."
+ ],
+ "release_blockers": []
+}

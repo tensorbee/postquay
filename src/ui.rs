@@ -2079,12 +2079,7 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     lines.push(Line::from(
         "No release host is contacted unless you press U.".fg(MUTED),
     ));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(card("Updates".into(), MINT))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    view_card(f, state, lines, None, "Updates", area);
 }
 
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {

@@ -474,6 +474,15 @@ fn saved_profiles() -> Result<Vec<SavedProfile>, ExitCode> {
         .unwrap_or_default())
 }
 
+/// The one connected server, or none when there is no single one.
+fn offered_profile() -> Result<Option<String>, ExitCode> {
+    let mut connected = saved_profiles()?
+        .into_iter()
+        .filter(|profile| profile.connected);
+    let only = connected.next().filter(|_| connected.next().is_none());
+    Ok(only.map(|profile| profile.name))
+}
+
 /// The named server, or the only connected one. `None` means this computer was
 /// never connected, or its person signed out. One that the server disconnected
 /// is an error: carrying on without it would quietly work only on this computer.
@@ -711,11 +720,14 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             binding.agent, binding.channel
         );
         if binding.profile.is_none() {
-            profile = choose_profile(None)?;
+            // The folder works without a server. When none can be chosen, there
+            // is just none to offer.
+            profile = offered_profile()?;
         }
         if binding.archived {
             println!(
-                "That channel is archived, so nothing arrives. An administrator can restore it. To use another one: postquay here --channel NAME"
+                "{}",
+                archived_text(&binding.channel, binding.profile.as_deref())
             );
             return Ok(ExitCode::SUCCESS);
         }
@@ -790,6 +802,14 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             break;
         }
         match error_code(&opened) {
+            "channel_exists" if opened["error"]["details"]["archived"] == true => {
+                let told = archived_text(&channel, profile.as_deref());
+                if !interactive {
+                    return Err(failure(ErrorBody::new("channel_not_open", false, told)));
+                }
+                eprintln!("{told}");
+                channel = ask_name("Another channel?", &next_name(&channel))?;
+            }
             // A channel already on this computer only needs the binding.
             "channel_exists" => break,
             "agent_name_taken" | "agent_name_conflict" if interactive => {
@@ -849,6 +869,16 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
     }
     println!("Start your agent with: postquay run claude");
     Ok(ExitCode::SUCCESS)
+}
+
+/// This computer asks the server about a stopped channel only when it is started.
+fn archived_text(channel: &str, profile: Option<&str>) -> String {
+    let server = profile
+        .map(|name| format!(" --profile {name}"))
+        .unwrap_or_default();
+    format!(
+        "Channel {channel} is archived, so nothing arrives. An administrator can restore it. Once it is restored, run: postquay channel start {channel}{server} - and then postquay here again. To use another one: postquay here --channel NAME"
+    )
 }
 
 fn ask_name(question: &str, suggestion: &str) -> Result<String, ExitCode> {

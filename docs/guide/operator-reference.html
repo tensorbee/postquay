@@ -188,6 +188,8 @@ postquay serve --config ./server.toml</pre>
 
 <p>The script creates the unprivileged <code>postquay</code> user, <code>/var/lib/postquay</code> at mode 0700 and <code>/etc/postquay</code>, installs the operator-provided binary and rendered configuration, installs and reloads the unit, validates the Caddyfile, and runs the read-only server diagnostic as the service user. It enables <code>postquay.service</code> and Caddy only after those checks pass. It never fetches a binary, writes a secret or applies the firewall.</p>
 
+<p>You can run it again, for example with a new binary. It then keeps <code>/etc/postquay/server.toml</code> with every setting in it, such as a legal hold, and stops if the address there is not the one of <code>--domain</code>. Only <code>--replace-config</code> writes that file again from the template.</p>
+
 <p>DNS, TLS and firewall are operator steps. Confirm DNS resolves to the Droplet, confirm Caddy obtained a certificate in its journal, review and apply the nftables policy, and apply the DigitalOcean Cloud Firewall in the console. Keep console recovery available before restricting SSH.</p>
 
 <p>Rules applied with <code>nft -f</code> last until the next reboot. Once SSH works from a second session, keep them:</p>

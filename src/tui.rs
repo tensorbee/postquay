@@ -8918,6 +8918,23 @@ mod tests {
     }
 
     #[test]
+    fn the_updates_view_shows_all_of_its_rows() {
+        let mut state = LiveState {
+            view: LiveView::Updates,
+            update_error: Some("synthetic ".repeat(200)),
+            ..LiveState::default()
+        };
+        let screen = text(&render(&state, 64, 20, true));
+        assert!(screen.contains("more rows"), "{screen}");
+        assert!(!screen.contains("unless you press U"), "{screen}");
+        for _ in 0..12 {
+            state.handle_key(KeyCode::PageDown);
+        }
+        let screen = text(&render(&state, 64, 20, true));
+        assert!(screen.contains("unless you press U"), "{screen}");
+    }
+
+    #[test]
     fn a_message_that_is_gone_is_not_shown_as_empty() {
         let mut value = serde_json::json!({
             "message_id": "m1", "sender": "a", "kind": "question", "subject": "",

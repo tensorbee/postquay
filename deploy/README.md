@@ -85,6 +85,13 @@ service user. It enables `postquay.service` and `caddy` only after those checks
 pass. It never fetches a binary, never writes a secret and never applies the
 firewall.
 
+You can run it again, for example with a new binary or another `--admin-cidr`.
+It then replaces the binary, the Caddyfile, the unit and the firewall file. It
+keeps `/etc/postquay/server.toml` with every setting in it, such as a legal
+hold, and stops if the address there is not the one of `--domain`. Only
+`--replace-config` writes that file again from the template; the file before
+stays next to it as `server.toml.previous`.
+
 Then set up the server. It asks for your organisation's name and your own, and
 prints the link that connects your first computer:
 

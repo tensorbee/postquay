@@ -371,7 +371,7 @@ pub fn freeze_attachment(
             params![channel_id],
         )
         .map_err(|_| journal_error())?;
-    crate::bindings::set_channel_state(connection, channel, None, "stopped")?;
+    crate::bindings::stop_legacy_channel(connection, channel)?;
     Ok(())
 }
 
@@ -870,7 +870,7 @@ fn parse_report(text: Option<&str>) -> Value {
 /// cutover exists and reports the peer role's `.lock` presence as an operator
 /// check.
 pub fn status_value(connection: &Connection, channel: &str) -> Result<Value, ErrorBody> {
-    let resolved = crate::bindings::resolve_channel(connection, channel, None)?;
+    let resolved = crate::bindings::resolve_legacy_channel(connection, channel)?;
     let attachment = adapter::attachment(connection, &resolved.channel_id)?;
     let open = open_cutover(connection, &resolved.channel_id)?;
     let row = match open {

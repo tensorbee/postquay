@@ -231,6 +231,37 @@ fn journal(home: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
 }
 
+/// A shared channel with the name of a local one, as when a team moves over.
+fn add_shared_namesake(connection: &rusqlite::Connection, name: &str) {
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, organisation_id, organisation_name, subject,
+              account_id, device_id, credential_ref, desired_state, observed_state,
+              last_error, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
+                     'https://comms.example.test',
+                     '00000000-0000-4000-8000-000000000001', 'Synthetic', 'subject',
+                     '00000000-0000-4000-8000-0000000000a1',
+                     '00000000-0000-4000-8000-0000000000d1', NULL, 'signed_out',
+                     'signed_out', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c2', 1, ?1, 'stopped', 'stopped', 0,
+                     '00000000-0000-4000-8000-0000000000f1',
+                     '00000000-0000-4000-8000-0000000000c1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [name],
+        )
+        .expect("shared channel");
+}
+
 fn count(connection: &rusqlite::Connection, table: &str, channel_id: &str) -> i64 {
     connection
         .query_row(
@@ -318,6 +349,9 @@ fn attach_status_start_detach_keeps_history_and_never_writes_a_peer_role() {
         )
         .expect("local message");
 
+    add_shared_namesake(&connection, "cleanroom");
+    let shown = status(&node, Some("cleanroom"));
+    assert_eq!(shown["ok"], true, "{shown}");
     let (detached, code) = run_json(
         &node.home,
         &["legacy", "detach", "--channel", "cleanroom", "--json"],

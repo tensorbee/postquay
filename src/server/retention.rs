@@ -1813,6 +1813,18 @@ fn fail_trim_job(
             params![&job.job_id, error_class, report_text, now_text],
         )
         .map_err(|_| AuthError::Internal)?;
+    if error_class == "operator_revoked" {
+        // The job is taken up again at some later start, and then only announces
+        // and cleans up what is gone already. That the person has their rights
+        // back by then approves no further deletion.
+        transaction
+            .execute(
+                "UPDATE trim_items SET state = 'skipped', reason = 'operator_revoked'
+                 WHERE job_id = ?1 AND state = 'pending'",
+                params![&job.job_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+    }
     announce_early_end(transaction, job, now_text)?;
     if job.source == "policy" {
         let pause_reason = if error_class == "operator_revoked" {
@@ -6695,6 +6707,56 @@ mod tests {
                 .expect("policy");
             assert_eq!(ended, 0, "{change}");
             transaction.commit().expect("commit");
+        }
+    }
+
+    /// The rights of whoever approved it come back, but not the approval.
+    #[test]
+    fn a_job_removes_nothing_more_once_its_grantor_lost_their_rights() {
+        for source in ["policy", "operator"] {
+            let (mut connection, channel_id, org_id, context, now) = fixture();
+            granted_policy(&mut connection, &channel_id, &context, now);
+            let now_text = rfc3339_utc(now);
+            let job_id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO channel_lifecycle
+                     (channel_id, phase, preview_revision, updated_at)
+                     VALUES (?1, 'open', 0, ?2)",
+                    params![channel_id, now_text],
+                )
+                .expect("lifecycle");
+            insert_trim_job_from(
+                &connection,
+                &job_id,
+                &channel_id,
+                &org_id,
+                source,
+                "retiring",
+                &now_text,
+            );
+            connection
+                .execute(
+                    "INSERT INTO trim_items (job_id, thread_id, state) VALUES (?1, ?2, 'pending')",
+                    params![job_id, Uuid::new_v4().to_string()],
+                )
+                .expect("item");
+            let member = |connection: &Connection, state: &str| {
+                connection
+                    .execute("UPDATE org_memberships SET state = ?1", params![state])
+                    .expect("member");
+            };
+            member(&connection, "disabled");
+            let step = trim_step(&mut connection, &job_id, now, false, None).expect("step");
+            assert_eq!(step, TrimStepAction::Failed);
+            member(&connection, "active");
+            step_to_end(&mut connection, &job_id, now);
+            let reason: String = connection
+                .query_row("SELECT state || ' ' || reason FROM trim_items", [], |row| {
+                    row.get(0)
+                })
+                .expect("item");
+            assert_eq!(reason, "skipped operator_revoked", "{source}");
         }
     }
 

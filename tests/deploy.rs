@@ -469,6 +469,45 @@ fn the_rendered_template_refuses_a_blank_organisation_name() {
     );
 }
 
+/// A legal hold must not end because somebody installs a new version.
+#[cfg(unix)]
+#[test]
+fn a_repeated_setup_keeps_the_settings() {
+    let from = PROVISION.find("# The address in a server").expect("start");
+    let part = &PROVISION[from..];
+    let part = &part[..part.find("\n# The unprivileged").expect("end")];
+    let directory = private_tempdir();
+    let config = directory.path().join("server.toml");
+    let part = part.replace("/etc/postquay/server.toml", config.to_str().expect("path"));
+    let keeps = |domain: &str, replace: u8| {
+        let script = format!(
+            "die() {{ echo \"$*\"; exit 1; }}; DOMAIN={domain}; REPLACE_CONFIG={replace}
+             {part}
+             printf %s \"$keep_config\""
+        );
+        let output = Command::new("bash").args(["-euc", &script]).output();
+        let output = output.expect("bash");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    assert_eq!(keeps("comms.example.test", 0), (true, "0".to_owned()));
+    let rendered = render_server_template(directory.path());
+    std::fs::write(&config, rendered).expect("config");
+    let own = std::fs::read_to_string(&config).expect("config");
+    let own = own
+        .lines()
+        .find_map(|line| line.strip_prefix("public_origin = \"https://"))
+        .and_then(|rest| rest.split('"').next())
+        .expect("address");
+    assert_eq!(keeps(own, 0), (true, "1".to_owned()));
+    assert_eq!(keeps(own, 1), (true, "0".to_owned()));
+    let (went_on, told) = keeps("other.example.test", 0);
+    assert!(!went_on && told.contains("names another address"), "{told}");
+    assert!(PROVISION.contains("cat \"$config\" >\"$tmp_config\""));
+}
+
 /// A setup that stopped half-way is run again. What it replaced has to survive.
 #[cfg(unix)]
 #[test]

@@ -1471,6 +1471,22 @@ pub fn set_local_trim_state(
     Ok(())
 }
 
+/// End every trim that was cut off. A trim runs within one call of the service,
+/// so whatever is open when nothing trims has nobody left to finish it. Each
+/// thread was trimmed as a whole, and a new preview finds the rest.
+pub fn abandon_interrupted_trims(connection: &Connection) -> Result<usize, ErrorBody> {
+    connection
+        .execute(
+            "UPDATE local_trims
+             SET state = 'failed', error_class = 'interrupted',
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE state IN ('pending','rows_done','files_done')",
+            [],
+        )
+        .map_err(|_| journal_error())
+}
+
 /// Evict each eligible thread's content or reset its verified attachments, every
 /// thread in a short transaction of its own. A thread that fails ends the trim,
 /// and the ones before it stay trimmed: `stopped` says so. The caller schedules the returned files after the commit.

@@ -175,6 +175,25 @@ pub fn resolve_local_channel(connection: &Connection, name: &str) -> Result<Chan
     only_channel(rows)
 }
 
+/// The channel of a legacy command. A legacy share only ever belongs to a local
+/// channel, so a shared one of the same name does not matter. It is found only
+/// when there is no local one, and the command then says that it cannot be used.
+pub fn resolve_legacy_channel(
+    connection: &Connection,
+    name: &str,
+) -> Result<ChannelRef, ErrorBody> {
+    match resolve_local_channel(connection, name) {
+        Err(error) if error.code == "unknown_channel" => resolve_channel(connection, name, None),
+        resolved => resolved,
+    }
+}
+
+/// Stop the channel of a legacy share.
+pub fn stop_legacy_channel(connection: &Connection, name: &str) -> Result<Value, ErrorBody> {
+    let resolved = resolve_legacy_channel(connection, name)?;
+    set_resolved_state(connection, resolved, "stopped")
+}
+
 fn only_channel(rows: Vec<ChannelRef>) -> Result<ChannelRef, ErrorBody> {
     match rows.len() {
         0 => Err(unknown_channel()),
@@ -197,6 +216,7 @@ fn channel_ref_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRef> {
     })
 }
 
+#[cfg(test)]
 pub fn set_channel_state(
     connection: &Connection,
     channel: &str,

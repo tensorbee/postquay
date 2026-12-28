@@ -290,6 +290,37 @@ fn journal(home: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
 }
 
+/// A shared channel with the name of a local one, as when a team moves over.
+fn add_shared_namesake(connection: &rusqlite::Connection, name: &str) {
+    connection
+        .execute(
+            "INSERT INTO profiles
+             (profile_id, name, origin, organisation_id, organisation_name, subject,
+              account_id, device_id, credential_ref, desired_state, observed_state,
+              last_error, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
+                     'https://comms.example.test',
+                     '00000000-0000-4000-8000-000000000001', 'Synthetic', 'subject',
+                     '00000000-0000-4000-8000-0000000000a1',
+                     '00000000-0000-4000-8000-0000000000d1', NULL, 'signed_out',
+                     'signed_out', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("profile");
+    connection
+        .execute(
+            "INSERT INTO channels
+             (channel_id, generation, name, desired_state, observed_state,
+              policy_revision, profile_id, remote_channel_id, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c2', 1, ?1, 'stopped', 'stopped', 0,
+                     '00000000-0000-4000-8000-0000000000f1',
+                     '00000000-0000-4000-8000-0000000000c1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [name],
+        )
+        .expect("shared channel");
+}
+
 fn channel_id(node: &Node, channel: &str) -> String {
     journal(&node.home)
         .query_row(
@@ -1083,6 +1114,7 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
     attach(&node, &share, "activate");
     import(&node, &share, "activate");
     let channel = channel_id(&node, "activate");
+    add_shared_namesake(&journal(&node.home), "activate");
     for action in ["plan", "freeze", "import-delta", "parity"] {
         let (value, code) = cutover(&node, action, "activate");
         assert_eq!(code, Some(0), "{action}: {value}");

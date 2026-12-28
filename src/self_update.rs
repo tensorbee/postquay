@@ -1297,6 +1297,9 @@ struct UpdateState {
     last_outcome: String,
 }
 
+/// The outcome of an installation that no update has written down yet.
+const INSTALLED: &str = "installed";
+
 impl UpdateState {
     fn from_record(record: &InstallRecord) -> Self {
         Self {
@@ -1316,7 +1319,7 @@ impl UpdateState {
             snapshot_id: None,
             journal_fingerprint: None,
             last_service_state: "unknown".to_owned(),
-            last_outcome: "installed".to_owned(),
+            last_outcome: INSTALLED.to_owned(),
         }
     }
 
@@ -1439,6 +1442,10 @@ struct PendingUpdate {
     local_schema_max: i64,
     protocol_major: u64,
     snapshot_id: Option<String>,
+    /// The journals and the protocol that the release before can read, written
+    /// down by itself: oldest journal, newest journal, protocol. Whoever goes on
+    /// with this update may be the new release, which cannot know it.
+    from_limits: Option<(i64, i64, u64)>,
     prior_service_state: String,
     prior_channel_states: Vec<ChannelSwitch>,
     staging: Option<String>,
@@ -1479,6 +1486,9 @@ impl PendingUpdate {
             "local_schema_max": self.local_schema_max,
             "protocol_major": self.protocol_major,
             "snapshot_id": self.snapshot_id,
+            "from_schema_min": self.from_limits.map(|limits| limits.0),
+            "from_schema_max": self.from_limits.map(|limits| limits.1),
+            "from_protocol_major": self.from_limits.map(|limits| limits.2),
             "prior_service_state": self.prior_service_state,
             "prior_channel_states": channels,
             "staging": self.staging,
@@ -1576,6 +1586,13 @@ impl PendingUpdate {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
+            from_limits: (|| {
+                Some((
+                    object.get("from_schema_min")?.as_i64()?,
+                    object.get("from_schema_max")?.as_i64()?,
+                    object.get("from_protocol_major")?.as_u64()?,
+                ))
+            })(),
             prior_service_state: string("prior_service_state")?,
             prior_channel_states: channels,
             staging: object
@@ -1854,6 +1871,11 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
         local_schema_max: manifest.local_schema_max,
         protocol_major: manifest.protocol_major,
         snapshot_id: None,
+        from_limits: Some((
+            state.current_schema_min,
+            state.current_schema_max,
+            state.current_protocol_major,
+        )),
         prior_service_state: "unknown".to_owned(),
         prior_channel_states: channel_switches(&state_dir)?,
         staging: Some(staging_name.clone()),
@@ -1960,7 +1982,7 @@ fn recover_pending_locked(
         }
         PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN => {
             let record = read_install_record(root)?;
-            let state = read_update_state(root, &record)?;
+            let state = state_before(root, state_dir, &record, &pending)?;
             let staging_name = pending.staging.clone().ok_or_else(staging_failed)?;
             let staging = root.join(UPDATE_DIR).join(&staging_name);
             let manifest_path = staging.join("manifest.json");
@@ -1996,7 +2018,7 @@ fn recover_pending_locked(
         }
         PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED => {
             let record = read_install_record(root)?;
-            let state = read_update_state(root, &record)?;
+            let state = state_before(root, state_dir, &record, &pending)?;
             let staging_name = pending.staging.clone().ok_or_else(staging_failed)?;
             let staging = root.join(UPDATE_DIR).join(&staging_name);
             // The program in use was verified before it was put there. When its
@@ -2839,6 +2861,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         local_schema_max: state.previous_schema_max,
         protocol_major: state.previous_protocol_major,
         snapshot_id: state.snapshot_id.clone(),
+        from_limits: None,
         prior_service_state: prior_state.clone(),
         prior_channel_states: Vec::new(),
         staging: None,
@@ -3103,6 +3126,33 @@ fn read_update_state(root: &Path, record: &InstallRecord) -> Result<UpdateState,
         }
         Err(_) => Err(invalid_record()),
     }
+}
+
+/// The records as they were when this update began. An installation that was
+/// never updated has none, and what is then assumed about the release in use is
+/// true only of the program that runs now. That may be the new one already.
+fn state_before(
+    root: &Path,
+    state_dir: &Path,
+    record: &InstallRecord,
+    pending: &PendingUpdate,
+) -> Result<UpdateState, ErrorBody> {
+    let mut state = read_update_state(root, record)?;
+    if state.current_version != pending.from_version {
+        return Ok(state);
+    }
+    if let Some((oldest, newest, protocol)) = pending.from_limits {
+        state.current_schema_min = oldest;
+        state.current_schema_max = newest;
+        state.current_protocol_major = protocol;
+    } else if state.last_outcome == INSTALLED
+        && let Some(snapshot_id) = pending.snapshot_id.as_deref()
+    {
+        // An older release began this. Its journal was copied because the new
+        // one changes it, and it reads what it wrote itself.
+        state.current_schema_max = snapshot_entry(state_dir, snapshot_id)?.1;
+    }
+    Ok(state)
 }
 
 fn write_update_state(root: &Path, state: &UpdateState) -> Result<(), ErrorBody> {
@@ -3942,6 +3992,14 @@ fn remove_old_copies(state_dir: &Path, keep: Option<&str>) -> Result<(), ErrorBo
 
 /// Where a snapshot is and the SHA-256 it had when it was made.
 fn find_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(PathBuf, String), ErrorBody> {
+    snapshot_entry(state_dir, snapshot_id).map(|(path, _, sha256)| (path, sha256))
+}
+
+/// The file of a snapshot, the schema of the journal in it and its checksum.
+fn snapshot_entry(
+    state_dir: &Path,
+    snapshot_id: &str,
+) -> Result<(PathBuf, i64, String), ErrorBody> {
     let index = state_dir.join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX);
     let bytes = fs::read(&index).map_err(|_| ErrorBody::rollback_unavailable())?;
     let value: Value =
@@ -3971,7 +4029,7 @@ fn find_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(PathBuf, String
     let path = state_dir
         .join(SNAPSHOT_DIR)
         .join(format!("journal-{schema}-{stamp}-{snapshot_id}.sqlite"));
-    Ok((path, sha256.to_owned()))
+    Ok((path, schema, sha256.to_owned()))
 }
 
 fn restore_snapshot(state_dir: &Path, snapshot_id: &str) -> Result<(), ErrorBody> {
@@ -4082,6 +4140,7 @@ mod update_tests {
             local_schema_max: 19,
             protocol_major: 1,
             snapshot_id: None,
+            from_limits: None,
             prior_service_state: "running".to_owned(),
             prior_channel_states: Vec::new(),
             staging: Some("staging-test".to_owned()),
@@ -4375,6 +4434,7 @@ mod tests {
             local_schema_max: 1,
             protocol_major: 1,
             snapshot_id: None,
+            from_limits: None,
             prior_service_state: "running".to_owned(),
             prior_channel_states: Vec::new(),
             staging: Some("staging-synthetic".to_owned()),
@@ -4456,6 +4516,60 @@ mod tests {
             .expect("as before");
         assert!(back(&mut pending, true));
         assert_eq!(active_release(root.path()).as_deref(), Some("1"));
+    }
+
+    /// The first update has no records from before. The program that goes on
+    /// with it may be the new one, which reads more than the old one.
+    #[test]
+    fn a_first_update_that_was_cut_off_knows_what_the_old_release_reads() {
+        let (root, mut pending) = stopped(PHASE_SERVICE_STARTED, "2", true);
+        let state = tempfile::tempdir().expect("state");
+        let record = InstallRecord {
+            format_version: 1,
+            version: "1".to_owned(),
+            release_version: "1".to_owned(),
+            release_seq: 1,
+            target: "synthetic".to_owned(),
+            channel: "stable".to_owned(),
+            install_id: "synthetic".to_owned(),
+            base_url: None,
+            managed_by: None,
+            install_root: root.path().to_owned(),
+            bin_dir: None,
+            releases_dir: None,
+            current: None,
+            previous_release: None,
+            trust_store: None,
+            trust_expires_at: None,
+            path_edit: None,
+            owned_files: Vec::new(),
+            created_at: None,
+            updated_at: None,
+        };
+        let readable = |pending: &PendingUpdate| {
+            let read = PendingUpdate::from_json(&pending.to_json()).expect("written down");
+            let before = state_before(root.path(), state.path(), &record, &read).expect("before");
+            readable_before(&before, "2")
+        };
+        // Nothing was copied, so the new release changes nothing in the journal.
+        assert_eq!(readable(&pending), journal::SCHEMA_VERSION);
+        pending.from_limits = Some((1, 7, 1));
+        assert_eq!(readable(&pending), 7);
+
+        // An older release began it, and only its copy of the journal tells.
+        pending.from_limits = None;
+        pending.snapshot_id = Some("copy".to_owned());
+        fs::create_dir_all(state.path().join(SNAPSHOT_DIR)).expect("folder");
+        let index = json!({"snapshots": [{
+            "snapshot_id": "copy", "schema_version": 6, "sha256": "0",
+            "created_at": "2026-01-01T00:00:00Z",
+        }]});
+        fs::write(
+            state.path().join(SNAPSHOT_DIR).join(SNAPSHOT_INDEX),
+            index.to_string(),
+        )
+        .expect("index");
+        assert_eq!(readable(&pending), 6);
     }
 
     #[test]

@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
 	cat <<'EOF'
 Usage: deploy/provision.sh --domain DOMAIN --acme-email EMAIL
-       --admin-cidr CIDR --binary PATH --yes
+       --admin-cidr CIDR --binary PATH [--replace-config] --yes
 
 Required:
   --domain             Operator-owned DNS name served by Caddy, for example
@@ -28,6 +28,11 @@ Required:
                        203.0.113.0/24 (a documentation placeholder).
   --binary             Path to the operator-provided postquay binary.
   --yes                Required acknowledgement; no interactive prompts.
+
+Optional:
+  --replace-config     Write /etc/postquay/server.toml again from the template.
+                       Without it, an existing one stays as it is, with a legal
+                       hold and any other setting changed there.
 
 The script refuses unknown options, missing values and non-root execution. It
 is idempotent for the user, directories, binary, unit and rendered files, and
@@ -50,6 +55,7 @@ DOMAIN=""
 ACME_EMAIL=""
 ADMIN_CIDR=""
 BINARY=""
+REPLACE_CONFIG=0
 YES=0
 
 while [ "$#" -gt 0 ]; do
@@ -73,6 +79,10 @@ while [ "$#" -gt 0 ]; do
 			need_arg "$1" "${2:-}"
 			BINARY="$2"
 			shift 2
+			;;
+		--replace-config)
+			REPLACE_CONFIG=1
+			shift
 			;;
 		--yes)
 			YES=1
@@ -125,6 +135,21 @@ command -v caddy >/dev/null 2>&1 || die "caddy is required; install it from the 
 command -v useradd >/dev/null 2>&1 || die "useradd is required"
 command -v groupadd >/dev/null 2>&1 || die "groupadd is required"
 
+# The address in a server configuration, or nothing.
+configured_origin() {
+	sed -n "s/^[[:space:]]*public_origin[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$1"
+}
+
+# A configuration in use may hold what must not be lost, such as a legal hold.
+config=/etc/postquay/server.toml
+keep_config=0
+if [ -e "$config" ] && [ "$REPLACE_CONFIG" -eq 0 ]; then
+	keep_config=1
+	if [ "$(configured_origin "$config")" != "https://$DOMAIN" ]; then
+		die "$config names another address than https://$DOMAIN; give that one as --domain, correct public_origin there, or use --replace-config to lose every setting in it"
+	fi
+fi
+
 # The unprivileged service user and its owner-only state directory.
 if ! grep -q '^postquay:' /etc/group; then
 	groupadd --system postquay
@@ -172,7 +197,11 @@ cleanup() {
 	[ "$candidate" = "$installed" ] || rm -f "$candidate"
 }
 trap cleanup EXIT
-printf '%s\n' "$server_content" >"$tmp_config"
+if [ "$keep_config" -eq 1 ]; then
+	cat "$config" >"$tmp_config"
+else
+	printf '%s\n' "$server_content" >"$tmp_config"
+fi
 # The diagnostic runs as the service user, so the rendered file must already
 # be readable with its final ownership and mode.
 chown root:postquay "$tmp_config"
@@ -223,8 +252,8 @@ if [ "$candidate" != "$installed" ]; then
 	keep_previous "$candidate" "$installed"
 	mv -f "$candidate" "$installed"
 fi
-keep_previous "$tmp_config" /etc/postquay/server.toml
-install -m 0640 -o root -g postquay "$tmp_config" /etc/postquay/server.toml
+keep_previous "$tmp_config" "$config"
+install -m 0640 -o root -g postquay "$tmp_config" "$config"
 keep_previous "$tmp_caddy" /etc/caddy/Caddyfile
 install -m 0644 -o root -g root "$tmp_caddy" /etc/caddy/Caddyfile
 
@@ -245,6 +274,9 @@ systemctl enable --now caddy
 systemctl restart postquay.service
 systemctl reload-or-restart caddy
 
+if [ "$keep_config" -eq 1 ]; then
+	printf '\n%s\n' "Kept the settings in $config."
+fi
 cat <<EOF
 
 Provisioning complete. Next operator steps:
