@@ -671,7 +671,7 @@ A review of `7ccaf8b` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC12-01 | P3 | A message that may have arrived was given up after a day without asking the server | local core | fixed pending review | it is asked first and never sent late; `an_expired_message_that_may_have_arrived_is_asked_about` |
+| LC12-01 | P3 | A message that may have arrived was given up after a day without asking the server | local core | fixed pending review | it is asked first and never sent late; `an_expired_message_that_may_have_arrived_is_asked_about`. That the start of the service marks them is not tested |
 | LC12-02 | P4 | A failed read counted as a passed check for deleted channels and messages | local core | fixed pending review | `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` |
 | LC12B-001 | P3 | A busy server and several plain refusals were shown as an unexpected error | local core | fixed pending review | one table names them all; `every_refusal_of_the_server_is_named_and_agrees_with_its_exit_code` |
 | LC12B-002 | P3 | Attaching a joined channel again without naming the agent was refused | local core | fixed pending review | the only own agent is used, and with several the error lists them; `tests/detach.rs` |
@@ -682,7 +682,7 @@ A review of `7ccaf8b` in all eight areas by Claude subagents. The reports are in
 | 4SS12-002 | P4 | The server document still named routes that do not exist | server security | fixed pending review | corrected; `the_documents_name_only_routes_that_exist` checks every one |
 | C12-OPS-001 | P2 | Going back after a resumed update could put the old journal over newer messages | operations | fixed pending review | what is not known counts as newer; `going_back_over_an_unknown_journal_is_refused` |
 | C12-OPS-002 | P3 | The service did not stop while many messages waited for the shared folder of the old program | operations | fixed pending review | `the_thread_ends_although_nobody_reads_its_events` |
-| C12-OPS-003 | P4 | Programs of old releases were never removed | operations | fixed pending review | `programs_that_no_rollback_needs_are_removed`. Documented |
+| C12-OPS-003 | P4 | Programs of old releases were never removed | operations | fixed pending review | `programs_that_no_rollback_needs_are_removed`; the call after an update is not tested. Documented |
 | CLI12-001 | P3 | Archiving or freezing a channel left its woken tool running | CLI and agents | fixed pending review | `a_channel_that_ended_in_any_way_stops_its_programs` |
 | CLI12-002 | P4 | Stopping the service killed a woken tool at once | CLI and agents | fixed pending review | it is asked to end first; `a_launcher_is_asked_to_end_before_it_is_killed` |
 | WT12-01 | P3 | Proving who you are broke off a download of the same browser | web and TUI | fixed pending review | `a_download_outlives_a_new_proof_but_not_the_end_of_the_session` |
