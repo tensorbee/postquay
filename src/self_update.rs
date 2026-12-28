@@ -3495,11 +3495,7 @@ fn restart_prior_service(prior: &str, paused: bool, spawn: bool) -> Result<(), E
 }
 
 fn spawn_daemon(binary: &Path) -> Result<(), ErrorBody> {
-    Command::new(binary)
-        .args(["service", "start"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    service::background_start(binary)
         .spawn()
         .map(|_| ())
         .map_err(|_| ErrorBody::update_health_failed())

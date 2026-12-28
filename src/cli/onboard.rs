@@ -7,7 +7,6 @@
 use super::*;
 use crate::names::is_valid_short_name;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const STATUS_WAIT: Duration = Duration::from_secs(5);
@@ -187,16 +186,7 @@ fn ensure_service(interactive: bool) -> Result<(), ExitCode> {
     }
     let program =
         std::env::current_exe().map_err(|_| service_failure(service::ServiceError::Unavailable))?;
-    let mut command = Command::new(program);
-    command
-        .args(["service", "start"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Its own process group keeps Ctrl-C in this terminal from stopping it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    command
+    service::background_start(&program)
         .spawn()
         .map_err(|_| service_failure(service::ServiceError::Unavailable))?;
     let deadline = Instant::now() + SERVICE_START_WAIT;
@@ -680,8 +670,9 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         || options.profile.is_some()
         || options.local;
     let found = service::folder_binding(&folder.to_string_lossy()).map_err(service_failure)?;
-    let current = if changes && error_code(&found) == "ambiguous_binding" {
-        // Naming one channel is how a person settles it.
+    let current = if options.channel.is_some() && error_code(&found) == "ambiguous_binding" {
+        // Naming one channel is how a person settles it. Any other option would
+        // set up a third one and switch off the channels the folder has.
         None
     } else {
         // A parent folder that is set up says nothing about this one.
@@ -783,6 +774,8 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         eprintln!("Setting up {}", folder.display());
         channel = ask_name("Channel to use?", &channel)?;
     }
+    // Two folders often have the same name, and would become one agent.
+    let mut suggested = options.agent.is_none() && known_agent.is_none();
     let mut agent = options
         .agent
         .or(known_agent)
@@ -791,6 +784,8 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         agent = ask_name("Name for the agent here?", &agent)?;
     }
 
+    let first_name = agent.clone();
+    let mut number = 1;
     let mut tried_with_name = false;
     loop {
         let opened = match &profile {
@@ -809,6 +804,24 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
                 }
                 eprintln!("{told}");
                 channel = ask_name("Another channel?", &next_name(&channel))?;
+            }
+            "channel_exists"
+                if suggested && other_folder(&opened["error"]["details"], &folder).is_some() =>
+            {
+                number += 1;
+                let free = with_suffix(&first_name, &number.to_string());
+                if interactive {
+                    let other =
+                        other_folder(&opened["error"]["details"], &folder).unwrap_or_default();
+                    eprintln!(
+                        "Agent {agent} already works in {other}. With one name, both folders are the same agent and share its messages."
+                    );
+                    let answer = ask_name("Name for the agent here?", &free)?;
+                    suggested = answer != agent;
+                    agent = answer;
+                } else {
+                    agent = free;
+                }
             }
             // A channel already on this computer only needs the binding.
             "channel_exists" => break,
@@ -849,7 +862,7 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
             "You already have an agent in that channel, and each person has one per shared channel. Name another channel with --channel, or that agent with --agent.",
         )));
     }
-    data(Ok(bound))?;
+    let bound = data(Ok(bound))?;
     data(service::start_folder_channel(&channel, profile.as_deref()))?;
 
     if on_path("claude")
@@ -864,11 +877,24 @@ fn run_here(options: HereOptions) -> Result<ExitCode, ExitCode> {
         eprintln!("The Claude Code skill was not added: {}", error.description);
     }
     println!("Ready: agent {agent} in channel {channel}.");
+    if let Some(other) = other_folder(&bound, &folder) {
+        println!("Agent {agent} also works in {other}. Both folders share its messages.");
+    }
     if profile.is_none() {
         println!("The channel is only on this computer.");
     }
     println!("Start your agent with: postquay run claude");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Another folder the agent works in, unless that folder is gone or was moved.
+fn other_folder(value: &Value, folder: &Path) -> Option<String> {
+    value["agent_folders"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|other| Path::new(other) != folder && Path::new(other).is_dir())
+        .map(str::to_owned)
 }
 
 /// This computer asks the server about a stopped channel only when it is started.

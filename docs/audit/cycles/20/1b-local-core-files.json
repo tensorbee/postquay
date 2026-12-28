@@ -1,0 +1,292 @@
+{
+ "summary": "The earlier fixes in this area hold, apart from PQ-014, which is incomplete after a legacy cutover. The new review found one more gap: the history of a purged or revoked channel cannot be removed once the channel was detached. Both findings are P3 and neither blocks a release. Everything was found by reading; no test was run.",
+ "findings": [
+  {
+   "id": "LC20B-01",
+   "title": "History of a purged or revoked channel can never be removed once it was detached without --remove-cache",
+   "category": "data-retention",
+   "location": "src/bindings.rs:381-383 and 416-418 (detach), src/bindings.rs:701-720 (reattach)",
+   "evidence": "detach() returns channel_detached for every channel that has detached_at, before it looks at options.remove_cache, and again inside the transaction. The usual way round is reattach and then detach --remove-cache, but reattach() refuses a purged channel (channel_purged) and a revoked one (membership_revoked). clear_channel_cache_rows (src/attachments.rs:517) is the only code that deletes the messages, events and attachment rows of a channel, and detach() is its only production caller. history preview and apply (src/service.rs, around 12005 and 12158) refuse purged and revoked channels, and a scheduled local policy pauses for them. docs/removal.md promises explicit cache removal after pending work is settled, and says that --remove-cache is what removes the history of a purged channel.",
+   "reproduction": "Read from the code, not run. (1) Purge a channel on the server and let the device apply it; its messages stay readable. (2) postquay channel detach --profile P --channel NAME~purged-XXXXXXXX --discard-pending --yes. (3) Run the same command with --remove-cache --yes: channel_detached. (4) postquay channel reattach: channel_purged. The same happens after the server revokes the membership; there reattach answers membership_revoked, unless the person is let in again.",
+   "root_cause": "Removing the cache exists only as an option of the first detach, and the way back to that state is closed for exactly the channels that are over.",
+   "impact": "Message text and attachments of a deleted or lost channel stay on the computer. The operator can remove them only by deleting the whole local state, with every other channel. The hint in channel_detached, to reattach first, leads to a second refusal.",
+   "recommendation": "Let detach with remove_cache run on a channel that is already detached: keep the pending and quarantine checks, clear the rows and files, set cache_cleared_at and leave detached_at as it is. Keep channel_detached for a detach without remove_cache.",
+   "tradeoffs": "Detach is then no longer refused in every case for a detached channel. The confirmation and the pending checks still guard the removal.",
+   "verification": "In tests/detach.rs: purge a channel, detach it, then detach with --remove-cache; expect success, no messages, events or attachment rows, and no cache files. Repeat with a revoked membership. local_channels_and_already_detached_channels_fail_closed must still pass for the bare command.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC20B-02",
+   "title": "After a legacy cutover the local trim still counts the old share as a second copy and can erase history for good",
+   "category": "data-retention",
+   "location": "src/retention.rs:652, src/legacy/adapter.rs:1416 (is_attached), src/legacy/cutover.rs:474-482 (activate)",
+   "evidence": "Completes PQ-014, whose fix holds for a live attachment only. The local_only_history barrier is lifted for messages_on_share whenever is_attached is true. is_attached is true for every legacy_attachments row, also with state retired, which activate() sets. The schema 17 comment calls a retired row a plain local channel, and docs/retention.md protects a purely local channel because a trim would destroy its only copy. The other check of this kind, has_pending_publication, does leave retired rows out. The preview, apply and local policy commands in src/service.rs (12000, 12176, 12436, 12602) use the same is_attached check, so a policy enabled before the cutover keeps running after it. history retrieve answers unsupported without a profile, and an import never fills an evicted placeholder again.",
+   "reproduction": "Read from the code, not run. (1) Attach a legacy share, import its history and enable a local history policy. (2) Do the cutover up to activate. (3) Let the policy run, or use history preview and history apply on old settled threads. Imported and published messages become empty placeholders, and no command brings them back.",
+   "root_cause": "One check, is_attached, answers two questions: whether the channel ever had a share, and whether that share is still in use as the source.",
+   "impact": "Old history of a channel that is now purely local can be lost inside Postquay, also without a new decision by the operator. The runbooks tell operators to keep the old share read-only and never delete it, so the originals normally still exist there; that is why this is P3.",
+   "recommendation": "For retention, count only attachments that are not retired as a second copy, and refuse or pause the local policy on a retired one. If the present behaviour is wanted, say in docs/retention.md and in the cutover runbook that trimming goes on after activation and relies on the old share being kept.",
+   "tradeoffs": "A channel after its cutover can then no longer be trimmed locally, like any other local channel, so it keeps growing.",
+   "verification": "Extend an_attached_share_only_frees_messages_it_holds (src/retention.rs:2624) with state retired and expect local_only_history for every thread. Add a policy enabled before the cutover and expect that it does not trim after activation.",
+   "severity": "P3",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Detach checks pending work again inside its transaction, so a send that arrives in between is not lost.",
+  "File removal follows the commit, and the sweep at start cleans up what an interruption left.",
+  "Journal migrations each run in one transaction, and tests with a forced failure exist for many of them.",
+  "The local socket checks the user of the caller and limits the total time and size of a request."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "Production code read. Tests from 2560 to the end and the policy tests read; the other tests by name only."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "Production code read in full. Of the tests, the 19 to 20 upgrade test was read, the others by name only. Migrations 002, 005, 006, 010, 016 and 019 not read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Production code read in full. The last tests (session grant, own agent, quarantine export) read, the others by name only."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Production code read in full; tests by name and assertion only."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full with its tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "partial",
+   "note": "Read almost in full; a few lines at the start of the read function may have been missed. Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "skimmed",
+   "note": "Only the parts that call the reviewed files."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "skimmed",
+   "note": "Only the cache and spool parts, among them clear_channel_cache_rows."
+  },
+  {
+   "module": "src/sync.rs, src/sync_quarantine.rs, src/messages.rs",
+   "depth": "skimmed",
+   "note": "Only the functions that the reviewed files call or depend on."
+  },
+  {
+   "module": "src/legacy/adapter.rs, src/legacy/cutover.rs",
+   "depth": "skimmed",
+   "note": "Only attachment state, messages on the share, activation and stopping."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Fixed: cache files are listed and removed only when the cache was cleared. I found no test of its own for it."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Fixed: the roster columns and the values read from them agree."
+  },
+  {
+   "module": "SYNC-012",
+   "depth": "full",
+   "note": "Same place as LC-007; origin and binding_count are right, and a test checks them."
+  },
+  {
+   "module": "CLI-002",
+   "depth": "full",
+   "note": "Same place as LC-007; holds."
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "binding_count takes the local channel id. The caller was not followed."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Fixed: quarantined sends are counted, exported and discarded; the test covers this."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "Same fix as LC-009; staged files of quarantined sends are kept as well."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Fixed: both sides try the second private folder in the same order. The test can fail."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "full",
+   "note": "Fixed: the time limit covers the whole request. The slow sender test is meaningful."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Fixed: reads wait in slices, so a missed wake-up is made good. The test is meaningful."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "partial",
+   "note": "Holds for a live attachment. Incomplete for a retired one, see LC20B-02."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "Fixed: reply_to is read from the payload when parents are collected."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "full",
+   "note": "Fixed: only uncertain effects without a resolution protect a thread."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Fixed: export files and their folder are flushed."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "Fixed: newly made parent folders are flushed too."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "Fixed: the service refuses a relative export path, and the CLI makes it absolute."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Fixed: pending spool rows are removed at start; the sweep tests cover it."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "Fixed: the table of server errors and its test agree with the exit codes."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "Fixed: reattach uses this computer's own agent."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "Fixed: a trim that stops reports what it removed, and both callers record it. The test is meaningful."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Fixed together with LC12B-002."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "Fixed: a detached channel is not bound."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "Fixed: the agent name is freed when a remote channel is adopted."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Fixed: a policy change and its record are one transaction; the test forces the failure."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "full",
+   "note": "Fixed: the legacy commands resolve a shared name to the local channel, also when the cutover stops it."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "full",
+   "note": "Holds: pending wakes are cancelled after a detach."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "full",
+   "note": "Holds: a send in progress is checked before a detach."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "Holds: adoption frees a name that is taken."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "Holds: the state from the server is kept and the stored value returned."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "full",
+   "note": "Holds, same function as LC2-07."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "Fixed: a changed file and a read error are told apart."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "Holds: the check for a caller that went away has a test."
+  }
+ ],
+ "checks_run": [
+  "Read the source with sed, cat and grep.",
+  "Compared the detach, reattach and trim code with docs/removal.md and docs/retention.md.",
+  "Searched for every caller of clear_channel_cache_rows and is_attached.",
+  "Checked that this report parses and has the fields of the schema."
+ ],
+ "limitations": [
+  "No build, test or run of the product: the brief forbids it. Both reproductions come from the code.",
+  "Most tests in journal.rs, bindings.rs, file_io.rs and part of retention.rs were seen by name only.",
+  "Migrations 002, 005, 006, 010, 016 and 019 were not read.",
+  "Whether each named test passes was not checked; that a test can fail is a judgement from reading it."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,498 @@
+{
+ "summary": "Cycle 20, server messaging. The earlier fixes of the area are present in the code; a few were checked only in part, as the coverage says. 3SM19-01 is right for leaving and joining but leaves the same delay for an assignment (P4). The fresh review found one P3: the list of transfer proposals can hide the one that waits for the caller, and counts expired ones as pending for ever. No path was found that loses, duplicates or reorders a message, or that lets a superseded holder write. Everything was checked by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "3SM20-01",
+   "title": "The coordination view lists the 20 newest transfer proposals of the whole channel, so a proposal that waits for the caller can be hidden, and expired ones are listed and counted as pending for ever",
+   "category": "functional correctness",
+   "location": "src/server/transitions.rs read_state (query at 4138-4146, can_accept at 4204-4220); src/server/coordination.rs coordination_view_with, omitted.pending_proposals at 1974-1978; src/snapshot.rs 193-196",
+   "evidence": "read_state selects `state IN ('pending','approved','expired') ORDER BY created_at DESC, proposal_id LIMIT 20` for the channel. The caller's agents are not part of the order, and `can_accept` is computed only from the 20 rows returned. No other route lists proposals. State 'expired' is final: mark_expired sets it, also for everything open when a channel is archived or restored (close_open_proposals), and there is no DELETE of transfer_proposals in src. The count in `omitted.pending_proposals` uses the same three states, so it contains every proposal that ever expired. The terminal takes the length of this list as `pending_proposals_count`. The active duties in the same function are cut at 50 by name, also without putting the caller's own first. docs/coordination.md says of this view: 'What needs an action comes first: the caller's own and unassigned work, and receipts not yet acknowledged.' Receipts and assignments in coordination.rs do that; proposals and duties do not.",
+   "reproduction": "By reading, not run. (a) Agent A offers work to agent B. Within the 24 hours the offer lives, other members make 20 newer offers or requests in the channel. B reads GET /v1/channels/{id}/coordination: the offer is not in pending_proposals and permissions.can_accept is false; only omitted.pending_proposals says 1. (b) Let 25 proposals expire over some weeks and touch or archive the channel so that they are marked. With nothing pending, every later read lists 20 proposals with state 'expired' and reports 5 more as omitted pending proposals, and the terminal counts 20 pending.",
+   "root_cause": "One newest-first list with a fixed limit serves both what waits for an answer and what is only history, and the final state 'expired' is treated as open.",
+   "impact": "In a busy channel the party that must consent does not find the proposal, and the H view of the terminal cannot answer it; the handover expires unless somebody passes the proposal ID by hand. In any channel with some history, the numbers of pending and omitted proposals are wrong for good. No data is lost and ownership stays correct.",
+   "recommendation": "Order the query by: live and one of the caller's agents is target, creator or outgoing holder; then live; then expired; then newest. Leave out proposals that expired more than a short time ago (for example one day), in the list and in the omitted count. Count only live ones in pending_proposals_count. Put the caller's own duties first as well. can_accept should be asked of all live proposals, not only of the listed ones.",
+   "tradeoffs": "The outgoing holder comes from proposal_items, so the order needs an EXISTS per live proposal; live ones are few and transfer_proposals_by_channel covers state and expiry. Keeping recently expired ones preserves the documented 'expired' notice.",
+   "verification": "Unit test in src/server/transitions.rs: one proposal for the caller, then 20 newer ones between other agents; the view lists the caller's and can_accept is true. A second test: 25 proposals expired long ago; the list is empty and omitted.pending_proposals is 0.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "3SM20-02",
+   "title": "The coordination view of a computer stays old for up to 30 seconds after an agent was given to another person (3SM19-01 covers only leaving and joining)",
+   "category": "functional correctness",
+   "location": "src/service.rs changes_coordination (19331-19341), used at 19917-19923; src/server/agents.rs assign",
+   "evidence": "changes_coordination names coordinator_changed, member_left, account_left, member_joined, work_transferred and proposal_closed. It does not name agent_assigned. Assigning an agent ends its sessions, its claims and its coordinator lease (end_leases_for_agent, end_claims_of_closed_sessions), makes consents given for it void, and changes whose work and proposals the view puts first and answers with can_accept. It appends only agent_assigned, so nothing else marks the cached view as old. src/sync.rs follows the same event for the ownership of the agent, so the two places disagree. agent_renamed is missing as well; there only a name is old.",
+   "reproduction": "By reading, not run. Open the coordination view of a channel in the terminal. On another computer, an organisation administrator assigns the agent that holds the coordinator role to another account. The events page with agent_assigned is applied, CoordinationCache::invalidate is not called, and the view keeps the ended lease and the old permissions until it is older than COORDINATION_STALE_AFTER (30 s).",
+   "root_cause": "The list of event kinds was extended for departures only.",
+   "impact": "A wrong display, and a refused action, for up to 30 seconds. The server checks every change again, so nothing wrong is stored.",
+   "recommendation": "Add agent_assigned, and agent_renamed for the names, to changes_coordination.",
+   "tradeoffs": "One more read of the view after rare administrative events.",
+   "verification": "Extend whoever_leaves_makes_the_coordination_view_old in src/service.rs with the two kinds.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One writer thread with a bounded queue and immediate transactions; authority, session, generation and revisions are read again inside the transaction.",
+  "The event log is gapless by trigger, and the client refuses a page with a gap.",
+  "Receipts are written with the change they describe, and a repeated operation returns the stored answer.",
+  "The upload lock is held until the writer has answered, also when the client is gone, and the database offset decides what is in the file.",
+  "Slow sockets, browsers and downloads all have limits and give their places back.",
+  "The sweep decides again under the lock and reads the maintenance leases again before it deletes."
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "check_quota also runs when a cancelled or expired upload is started again."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "complete() puts the stage back when the commit fails; a missing stage ends the upload as expired so it can restart. The test exists in tests/server_uploads.rs."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "recheck_stream checks the browser session as well as device and membership."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "is_org_admin is read inside the writer transaction."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "full",
+   "note": "Receipts are looked up by channel and agent."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "full",
+   "note": "attribution_as names the acting agent."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "Claims and effects cover the whole thread in publish and claim."
+  },
+  {
+   "module": "PQ-044 / 3SM2-01 / 3SM3-01",
+   "depth": "full",
+   "note": "receipt_id and stored receipts also for a rename or assignment that changes nothing."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "close_open_proposals runs in archive and restore."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "can_take_work and approved_sides need an active organisation membership."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "require_can_answer is used in preview and commit."
+  },
+  {
+   "module": "PQ-048 / 3SM2-06 / 3SM3-07 / 3SM5-05",
+   "depth": "full",
+   "note": "Events in parts of 500, whole result rebuilt from them (whole_result)."
+  },
+  {
+   "module": "PQ-049 / 3SM2-05 / 3SM5-04",
+   "depth": "full",
+   "note": "View bounded at 60 KiB, omitted counts, named receipt first. Proposals and duties do not follow the same order: see 3SM20-01."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "Delivery is marked by event ID for the page read."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "An error while reading attachments fails the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "The sweep asks stage_is_over under the lock of the upload."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "remove_unrecorded_blobs, with the time of the rename as start of the grace period."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "full",
+   "note": "SEND_TIMEOUT on every send of the socket."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "close_reason gives 1011 for an internal failure."
+  },
+  {
+   "module": "PQ-056 / 3SM5-06",
+   "depth": "full",
+   "note": "Roster limited to 1,000 sessions and says when it is truncated."
+  },
+  {
+   "module": "PQ-057",
+   "depth": "full",
+   "note": "publish_members_changed after joining and other membership changes."
+  },
+  {
+   "module": "3SM2-02 / 3SM4-05",
+   "depth": "full",
+   "note": "growing and require_open_channel guard chunk, completion, discard and cancel."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "upload_chunk reads the state again under the lock before the stage is opened. The race itself has no test, as recorded."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "end_claims_of_closed_sessions is called wherever sessions end."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "Sockets hear the stop and close with 1012."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "Hidden channels are remembered and forgotten on a membership change; deliver has a time limit."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "complete() refuses a short upload before it touches the stage."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "A membership that ended closes or filters the live feed."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "The view covers all active agents of the account (OWN_AGENTS)."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Open-channel checks in heartbeat, end and release; a receipt is replayed before the generation check."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "A session not heard from for 300 seconds is closed and replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Both kinds of departure refuse an unreconciled effect of the agent."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "deliver ends at the stop; its test would fail without the stop branch."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "is_open_to_others."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "abandoned_effect is listed in the view and can be settled."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "require_heard in every mutating path of the area."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "One broadcast queue for each organisation."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "The lock moves into settle, a task of its own; the test drops the waiting request and shows the lock is still held. It tests settle, not the whole route."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "Only located: a_reply_to_an_unreadable_message_still_reaches_its_agent in src/sync.rs. The body of the test and the client code of the stand-in were not read in full."
+  },
+  {
+   "module": "3SM5-03 / 3SM6-01 / 3SM8-01 / 3SM8-02",
+   "depth": "full",
+   "note": "reply_recipient."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "saturating_add."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "item_to_close."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "in_order."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "MAX_NAMED_ITEMS = 500 is applied where the answer is written (error.rs), so it covers every caller."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and pending invitations, with a limit for all that ever were."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "WriterGuard and ended(); serve_async stops when the writer ends."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Follow-ups to returned work are open to others; the named test exists."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "is_uuid demands 36 characters."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "newest_open."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes before sync_all; the test uses a file that refuses the write."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "partial",
+   "note": "Migration 18 indexes are all in validate_objects; the named test exists."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over gives a still reader four intervals with a check each time; the test covers loss of access, time running out and a slow reader."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "uploads_by_blob and claim_effects_by_lease exist in migration 18. The trim code itself was not read again."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "An effect with the same ID and other content is refused."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "The route opens one read transaction around the whole view."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Checked and unchecked items are kept apart in commit_leave."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "The digest stays compatible with old operations."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "The command override-preview exists in src/cli.rs with its test; the client path was only searched."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "proposal_holders is used in commit and expiry."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "full",
+   "note": "changes_coordination names member_left, account_left and member_joined; follow_departure and follow_assignment update who the agent stands for and the own agents are read again within the page. Both tests can fail. The cause is gone for leaving and joining; the same delay remains for an assignment: 3SM20-02."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests read only where named above."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. It has no tests of its own in the file."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests only searched."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Two tests of the read view read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "full",
+   "note": "State, start, sweep loop and stop read; tests not read."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 005 to 010 and 018 read. 002 to 004 and 011 to 017 not read."
+  },
+  {
+   "module": "src/server/routes",
+   "depth": "partial",
+   "note": "uploads.rs, messages.rs and coordination.rs read almost in full; channels.rs in part (events, snapshot, roster, join). Routes of sessions, claims and transitions not read."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Helpers from line 1350 on. Creating, inviting, redeeming and joining not read again."
+  },
+  {
+   "module": "src/server/error.rs",
+   "depth": "partial",
+   "note": "Only how answers are written."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 415, the rules of a thread."
+  },
+  {
+   "module": "src/sync.rs, src/service.rs, src/messages.rs, src/bindings.rs, src/snapshot.rs, src/tui.rs",
+   "depth": "partial",
+   "note": "Only the parts that 3SM19-01 and the coordination view touch."
+  },
+  {
+   "module": "src/server/lifecycle.rs, purge.rs, retention.rs",
+   "depth": "not_read",
+   "note": "Only searched for calls into the area; they belong to other passes."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Named tests were located; tests/server_*.rs was not read in full."
+  },
+  {
+   "module": "docs",
+   "depth": "partial",
+   "note": "docs/coordination.md in the parts on proposals, the as-built notes of F-035 to F-038 and docs/system.md by search. docs/hld/17 was only searched for proposals and notices, not read."
+  }
+ ],
+ "checks_run": [
+  "Static reading and searching of the exported checkout with cat, sed, grep, awk and wc.",
+  "The report was parsed and compared with the required fields of the schema."
+ ],
+ "limitations": [
+  "No build, test, benchmark, server or network was used, so both reproductions are derived from the code.",
+  "Races, crashes and power loss were judged by reading only.",
+  "The ability of tests to fail was judged by reading a part of them; the others were only located.",
+  "changes.diff, baseline.md and coverage.md in review-context were not read; findings.md was read for the lines of this area.",
+  "The routes of sessions, claims and transitions were not read."
+ ],
+ "release_blockers": []
+}

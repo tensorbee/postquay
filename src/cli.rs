@@ -5936,8 +5936,9 @@ All commands:
                                 bytes; --keep-held preserves spool files, while
                                 --discard-pending removes them after the export
                                 copy is written. --remove-cache runs only once
-                                no pending work remains. On a terminal type
-                                DETACH to confirm; a non-terminal run needs
+                                no pending work remains, and also later on a
+                                channel that is detached already. On a terminal
+                                type DETACH to confirm; a non-terminal run needs
                                 --yes.
   postquay channel reattach --profile NAME --channel NAME [--root PATH]
                 [--agent NAME] [--yes]

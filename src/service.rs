@@ -2576,6 +2576,25 @@ fn channel_here(channel: &str, profile: Option<&str>) -> Map<String, Value> {
     fields
 }
 
+/// The command that starts the service in the background. It has to outlive the
+/// terminal it was started from: Ctrl-C there, or closing it, must not end it.
+pub fn background_start(program: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["service", "start"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// The binding of the nearest folder at or above `path`, or null.
 pub fn folder_binding(path: &str) -> Result<Value, ServiceError> {
     request_with("folder_binding", json!({"path": path}), false)
@@ -3647,6 +3666,7 @@ enum DeferredKind {
     Session {
         /// The agent, for a heartbeat. The next one waits for this one.
         agent_id: Option<String>,
+        remote_channel_id: String,
     },
     Sync {
         channel_id: String,
@@ -11997,7 +12017,7 @@ fn history_preview_command(
             // synthetic profile/device ids are content-free.
             let profile_id = match resolved.profile_id.clone() {
                 Some(profile_id) => profile_id,
-                None if crate::legacy::adapter::is_attached(
+                None if crate::legacy::adapter::share_in_use(
                     journal.connection(),
                     &resolved.channel_id,
                 )? =>
@@ -12173,7 +12193,7 @@ fn history_apply_command(
         // F-054: a local-scope apply stays available on an attached legacy
         // channel because it evicts only this device's cache, but a pending or
         // held publication must never lose its body to a local trim.
-        let attached = crate::legacy::adapter::is_attached(connection, &preview.channel_id)?;
+        let attached = crate::legacy::adapter::share_in_use(connection, &preview.channel_id)?;
         if local_channel != 0 && !attached {
             return Err(ErrorBody::unsupported_history());
         }
@@ -12476,6 +12496,17 @@ fn history_policy_command(
             } else {
                 (enabled, interval)
             };
+            // After a cutover the share is no second copy any more. A policy that
+            // is left can still be read and switched off.
+            if enabled
+                && resolved.remote_channel_id.is_none()
+                && !crate::legacy::adapter::share_in_use(
+                    journal.connection(),
+                    &resolved.channel_id,
+                )?
+            {
+                return Err(ErrorBody::unsupported_history());
+            }
             let status = crate::retention::local_policy_set(
                 journal.connection(),
                 &resolved.channel_id,
@@ -12661,6 +12692,19 @@ fn history_policy_status_command(
 /// apply path, records a content-free result, collapses missed slots to one run
 /// and pauses visibly on a volume spike, a partial failure or an unavailable
 /// channel. It never calls the server.
+/// Whether nothing but this computer holds the history of a channel: it has no
+/// server, and no legacy share that is still in use.
+fn only_copy_here(connection: &rusqlite::Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    let local: bool = connection
+        .query_row(
+            "SELECT remote_channel_id IS NULL FROM channels WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| bindings::journal_error())?;
+    Ok(local && !crate::legacy::adapter::share_in_use(connection, channel_id)?)
+}
+
 fn run_local_policy_due_at(
     journal: &mut Journal,
     files: &FilePool,
@@ -12689,7 +12733,9 @@ fn run_local_policy_due_at(
             )?;
             continue;
         }
-        if history_membership_revoked(journal.connection(), &channel_id)? {
+        if history_membership_revoked(journal.connection(), &channel_id)?
+            || only_copy_here(journal.connection(), &channel_id)?
+        {
             let report = json!({"outcome": "paused", "reason": "channel_unavailable"});
             crate::retention::local_policy_pause(
                 journal.connection(),
@@ -12874,6 +12920,10 @@ fn history_retrieve_command(
         };
         if let Some(error) = history_channel_refusal(journal.connection(), &resolved.channel_id)? {
             return Err(error);
+        }
+        // Whoever detached it, perhaps with its local copy, wants nothing back.
+        if bindings::channel_detached(journal.connection(), &resolved.channel_id)? {
+            return Err(ErrorBody::channel_detached());
         }
         let Some(remote_channel_id) = resolved.remote_channel_id.clone() else {
             return Err(ErrorBody::unsupported_history());
@@ -13910,7 +13960,9 @@ fn renew_lease_command(
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let lease = crate::claims::find_lease(journal.connection(), lease_id)?
-            .filter(|lease| lease.channel_id == context.channel_id)
+            .filter(|lease| {
+                lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
+            })
             .ok_or_else(lease_not_found)?;
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
@@ -13984,7 +14036,9 @@ fn release_lease_command(
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let lease = crate::claims::find_lease(journal.connection(), lease_id)?
-            .filter(|lease| lease.channel_id == context.channel_id)
+            .filter(|lease| {
+                lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
+            })
             .ok_or_else(lease_not_found)?;
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
@@ -14075,7 +14129,9 @@ fn effect_record_command(
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
         let lease = crate::claims::find_lease(journal.connection(), lease_id)?
-            .filter(|lease| lease.channel_id == context.channel_id)
+            .filter(|lease| {
+                lease.channel_id == context.channel_id && lease.agent_id == context.agent_id
+            })
             .ok_or_else(lease_not_found)?;
         match lease.state.as_str() {
             crate::claims::ACTIVE => {}
@@ -14202,6 +14258,10 @@ fn effect_resolve_command(
         if effect.phase != crate::claims::PHASE_UNCERTAIN || effect.resolution.is_some() {
             return Err(invalid_effect_state());
         }
+        // The server takes whoever recorded the effect for the caller, unless
+        // it is told that another agent of this person asks.
+        let recorded_here = crate::claims::find_lease(journal.connection(), &effect.lease_id)?
+            .is_some_and(|lease| lease.agent_id == context.agent_id);
         let receiver = workers
             .submit(
                 &profile_id,
@@ -14210,6 +14270,7 @@ fn effect_resolve_command(
                     effect_id: effect_id.to_owned(),
                     operation_id: operation_id.to_owned(),
                     resolution: resolution.to_owned(),
+                    agent_id: (!recorded_here).then(|| context.agent_id.clone()),
                 },
             )
             .ok_or_else(ErrorBody::profile_offline)?;
@@ -16948,8 +17009,15 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::Session { .. } => {
+        DeferredKind::Session {
+            remote_channel_id, ..
+        } => {
             for (profile_id, report) in reports {
+                // Whoever left the channel on another computer cannot read that
+                // here. `not_found` proves nothing by itself, so ask.
+                if matches!(&report.outcome, WorkerOutcome::Failed(why) if why.is_not_found()) {
+                    ask_whether_removed(journal, sync_runtime, &profile_id, &remote_channel_id);
+                }
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
@@ -17653,6 +17721,11 @@ fn resolve_deferred(
                         Ok(Some(error)) => return failure(request_id, error),
                         Err(error) => return failure(request_id, error),
                         Ok(None) => {}
+                    }
+                    match bindings::channel_detached(journal.connection(), &channel_id) {
+                        Ok(true) => return failure(request_id, ErrorBody::channel_detached()),
+                        Err(error) => return failure(request_id, error),
+                        Ok(false) => {}
                     }
                     // A deletion that was applied while the pages were read is
                     // not in all of them.
@@ -19318,7 +19391,10 @@ fn session_background_for(
     let receiver = workers.submit(profile_id, request)?;
     Some(DeferredRemote {
         request_id: domain::request_id(),
-        kind: DeferredKind::Session { agent_id: None },
+        kind: DeferredKind::Session {
+            agent_id: None,
+            remote_channel_id: remote_channel_id.clone(),
+        },
         replies: vec![PendingReply {
             profile_id: profile_id.clone(),
             receiver,
@@ -19327,7 +19403,32 @@ fn session_background_for(
     })
 }
 
-/// Whether an event moves work, duties or the coordinator, or changes who is there.
+/// Ask the server about a running channel it no longer finds: deleted, left on
+/// another computer, or neither.
+fn ask_whether_removed(
+    journal: &Journal,
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+    remote_channel_id: &str,
+) {
+    let running: Option<String> = journal
+        .connection()
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND remote_channel_id = ?2 AND desired_state = 'running'",
+            rusqlite::params![profile_id, remote_channel_id],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(channel_id) = running
+        && !sync_runtime.purge_inflight(&channel_id)
+    {
+        sync_runtime.require_purge_check(&channel_id);
+    }
+}
+
+/// Whether an event moves work, duties or the coordinator, or changes who is
+/// there, for whom or under which name.
 fn changes_coordination(kind: &str) -> bool {
     matches!(
         kind,
@@ -19335,6 +19436,8 @@ fn changes_coordination(kind: &str) -> bool {
             | "member_left"
             | "account_left"
             | "member_joined"
+            | "agent_assigned"
+            | "agent_renamed"
             | "work_transferred"
             | "proposal_closed"
     )
@@ -19624,7 +19727,7 @@ fn background_heartbeats(
         let (profile_id, remote_channel_id, agent_id) = target;
         // While a server hangs, more of them would only wait behind each other.
         let unanswered = pending.iter().any(|entry| {
-            matches!(&entry.deferred.kind, DeferredKind::Session { agent_id: Some(waiting) }
+            matches!(&entry.deferred.kind, DeferredKind::Session { agent_id: Some(waiting), .. }
                 if *waiting == agent_id)
         });
         if unanswered {
@@ -19650,7 +19753,7 @@ fn background_heartbeats(
         let Some(receiver) = workers.submit(
             &profile_id,
             WorkerRequest::HeartbeatSession {
-                channel_id: remote_channel_id,
+                channel_id: remote_channel_id.clone(),
                 agent_id: agent_id.clone(),
             },
         ) else {
@@ -19661,6 +19764,7 @@ fn background_heartbeats(
             request_id: domain::request_id(),
             kind: DeferredKind::Session {
                 agent_id: Some(agent_id),
+                remote_channel_id,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -20012,7 +20116,9 @@ fn apply_events_page(
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("invalid_response");
-            let _ = status;
+            if status == 404 && !sync_runtime.purge_inflight(channel_id) {
+                sync_runtime.require_purge_check(channel_id);
+            }
             if let Some(seconds) = page.retry_after {
                 // A 429/503 poll response honours `Retry-After` instead of the
                 // baseline interval.
@@ -20145,12 +20251,15 @@ fn apply_snapshot_page(
             device_id,
             "stale_generation",
         ),
-        _ => {
+        status => {
             let code = value
                 .get("error")
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("invalid_response");
+            if status == 404 && !sync_runtime.purge_inflight(channel_id) {
+                sync_runtime.require_purge_check(channel_id);
+            }
             if let Some(seconds) = page.retry_after {
                 sync_runtime
                     .schedule_retry(channel_id, crate::client::ws::retry_after_delay(seconds));
@@ -23099,6 +23208,8 @@ mod tests {
         for kind in [
             crate::server::events::MEMBER_LEFT,
             crate::server::events::ACCOUNT_LEFT,
+            crate::server::sessions::AGENT_ASSIGNED,
+            crate::server::sessions::AGENT_RENAMED,
         ] {
             assert!(changes_coordination(kind), "{kind}");
         }
@@ -23660,6 +23771,215 @@ mod tests {
         }
     }
 
+    /// Closing the terminal, or Ctrl-C in it, ends its process group.
+    #[cfg(unix)]
+    #[test]
+    fn the_service_starts_in_a_process_group_of_its_own() {
+        let mut child = background_start(Path::new("true")).spawn().expect("start");
+        let group = unsafe { libc::getpgid(child.id() as i32) };
+        assert_eq!(group, child.id() as i32);
+        child.wait().expect("ended");
+    }
+
+    /// A session of an agent never acts with what another agent holds.
+    #[test]
+    fn an_agent_does_not_use_the_claim_of_another_agent() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let lease_id = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO claim_leases
+                 (lease_id, channel_id, message_id, fencing, agent_id, session_id, device_id,
+                  state, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, 1, ?3, ?3, ?3, 'expired',
+                         '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![lease_id, channel_id, Uuid::new_v4().to_string()],
+            )
+            .expect("lease");
+        let ask = |harness: &mut Harness, command: &str| {
+            let mut request = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": command,
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "lease_id": lease_id,
+            });
+            if command == "effect_record" {
+                request["effect_id"] = json!(Uuid::new_v4().to_string());
+                request["effect_ref"] = json!("job-1");
+                request["phase"] = json!("intent");
+            }
+            harness.dispatch(&request).error.expect("refused").code
+        };
+        let commands = ["renew", "release", "effect_record"];
+        for command in commands {
+            assert_eq!(ask(&mut harness, command), "not_found", "{command}");
+        }
+        harness
+            .journal
+            .connection()
+            .execute("UPDATE claim_leases SET agent_id = ?1", [&agent_id])
+            .expect("its own");
+        for command in commands {
+            assert_eq!(ask(&mut harness, command), "lease_expired", "{command}");
+        }
+    }
+
+    /// Whoever left on another computer cannot read that here. The refusals are
+    /// the only sign, and they start the question that settles it.
+    #[test]
+    fn a_running_channel_the_server_no_longer_finds_is_asked_about() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let (profile_id, remote_id): (String, String) = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT profile_id, remote_channel_id FROM channels WHERE channel_id = ?1",
+                [&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("channel");
+        let set = |harness: &Harness, state: &str| {
+            harness
+                .journal
+                .connection()
+                .execute("UPDATE channels SET desired_state = ?1", [state])
+                .expect("state");
+        };
+        set(&harness, "stopped");
+        let runtime = &mut SyncRuntime::default();
+        ask_whether_removed(&harness.journal, runtime, &profile_id, &remote_id);
+        assert!(runtime.purge_due.is_empty(), "nothing waits for it");
+        set(&harness, "running");
+        ask_whether_removed(&harness.journal, runtime, &profile_id, &remote_id);
+        assert!(runtime.purge_due.contains(&channel_id));
+        for (code, not_found) in [("not_found", true), ("session_closed", false)] {
+            let failure = WorkerFailure::Remote(code.to_owned());
+            assert_eq!(failure.is_not_found(), not_found);
+        }
+
+        for status in [404_u16, 403] {
+            let runtime = &mut SyncRuntime::default();
+            let page = crate::workers::RemotePage {
+                status,
+                body: json!({"error": {"code": "not_found"}}).to_string(),
+                retry_after: None,
+            };
+            apply_events_page(
+                &mut harness.journal,
+                runtime,
+                &mut harness.coordination,
+                &channel_id,
+                "00000000-0000-4000-8000-0000000000d1",
+                &page,
+                "2026-01-01T00:00:00Z",
+                false,
+                None,
+            )
+            .expect("applied");
+            assert_eq!(runtime.purge_due.contains(&channel_id), status == 404);
+        }
+    }
+
+    /// Whoever detached a channel and removed its copy wants nothing back.
+    #[test]
+    fn a_detached_channel_gets_no_history_back() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let ask = |harness: &mut Harness| {
+            harness
+                .dispatch(&json!({
+                    "version": PROTOCOL_VERSION,
+                    "request_id": Uuid::new_v4().to_string(),
+                    "command": "history_retrieve",
+                    "profile": "engineering",
+                    "channel": "remote",
+                    "thread": Uuid::new_v4().to_string(),
+                }))
+                .error
+                .map(|error| error.code)
+        };
+        assert_ne!(ask(&mut harness), Some("channel_detached"));
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = '2026-01-01T00:00:00Z'",
+                [],
+            )
+            .expect("detached");
+        assert_eq!(ask(&mut harness), Some("channel_detached"));
+    }
+
+    /// The share was a second copy of the history until the cutover.
+    #[test]
+    fn a_local_policy_stops_when_its_share_is_out_of_use() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let connection = harness.journal.connection();
+        connection
+            .execute_batch(&format!(
+                "UPDATE channels SET profile_id = NULL, remote_channel_id = NULL;
+                 INSERT INTO legacy_attachments
+                 (channel_id, share_root, role, role_map_json, legacy_channel_id,
+                  protocol_version, state, attached_at, updated_at)
+                 VALUES ('{channel_id}', '/synthetic/share', 'OWNER', '{{}}', '{}', 1, 'idle',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+                Uuid::new_v4()
+            ))
+            .expect("attached");
+        let policy = |harness: &mut Harness, enabled: bool| {
+            let answer = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "scope": "local",
+                "channel": "remote",
+                "enabled": enabled,
+            }));
+            answer.error.map(|error| error.code)
+        };
+        assert_eq!(policy(&mut harness, true), None);
+        harness
+            .journal
+            .connection()
+            .execute_batch(
+                "UPDATE legacy_attachments SET state = 'retired';
+                 UPDATE retention_policies SET next_due_at = '2020-01-01T00:00:00Z';",
+            )
+            .expect("cutover");
+        run_local_policy_due_at(
+            &mut harness.journal,
+            harness.files.as_ref(),
+            SystemTime::now(),
+            &HashSet::new(),
+        )
+        .expect("policy run");
+        let pause: Option<String> = harness
+            .journal
+            .connection()
+            .query_row("SELECT pause_reason FROM retention_policies", [], |row| {
+                row.get(0)
+            })
+            .expect("policy");
+        assert_eq!(pause.as_deref(), Some("channel_unavailable"));
+        let refused = policy(&mut harness, true);
+        assert_eq!(refused, Some("unsupported"));
+        assert_eq!(policy(&mut harness, false), None, "it can be switched off");
+    }
+
     #[test]
     fn a_full_service_refuses_before_it_starts_remote_work() {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -23747,7 +24067,10 @@ mod tests {
         let sent = operations_being_sent(std::slice::from_ref(&replay), &[]);
         assert!(sent.contains("a"), "it still may be sent");
         assert!(keep_for_a_late_result(&journal, &mut replay).is_none());
-        let mut read = pending(DeferredKind::Session { agent_id: None });
+        let mut read = pending(DeferredKind::Session {
+            agent_id: None,
+            remote_channel_id: String::new(),
+        });
         assert!(keep_for_a_late_result(&journal, &mut read).is_none());
     }
 

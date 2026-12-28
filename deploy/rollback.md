@@ -56,6 +56,13 @@ so an older binary refuses a newer schema; never downgrade the schema in place.
    People, computers, keys, passwords and passkeys return as they were when the
    backup was made. List those removed since then, and remove them again after
    step 5 before you let anybody else reach the server.
+   Every computer used after the backup has to be connected again: the restored
+   server does not know its newer sign-in. Everybody makes a link in the web app
+   under Computers; for somebody who cannot sign in, use
+   `postquay server reset NAME`. Then `postquay connect LINK` on the computer.
+   Script keys go on working. Messages that were not sent yet are set aside on
+   each computer; its user sends or discards them with `postquay queue`. Tell
+   people before you start the server.
 5. Start the unit:
    `systemctl start postquay.service`
 6. Validate the restored state:
@@ -79,7 +86,9 @@ or empty `data_dir`. Then run
 as root, then `chown -R postquay:postquay` on the `data_dir`. People, computers,
 keys, passwords and passkeys return as they were when the backup was made: list
 those removed since then and remove them again before you let anybody else reach
-the server. Start the unit, run `--check-config`, verify `/livez` and
+the server. Every computer used after the backup has to be connected again, and
+work that was not sent yet waits in `postquay queue`, as in step 4 of the
+rollback. Start the unit, run `--check-config`, verify `/livez` and
 `/readyz`, then a synthetic sign-in, the message and attachment digests, the
 refused revoked device and disabled membership, and `recovery_ms` from the
 restore output. Run `deploy/pilot-check.sh --restore-host` and record the

@@ -1029,6 +1029,19 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     );
     assert_eq!(count(&home, "bindings", CHANNEL_ID), 0);
 
+    // It cannot be attached again, but its history can still be removed.
+    seed_message(&open(&home), CHANNEL_ID, &Uuid::new_v4().to_string());
+    let (.., detached_at, _) = channel_state(&home, CHANNEL_ID);
+    let removed = raw_request(
+        &home,
+        "channel_detach",
+        json!({"channel": "pilot", "profile": "ops", "remove_cache": true}),
+    );
+    assert_eq!(removed["ok"].as_bool(), Some(true), "{removed}");
+    assert_eq!(removed["data"]["cache_cleared"].as_bool(), Some(true));
+    assert_eq!(count(&home, "messages", CHANNEL_ID), 0);
+    assert_eq!(channel_state(&home, CHANNEL_ID).2, detached_at);
+
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
 }

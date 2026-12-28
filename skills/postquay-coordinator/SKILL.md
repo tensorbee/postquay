@@ -25,7 +25,7 @@ A question about the role is read-only. A request to take work does not include 
 
 Re-read the authoritative state when a notice arrives. Compare the generation, role revision and assignment revisions. A delayed stand-down must never cancel a newer assignment. Stop issuing commands for the superseded scope. Preserve unrelated work. Report live processes and uncertain outcomes, supply the checkpoint and acknowledge the specific event once with `postquay agent transition acknowledge EVENT_ID --json`. Never claim an external job stopped without verifying it.
 
-As the successor verify that you hold the selected scope. Obtain fresh task claims and the current role grant as applicable. Inspect the actual repository, working tree, job IDs, effects and receipts before continuing. Hold any ambiguous external action for reconciliation. Never repeat a deployment or send solely because a task changed owners. Do not claim to have inherited another agent's chat context.
+As the successor verify that you hold the selected scope. Read the work and the handover message with `postquay agent thread WORK_ID --json` and the same command with the handover_ref; neither is in your inbox. Obtain fresh task claims and the current role grant as applicable. Inspect the actual repository, working tree, job IDs, effects and receipts before continuing. Hold any ambiguous external action for reconciliation. Never repeat a deployment or send solely because a task changed owners. Do not claim to have inherited another agent's chat context.
 
 ## Join or leave
 

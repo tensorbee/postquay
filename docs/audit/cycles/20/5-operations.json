@@ -1,0 +1,257 @@
+{
+ "summary": "The earlier fixes of this area that I checked hold in the current code, with one exception: the correction for C9-OPS-002 is missing in deploy/rollback.md. Two new findings, neither blocks a release: the service started by an update or rollback stays in the terminal's process group and ends with the window (P3), and the rollback runbook leaves out that computers must be connected again (P4). All of this is from reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C20-OPS-001",
+   "title": "The service that an update or a rollback starts dies when the terminal window it was done in is closed",
+   "category": "reliability",
+   "location": "src/self_update.rs:3497 (spawn_daemon), called at 2515, 2922 and 3489; compare src/cli/onboard.rs:186-199",
+   "evidence": "spawn_daemon runs `<binary> service start` with null stdin, stdout and stderr and nothing else, so the child stays in the process group of the caller. `service start` runs in the foreground (service::start -> run_foreground) and the client service installs no handler for SIGINT or SIGHUP, so both end it by default. The other place that starts the service in the background, ensure_service in src/cli/onboard.rs, sets process_group(0) with the comment 'Its own process group keeps Ctrl-C in this terminal from stopping it'. The terminal view runs update and rollback inside its own process (src/tui.rs:6889-6901), so the new service shares the group of the open terminal view.",
+   "reproduction": "By reading, not run. Managed install, service running. Open the terminal view, install an update (type UPDATE), wait for 'Updated to ...; service ...', then close the terminal window. The terminal's foreground process group gets SIGHUP; the terminal view and the new service are both in it, and both end. Shorter window: press Ctrl-C in `postquay self update` or `postquay self rollback` after the service was started and before the final doctor check ends.",
+   "root_cause": "Two separate pieces of code start the service in the background, and only one of them detaches it from the terminal's process group.",
+   "impact": "Before the update the service kept running when the window was closed; afterwards it stops without a word. Messages are neither received nor sent and no agent is woken until somebody starts it again. A login item does not help: this process was not started by systemd or launchd. No data is lost, because the journal survives a sudden end.",
+   "recommendation": "Set process_group(0) on Unix in spawn_daemon, or let both callers use one helper that starts the service in the background.",
+   "tradeoffs": "None that matter: the updater finds the service by its socket and lock, not as a child of its group.",
+   "verification": "Add a Unix test in tests/self_update.rs that updates with a running service and asserts that the process group of the new service differs from that of the updater. By hand: update from the terminal view, close the window, and look with `postquay service status`.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C20-OPS-002",
+   "title": "The rollback runbook does not say that computers must be connected again after a restore (C9-OPS-002 incomplete)",
+   "category": "documentation",
+   "location": "deploy/rollback.md:56-68 (steps 4 to 7) and 70-88 (Replacement host); compare deploy/README.md:191-202",
+   "evidence": "deploy/README.md was corrected for C9-OPS-002 and says in bold that every computer used after the backup must be connected again, because the restored server does not know the renewed sign-ins, and that unsent work is set aside (`postquay queue`). deploy/rollback.md describes the same restore in two places. Both say only that people, computers, keys, passwords and passkeys return as they were when the backup was made, and go straight on to the checks. The file mentions neither connecting again nor the queue, and has no link to deploy/README.md.",
+   "reproduction": "Follow deploy/rollback.md from step 4 to step 7 after a schema change, with computers that renewed their sign-in after the backup. The runbook ends as complete while those computers cannot sign in.",
+   "root_cause": "The correction was made in the guide and in deploy/README.md, but not in the third text that describes the same restore.",
+   "impact": "An operator who rolls back in an incident declares it complete, or plans the time for it, without knowing that every computer in use needs a new link. Computers stay offline until their users find out. The server and its data are not harmed.",
+   "recommendation": "Add the paragraph 'Every computer used after the backup must be connected again' with the `postquay queue` note to step 6 or 7 of the rollback sequence, or link from both sections of deploy/rollback.md to step 8 of deploy/README.md.",
+   "tradeoffs": "A link avoids a third copy of the text that can go stale; a copy can be read without leaving the runbook.",
+   "verification": "Read both restore sections of deploy/rollback.md; each must name the reconnection of computers or link to it.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The update journal records each phase before the change it describes, and recovery uses the recorded limits of the old release.",
+  "A release goes back only after its journal was restored, and otherwise stays open for a later try.",
+  "Every cutover step is a compare-and-set on the stored state, and the import and cutover code read here only reads the share.",
+  "Build inputs are pinned: actions, images and toolchain in the workflows, and all locked packages come from the public registries with checksums or integrity values."
+ ],
+ "coverage": [
+  {
+   "module": "C19-OPS-001",
+   "depth": "partial",
+   "note": "Right. PendingUpdate.from_limits is written before anything changes, and state_before uses it in both resume branches. The test a_first_update_that_was_cut_off_knows_what_the_old_release_reads asserts the real values and can fail."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "partial",
+   "note": "Right. provision.sh keeps an existing config unless --replace-config and refuses a different public_origin. The test a_repeated_setup_keeps_the_settings runs that part of the script."
+  },
+  {
+   "module": "C18-OPS-001",
+   "depth": "partial",
+   "note": "Right. put_previous_back restores the journal first and leaves the update open when that fails. Test a_release_does_not_go_back_without_its_journal."
+  },
+  {
+   "module": "C17-OPS-001",
+   "depth": "partial",
+   "note": "Right. The limits of the right release are used (readable_before); test present."
+  },
+  {
+   "module": "C17-OPS-002",
+   "depth": "partial",
+   "note": "Right. compare() matches a published and later trimmed message by time, role and kind and counts it as trimmed; tests/legacy_cutover.rs trims one and expects parity with trimmed = 1."
+  },
+  {
+   "module": "C17-OPS-003",
+   "depth": "partial",
+   "note": "Right. activation_check names the lock file and says when to delete it; activate_rechecks_the_share_and_the_peer_lock checks the refusal."
+  },
+  {
+   "module": "C16-OPS-001",
+   "depth": "partial",
+   "note": "Regression test read: it holds a backup lease during the deleting phase, expects the file to stay and the job to wait, then to finish. src/server/purge.rs itself was only searched, not read."
+  },
+  {
+   "module": "C15-OPS-001, C15-OPS-002, C14-OPS-001, C14-OPS-002, C14-OPS-003",
+   "depth": "partial",
+   "note": "Right. The rotation is always taken from the stable folder, keys are compared by type and data, a needless rotation is passed over, and release.py signs in a temporary folder first."
+  },
+  {
+   "module": "C13-OPS-001, C13-OPS-002, C13-OPS-004, C13-OPS-005, C13-OPS-006",
+   "depth": "partial",
+   "note": "Present in code: refusal of protocol file names, rotate command, Cache-Control default, bare bundle name, npm audit in CI."
+  },
+  {
+   "module": "C10-OPS-003, C9-OPS-001, C9-OPS-004, C9-OPS-005",
+   "depth": "partial",
+   "note": "Present in code: sync_dir with an empty parent, removal of an unrecorded release, holds_state, same_manifest."
+  },
+  {
+   "module": "C9-OPS-002",
+   "depth": "partial",
+   "note": "Incomplete: right in deploy/README.md, missing in deploy/rollback.md. See C20-OPS-002."
+  },
+  {
+   "module": "C7-OPS-006, C6-OPS-003, C6-OPS-007",
+   "depth": "partial",
+   "note": "Present in the scripts, workflow and texts. C6-OPS-003 (safe.directory) can only be proven on GitHub."
+  },
+  {
+   "module": "C5-OPS-004, C5-OPS-005, C5-OPS-009, OPS4-05, OPS3-02, OPS2-03, PQ-081",
+   "depth": "partial",
+   "note": "Present in code: rotation files kept on publish, Pages build requested, publish repeatable, claims and leases ended on restore, doctor reads pending.json."
+  },
+  {
+   "module": "OPS-01, OPS-02, OPS-03, OPS-05, OPS-06, OPS-07, OPS-09, OPS-10, BUILD-01",
+   "depth": "partial",
+   "note": "Present in code, including the pinned actions, images and toolchain."
+  },
+  {
+   "module": "PQ-013, PQ-030, PQ-032, PQ-061",
+   "depth": "partial",
+   "note": "Present in code: a mismatch of the deletion log is refused, and invites, web sessions, links, previews and approvals are cleared on restore."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "partial",
+   "note": "Right for status: status_value uses resolve_legacy_channel. The other handlers were not each checked."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "Right. abandon_interrupted_trims runs at service start and in insert_batch; tests/local_trim.rs and the import unit test expect 'failed interrupted'."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "With its unit tests. C20-OPS-001."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "All non-test code; test module not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "All non-test code; tests not read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "Lines 1-900; the Linux test module was not read."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/server/config.rs",
+   "depth": "partial",
+   "note": "Lines 1-520."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Lines 1-620."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Lines 60-620 and the import and cutover steps (9905-10760); the legacy request handlers around 7320-7940 were only searched."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli.rs, src/tui.rs",
+   "depth": "partial",
+   "note": "Only the parts that start the service, update and roll back."
+  },
+  {
+   "module": "src/legacy/mod.rs, protocol.rs, share.rs, writer.rs, adapter.rs",
+   "depth": "partial",
+   "note": "All non-test code."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "Read up to write_message (about line 2280); the copy, install and verify helpers of the export bundle and the tests were not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Non-test code except roughly 30 lines in the ordering part of build_plan."
+  },
+  {
+   "module": "src/legacy/inventory.rs",
+   "depth": "partial",
+   "note": "About lines 1-640; the rest was not read."
+  },
+  {
+   "module": "build.rs, deny.toml, .github/workflows/release.yml, .github/workflows/preview.yml",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/release.py, packaging/install.sh",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/verify.py, scripts/sync_agent_skills.py, scripts/sprint_workflow.py, scripts/host_pilot.py",
+   "depth": "full",
+   "note": "Read in full; their unit tests were not read."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "provision.sh, pilot-check.sh, Caddy, nftables, unit, config template, README and rollback. C20-OPS-002."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/RELEASE_DECISION.md",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/release/RELEASE_CANDIDATE.md",
+   "depth": "full",
+   "note": "A dated record; it says that its schema numbers are those of its day."
+  },
+  {
+   "module": "Cargo.toml",
+   "depth": "partial",
+   "note": "Lines 1-88."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Sources only: all 376 crates with a source come from crates.io, all 243 npm packages from registry.npmjs.org with an integrity value, one npm package has an install script. Versions were not compared with advisories."
+  },
+  {
+   "module": "tests/",
+   "depth": "partial",
+   "note": "tests/deploy.rs 440-600 and the purge restart test; other tests only by search. tests/self_update.rs, installer.rs, doctor.rs and backup.rs were not read."
+  }
+ ],
+ "checks_run": [
+  "Read and searched files of the checkout with sed, grep, cat, ls and wc",
+  "Counted the sources in Cargo.lock and the resolved and integrity entries in web/package-lock.json",
+  "Parsed this report as JSON and compared its fields with the schema"
+ ],
+ "limitations": [
+  "Nothing was built and no test was run, as the brief requires; that a regression test can fail is judged by reading it.",
+  "C20-OPS-001 was traced in code and not reproduced on a terminal.",
+  "The release workflow, provision.sh and pilot-check.sh were not run; what only GitHub or a real host can show stays open.",
+  "No network: dependencies were not checked against advisories with cargo audit, cargo deny or npm audit.",
+  "Early in the review two commands printed more than the display limit, and the tool saved the overflow under the home directory by itself. Those files were not opened; the parts were read again from the checkout."
+ ],
+ "release_blockers": []
+}

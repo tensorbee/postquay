@@ -36,7 +36,21 @@ pub fn create_channel(
         )
         .map_err(|_| journal_error())?;
     if exists {
-        return Err(channel_exists());
+        let agent_id: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT m.channel_id, m.agent_id FROM memberships m
+                 JOIN channels c ON c.channel_id = m.channel_id
+                 WHERE c.name = ?1 AND c.profile_id IS NULL AND m.display_name = ?2",
+                params![channel, agent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| journal_error())?;
+        let folders = match agent_id {
+            Some((channel_id, agent_id)) => agent_folders(&transaction, &channel_id, &agent_id)?,
+            None => Vec::new(),
+        };
+        return Err(channel_exists().with_details(json!({ "agent_folders": folders })));
     }
 
     let channel_id = Uuid::new_v4().to_string();
@@ -79,6 +93,26 @@ pub fn create_channel(
         "profile_id": Value::Null,
         "remote_channel_id": Value::Null,
     }))
+}
+
+/// The folders an agent works in, the newest first. Some may be gone by now.
+fn agent_folders(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<Vec<String>, ErrorBody> {
+    connection
+        .prepare(
+            "SELECT canonical_root FROM bindings
+             WHERE channel_id = ?1 AND agent_id = ?2 AND enabled = 1
+             ORDER BY created_at DESC, binding_id LIMIT 50",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, agent_id], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(|_| journal_error())
 }
 
 /// A resolved local channel row. `profile_id` is `None` for a local channel.
@@ -378,7 +412,9 @@ pub fn detach(
     if resolved.profile_id.is_none() || resolved.remote_channel_id.is_none() {
         return Err(ErrorBody::unsupported_detach());
     }
-    if resolved.detached_at.is_some() {
+    // Its history can still be removed afterwards. A channel that was deleted on
+    // the server, or whose membership ended, cannot be attached again for that.
+    if resolved.detached_at.is_some() && !options.remove_cache {
         return Err(ErrorBody::channel_detached());
     }
     let pending = pending_counts(connection, &resolved.channel_id)?;
@@ -414,7 +450,7 @@ pub fn detach(
         )
         .optional()
         .map_err(|_| journal_error())?;
-    if detached.flatten().is_some() {
+    if detached.flatten().is_some() && !options.remove_cache {
         return Err(ErrorBody::channel_detached());
     }
     let pending = pending_counts(&transaction, &resolved.channel_id)?;
@@ -456,7 +492,7 @@ pub fn detach(
              SET desired_state = 'stopped',
                  observed_state = CASE WHEN observed_state = 'purged'
                      THEN 'purged' ELSE 'detached' END,
-                 detached_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 detached_at = COALESCE(detached_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                  cache_cleared_at = CASE WHEN ?1 = 1
                      THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                      ELSE cache_cleared_at END,
@@ -1052,9 +1088,11 @@ pub fn bind_resolved(
             params![&binding_id, &root, replace],
         )
         .map_err(|_| journal_error())?;
+    let agent_folders = agent_folders(&transaction, &channel_id, &agent_id)?;
     transaction.commit().map_err(|_| journal_error())?;
 
     Ok(json!({
+        "agent_folders": agent_folders,
         "binding_id": binding_id.clone(),
         "binding": binding_id,
         "channel_id": channel_id,

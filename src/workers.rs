@@ -218,6 +218,8 @@ pub enum WorkerRequest {
         effect_id: String,
         operation_id: String,
         resolution: String,
+        /// The agent that asks, when it is not the one that recorded the effect.
+        agent_id: Option<String>,
     },
     /// Read the bounded coordination view (F-034).
     CoordinationRead {
@@ -834,6 +836,13 @@ pub enum WorkerFailure {
     /// The server revoked the device grant. A queued write is held rather than
     /// retried (S4-R3).
     GrantRevoked,
+}
+
+impl WorkerFailure {
+    /// The server does not know the channel, or no longer for this person.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Remote(code) | Self::RemoteDetailed { code, .. } if code == "not_found")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2106,17 +2115,18 @@ fn run_job(
             effect_id,
             operation_id,
             resolution,
+            agent_id,
         } => match remote_body(cache, identity, store, remote, |token| {
-            remote.resolve_effect(
-                &identity.origin,
-                token,
-                &channel_id,
-                &effect_id,
-                &serde_json::json!({
-                    "operation_id": operation_id,
-                    "resolution": resolution,
-                }),
-            )
+            let mut body = serde_json::json!({
+                "operation_id": operation_id,
+                "resolution": resolution,
+            });
+            // A server from before this field refuses it, and with it only what
+            // it would have written down for the wrong agent.
+            if let Some(agent_id) = &agent_id {
+                body["agent_id"] = serde_json::json!(agent_id);
+            }
+            remote.resolve_effect(&identity.origin, token, &channel_id, &effect_id, &body)
         }) {
             Ok(body) => WorkerReport {
                 outcome: WorkerOutcome::EffectResolved {

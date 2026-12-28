@@ -649,7 +649,7 @@ fn local_preview_inner(
     // history (F-045's conservative barrier). An attached legacy share keeps the
     // original of what came from it or went to it, and of nothing else (F-054).
     if local_channel != 0 {
-        let elsewhere = if crate::legacy::adapter::is_attached(&transaction, channel_id)? {
+        let elsewhere = if crate::legacy::adapter::share_in_use(&transaction, channel_id)? {
             crate::legacy::adapter::messages_on_share(&transaction, channel_id)?
         } else {
             HashSet::new()
@@ -2683,6 +2683,13 @@ mod tests {
         let preview =
             local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
         assert_eq!(reason(&preview, "local_only_history"), 2);
+        // After a cutover the share is out of use, so nothing has a second copy.
+        connection
+            .execute("UPDATE legacy_attachments SET state = 'retired'", [])
+            .expect("cutover");
+        let preview =
+            local_preview(connection, &channel_id, "2030-01-01T00:00:00Z", false).expect("preview");
+        assert_eq!(reason(&preview, "local_only_history"), 3);
     }
 
     #[test]

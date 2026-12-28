@@ -800,6 +800,7 @@ fn require_admin_transaction(
     transaction: &rusqlite::Transaction<'_>,
     context: &AuthContext,
 ) -> Result<bool, AuthError> {
+    super::membership::require_active_member(transaction, context)?;
     let row: Option<(String, String)> = transaction
         .query_row(
             "SELECT role, state FROM org_memberships
@@ -1334,6 +1335,32 @@ mod tests {
         .expect("demote");
         assert_eq!(patched.role, OrgRole::Member);
         assert_eq!(audit_count(&connection, &org_id, "role_change"), 1);
+    }
+
+    /// The change waited for its turn while its computer was disconnected.
+    #[test]
+    fn a_disconnected_computer_changes_no_member() {
+        let mut connection = migrated_connection();
+        let (org_id, account_id) = seed(&connection);
+        let other = account(&connection, "subject-2");
+        let lost = device(&connection, &account_id, "lost");
+        let context = AuthContext {
+            device_id: lost.clone(),
+            ..admin(&org_id, &account_id)
+        };
+        connection
+            .execute(
+                "UPDATE devices SET revoked_at = '2026-01-02T00:00:00Z' WHERE device_id = ?1",
+                params![lost],
+            )
+            .expect("disconnect");
+        let input = AddMemberInput {
+            role: OrgRole::Admin,
+            kind: OrgKind::Human,
+            target: AddMemberTarget::AccountId(other),
+        };
+        let refused = add_member(&mut connection, &context, &input, now(1_200));
+        assert_eq!(refused.err(), Some(AuthError::DeviceRevoked));
     }
 
     #[test]

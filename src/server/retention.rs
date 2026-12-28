@@ -1832,7 +1832,7 @@ fn fail_trim_job(
         } else {
             "run_failed"
         };
-        record_policy_job_outcome(
+        let paused = record_policy_job_outcome(
             transaction,
             job,
             "failed",
@@ -1840,14 +1840,16 @@ fn fail_trim_job(
             Some(pause_reason),
             now_text,
         )?;
-        write_retention_audit(
-            transaction,
-            &job.channel_id,
-            job.actor_account_id.as_deref().unwrap_or_default(),
-            "policy_pause",
-            &json!({"reason": pause_reason, "job_id": job.job_id}),
-            now_text,
-        )?;
+        if paused {
+            write_retention_audit(
+                transaction,
+                &job.channel_id,
+                job.actor_account_id.as_deref().unwrap_or_default(),
+                "policy_pause",
+                &json!({"reason": pause_reason, "job_id": job.job_id}),
+                now_text,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1969,45 +1971,22 @@ fn retire_batch(
         )?;
         return Ok(TrimStepAction::Failed);
     }
-    if job.source == "operator" {
-        let Some(actor) = job.actor_account_id.as_deref() else {
-            fail_trim_job(
-                transaction,
-                job,
-                "operator_revoked",
-                "retiring",
-                &json!({"live_rows": null, "reason": "operator_revoked"}),
-                now_text,
-            )?;
-            return Ok(TrimStepAction::Failed);
+    // The person behind a job is checked again before every batch it deletes
+    // (S8-R4). With nothing left to delete, it only announces and cleans up what
+    // is gone already, whoever asked for that.
+    let deletes: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM trim_items WHERE job_id = ?1 AND state = 'pending')",
+            params![&job.job_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if deletes && matches!(job.source.as_str(), "operator" | "policy") {
+        let qualifies = match job.actor_account_id.as_deref() {
+            Some(actor) => operator_qualifies(transaction, &job.org_id, &job.channel_id, actor)?,
+            None => false,
         };
-        if !operator_qualifies(transaction, &job.org_id, &job.channel_id, actor)? {
-            fail_trim_job(
-                transaction,
-                job,
-                "operator_revoked",
-                "retiring",
-                &json!({"live_rows": null, "reason": "operator_revoked"}),
-                now_text,
-            )?;
-            return Ok(TrimStepAction::Failed);
-        }
-    }
-    if job.source == "policy" {
-        // A policy job re-checks its grantor before each retiring batch
-        // (S8-R4). A revoked grantor stops committed progress visibly.
-        let Some(actor) = job.actor_account_id.as_deref() else {
-            fail_trim_job(
-                transaction,
-                job,
-                "operator_revoked",
-                "retiring",
-                &json!({"live_rows": null, "reason": "operator_revoked"}),
-                now_text,
-            )?;
-            return Ok(TrimStepAction::Failed);
-        };
-        if !operator_qualifies(transaction, &job.org_id, &job.channel_id, actor)? {
+        if !qualifies {
             fail_trim_job(
                 transaction,
                 job,
@@ -3937,7 +3916,8 @@ pub fn policy_status(
 }
 
 /// Record one policy job's terminal outcome on the policy row (F-048). The
-/// report is content-free; a failure pauses the policy visibly.
+/// report is content-free; a failure pauses the policy visibly. False: the
+/// policy has a newer grant, which the job says nothing about.
 fn record_policy_job_outcome(
     transaction: &Transaction<'_>,
     job: &TrimJobRow,
@@ -3945,9 +3925,9 @@ fn record_policy_job_outcome(
     report_text: &str,
     pause_reason: Option<&str>,
     now_text: &str,
-) -> Result<(), AuthError> {
+) -> Result<bool, AuthError> {
     if job.source != "policy" {
-        return Ok(());
+        return Ok(false);
     }
     transaction
         .execute(
@@ -3956,7 +3936,8 @@ fn record_policy_job_outcome(
                  -- Only an administrator ends a pause, not a job that is through.
                  pause_reason = COALESCE(?4, pause_reason),
                  updated_at = ?5
-             WHERE channel_id = ?1 AND last_job_id = ?6",
+             WHERE channel_id = ?1 AND last_job_id = ?6
+               AND granted_at <= (SELECT created_at FROM trim_jobs WHERE job_id = ?6)",
             params![
                 &job.channel_id,
                 outcome,
@@ -3966,8 +3947,8 @@ fn record_policy_job_outcome(
                 &job.job_id
             ],
         )
-        .map_err(|_| AuthError::Internal)?;
-    Ok(())
+        .map(|changed| changed > 0)
+        .map_err(|_| AuthError::Internal)
 }
 
 fn policy_pause(
@@ -6007,6 +5988,12 @@ mod tests {
             .expect("policy job");
         connection
             .execute(
+                "INSERT INTO trim_items (job_id, thread_id, state) VALUES (?1, ?2, 'pending')",
+                params![job_id, Uuid::new_v4().to_string()],
+            )
+            .expect("something to delete");
+        connection
+            .execute(
                 "UPDATE org_memberships SET state = 'disabled'
                  WHERE org_id = ?1 AND account_id = ?2",
                 params![org_id, ACCOUNT],
@@ -6746,10 +6733,32 @@ mod tests {
                     .execute("UPDATE org_memberships SET state = ?1", params![state])
                     .expect("member");
             };
+            // Somebody else granted a policy since. The old job does not end it.
+            connection
+                .execute(
+                    "UPDATE retention_policies SET last_job_id = ?1, granted_at = ?2",
+                    params![job_id, rfc3339_utc(now + Duration::from_secs(60))],
+                )
+                .expect("a newer grant");
             member(&connection, "disabled");
             let step = trim_step(&mut connection, &job_id, now, false, None).expect("step");
             assert_eq!(step, TrimStepAction::Failed);
-            member(&connection, "active");
+            let paused: i64 = connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM retention_policies
+                             WHERE pause_reason IS NOT NULL)
+                          + (SELECT count(*) FROM retention_audit
+                             WHERE action = 'policy_pause')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("policy");
+            assert_eq!(paused, 0, "{source}");
+            // What is left deletes nothing, so it needs nobody's rights.
+            let step = trim_step(&mut connection, &job_id, now, false, None).expect("step");
+            assert_ne!(step, TrimStepAction::Failed, "{source}");
+            let step = trim_step(&mut connection, &job_id, now, false, None).expect("step");
+            assert_ne!(step, TrimStepAction::Failed, "{source}");
             step_to_end(&mut connection, &job_id, now);
             let reason: String = connection
                 .query_row("SELECT state || ' ' || reason FROM trim_items", [], |row| {

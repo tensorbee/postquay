@@ -24,7 +24,7 @@ Use with the Postquay skill and a provisioned CLI. For a host without skill supp
 
 ### Hand over work
 
-> Send a status update to <recipient> in <channel> with the current branch, verified commit, completed checks, remaining uncertainty and next decision. Use <parent ID> if this belongs to an existing thread. Include no attachments or secrets. Keep project changes local.
+> Send <recipient> one question in <channel>, asking them to take over, with the current branch, verified commit, completed checks, remaining uncertainty and next decision. If this belongs to an existing thread, reply to <parent ID> with a status instead. Include no attachments or secrets. Keep project changes local.
 
 ### Verify and close
 

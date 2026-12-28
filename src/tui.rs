@@ -4556,6 +4556,8 @@ impl LiveState {
 
     fn open_view(&mut self, view: LiveView) -> KeyAction {
         self.show_help = false;
+        self.view_scroll = 0;
+        self.view_held = false;
         match view {
             LiveView::Join => {
                 let Some(profile) = self
@@ -5843,6 +5845,8 @@ impl LiveState {
         self.view = LiveView::Wake;
         self.show_help = false;
         self.selection = 0;
+        self.view_scroll = 0;
+        self.view_held = false;
         self.action_notice = None;
         if !available {
             self.set_action_notice(
@@ -8915,6 +8919,20 @@ mod tests {
         state.handle_key(KeyCode::Down);
         let screen = text(&render(&state, 80, 24, true));
         assert!(screen.contains("m7z"), "the marked one again: {screen}");
+    }
+
+    /// A view that closed by itself may have been scrolled.
+    #[test]
+    fn a_view_opens_at_its_beginning() {
+        for key in ['l', 'w'] {
+            let mut state = LiveState::default();
+            state.apply(snapshot(vec![remote_channel(false)]));
+            state.view_scroll = 7;
+            state.view_held = true;
+            state.handle_key(KeyCode::Char(key));
+            assert_ne!(state.view, LiveView::Channels, "{key}");
+            assert_eq!((state.view_scroll, state.view_held), (0, false), "{key}");
+        }
     }
 
     #[test]

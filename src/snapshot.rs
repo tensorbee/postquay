@@ -193,7 +193,13 @@ impl CoordinationCache {
                 pending_proposals_count: read
                     .get("pending_proposals")
                     .and_then(Value::as_array)
-                    .map_or(0, Vec::len),
+                    .map_or(0, |proposals| {
+                        // The list also shows what ran out lately.
+                        proposals
+                            .iter()
+                            .filter(|proposal| proposal["state"] != "expired")
+                            .count()
+                    }),
                 assignments_count,
                 duties_count: read
                     .get("duties")
@@ -1570,7 +1576,10 @@ mod tests {
                 {"work_id": "w2", "holder_agent_id": agent_id, "revision": 1,
                  "reconcile_required": false},
             ],
-            "pending_proposals": [{"proposal_id": "p1", "reason": "secret reason"}],
+            "pending_proposals": [
+                {"proposal_id": "p1", "state": "pending", "reason": "secret reason"},
+                {"proposal_id": "p2", "state": "expired"},
+            ],
             "duties": [{"duty_id": "d1", "name": "release duty"}],
             "receipts": [
                 {"event_id": "e1", "revision": 1, "notice": "stand_down",

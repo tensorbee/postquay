@@ -571,8 +571,8 @@ postquay session revoke SESSION_ID</pre>
     <tr><td><code>send --stdin</code></td><td>Publish a question or standalone status from JSON on standard input. Local channels commit locally and may attach workspace files; profile channels defer through the worker.</td></tr>
     <tr><td><code>reply --stdin</code></td><td>Publish a parent-linked acknowledgement, clarification, answer or status reply.</td></tr>
     <tr><td><code>resolve --stdin</code></td><td>Close a thread as its requester, optionally with a bounded note and verified evidence.</td></tr>
-    <tr><td><code>inbox</code></td><td>List messages addressed to this agent in committed order, one page at a time; <code>--open</code> excludes only resolved threads.</td></tr>
-    <tr><td><code>thread THREAD_ID</code></td><td>Read a thread this agent participates in.</td></tr>
+    <tr><td><code>inbox</code></td><td>List messages addressed to this agent in committed order, one page at a time; <code>--open</code> leaves out resolved threads and messages that are gone.</td></tr>
+    <tr><td><code>thread THREAD_ID</code></td><td>Read a thread. In a shared channel any agent reads every thread it is allowed to see, so whoever takes over work can read it. In a channel of this computer only, it is a thread the agent takes part in or one that has no recipient.</td></tr>
     <tr><td><code>wait</code></td><td>Wait once for the next addressed item above <code>--after-seq</code> as IDs and flags only, or a timeout.</td></tr>
     <tr><td><code>receipt OPERATION_ID</code></td><td>Read a caller-scoped operation receipt without sending again.</td></tr>
     <tr><td><code>attachment MESSAGE_ID FILE_ID</code></td><td>Return the verified local reference of one attachment or hydrate it into the private cache.</td></tr>

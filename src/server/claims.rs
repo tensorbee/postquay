@@ -135,6 +135,8 @@ pub struct EffectResolveInput {
     pub effect_id: String,
     pub operation_id: String,
     pub resolution: String,
+    /// The agent that asks. Without it, whoever recorded the effect.
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +234,10 @@ pub fn validate_effect_resolve_input(input: &EffectResolveInput) -> Result<(), A
         || !is_uuid(&input.effect_id)
         || !is_uuid(&input.operation_id)
         || !is_resolution(&input.resolution)
+        || input
+            .agent_id
+            .as_deref()
+            .is_some_and(|agent| !is_uuid(agent))
     {
         return Err(AuthError::InvalidPayload);
     }
@@ -292,7 +298,14 @@ fn effect_record_digest(input: &EffectRecordInput) -> String {
 }
 
 fn effect_resolve_digest(input: &EffectResolveInput) -> String {
-    digest(&[&input.channel_id, &input.effect_id, &input.resolution])
+    let mut parts = vec![
+        input.channel_id.as_str(),
+        &input.effect_id,
+        &input.resolution,
+    ];
+    // Receipts from before this field keep their digest.
+    parts.extend(input.agent_id.as_deref());
+    digest(&parts)
 }
 
 /// The account-keyed receipt lookup. A stored receipt with a different digest is
@@ -1496,7 +1509,16 @@ pub fn resolve_effect(
     // may resolve it while it works on this computer.
     let agents =
         membership::caller_channel_agents(&transaction, &channel.channel_id, &context.account_id)?;
+    if let Some(named) = &input.agent_id
+        && !agents.contains(named)
+    {
+        return Err(AuthError::Forbidden);
+    }
     let live_recorder = agents.contains(&holder_agent_id)
+        && input
+            .agent_id
+            .as_ref()
+            .is_none_or(|named| *named == holder_agent_id)
         && crate::server::sessions::is_at_work(
             &transaction,
             &channel.channel_id,
@@ -1508,7 +1530,7 @@ pub fn resolve_effect(
     let caller_agent = if live_recorder {
         Some(holder_agent_id)
     } else {
-        agents.into_iter().next()
+        input.agent_id.clone().or_else(|| agents.into_iter().next())
     };
     let admin = crate::server::membership::is_org_admin(&transaction, context)?
         || membership.role == membership::ChannelRole::Admin;
@@ -2211,6 +2233,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_NOT_STARTED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(T0 + 22).now(),
         )
@@ -2423,6 +2446,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_NOT_STARTED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(T0 + 22).now(),
         )
@@ -2490,6 +2514,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_NOT_STARTED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(later + 1).now(),
         )
@@ -2643,6 +2668,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_UNKNOWN_ACCEPTED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(T0 + 30).now(),
         )
@@ -2804,6 +2830,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_UNKNOWN_ACCEPTED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(T0 + 11).now(),
         )
@@ -2818,6 +2845,7 @@ mod tests {
                     effect_id,
                     operation_id: Uuid::new_v4().to_string(),
                     resolution: RESOLUTION_COMPLETED.to_owned(),
+                    agent_id: None,
                 },
                 FixedClock::at(T0 + 12).now(),
             )
@@ -3229,6 +3257,7 @@ mod tests {
             effect_id: effect_id.clone(),
             operation_id: Uuid::new_v4().to_string(),
             resolution: RESOLUTION_NOT_STARTED.to_owned(),
+            agent_id: None,
         };
         let running = FixedClock::at(T0 + 11).now();
         assert_eq!(shown(&connection, running), 0);
@@ -3408,6 +3437,7 @@ mod tests {
                 effect_id: effect_id.clone(),
                 operation_id: Uuid::new_v4().to_string(),
                 resolution: RESOLUTION_COMPLETED.to_owned(),
+                agent_id: None,
             },
             FixedClock::at(T0 + 12).now(),
         )
@@ -3420,6 +3450,50 @@ mod tests {
             )
             .expect("resolver");
         assert_eq!(by, fixture.member_agent);
+    }
+
+    /// Another agent of the same person did not record it, and is told so.
+    #[test]
+    fn an_agent_does_not_resolve_what_its_sibling_recorded() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let sibling = older_agent(&connection, &fixture);
+        let message_id = question(&mut connection, &fixture, Some("sam"));
+        let session = &fixture.member_session.session_id;
+        let granted = claim(
+            &mut connection,
+            &fixture.member,
+            &claim_input(&fixture, &message_id, session),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("claim");
+        let effect_id = Uuid::new_v4().to_string();
+        record_phases(
+            &mut connection,
+            &fixture,
+            &granted,
+            &effect_id,
+            &[PHASE_UNCERTAIN],
+            T0 + 11,
+        );
+        let mut resolve = |agent: &str| {
+            resolve_effect(
+                &mut connection,
+                &fixture.member,
+                &EffectResolveInput {
+                    channel_id: fixture.channel_id.clone(),
+                    effect_id: effect_id.clone(),
+                    operation_id: Uuid::new_v4().to_string(),
+                    resolution: RESOLUTION_COMPLETED.to_owned(),
+                    agent_id: Some(agent.to_owned()),
+                },
+                FixedClock::at(T0 + 12).now(),
+            )
+        };
+        assert_eq!(resolve(&sibling).err(), Some(AuthError::Forbidden));
+        let stranger = Uuid::new_v4().to_string();
+        assert_eq!(resolve(&stranger).err(), Some(AuthError::Forbidden));
+        resolve(&fixture.member_agent).expect("the recorder resolves");
     }
 
     #[test]

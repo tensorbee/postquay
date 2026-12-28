@@ -1738,7 +1738,7 @@ pub fn coordination_view_with(
     let lease = active_lease.filter(|(_, _, expires_at)| expires_at.as_str() > now_text.as_str());
 
     // These lists have limits of their own; the others share what is left.
-    let transitions =
+    let (transitions, omitted_proposals) =
         crate::server::transitions::read_state(connection, channel_id, &caller_agents, now)?;
     let mut used = transitions.to_string().len();
     // These stop work until somebody looks at them, so they come before what is
@@ -1971,11 +1971,7 @@ pub fn coordination_view_with(
             "AND state = 'active'",
             transitions["duties"].as_array().map_or(0, Vec::len),
         )?,
-        "pending_proposals": omitted(
-            "transfer_proposals",
-            "AND state IN ('pending', 'approved', 'expired')",
-            transitions["pending_proposals"].as_array().map_or(0, Vec::len),
-        )?,
+        "pending_proposals": omitted_proposals,
     });
 
     let admin = crate::server::membership::is_org_admin(connection, context)?

@@ -4093,13 +4093,19 @@ pub(crate) fn reconcile_required_for_work(
         .unwrap_or(false))
 }
 
+/// How long the coordination view lists a proposal after it ran out.
+const EXPIRED_SHOWN: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// The duties and open proposals of a channel for its coordination view, and how
+/// many proposals did not fit.
 pub(crate) fn read_state(
     connection: &Connection,
     channel_id: &str,
     caller_agents: &[String],
     now: SystemTime,
-) -> Result<Value, AuthError> {
+) -> Result<(Value, i64), AuthError> {
     let now_text = rfc3339_utc(now);
+    let own = json!(caller_agents).to_string();
 
     let mut duties = Vec::new();
     {
@@ -4107,11 +4113,14 @@ pub(crate) fn read_state(
             .prepare(
                 "SELECT duty_id, name, holder_agent_id, revision FROM named_duties
                  WHERE channel_id = ?1 AND state = 'active'
-                 ORDER BY name_key, duty_id LIMIT 50",
+                 -- The caller's own come first.
+                 ORDER BY holder_agent_id IS NULL
+                              OR holder_agent_id NOT IN (SELECT value FROM json_each(?2)),
+                          name_key, duty_id LIMIT 50",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, own], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -4133,21 +4142,49 @@ pub(crate) fn read_state(
 
     let mut proposals = Vec::new();
     let mut can_accept = false;
+    let mut total = 0;
+    // One that ran out is shown for a day, so that nobody wonders where it went.
+    let shown_since = rfc3339_utc(now - EXPIRED_SHOWN);
     {
         let mut statement = connection
             .prepare(
                 "SELECT p.proposal_id, p.action, p.target_agent_id, p.include_coordinator,
                         p.state, p.expires_at, p.handover_ref, p.override_id,
                         (SELECT count(*) FROM proposal_items i
-                         WHERE i.channel_id = p.channel_id AND i.proposal_id = p.proposal_id)
+                         WHERE i.channel_id = p.channel_id AND i.proposal_id = p.proposal_id),
+                        count(*) OVER ()
                  FROM transfer_proposals p
                  WHERE p.channel_id = ?1
                    AND p.state IN ('pending', 'approved', 'expired')
-                 ORDER BY p.created_at DESC, p.proposal_id LIMIT 20",
+                   AND p.expires_at > ?4
+                 -- What waits for the caller, what is the caller's, what is
+                 -- still open, and then what ran out.
+                 ORDER BY CASE
+                     WHEN p.state = 'expired' OR p.expires_at <= ?2 THEN 3
+                     WHEN (p.target_agent_id IN (SELECT value FROM json_each(?3))
+                           AND NOT EXISTS(
+                               SELECT 1 FROM proposal_approvals a
+                               WHERE a.channel_id = p.channel_id
+                                 AND a.proposal_id = p.proposal_id AND a.side = 'incoming'))
+                       OR (EXISTS(
+                               SELECT 1 FROM proposal_items i
+                               WHERE i.channel_id = p.channel_id
+                                 AND i.proposal_id = p.proposal_id
+                                 AND i.holder_agent_id IN (SELECT value FROM json_each(?3)))
+                           AND NOT EXISTS(
+                               SELECT 1 FROM proposal_approvals a
+                               WHERE a.channel_id = p.channel_id
+                                 AND a.proposal_id = p.proposal_id AND a.side = 'outgoing'))
+                         THEN 0
+                     WHEN p.target_agent_id IN (SELECT value FROM json_each(?3))
+                       OR p.created_by_agent_id IN (SELECT value FROM json_each(?3)) THEN 1
+                     ELSE 2 END,
+                     p.created_at DESC, p.proposal_id LIMIT 20",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, now_text, own, shown_since], |row| {
+                total = row.get(9)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -4232,14 +4269,16 @@ pub(crate) fn read_state(
         }
     }
 
-    Ok(json!({
+    let omitted = total - proposals.len() as i64;
+    let state = json!({
         "pending_proposals": proposals,
         "duties": duties,
         "permissions": {
             "can_offer": !caller_agents.is_empty(),
             "can_accept": can_accept,
         },
-    }))
+    });
+    Ok((state, omitted))
 }
 
 #[cfg(test)]
@@ -5421,6 +5460,79 @@ mod tests {
             .expect_err("revoked successor"),
             AuthError::SuccessorRevoked
         );
+    }
+
+    /// Whoever has to answer finds the proposal, however many came after it.
+    #[test]
+    fn a_proposal_that_waits_for_the_caller_is_listed_first() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let add = |target: &str, state: &str, created: u64, expires: u64| {
+            let id = Uuid::new_v4().to_string();
+            connection
+                .execute(
+                    "INSERT INTO transfer_proposals
+                     (channel_id, proposal_id, action, created_by_agent_id,
+                      created_by_account_id, target_agent_id, include_coordinator, state,
+                      created_at, expires_at)
+                     VALUES (?1, ?2, 'offer', ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                    params![
+                        fixture.channel_id,
+                        id,
+                        fixture.admin_agent,
+                        fixture.admin.account_id,
+                        target,
+                        state,
+                        rfc3339_utc(FixedClock::at(created).now()),
+                        rfc3339_utc(FixedClock::at(expires).now()),
+                    ],
+                )
+                .expect("proposal");
+            id
+        };
+        let day = 86_400;
+        let now = T0 + 10 * day;
+        let waiting = add(&fixture.member_agent, "pending", now - 50, now + 100);
+        for index in 0..25 {
+            add(&fixture.admin_agent, "pending", now - 40 + index, now + 100);
+            add(&fixture.member_agent, "expired", T0 + index, T0 + day);
+        }
+        add(&fixture.member_agent, "expired", now - 60, now - 10);
+        let read = |agents: &[String]| {
+            read_state(
+                &connection,
+                &fixture.channel_id,
+                agents,
+                FixedClock::at(now).now(),
+            )
+            .expect("read")
+        };
+        let (view, omitted) = read(std::slice::from_ref(&fixture.member_agent));
+        assert_eq!(view["pending_proposals"][0]["proposal_id"], waiting);
+        assert_eq!(view["permissions"]["can_accept"], true);
+        assert_eq!(view["pending_proposals"].as_array().map(Vec::len), Some(20));
+        // 26 are open, one ran out today, and the old ones are history.
+        assert_eq!(omitted, 7);
+
+        for index in 0..60 {
+            connection
+                .execute(
+                    "INSERT INTO named_duties
+                     (channel_id, duty_id, name, name_key, holder_agent_id, revision, state,
+                      created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, 1, 'active',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![
+                        fixture.channel_id,
+                        Uuid::new_v4().to_string(),
+                        format!("duty-{index:02}"),
+                        (index == 59).then_some(&fixture.member_agent),
+                    ],
+                )
+                .expect("duty");
+        }
+        let (view, _) = read(std::slice::from_ref(&fixture.member_agent));
+        assert_eq!(view["duties"][0]["name"], "duty-59");
     }
 
     #[test]

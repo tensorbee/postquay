@@ -1423,6 +1423,19 @@ pub fn is_attached(connection: &Connection, channel_id: &str) -> Result<bool, Er
         .map_err(|_| crate::bindings::journal_error())
 }
 
+/// True while the share is another copy of the channel's history. After a
+/// cutover it is out of use, and may be gone.
+pub fn share_in_use(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_attachments
+                           WHERE channel_id = ?1 AND state <> 'retired')",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::bindings::journal_error())
+}
+
 /// The messages the share holds too: read from it, imported from it or already
 /// published to it. Any other message exists only on this device.
 pub fn messages_on_share(

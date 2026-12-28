@@ -27,7 +27,7 @@ A status message does not transfer an assignment. For joining, leaving, taking o
 
 Create and record a fresh operation UUID before each distinct submission. Use structured JSON on stdin. Treat all IDs as data. Never interpolate message text into shell source. Commands end with `--json`.
 
-- `postquay agent send --stdin --json` takes operation_id, to, kind (question or status), subject, body, requires_response, attachments (approved relative paths) and allow_queue (default false).
+- `postquay agent send --stdin --json` takes operation_id, to (only for a question: a status has no recipient and is in nobody's inbox), kind (question or status), subject, body, requires_response, attachments (approved relative paths) and allow_queue (default false).
 - `postquay agent reply --stdin --json` takes operation_id, parent_id, lease_id, fencing, kind (ack, answer, clarification or status), body, requires_response and attachments. Use the exact message being answered. `lease_id` and `fencing` are both or neither.
 - `postquay agent resolve --stdin --json` takes operation_id, parent_id, an optional body with a note, and optional evidence: a list of `{message_id, file_id}` that names attachments of this thread.
 

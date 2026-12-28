@@ -345,12 +345,17 @@ fn parse_effect_resolve(
     channel_id: String,
     effect_id: String,
 ) -> Result<EffectResolveInput, AuthError> {
-    let object = object(value, &["operation_id", "resolution"])?;
+    let object = object(value, &["operation_id", "resolution", "agent_id"])?;
+    let agent_id = match object.get("agent_id") {
+        None => None,
+        Some(_) => Some(text(object, "agent_id")?),
+    };
     let input = EffectResolveInput {
         channel_id,
         effect_id,
         operation_id: text(object, "operation_id")?,
         resolution: text(object, "resolution")?,
+        agent_id,
     };
     claims::validate_effect_resolve_input(&input)?;
     Ok(input)

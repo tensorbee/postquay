@@ -683,3 +683,57 @@ fn a_key_connects_to_its_own_organisation() {
     let again = text(&script.run(&["here", "--yes"]));
     assert!(again.contains("Start your agent with"), "{again}");
 }
+
+/// Many projects have a folder with the same name.
+#[test]
+fn two_folders_with_one_name_are_two_agents() {
+    if !inside_disposable_keyring("two_folders_with_one_name_are_two_agents") {
+        return;
+    }
+    unlock_keyring();
+    let computer = Computer::new();
+    let place = private_tempdir();
+    let folder = |parent: &str| {
+        let path = place.path().join(parent).join("api");
+        fs::create_dir_all(&path).expect("folder");
+        path
+    };
+    let set_up = |path: &Path, more: &[&str]| {
+        text(&computer.run_in(path, &[&["here", "--yes"], more].concat(), ""))
+    };
+    let first = set_up(&folder("one"), &[]);
+    assert!(
+        first.contains("Ready: agent api in channel api."),
+        "{first}"
+    );
+    let second = set_up(&folder("two"), &[]);
+    assert!(second.contains("Ready: agent api-2 in"), "{second}");
+    let third = set_up(&folder("three"), &[]);
+    assert!(third.contains("Ready: agent api-3 in"), "{third}");
+    // Whoever names the agent means it, and is told what that does.
+    let same = set_up(&folder("four"), &["--agent", "api"]);
+    assert!(same.contains("Ready: agent api in"), "{same}");
+    assert!(same.contains("Both folders share its messages"), "{same}");
+    // A folder that was moved goes on as the agent it was.
+    fs::remove_dir_all(folder("four")).expect("gone");
+    fs::rename(folder("one"), place.path().join("one/old")).expect("move");
+    let moved = set_up(&folder("five"), &[]);
+    assert!(moved.contains("Ready: agent api in"), "{moved}");
+    let next = set_up(&folder("six"), &[]);
+    assert!(next.contains("Ready: agent api-4 in"), "{next}");
+
+    // Two agents in one folder: only a channel says which of them is meant.
+    let both = folder("both");
+    let path = both.to_str().expect("path");
+    for (channel, agent) in [("left", "x"), ("right", "y")] {
+        text(&computer.run(&["channel", "create", channel, "--agent", agent]));
+        text(&computer.run(&["bind", path, "--channel", channel, "--agent", agent]));
+    }
+    let unclear = computer.run_in(&both, &["here", "--agent", "x", "--yes"], "");
+    assert_eq!(error_code(&unclear), "ambiguous_binding");
+    let settled = set_up(&both, &["--channel", "left", "--agent", "x"]);
+    assert!(
+        settled.contains("Ready: agent x in channel left."),
+        "{settled}"
+    );
+}

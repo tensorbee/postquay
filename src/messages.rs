@@ -3224,6 +3224,16 @@ pub fn inbox(
     }))
 }
 
+/// Which messages `m` of a thread agent `?3` may read. `?4` says whether it
+/// takes part in the thread.
+const READABLE: &str = "(?4 OR CASE
+    WHEN (SELECT remote_channel_id FROM channels WHERE channel_id = m.channel_id) IS NOT NULL
+    THEN m.remote_seq >= (SELECT visible_from_seq FROM memberships
+                          WHERE channel_id = m.channel_id AND agent_id = ?3)
+    ELSE EXISTS(SELECT 1 FROM messages root
+                WHERE root.channel_id = m.channel_id AND root.thread_id = m.thread_id
+                  AND root.parent_id IS NULL AND root.recipient_agent_id IS NULL) END)";
+
 pub fn thread(
     connection: &Connection,
     context: &Context,
@@ -3243,22 +3253,33 @@ pub fn thread(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    if !participant {
-        return Err(unknown_thread());
-    }
+    // A shared channel is open to its members: whoever takes over work has to
+    // read it, and no message names them. What was sent before they may read is
+    // left out. On this computer alone, only what has no recipient is for all.
     let count: i64 = connection
         .query_row(
-            "SELECT count(*) FROM messages WHERE channel_id = ?1 AND thread_id = ?2",
-            params![&context.channel_id, &thread_id],
+            &format!(
+                "SELECT count(*) FROM messages m
+                 WHERE m.channel_id = ?1 AND m.thread_id = ?2 AND {READABLE}"
+            ),
+            params![
+                &context.channel_id,
+                &thread_id,
+                &context.agent_id,
+                participant
+            ],
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
+    if count == 0 {
+        return Err(unknown_thread());
+    }
     if count > MAX_THREAD as i64 {
         return Err(result_too_large());
     }
 
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT m.message_id, m.thread_id, m.parent_id,
                     s.display_name, r.display_name, m.kind, m.subject, m.body,
                     m.requires_response, m.created_at,
@@ -3272,12 +3293,18 @@ pub fn thread(
              LEFT JOIN memberships r ON r.channel_id = m.channel_id
                                     AND r.agent_id = m.recipient_agent_id
              WHERE m.channel_id = ?1 AND m.thread_id = ?2
-               AND m.event_sequence IS NOT NULL
-             ORDER BY m.event_sequence",
-        )
+               AND m.event_sequence IS NOT NULL AND {READABLE}
+             ORDER BY m.event_sequence"
+        ))
         .map_err(|_| journal_error())?;
+    let arguments = params![
+        &context.channel_id,
+        &thread_id,
+        &context.agent_id,
+        participant
+    ];
     let rows = statement
-        .query_map(params![&context.channel_id, &thread_id], |row| {
+        .query_map(arguments, |row| {
             Ok(json!({
                 "message_id": row.get::<_, String>(0)?,
                 "thread_id": row.get::<_, String>(1)?,
@@ -4331,6 +4358,100 @@ mod tests {
             assert!(waiting < 200, "{count}: waited for {waiting} steps");
             assert!(seen < 200, "{count}: last seen took {seen} steps");
         }
+    }
+
+    /// Whoever takes over work is named by no message, and has to read it.
+    #[test]
+    fn a_member_of_a_shared_channel_reads_threads_it_takes_no_part_in() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (mut context, _) = remote_fixture(&mut journal);
+        let connection = journal.connection();
+        let asked = context.agent_id.clone();
+        context.agent_id = Uuid::new_v4().to_string();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES ('{agent}', 'successor', '2026-01-01T00:00:00Z');
+                 INSERT INTO memberships
+                 (channel_id, agent_id, display_name, joined_at, visible_from_seq)
+                 VALUES ('{channel}', '{agent}', 'successor', '2026-01-01T00:00:00Z', 2);",
+                agent = context.agent_id,
+                channel = context.channel_id,
+            ))
+            .unwrap();
+        let thread_id = Uuid::new_v4().to_string();
+        for sequence in 1..=2 {
+            let id = if sequence == 1 {
+                thread_id.clone()
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      recipient_agent_id, kind, subject, body, created_at, remote_seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, '', 'synthetic', ?7, ?8)",
+                    params![
+                        &context.channel_id,
+                        &id,
+                        &thread_id,
+                        (sequence == 2).then_some(&thread_id),
+                        &asked,
+                        if sequence == 1 { "question" } else { "status" },
+                        "2026-01-01T00:00:00Z",
+                        sequence,
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &context.channel_id,
+                        sequence,
+                        Uuid::new_v4().to_string(),
+                        &asked,
+                        "2026-01-01T00:00:00Z",
+                        json!({"message_id": id}).to_string(),
+                    ],
+                )
+                .unwrap();
+        }
+        let read = |context: &Context| thread(connection, context, &thread_id);
+        // The first was sent before the successor may read.
+        assert_eq!(read(&context).unwrap()["count"], 1);
+        connection
+            .execute("UPDATE memberships SET visible_from_seq = 1", [])
+            .unwrap();
+        assert_eq!(read(&context).unwrap()["count"], 2);
+        connection
+            .execute("UPDATE memberships SET visible_from_seq = 3", [])
+            .unwrap();
+        assert_eq!(read(&context).unwrap_err().code, "unknown_thread");
+        // Whoever takes part reads all of it, as before.
+        let own = Context {
+            agent_id: asked.clone(),
+            ..context.clone()
+        };
+        assert_eq!(read(&own).unwrap()["count"], 2);
+
+        // In a channel of this computer only, a message for one agent stays
+        // with it, and one for nobody is for all.
+        connection
+            .execute(
+                "UPDATE channels SET profile_id = NULL, remote_channel_id = NULL",
+                [],
+            )
+            .unwrap();
+        assert_eq!(read(&context).unwrap_err().code, "unknown_thread");
+        connection
+            .execute("UPDATE messages SET recipient_agent_id = NULL", [])
+            .unwrap();
+        assert_eq!(read(&context).unwrap()["count"], 2);
     }
 
     #[test]

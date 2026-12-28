@@ -1,0 +1,558 @@
+{
+ "summary": "The web app, its server side and the terminal client are sound in what was read. The fix of WT19-01 holds, as do the other earlier fixes that were checked. One small defect remains: the reading position of a terminal view survives a successful leave or detach and is applied to the next view.",
+ "findings": [
+  {
+   "id": "WT20-01",
+   "title": "After leaving or detaching a channel from a scrolled view, the next terminal view opens scrolled down",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "UI/UX (terminal), state lifecycle",
+   "location": "src/tui.rs: LiveState::apply_action, arms `OperatorAction::Leave { .. } if outcome.ok` (about line 3896) and `OperatorAction::Detach { .. } if outcome.ok` (about 4302); LiveState::open_view (4557) and open_wake_view (5834); used in src/ui.rs view_card (682)",
+   "evidence": "`view_scroll` and `view_held` are set by PgUp/PgDn (tui.rs 4809-4820). They are cleared only by Esc in the view keys (4786), by Up/Down (view_held only, 4824/4829) and by the results of LifecyclePreview and HistoryPreview (3927, 3976). A successful Leave or Detach goes back to Channels without Esc and clears neither. open_view and open_wake_view reset `selection` but neither scroll field. view_card then uses `state.view_scroll.min(hidden)` whenever `view_held` is true, in place of the position of the marked line. PgDn in the Detach view sets the same fields from the cells `view_at`/`view_rows`, which still hold the size of the last view that used view_card.",
+   "reproduction": "Traced in the code, not run. In a 64x20 window, select a remote channel whose departure preview has more rows than fit. Press V, wait for the read, press PgDn (view_scroll > 0, view_held = true), Enter, type LEAVE, Enter. The view closes by itself. Select another remote channel and press C, H, T, V, W or `,`. If that view has more rows than fit, it opens scrolled down: its heading, and for T, V and W the first, marked line, can be above the window until Up, Down, PgUp or Esc is pressed.",
+   "root_cause": "The reading position belongs to one opened view but is reset where a view is closed with Esc, not where a view is opened. The two ways out that do not pass through Esc were missed.",
+   "impact": "Orientation only. The next view starts in the middle, and Space, T or Enter there act on a marked line that may not be on the screen. Typed confirmations still name what they change, and the title offers PgUp when the end is shown, so nothing is changed unseen.",
+   "recommendation": "Set `view_scroll = 0` and `view_held = false` where a view is opened: once at the top of open_view and in open_wake_view. That covers every way out, present and future.",
+   "tradeoffs": "None of note; two assignments in each of two functions.",
+   "effort": "small",
+   "regression_risk": "low",
+   "verification": "Unit test: open the Departure view with a long list, PgDn, apply a successful Leave outcome, open the Transfer or Wake view with a long list, and assert that `view_held` is false and that the first marked line is on the rendered screen. The same with a Detach outcome."
+  }
+ ],
+ "strengths": [
+  "Late results in the terminal are matched to the view, channel and request that asked for them, in one place (awaits).",
+  "Every change passes one gate for window size, stale data and unsettled outcomes, and confirmations name their target.",
+  "Browser changes need a CSRF token and an origin check, and a session opened from the computer can only look.",
+  "Loading, empty, refused and failed states are told apart in the web pages, with tests."
+ ],
+ "coverage": [
+  {
+   "module": "WT19-01",
+   "depth": "full",
+   "note": "Updates is drawn by view_card, scrolls and names the rows left; the test renders 64x20 and fails without scrolling. See WT20-01 for the reading position between views."
+  },
+  {
+   "module": "WT18-01",
+   "depth": "full",
+   "note": "Start, Stop and Bind pass profile.is_none() as the local flag in execute."
+  },
+  {
+   "module": "WT18-02",
+   "depth": "full",
+   "note": "view_card shows the remaining rows; the warnings are drawn in both the transfer and the leave confirmation; a_confirmation_names_what_it_changes checks the warning."
+  },
+  {
+   "module": "WT18-03",
+   "depth": "full",
+   "note": "A downgrade result opens no confirmation and names B; the test asserts both."
+  },
+  {
+   "module": "WT18-04",
+   "depth": "full",
+   "note": "clock() adds the year for other years; the unit test covers both cases."
+  },
+  {
+   "module": "WT17-01",
+   "depth": "full",
+   "note": "A channel with still_member true is kept."
+  },
+  {
+   "module": "WT17-02",
+   "depth": "full",
+   "note": "The preview's agent is shown as Leaves; asserted in the test."
+  },
+  {
+   "module": "WT17-03",
+   "depth": "full",
+   "note": "fileName() strips the bidi controls from link text and download name; the server header does too, each with a test."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "full",
+   "note": "The page shows attribution.agent, falling back to the sender; test read."
+  },
+  {
+   "module": "WT16-02",
+   "depth": "full",
+   "note": "Test in tests/web.rs read in part: other capitals sign in, another name gives 401."
+  },
+  {
+   "module": "WT15-01",
+   "depth": "full",
+   "note": "transfer_selection is cleared after an applied transition."
+  },
+  {
+   "module": "WT15-02",
+   "depth": "full",
+   "note": "Focus return logic of dialog.tsx present and coherent."
+  },
+  {
+   "module": "WT14-01",
+   "depth": "full",
+   "note": "As WT15-02."
+  },
+  {
+   "module": "WT13-02",
+   "depth": "full",
+   "note": "As WT15-02."
+  },
+  {
+   "module": "WT14-02",
+   "depth": "full",
+   "note": "Loading, empty and error are three states; test read."
+  },
+  {
+   "module": "WT14-03",
+   "depth": "full",
+   "note": "The mark is kept by ID through keep_transfer and position_of."
+  },
+  {
+   "module": "WT13-01",
+   "depth": "full",
+   "note": "Grant uses the marked member."
+  },
+  {
+   "module": "WT13-03",
+   "depth": "full",
+   "note": "UpdateApply carries the named version; its test is in tests/self_update.rs (located, body not read)."
+  },
+  {
+   "module": "WT13-04",
+   "depth": "full",
+   "note": "Refused and failed reads are told apart on Approve and Join."
+  },
+  {
+   "module": "WT12-01",
+   "depth": "full",
+   "note": "replaced_by/goes_on present and used."
+  },
+  {
+   "module": "WT11-01",
+   "depth": "full",
+   "note": "The page forgets who is signed in when it cannot be learnt."
+  },
+  {
+   "module": "WT11-02",
+   "depth": "full",
+   "note": "A question closes only itself."
+  },
+  {
+   "module": "WT10-01",
+   "depth": "full",
+   "note": "action_refused clears the apply and trim flags. I also traced F, S, L in quick succession in History: the queued policy read makes L busy, which clears the flag; only a gap below one 100 ms poll is left, so not reported."
+  },
+  {
+   "module": "WT10-02",
+   "depth": "full",
+   "note": "The waiting mark is cleared when the apply replaces the policy read; no test of its own, as recorded."
+  },
+  {
+   "module": "WT10-03",
+   "depth": "full",
+   "note": "PasskeyInstead present."
+  },
+  {
+   "module": "WT9-01",
+   "depth": "full",
+   "note": "action_refused resets each waiting view; test read, covers four views and the join form."
+  },
+  {
+   "module": "WT9-02",
+   "depth": "full",
+   "note": "Policy form keeps the basis it was opened with."
+  },
+  {
+   "module": "WT9-03",
+   "depth": "full",
+   "note": "Policy form re-read present."
+  },
+  {
+   "module": "WT9-04",
+   "depth": "full",
+   "note": "Policy form re-read present."
+  },
+  {
+   "module": "WT8-01",
+   "depth": "full",
+   "note": "is_where_asked guards late results by view and channel."
+  },
+  {
+   "module": "WT8-05",
+   "depth": "full",
+   "note": "Limited, scrolling channel list and agents in details; not measured in a browser."
+  },
+  {
+   "module": "WT8-06",
+   "depth": "full",
+   "note": "Stepping down as administrator is asked first."
+  },
+  {
+   "module": "WT7-06",
+   "depth": "full",
+   "note": "live.ts closes hidden streams and reports Connecting."
+  },
+  {
+   "module": "WT6-15",
+   "depth": "full",
+   "note": "As WT7-06."
+  },
+  {
+   "module": "WT7-08",
+   "depth": "full",
+   "note": "The dialog state is set again after a link is made."
+  },
+  {
+   "module": "WT6-03",
+   "depth": "full",
+   "note": "Confirmations name their target; test read."
+  },
+  {
+   "module": "WT6-04",
+   "depth": "full",
+   "note": "Lifecycle scrolls and shows the preview first; test read."
+  },
+  {
+   "module": "WT6-06",
+   "depth": "full",
+   "note": "The open conversation stays when another gets a message; test read."
+  },
+  {
+   "module": "WT6-11",
+   "depth": "full",
+   "note": "The notice after Esc says that the action goes on; test read."
+  },
+  {
+   "module": "WT6-12",
+   "depth": "full",
+   "note": "Q is refused during an update; test read."
+  },
+  {
+   "module": "WT6-08",
+   "depth": "full",
+   "note": "The end of a long notice is drawn at both sizes; test read."
+  },
+  {
+   "module": "WT6-13",
+   "depth": "full",
+   "note": "The test renders every view's key bar at 64x20."
+  },
+  {
+   "module": "WT5-03",
+   "depth": "full",
+   "note": "A deletion between two pages restarts the read; test read."
+  },
+  {
+   "module": "WT5-04",
+   "depth": "full",
+   "note": "The page catches up when the stream opens; test read."
+  },
+  {
+   "module": "WT5-05",
+   "depth": "full",
+   "note": "F is refused in a window that is too small; test read."
+  },
+  {
+   "module": "WT5-09",
+   "depth": "full",
+   "note": "isJob distinguishes a job from other approvals."
+  },
+  {
+   "module": "WT4-01",
+   "depth": "full",
+   "note": "One size limit, is_too_small."
+  },
+  {
+   "module": "WT4-02",
+   "depth": "full",
+   "note": "awaits matches every read and preview to its open view."
+  },
+  {
+   "module": "WT4-04",
+   "depth": "full",
+   "note": "Test read: the trim is submitted without a policy."
+  },
+  {
+   "module": "WT3-01",
+   "depth": "full",
+   "note": "server_channel_id is taken from remote_channel_id."
+  },
+  {
+   "module": "WT3-02",
+   "depth": "full",
+   "note": "awaits drops an unasked preview; test read."
+  },
+  {
+   "module": "WT3-03",
+   "depth": "full",
+   "note": "block_for checks the size for update and rollback; same test."
+  },
+  {
+   "module": "WT3-05",
+   "depth": "full",
+   "note": "Test read: the heading is there after a failed list."
+  },
+  {
+   "module": "WT2-06",
+   "depth": "full",
+   "note": "The __Host- cookie is read first."
+  },
+  {
+   "module": "WT2-08",
+   "depth": "full",
+   "note": "Test read: the first good read starts near the head."
+  },
+  {
+   "module": "WT2-09",
+   "depth": "full",
+   "note": "The guide names journal schema 20, which is SCHEMA_VERSION in src/journal.rs; server schema 18 was not compared with the source."
+  },
+  {
+   "module": "WT2-01",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT2-02",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT2-03",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT2-04",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT2-05",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT2-07",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT3-04",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT4-03",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT4-05",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-01",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-02",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-06",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-07",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-08",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-10",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT5-11",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-01",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-02",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-05",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-07",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-09",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-10",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-14",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-16",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT6-17",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-01",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-02",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-03",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-04",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-05",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-07",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT7-09",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT8-02",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT8-03",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "WT8-04",
+   "depth": "partial",
+   "note": "Verified again in earlier cycles. The production code of this area was read in full and showed no return of the defect; any test named in its row exists. I did not read the test body."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "full",
+   "note": "MessageView shows that a message is gone; test read, covers both reasons."
+  },
+  {
+   "module": "PQ-020",
+   "depth": "partial",
+   "note": "The mechanism is present in the current code; not exercised in a browser or terminal."
+  },
+  {
+   "module": "PQ-033",
+   "depth": "partial",
+   "note": "The mechanism is present in the current code; not exercised in a browser or terminal."
+  },
+  {
+   "module": "PQ-036",
+   "depth": "partial",
+   "note": "The mechanism is present in the current code; not exercised in a browser or terminal."
+  },
+  {
+   "module": "web/src (all non-test source)",
+   "depth": "full",
+   "note": "Read in full: main, lib, components, pages, styles, index.html, vite config, package.json."
+  },
+  {
+   "module": "web/src tests",
+   "depth": "partial",
+   "note": "pages.test.tsx in large part, utils.test.ts in full; the other test files by name only."
+  },
+  {
+   "module": "web/dist",
+   "depth": "not_read",
+   "note": "Only file sizes seen. It could not be compared with a build."
+  },
+  {
+   "module": "src/server/web/",
+   "depth": "full",
+   "note": "mod.rs and api.rs in full; sessions, passkeys and passwords without their tests; src/server/approvals.rs up to its tests."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "All non-test code read; of the tests about fifteen bodies."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "docs/guide/",
+   "depth": "partial",
+   "note": "Text of index.html read, except possibly its middle part on installing and agent use, which was shown cut. operator-reference.html read up to section 7.6. Keys, link lifetimes, password rules and page names agree with the code. Screens and images were not looked at."
+  },
+  {
+   "module": "Paths outward",
+   "depth": "partial",
+   "note": "Parts of src/server/stream.rs, error.rs, people.rs, sync.rs and src/threads.rs, as the pages use them."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source only (sed, grep, cat, and python3 to strip markup from the guides).",
+  "Searched for the regression tests named in the findings table for WT rows: all were found, three of them under tests/.",
+  "Checked that this report parses and has the fields of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no unit, browser, axe or terminal test. The finding was traced in code.",
+  "Colours, contrast, focus visibility, zoom and layout were not seen on a screen.",
+  "web/dist was not compared with a build of web/src.",
+  "Many test bodies were not read; see coverage."
+ ],
+ "release_blockers": []
+}
