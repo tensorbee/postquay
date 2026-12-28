@@ -1,0 +1,215 @@
+{
+ "summary": "The ten files of this half of the area are sound. Two P4 findings remain: a journal read error can still mark a good file as missing, which leaves LC28C-03 and LC29C-02 incomplete, and the P1 fix LC-002 has no test. Everything was judged by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC31B-01",
+   "title": "A failed journal read while choosing which file to check still records a good file as missing (LC28C-03 and LC29C-02 are incomplete)",
+   "category": "Reliability and recovery",
+   "location": "src/service.rs:5853-5871 attachment_to_check; src/service.rs:5879-5906 evidence_to_check; src/service.rs:5910-5917 checksum; the `None` branches at 6034, 6230 and 6311; deletion of the intact file at 6381",
+   "evidence": "Both functions that choose the files to hash read the row with `attachments::load_attachment(..).ok().flatten()?`, so a journal error yields no path. Nothing is hashed and the command goes on. `check_resolution_evidence` and `start_hydration` then read the same row again. When that read succeeds and the file is there, `checksum()` finds no entry for the path and answers `Ok(None)`, which its comment explains as 'One that was gone before was not read at all'. Each caller handles `None` by `mark_corrupt(.., MISSING_LOCAL_FILE, ..)`. No caller compares the missing entry with the file: `is_gone` was already false in `start_hydration`, and the local branch of `check_resolution_evidence` does not ask it.",
+   "reproduction": "By reading, not run. (1) A remote attachment is `verified` and its cache file is intact. (2) `agent attachment MESSAGE FILE`: the SELECT in `attachment_to_check` fails once (an I/O error of the journal). (3) `missing_checksums` is empty, so `start_hydration` runs; its own SELECT succeeds, `is_gone` is false and `checksum` returns `Ok(None)`. (4) The row becomes `corrupt` with `missing_local_file` and keeps its `cache_path`; the answer is `attachment_not_verified`, not retryable. (5) The next `agent attachment` takes the corrupt branch, removes the intact file and downloads it again. The same single failure in `evidence_to_check` marks a local spool file corrupt and refuses the resolution with `evidence_unverified`.",
+   "root_cause": "`checksum` uses one value, no entry, for two cases: the file was gone, and the file was never asked for because the journal could not be read. The earlier fixes separated the errors of the file system but not those of the journal.",
+   "impact": "A momentary read fault is reported as a damaged file. For a downloaded file the intact copy is deleted on the next try, which matters when the server is offline or no longer has it. A local file recovers at the next `agent attachment`, but the agent is told that its evidence is not valid instead of to try again. It needs a fault between two reads of the same row, so it is rare. No message is lost.",
+   "recommendation": "Let `attachment_to_check` and `evidence_to_check` return `Result` and answer with the journal error. In addition, let `checksum` return `Ok(None)` for a missing entry only when `is_gone(path)` is true, and `files_unread()` otherwise.",
+   "tradeoffs": "None of note: one more `try_exists` in a rare case.",
+   "verification": "A unit test that calls `start_hydration` and `check_resolution_evidence` with an intact file and an empty `sync_runtime.checksums`: the answer must be retryable and the row must stay `verified`. It fails today.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC31B-02",
+   "title": "No test holds the fix of LC-002, that a detach without --remove-cache keeps the downloaded files",
+   "category": "Testing",
+   "location": "src/bindings.rs:530-537 detach; tests/detach.rs:453 a_local_detach_persists_without_changing_remote_identity_or_history; tests/detach.rs:374 seed_cache",
+   "evidence": "The fix is right in the code: `channel_cache_files` is walked only `if cache_cleared`. `findings.md` says 'read in code, no test of its own', and that is still so. `seed_cache` is called only at tests/detach.rs:857, in the test that does remove the cache. The plain detach test counts messages and events and looks at no file. `bindings::detach` has one caller, in src/service.rs, and no unit test calls it.",
+   "reproduction": "By reading, not run: replace `if cache_cleared` at src/bindings.rs:531 by `if true`. No assertion in tests/detach.rs or in the tests of src/bindings.rs looks at a cache file after a detach without `--remove-cache`, so none can fail.",
+   "root_cause": "A P1 fix against the loss of local files was closed by reading alone, although the helper for the test exists.",
+   "impact": "A later change of the clean-up in `detach` could again delete every downloaded file of a channel while its rows still say `verified`, and no check would notice.",
+   "recommendation": "In the plain detach test call `seed_cache` before the detach. After stopping the service, which ends the file threads, assert that the attachment file is still there and its row is still `verified`.",
+   "tradeoffs": "None.",
+   "verification": "The extended test passes now and fails when the condition is taken out.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One eligibility function decides every clean-up, and a message without a confirmed server time is never eligible, which also protects messages that a restored server no longer has.",
+  "Rows are committed before files are removed, and a start sweeps files that nothing names.",
+  "Each migration is one transaction, and an unknown or incomplete schema is refused before anything is written.",
+  "The local socket checks the owner of the other side in both directions and bounds the time of a whole request.",
+  "The file pool is bounded, never holds a journal connection, and still removes files while it stops."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests partly read, all names listed."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Migrations 3, 7 to 14 and 20 read; upgrade test of schema 20 read, other test names listed. src/schema.sql and the other migrations not read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Read in full, with its tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Test names listed only."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Test names listed only."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests partly read."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Test names listed only."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Test names listed only."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Tests partly read."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Non-test code read in full. Windows is not supported in this release, so nothing is reported on it. For a later port: `create_pipe` allows 2 instances, while the service can hold many open connections."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only to follow calls: start, history commands, local policy, detach, checksums and downloads, tombstones, lifecycle answers."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Only the place of a message (`rowid`), holding, resubmitting and the membership marks."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Row changes and cache clean-up."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "State derivation."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Moving rows to quarantine."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Which messages the share holds."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Ending interrupted batches."
+  },
+  {
+   "module": "tests/detach.rs",
+   "depth": "partial",
+   "note": "Plain, discard, remove-cache and revoked-membership tests."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Fix right in the code; still without a test, see LC31B-02."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "`roster` returns origin and count in the right fields; `only_this_computers_agent_stands_for_a_remote_channel` checks both."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Quarantined rows are counted, exported and discarded; the test checks the export and the discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Service and client try the same folders in the same order; the test takes the name in /tmp and compares both sides."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "full",
+   "note": "File errors are told apart in `hash_file` and `read_chunk`; a journal error still ends in the same wrong mark, see LC31B-01."
+  },
+  {
+   "module": "LC29C-02",
+   "depth": "full",
+   "note": "`is_gone` and `try_exists` keep an error apart; the same remaining gap, see LC31B-01."
+  },
+  {
+   "module": "LC29C-01",
+   "depth": "partial",
+   "note": "`import_in_progress` ends a batch this service does not run, at all twelve callers; its test covers own, other and ended imports."
+  },
+  {
+   "module": "LC30B-01",
+   "depth": "full",
+   "note": "A message with a parent never stands alone, and `derive_state` without a root says open. The test has such an answer and would count two threads without the fix."
+  },
+  {
+   "module": "LC30-01",
+   "depth": "partial",
+   "note": "Schema 20 and the writers of `rowid` only: held rows move below the queue, new rows go behind both tables, a resubmit takes its old place. No VACUUM runs on the local journal. The sending rules in src/messages.rs were not reviewed."
+  },
+  {
+   "module": "LC30C-01",
+   "depth": "partial",
+   "note": "`at_start` stops the start for profiles, waiting messages, old shares, claims and effects (src/service.rs:438, 479, 563, 719, 720). The rest of the fix was not traced."
+  },
+  {
+   "module": "C30-OPS-001",
+   "depth": "partial",
+   "note": "Only the deletion in schema 20; the upgrade test keeps the own message and drops the other one."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "partial",
+   "note": "`messages_on_share` protects every thread with a message the share does not have; the scheduled clean-up uses the same facts."
+  },
+  {
+   "module": "LC28C-02, LC29C-04, LC30C-02, LC30D-01, LC30D-02, PQ-089",
+   "depth": "not_read",
+   "note": "Their fixes are in src/service.rs, src/messages.rs, src/legacy and src/claims.rs, outside this half of the area."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search in the checkout only",
+  "JSON parse and a check of required fields and enum values of this report"
+ ],
+ "limitations": [
+  "Nothing was built or run, by the rules of this pass, so both reproductions come from reading the code.",
+  "src/service.rs and src/messages.rs were read only where a call led there.",
+  "The results in evidence.md were read, not repeated. Windows code was read but cannot be judged as running."
+ ],
+ "release_blockers": []
+}

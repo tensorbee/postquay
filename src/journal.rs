@@ -1975,6 +1975,10 @@ mod tests {
                                                  created_at, updated_at)
                      SELECT channel_id, message_id, 'pending', 0, 'now', 'now'
                      FROM messages WHERE channel_id = 'old';
+                     PRAGMA ignore_check_constraints = ON;
+                     INSERT INTO channels (channel_id, generation, name, desired_state,
+                         observed_state, policy_revision, created_at, updated_at)
+                     VALUES ('c', 1, 'c', 'stopped', 'stopped', 0, 'now', 'now');
                      INSERT INTO held_drafts (channel_id, sender_agent_id, operation_id,
                          message_id, generation, digest, payload, reason, held_at)
                      VALUES ('c', 'a', 'b0000000-0000-4000-8000-000000000000',
@@ -2757,7 +2761,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_seven_held_drafts_accept_exactly_the_four_reasons() {
+    fn held_drafts_accept_exactly_the_documented_reasons() {
         let journal = Journal::open_in_memory().unwrap();
         let connection = journal.connection();
         let channel = uuid();
@@ -2779,6 +2783,9 @@ mod tests {
             "grant_revoked",
             "membership_revoked",
             "profile_logged_out",
+            "channel_detached",
+            "thread_retired",
+            "invalid_parent",
         ] {
             insert(reason).expect("documented reason");
         }
@@ -2787,7 +2794,7 @@ mod tests {
             "the CHECK rejects any other reason"
         );
         assert!(insert("").is_err());
-        assert_eq!(count(connection, "held_drafts"), 4);
+        assert_eq!(count(connection, "held_drafts"), 7);
     }
 
     #[test]

@@ -474,6 +474,14 @@ impl SyncRuntime {
         }
     }
 
+    /// Whether the queue said less than a second ago that this upload waits.
+    pub fn was_behind(&mut self, operation_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        self.upload_behind
+            .retain(|_, at| now < *at + std::time::Duration::from_secs(1));
+        self.upload_behind.contains_key(operation_id)
+    }
+
     /// Whether an older message of its conversation keeps this upload waiting.
     /// The queue is read for it once a second at most.
     pub fn is_behind(
@@ -481,10 +489,7 @@ impl SyncRuntime {
         connection: &Connection,
         operation: &crate::messages::PendingUploadOperation,
     ) -> bool {
-        let now = std::time::Instant::now();
-        self.upload_behind
-            .retain(|_, at| now < *at + std::time::Duration::from_secs(1));
-        if self.upload_behind.contains_key(&operation.operation_id) {
+        if self.was_behind(&operation.operation_id) {
             return true;
         }
         let behind = crate::messages::waits_behind(
@@ -496,7 +501,7 @@ impl SyncRuntime {
         .unwrap_or(true);
         if behind {
             self.upload_behind
-                .insert(operation.operation_id.clone(), now);
+                .insert(operation.operation_id.clone(), std::time::Instant::now());
         }
         behind
     }

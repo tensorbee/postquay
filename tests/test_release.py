@@ -55,6 +55,17 @@ class DownloadSiteTests(unittest.TestCase):
             self.assertTrue((pinned / "manifest.json").exists())
 
 
+    def test_only_a_pushed_tag_is_published(self):
+        # A manual run may be started on a tag as well, and is a rehearsal.
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        self.assertIn("\n  push:\n    tags: ['v[0-9]*']\n  workflow_dispatch:\n", workflow)
+        self.assertIn(
+            "environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}",
+            workflow,
+        )
+        publish = workflow.split("\n  publish:\n")[1].split("steps:")[0]
+        self.assertIn("if: github.event_name == 'push'\n", publish)
+
     @unittest.skipIf(os.name == "nt", "the site is published from Linux")
     def test_a_publication_that_stopped_after_the_push_can_go_on(self):
         lines = (ROOT / ".github" / "workflows" / "release.yml").read_text().splitlines()

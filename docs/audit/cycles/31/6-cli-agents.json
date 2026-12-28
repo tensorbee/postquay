@@ -1,0 +1,89 @@
+{
+  "summary": "Pass 6 (CLI and agents) of cycle 31, by reading only. The fixes still pending review in this area look right in the current code. Two things still need a change. The coordinator role can become impossible to release for its holder, because no client ever takes a new role lease. A service that is killed while it works on a change is reported as invalid input, without the operation ID.",
+  "findings": [
+    {
+      "id": "CLI31-001",
+      "title": "A coordinator that was granted the role, or whose session was renewed, can never release it",
+      "severity": "P2",
+      "category": "agent integration",
+      "location": "src/workers.rs:3439-3464 (coordination_transition, release); src/server/coordination.rs:1098-1101 (release), 1180-1290 (grant), 1370 onwards (lease); src/tui.rs:5553",
+      "evidence": "The server refuses a release without an active role lease (LeaseSuperseded), and the worker refuses it before that when the coordination view has no lease. A lease is created in three places only: a self-service request, a transfer whose target has a live session, and POST /v1/channels/{id}/coordination/lease. grant() sets the holder and creates no lease. A heartbeat only extends a live lease and ends an expired one, and ending a session ends its lease. docs/coordination.md section 'Resume safely' says that the holder re-acquires through POST .../coordination/lease. No client does: coordination_action is called with the actions of coordination_transition (request, release, acknowledge), with grant and with policy, never with lease. A search of src finds the lease path only in the server; the only callers are tests/server_transfers.rs and tests/server_leave.rs, which post to it directly.",
+      "reproduction": "Traced in code, not run. Way 1: in a remote channel without a coordinator, an admin's agent runs `postquay agent coordination grant AGENT_ID --json`. AGENT_ID then runs `postquay agent transition release --json`: `lease_superseded`, each time. Way 2: an agent takes the role with `transition request`, and its computer sleeps for more than 300 seconds. The server treats the session as offline, the client opens a new one, and the role stays with the agent without a lease. `transition release` is refused from then on. In the terminal view the release key answers that only the holder with a live lease can release. Requesting or granting the role again is refused with `coordinator_held`.",
+      "root_cause": "The server's route for a new role lease was never connected to a client, although grant and session renewal depend on it.",
+      "impact": "The documented way to give the role up without a successor (coordinator skill, docs/agents.md, help text) fails permanently after an admin grant or an ordinary laptop sleep. The message is about a claim and a newer fencing number, so it does not tell the agent what to do. The holder can still offer the role to another agent or leave the channel, and an administrator can override, but the role cannot simply be made vacant.",
+      "recommendation": "In coordination_transition for `release`, when the view names this agent as holder and shows no live lease, first acquire one with action `lease` (its own operation ID, the current session, holder and revision), then release with the lease_id and fencing it returns. Keep `coordinator_lease_conflict` when another device holds the live lease. Let the terminal view offer release to a holder without a lease as well.",
+      "tradeoffs": "One more request in this case. The server already enforces that one device acts at a time, so authority does not widen. Letting the server release without a lease would be simpler but would drop the fencing rule.",
+      "effort": "small",
+      "regression_risk": "low",
+      "confidence": "high",
+      "status": "confirmed",
+      "verification": "Two tests against a real test server: grant the role to an agent, then `agent transition release` succeeds; take the role, let the session go past 300 seconds, then release succeeds. Also a test that a second device of the same agent still gets `coordinator_lease_conflict` while the first one's lease lives. The existing test in tests/coordination.rs releases directly after a request, so it cannot see this."
+    },
+    {
+      "id": "CLI31-002",
+      "title": "When the service is killed during a change, the command reports invalid input and no operation ID",
+      "severity": "P4",
+      "category": "CLI contract",
+      "location": "src/service.rs:3307-3310 (request_at_with); src/cli.rs:5654-5656 (service_error_body); src/domain.rs exit_code_for (default)",
+      "evidence": "After the whole request was sent, a line that closes without an answer becomes ServiceError::Io, which prints `io_error`, `retryable: false`, 'Local service I/O failed.' without operation_id. `io_error` is not in the exit table, so it exits 2, documented as invalid input or a refused operation. The operation_id is in scope in request_at_with, and the read timeout a few lines above does pass it on through ClientTimeout. docs/agents.md says that an uncertain mutation carries operation_id. A normal stop is not affected: the service loop answers all pending commands with cut_off().",
+      "reproduction": "Traced in code, not run. An agent runs `postquay agent claim MESSAGE_ID --json` without stdin, so the command line makes the operation ID. The service is killed (SIGKILL, out of memory, panic) after it handed the claim to its worker and before it answered. The server may have committed the claim. The command prints `io_error` with exit 2 and does not name the operation ID it made. The same holds for `agent send`, where the caller chose the ID.",
+      "root_cause": "The comment at the empty answer assumes that the service ended before it took the request. The client cannot know that.",
+      "impact": "Rare, since it needs a crash. The caller is told that the input was wrong while the change may have happened, and for claim, renew and release it cannot look up the receipt because the ID was never shown.",
+      "recommendation": "For a command that carries an operation_id, report a line that broke after the request was sent as an uncertain outcome (exit 7) with that operation_id. For other commands use a code with exit 4 that says the service ended. Keep the result recognisable for service_answers() in src/cli/onboard.rs, which counts ServiceError::Io as not running.",
+      "tradeoffs": "Some requests that were never begun will be called uncertain. That costs one receipt lookup and is the safe side.",
+      "effort": "small",
+      "regression_risk": "low",
+      "confidence": "medium",
+      "status": "confirmed",
+      "verification": "Extend a_line_closed_without_an_answer_is_a_broken_one with a request that carries an operation_id and assert that the printed error has the ID and exits 7, and that a snapshot request still counts as not running."
+    }
+  ],
+  "strengths": [
+    "Operator commands are refused inside an agent session at one place, and there is one exit-code table for errors found by the command line and by the service.",
+    "A service that stops normally answers every pending command, says when a change may have happened and gives the operation ID.",
+    "Skills are installed with a digest per file, checked before anything is written, and uninstall removes only files that still match."
+  ],
+  "coverage": [
+    {"module": "CLI28-002", "depth": "full", "note": "service_answers() counts service_unavailable, Unavailable and Io as not running, and ensure_service waits for the new service. Looks fixed. Depends on timing; not run."},
+    {"module": "CLI29-001", "depth": "full", "note": "An empty answer is ServiceError::Io, which service_answers() counts as not running. Its test drops an accepted call; by reading, it would fail without the check because an empty buffer would become a Protocol error. Fixed. See CLI31-002 for what the same error tells other commands."},
+    {"module": "CLI30-001", "depth": "full", "note": "The example takes the role with transition request, then offers it alone, then accepts. The field shapes agree with the service and the server validation, and self_request is on by default in schema 009. Fixed. Text only, no test."},
+    {"module": "CLI-001", "depth": "partial", "note": "device, agent rename and agent assign are refused in a session. The named test was not opened."},
+    {"module": "CLI-002", "depth": "partial", "note": "The query, the row types and the destructuring in bindings::roster agree in order: origin, then binding_count. The named test was not opened."},
+    {"module": "CLI-003", "depth": "partial", "note": "The coordinator skill no longer names join commands; its commands were compared with the code. The body of the named test was not read."},
+    {"module": "CLI-004", "depth": "partial", "note": "managed_roots chooses only roots in the manifest. The named test was not opened."},
+    {"module": "CLI-005", "depth": "partial", "note": "self update --json without --yes answers confirmation_required. No test of its own, as recorded."},
+    {"module": "CLI-006", "depth": "partial", "note": "One table, domain::exit_code_for. The named test was not opened."},
+    {"module": "CLI-007", "depth": "partial", "note": "run passes the current folder to the program. The named test was not opened."},
+    {"module": "CLI-008", "depth": "partial", "note": "A malformed ID answers invalid_payload. The test was not opened."},
+    {"module": "CLI-009", "depth": "partial", "note": "Duplicate flags and flags used as values are refused, and arguments of the launched program are kept apart. The named test was not opened."},
+    {"module": "CLI-010", "depth": "partial", "note": "checked_profiles waits only for refused sign-ins. No test of its own, as recorded."},
+    {"module": "CLI-011", "depth": "partial", "note": "Input that is too long gives input_too_large. No test of its own, as recorded."},
+    {"module": "CLI-012", "depth": "partial", "note": "The approval link parsing was read. The documents were read as listed below."},
+    {"module": "src/main.rs", "depth": "full", "note": "Read."},
+    {"module": "src/cli.rs", "depth": "partial", "note": "Code before the tests read, including the help text, except small gaps at about 2930-2940 and 5800-5840. The tests from line 6664 were not read."},
+    {"module": "src/cli/onboard.rs", "depth": "full", "note": "Read."},
+    {"module": "src/cli/server_admin.rs", "depth": "full", "note": "Read."},
+    {"module": "src/skills.rs", "depth": "partial", "note": "Lines 1-1330 read; the end of the diff code and the tests not."},
+    {"module": "src/contract.rs", "depth": "partial", "note": "Lines 1-330 read."},
+    {"module": "src/session.rs", "depth": "partial", "note": "Lines 1-1010 read."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Client request path, service loop, accept loop, shutdown, session, receipt, reply and coordination commands read. Most of the file was not."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Coordination actions, recovery of mutations and session renewal read."},
+    {"module": "src/server/coordination.rs, src/server/transitions.rs, src/server/sessions.rs", "depth": "partial", "note": "Request, release, grant, lease, moving the role, heartbeat, and the validation and preview of transitions read."},
+    {"module": "src/tui.rs", "depth": "skimmed", "note": "Only the coordinator view and the release key."},
+    {"module": "skills/", "depth": "full", "note": "Both SKILL.md files and both openai.yaml files read."},
+    {"module": "prompts/README.md, README.md", "depth": "full", "note": "Read."},
+    {"module": "docs/agents.md", "depth": "partial", "note": "Nearly all read; a small part about attachments may have been missed between two reads."},
+    {"module": "docs/guide/", "depth": "partial", "note": "Text of operator-reference.html and index.html read without the markup; a few lines around the join of two reads may have been missed."},
+    {"module": "docs/coordination.md", "depth": "partial", "note": "Only the parts about the role, its lease and the agent commands."}
+  ],
+  "checks_run": [
+    "Reading and text search only (sed, grep, cat, ls), and one check that this report parses."
+  ],
+  "limitations": [
+    "Nothing was built, run or tested, as the brief requires. Both findings are traced in code, not reproduced.",
+    "Most regression tests named for CLI-001 to CLI-012 were not opened, so whether they can fail was not judged.",
+    "review-context/changes.diff and baseline.md were not read; evidence.md and coverage.md were only partly seen.",
+    "One search printed more than fits, and the tool saved that output, lines of findings.md and documents under review, in its own folder in the home directory. The saved file was not opened; the search was repeated more narrowly."
+  ],
+  "release_blockers": []
+}

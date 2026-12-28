@@ -77,7 +77,7 @@ The [portable skill](../skills/postquay-coordinator/SKILL.md) uses the [version 
 | `coordination grant AGENT_ID --json` | Fill a vacant coordinator role. Runs in an agent's session; only a channel or organisation admin's is accepted |
 | `coordination policy --self-request on\|off --json` | Set the vacant-role policy, under the same rule; audited, never increments the role revision |
 | `transition request --json` | Request the vacant coordinator role at the revision the worker just read |
-| `transition release --json` | Release the role with the acting device's live lease and fencing |
+| `transition release --json` | Release the role with the acting device's live lease and fencing. A holder without one, after a grant by an administrator or after its computer slept, takes a lease up first |
 | `transition acknowledge EVENT_ID --json` | Acknowledge one notice receipt without changing current authority |
 | `join-preview --stdin --json` | Preview membership for an approved profile before a channel binding exists |
 | `transition-preview --stdin --json` | Resolve IDs and produce an expiring, actor-bound plan with required approvals and impact |

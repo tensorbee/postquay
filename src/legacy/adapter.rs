@@ -298,6 +298,20 @@ pub enum Event {
     },
 }
 
+impl Event {
+    pub fn channel_id(&self) -> &str {
+        match self {
+            Self::Scanned { channel_id, .. }
+            | Self::Ingested { channel_id, .. }
+            | Self::Problem { channel_id, .. }
+            | Self::Published { channel_id, .. }
+            | Self::PublishFailed { channel_id, .. }
+            | Self::Frozen { channel_id, .. }
+            | Self::Resumed { channel_id } => channel_id,
+        }
+    }
+}
+
 /// One start request built from the stored attachment row.
 #[derive(Clone, Debug)]
 pub struct StartRequest {
@@ -542,6 +556,11 @@ impl LegacyRuntime {
     pub fn try_event(&self) -> Option<Event> {
         let kept = self.kept.borrow_mut().pop_front();
         kept.or_else(|| self.events.as_ref()?.try_recv().ok())
+    }
+
+    /// These could not be written. They come first the next time.
+    pub fn keep(&self, events: Vec<Event>) {
+        self.kept.borrow_mut().extend(events);
     }
 
     pub fn shutdown(&mut self) {
@@ -927,6 +946,13 @@ fn freeze(
     });
 }
 
+/// The service shows the last problem of a channel, and forgets it with the next
+/// thing that went well. One that is still there is told again.
+fn tell_problems_again(adapter: &mut Adapter) {
+    adapter.last_problem.clear();
+    adapter.invalid_names_reported = 0;
+}
+
 /// Look for new messages of the peer. It answers false when it left some of them
 /// for a command that waits; the ones it read are told.
 fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize) -> bool {
@@ -934,6 +960,7 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize
         if probe(adapter).is_ok() {
             adapter.frozen = None;
             adapter.next_publish_attempt = Instant::now();
+            tell_problems_again(adapter);
             let _ = events.send(Event::Resumed {
                 channel_id: adapter.channel_id.clone(),
             });
@@ -1034,6 +1061,7 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize
                 .cmp(&right.created_at)
                 .then_with(|| left.message_id.cmp(&right.message_id))
         });
+        tell_problems_again(adapter);
         let _ = events.send(Event::Ingested {
             channel_id: adapter.channel_id.clone(),
             records,
@@ -1307,6 +1335,7 @@ fn process_publishes(
         if waiting.load(Ordering::SeqCst) > 0 {
             return false;
         }
+        tell_problems_again(adapter);
         match publish_one(adapter, &job) {
             Ok(()) => {
                 adapter.publishes.pop_front();
@@ -3407,6 +3436,26 @@ mod tests {
         fs::remove_dir(&peer).expect("removed");
         fs::write(&peer, b"").expect("not a folder again");
         assert_eq!(round(), ["unreadable_role_dir"]);
+        assert_eq!(round(), [""; 0]);
+        // What became of an own message takes its place, so it is told again.
+        adapter.publishes.push_back(PublishJob {
+            message_id: MESSAGE.to_owned(),
+            ..PublishJob::default()
+        });
+        assert!(process_publishes(
+            &mut adapter,
+            &events,
+            &AtomicUsize::new(0)
+        ));
+        assert!(receiver.try_iter().count() > 0);
+        assert!(scan(&mut adapter, &events, &AtomicUsize::new(0)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Problem {
+                code: "unreadable_role_dir",
+                ..
+            })
+        ));
     }
 
     fn test_adapter(share: &Path, role: &str, peer_role: &'static str) -> Adapter {

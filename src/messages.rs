@@ -1937,7 +1937,10 @@ pub fn hold_draft(
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, reason)?;
     // The other reasons bar the whole channel or profile anyway.
-    if matches!(reason, "thread_retired" | "membership_revoked") {
+    if matches!(
+        reason,
+        "thread_retired" | "membership_revoked" | "invalid_parent"
+    ) {
         let mut held = HashSet::from([entry.message_id.clone()]);
         for answer in channel_queue_entries(&transaction, &entry.channel_id)? {
             hold_answer(&transaction, &answer, &mut held, reason)?;
@@ -2337,22 +2340,24 @@ fn mark_membership_revoked(
     Ok(())
 }
 
-/// Every queued or uncertain row for one channel, for the departure hold.
+/// The `+` makes SQLite look for the few that wait, not through all that was ever
+/// sent there.
+const WAITING_OF_CHANNEL: &str = "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
+        o.sender_agent_id, o.operation_id, o.message_id, o.generation,
+        o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
+        o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
+ FROM outbox o
+ JOIN channels c ON c.channel_id = o.channel_id
+ WHERE +o.channel_id = ?1 AND o.state IN ('queued','uncertain')
+ ORDER BY o.rowid";
+
+/// Every queued or uncertain row for one channel.
 pub fn channel_queue_entries(
     connection: &Connection,
     channel_id: &str,
 ) -> Result<Vec<QueueEntry>, ErrorBody> {
     let mut statement = connection
-        .prepare(
-            "SELECT o.channel_id, c.remote_channel_id, c.profile_id,
-                    o.sender_agent_id, o.operation_id, o.message_id, o.generation,
-                    o.digest, o.staged_files, o.payload, o.allow_queue, o.state,
-                    o.queued_at, o.expires_at, o.uncertain_since, o.remote_seq
-             FROM outbox o
-             JOIN channels c ON c.channel_id = o.channel_id
-             WHERE o.channel_id = ?1 AND o.state IN ('queued','uncertain')
-             ORDER BY o.rowid",
-        )
+        .prepare(WAITING_OF_CHANNEL)
         .map_err(|_| journal_error())?;
     let rows = statement
         .query_map(params![channel_id], |row| {
@@ -3085,7 +3090,7 @@ pub fn refuse_before_older(
             return Err(ErrorBody::new(
                 "not_resubmittable",
                 false,
-                "An older message of this conversation is held too. Resubmit or discard that one first; its operation ID is in the details.",
+                "An older message of this conversation is held too. Resubmit that one first; its operation ID is in the details. If you discard it, the answers to it cannot be sent any more.",
             )
             .with_details(json!({ "operation_id": operation_id })));
         }
@@ -6170,6 +6175,39 @@ mod tests {
         assert_eq!(queued(&journal), [zero, one, two, other, next]);
     }
 
+    /// The server never got what the first of these answers.
+    #[test]
+    fn what_follows_a_refused_answer_is_kept_with_it() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let mut parent = None;
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let mut fields = send_fields(&Uuid::new_v4().to_string(), true, "synthetic");
+            let stored = if let Some(parent) = parent.take() {
+                fields.remove("to");
+                fields.insert("parent_id".into(), json!(parent));
+                fields.insert("kind".into(), json!("status"));
+                fields.insert("subject".into(), json!("working"));
+                fields.insert("requires_response".into(), json!(false));
+                reply_remote(journal.connection_mut(), &context, &fields).unwrap()
+            } else {
+                send_remote(journal.connection_mut(), &context, &fields).unwrap()
+            };
+            parent = Some(stored.message_id);
+            sent.push(stored.operation_id);
+        }
+        let entry = queue_entry(journal.connection(), &sent[1]).unwrap();
+        hold_draft(journal.connection_mut(), &entry.unwrap(), "invalid_parent").unwrap();
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        let held: Vec<_> = listed["held"].as_array().unwrap().iter().collect();
+        assert_eq!(held.len(), 2);
+        for (row, operation_id) in held.iter().zip(&sent[1..]) {
+            assert_eq!(row["operation_id"], json!(operation_id));
+            assert_eq!(row["reason"], "invalid_parent");
+        }
+    }
+
     /// A trim on the server names messages, and an answer to one that was not sent
     /// yet belongs to the same conversation.
     #[test]
@@ -7292,6 +7330,26 @@ mod tests {
             wrong
                 .description
                 .contains("`allow_queue` must be true or false")
+        );
+    }
+
+    /// What was sent long ago stays in this table.
+    #[test]
+    fn what_waits_is_found_without_reading_what_was_sent() {
+        let journal = crate::journal::Journal::open_in_memory().unwrap();
+        let connection = journal.connection();
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {WAITING_OF_CHANNEL}"))
+            .unwrap();
+        let plan: Vec<String> = statement
+            .query_map(["channel"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("outbox_due (state=?)")),
+            "{plan:?}"
         );
     }
 }

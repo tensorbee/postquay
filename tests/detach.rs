@@ -459,6 +459,7 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
         seed_profile(&connection);
         seed_channel(&connection, true, "pilot");
         seed_message(&connection, CHANNEL_ID, MESSAGE_ID);
+        seed_cache(&connection, &home_a, CHANNEL_ID, MESSAGE_ID);
     }
     let guard_b = start(&home_b);
     {
@@ -514,6 +515,13 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
     assert_eq!(cursor, 5);
 
     stop(&home_a, guard_a);
+    // Nobody asked to remove the files, and the service ended its file work.
+    let cached = home_a
+        .join("cache/attachments")
+        .join(CHANNEL_ID)
+        .join(MESSAGE_ID)
+        .join("1");
+    assert!(cached.exists(), "a downloaded file stays");
     let guard_a = start(&home_a);
     let list = ok(&home_a, &["channel", "list", "--all"]);
     let channel = list["data"]["channels"]

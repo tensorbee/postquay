@@ -487,6 +487,17 @@ fn insert_channel(
         }
     }
 
+    // Before the limit: a full organisation can still be asked for this one.
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE org_id = ?1 AND name = ?2)",
+            params![context.org.org_id, input.name],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if exists {
+        return Err(AuthError::ChannelExists);
+    }
     let channels: i64 = transaction
         .query_row(
             "SELECT count(*) FROM channels WHERE org_id = ?1",
@@ -2520,6 +2531,14 @@ mod tests {
             .expect_err("org limit"),
             AuthError::OrgLimit
         );
+        // One that is there already takes no place.
+        let existing = CreateChannelInput {
+            join_existing: true,
+            operation_id: None,
+            ..create_input(&open.channel.name, "late")
+        };
+        let joined = create_channel(&mut connection, &fixture.member, &existing, now(1_300));
+        assert_eq!(joined.expect("joined").channel.channel_id, *channel_id);
     }
 
     #[test]

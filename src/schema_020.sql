@@ -23,6 +23,9 @@
 -- that place while it is set aside in `held_drafts`, so the two tables must not
 -- use a number twice. What was set aside before is older than what still waits.
 --
+-- `held_drafts` is made again for that, for the same mark as on the send, and to
+-- accept an answer whose question the server never got.
+--
 -- Only messages of the own role go to the old share. One of the other role that
 -- was queued for it would make the share invalid.
 --
@@ -80,10 +83,6 @@ CREATE INDEX outbox_by_operation ON outbox(operation_id);
 ALTER TABLE outbox ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
     CHECK(may_have_arrived IN (0, 1));
 
--- The same mark for a draft that was held after that.
-ALTER TABLE held_drafts ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
-    CHECK(may_have_arrived IN (0, 1));
-
 -- The same for a message set aside for good.
 ALTER TABLE sync_quarantine ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
     CHECK(may_have_arrived IN (0, 1));
@@ -134,8 +133,34 @@ WHERE staged_files <> '[]'
                  AND m.message_id = outbox.message_id
                  AND m.evicted_at IS NOT NULL)));
 
-UPDATE held_drafts
-SET rowid = rowid - 1 - (SELECT MAX(rowid) FROM held_drafts);
+CREATE TABLE held_drafts_new (
+    channel_id TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
+    sender_agent_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL CHECK(length(operation_id) = 36),
+    message_id TEXT NOT NULL CHECK(length(message_id) = 36),
+    generation INTEGER NOT NULL CHECK(generation >= 1),
+    digest TEXT NOT NULL, payload TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN
+        ('stale_generation','grant_revoked','membership_revoked','profile_logged_out',
+         'channel_detached','thread_retired','invalid_parent')),
+    held_at TEXT NOT NULL,
+    may_have_arrived INTEGER NOT NULL DEFAULT 0 CHECK(may_have_arrived IN (0, 1)),
+    PRIMARY KEY (channel_id, sender_agent_id, operation_id)
+) STRICT;
+
+INSERT INTO held_drafts_new
+    (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+     digest, payload, reason, held_at)
+SELECT rowid - 1 - (SELECT MAX(rowid) FROM held_drafts),
+       channel_id, sender_agent_id, operation_id, message_id, generation,
+       digest, payload, reason, held_at
+FROM held_drafts;
+
+DROP TABLE held_drafts;
+
+ALTER TABLE held_drafts_new RENAME TO held_drafts;
+
+CREATE INDEX held_drafts_by_channel ON held_drafts(channel_id, held_at);
 
 DELETE FROM legacy_publish
 WHERE state IN ('pending', 'held')

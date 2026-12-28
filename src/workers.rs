@@ -3440,11 +3440,32 @@ fn coordination_transition(
             let holder = state
                 .pointer("/coordinator/holder_agent_id")
                 .and_then(Value::as_str)
+                .filter(|holder| *holder == agent_id)
                 .ok_or_else(|| WorkerFailure::Remote("not_coordinator".to_owned()))?;
-            let lease = state
-                .get("lease")
-                .filter(|lease| !lease.is_null())
-                .ok_or_else(|| WorkerFailure::Remote("lease_superseded".to_owned()))?;
+            // A holder has no lease after a grant by an administrator, or once
+            // its computer slept. The server gives one to its present session.
+            let taken_up;
+            let lease = match state.get("lease").filter(|lease| !lease.is_null()) {
+                Some(lease) => lease,
+                None => {
+                    let body = serde_json::json!({
+                        "operation_id": uuid::Uuid::new_v4().to_string(),
+                        "session_id": session_id,
+                        "holder_agent_id": holder,
+                        "revision": revision,
+                    });
+                    taken_up = remote_body(cache, identity, store, remote, |token| {
+                        remote.coordination_action(
+                            &identity.origin,
+                            token,
+                            channel_id,
+                            "lease",
+                            &body,
+                        )
+                    })?;
+                    &taken_up
+                }
+            };
             let lease_id = lease
                 .get("lease_id")
                 .and_then(Value::as_str)
@@ -4669,49 +4690,19 @@ fn claim_lease(
 /// as the local reason, because archive always advances the generation and local
 /// schema 11 has no archive reason (F-040).
 pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool)> {
-    match failure {
-        WorkerFailure::GrantRevoked => Some(("grant_revoked", true)),
-        WorkerFailure::Remote(code) if code == "account_disabled" => Some(("grant_revoked", true)),
-        WorkerFailure::Remote(code)
-            if matches!(
-                code.as_str(),
-                "membership_revoked" | "not_found" | "thread_retired"
-            ) =>
-        {
-            Some((
-                if code == "thread_retired" {
-                    "thread_retired"
-                } else {
-                    "membership_revoked"
-                },
-                false,
-            ))
-        }
-        WorkerFailure::RemoteDetailed { code, .. }
-            if matches!(
-                code.as_str(),
-                "membership_revoked" | "not_found" | "thread_retired"
-            ) =>
-        {
-            Some((
-                if code == "thread_retired" {
-                    "thread_retired"
-                } else {
-                    "membership_revoked"
-                },
-                false,
-            ))
-        }
-        WorkerFailure::Remote(code)
-            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
-        {
-            Some(("stale_generation", false))
-        }
-        WorkerFailure::RemoteDetailed { code, .. }
-            if matches!(code.as_str(), "stale_generation" | "channel_not_open") =>
-        {
-            Some(("stale_generation", false))
-        }
+    let code = match failure {
+        WorkerFailure::GrantRevoked => return Some(("grant_revoked", true)),
+        WorkerFailure::Remote(code) | WorkerFailure::RemoteDetailed { code, .. } => code,
+        _ => return None,
+    };
+    match code.as_str() {
+        "account_disabled" => Some(("grant_revoked", true)),
+        "membership_revoked" | "not_found" => Some(("membership_revoked", false)),
+        "thread_retired" => Some(("thread_retired", false)),
+        // What it answers was discarded, expired or refused before it was sent.
+        // That is no reason to lose the text of the answer.
+        "invalid_parent" => Some(("invalid_parent", false)),
+        "stale_generation" | "channel_not_open" => Some(("stale_generation", false)),
         _ => None,
     }
 }
@@ -4791,8 +4782,8 @@ impl Blocked {
         } else if reason == "membership_revoked" {
             self.agents
                 .insert((channel_id.clone(), agent_id.to_owned()), reason);
-        } else if reason != "thread_retired" {
-            // Another conversation of the channel is not affected by that one.
+        } else if !matches!(reason, "thread_retired" | "invalid_parent") {
+            // Another conversation of the channel is not affected by those two.
             self.channels.insert(channel_id.clone(), reason);
             if archived {
                 self.archived.insert(channel_id.clone());
@@ -4845,6 +4836,8 @@ fn read_thread(
 const QUEUE_PASS: Duration = Duration::from_secs(10);
 /// How long the queue rests after a send that got no answer.
 pub const QUEUE_BACKOFF: Duration = Duration::from_secs(30);
+/// When to look at what stood behind a message that was set aside.
+const QUEUE_AFTER_HELD: Duration = Duration::from_secs(1);
 
 /// Reconcile queued and uncertain rows in one worker job. Each row first reads
 /// `GET /v1/operations/{id}`; a found receipt wins. A missing receipt fails a
@@ -4872,15 +4865,21 @@ fn queue_pass(
     let mut status = WorkerStatus::Connected;
     let mut blocked = Blocked::default();
     let mut waiting: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Conversations that wait only until the held message left the queue.
+    let mut behind_held: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut free_soon = false;
 
     for (index, entry) in entries.iter().enumerate() {
         let channel_id = entry.channel_id.clone();
         let operation_id = entry.operation_id.clone();
-        if let Some(
-            QueueOutcome::Retry { .. } | QueueOutcome::Uncertain { .. } | QueueOutcome::Held { .. },
-        ) = outcomes.last()
-        {
-            waiting.insert(&entries[index - 1].thread_id);
+        match outcomes.last() {
+            Some(QueueOutcome::Retry { .. } | QueueOutcome::Uncertain { .. }) => {
+                waiting.insert(&entries[index - 1].thread_id);
+            }
+            Some(QueueOutcome::Held { .. }) => {
+                behind_held.insert(&entries[index - 1].thread_id);
+            }
+            _ => {}
         }
         if again.is_none() && !outcomes.is_empty() && started.elapsed() >= limit {
             again = Some(Duration::ZERO);
@@ -4902,7 +4901,9 @@ fn queue_pass(
             });
             continue;
         }
-        if waiting.contains(entry.thread_id.as_str()) {
+        let held = behind_held.contains(entry.thread_id.as_str());
+        if held || waiting.contains(entry.thread_id.as_str()) {
+            free_soon |= held;
             outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
@@ -5063,7 +5064,9 @@ fn queue_pass(
             }
         }
     }
-    let again = again.or(passing.then_some(QUEUE_BACKOFF));
+    let again = again
+        .or(passing.then_some(QUEUE_BACKOFF))
+        .or(free_soon.then_some(QUEUE_AFTER_HELD));
     (outcomes, status, again)
 }
 
@@ -6361,6 +6364,9 @@ mod tests {
         fetches: AtomicUsize,
         last_operation: Mutex<Option<String>>,
         receipt: fn() -> HttpResponse,
+        /// The holder has no lease, and the server answers.
+        granted: bool,
+        asked: Mutex<Vec<(String, Value)>>,
     }
 
     impl DroppedMutation {
@@ -6370,6 +6376,8 @@ mod tests {
                 fetches: AtomicUsize::new(0),
                 last_operation: Mutex::new(None),
                 receipt,
+                granted: false,
+                asked: Mutex::default(),
             }
         }
     }
@@ -6408,17 +6416,30 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<HttpResponse, ClientError> {
-            Ok(coordination_state_response())
+            let mut state = coordination_state_response();
+            if self.granted {
+                state.body["lease"] = Value::Null;
+            }
+            Ok(state)
         }
         fn coordination_action(
             &self,
             _: &str,
             _: &str,
             _: &str,
-            _: &str,
-            _: &Value,
+            action: &str,
+            body: &Value,
         ) -> Result<HttpResponse, ClientError> {
             self.applies.fetch_add(1, Ordering::SeqCst);
+            if self.granted {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push((action.to_owned(), body.clone()));
+                return Ok(HttpResponse {
+                    retry_after: None,
+                    status: 200,
+                    body: serde_json::json!({"lease_id": "new", "fencing": 4}),
+                });
+            }
             Err(ClientError::ServiceUnavailable)
         }
         fn transition_apply(
@@ -7008,6 +7029,53 @@ mod tests {
         assert_eq!(result["replayed"].as_bool(), Some(true));
         assert_eq!(remote.applies.load(Ordering::SeqCst), 1);
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    /// An administrator gave it the role, or its computer slept.
+    #[test]
+    fn a_holder_without_a_lease_can_release_the_role() {
+        for (agent, expected) in [
+            ("agent", Ok(vec!["lease", "release"])),
+            (
+                "other",
+                Err(WorkerFailure::Remote("not_coordinator".into())),
+            ),
+        ] {
+            let remote = DroppedMutation {
+                granted: true,
+                ..DroppedMutation::with_receipt(not_found)
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let store = crate::client::credential::MemoryStore::new();
+            store
+                .store("postquay/profile", "pqr_SYNTHETIC")
+                .expect("store");
+            let done = coordination_transition(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                "channel",
+                agent,
+                "release",
+                "00000000-0000-4000-8000-0000000000f1",
+                None,
+            );
+            let asked = remote.asked.lock().unwrap();
+            let actions: Vec<&str> = asked.iter().map(|(action, _)| action.as_str()).collect();
+            assert_eq!(done.map(|_| actions), expected);
+            if agent == "agent" {
+                let (lease, release) = (&asked[0].1, &asked[1].1);
+                assert_eq!(lease["revision"], 2);
+                assert_eq!(lease["holder_agent_id"], "agent");
+                assert_ne!(lease["operation_id"], release["operation_id"]);
+                assert_eq!(
+                    (&release["lease_id"], &release["fencing"]),
+                    (&serde_json::json!("new"), &serde_json::json!(4))
+                );
+            }
+        }
     }
 
     #[test]
@@ -8224,7 +8292,7 @@ mod tests {
         let remote = ScriptedRemote {
             fetch: Some(lookup_missing),
             session: scripted_session(),
-            publish: Some(|_| Ok(refused_response(409, "thread_retired"))),
+            publish: Some(|_| Ok(refused_response(400, "invalid_parent"))),
             ..ScriptedRemote::default()
         };
         let (mut cache, mut sessions) = cached_state();
@@ -8242,19 +8310,22 @@ mod tests {
             allow_queue: true,
             replay: Some(replay_request(operation_id)),
         });
-        let (outcomes, _status) = queue_reconcile(
+        let (outcomes, _status, again) = queue_pass(
             &mut cache,
             &mut sessions,
             &identity(),
             &store,
             &remote,
             &entries,
+            Duration::from_secs(3600),
         );
         assert!(matches!(
             &outcomes[..],
-            [QueueOutcome::Held { .. }, QueueOutcome::Retry { .. }]
+            [QueueOutcome::Held { reason, .. }, QueueOutcome::Retry { .. }]
+                if reason == "invalid_parent"
         ));
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
+        assert_eq!(again, Some(QUEUE_AFTER_HELD), "it may be free to go now");
     }
 
     /// One person may have two agents in a channel.
@@ -8267,6 +8338,7 @@ mod tests {
             ["one", "two"].map(|agent| blocked.reason("channel", agent))
         };
         assert_eq!(refuse("one", "thread_retired"), [None, None]);
+        assert_eq!(refuse("one", "invalid_parent"), [None, None]);
         let gone = Some(("membership_revoked", false));
         assert_eq!(refuse("one", "not_found"), [gone, None]);
         let archived = Some(("stale_generation", true));

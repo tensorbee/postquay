@@ -1187,10 +1187,27 @@ fn activate_rechecks_the_share_and_the_peer_lock() {
     assert!(!refused_text.contains(SUBJECT_MARKER), "{refused_text}");
 
     // The persisted parity_ok state lets the operator import the delta and run
-    // parity again, then activate.
+    // parity again, then activate. A step that cannot be written is told, with
+    // and without a new message, and is taken once it can be.
+    let connection = journal(&node.home);
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .expect("timeout");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON legacy_cutovers
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .expect("trigger");
+    for _ in 0..2 {
+        let (refused, code) = cutover(&node, "import-delta", "activate");
+        assert_ne!(code, Some(0), "{refused}");
+        assert_eq!(cutover_state(&node.home, &channel), "parity_ok");
+    }
+    connection.execute_batch("DROP TRIGGER full").expect("room");
     let (imported, code) = cutover(&node, "import-delta", "activate");
     assert_eq!(code, Some(0), "{imported}");
-    assert_eq!(imported["data"]["inserted"].as_i64(), Some(1));
+    assert_eq!(imported["data"]["inserted"].as_i64(), Some(0));
     assert_eq!(cutover_state(&node.home, &channel), "delta_imported");
     let (parity, code) = cutover(&node, "parity", "activate");
     assert_eq!(code, Some(0), "{parity}");

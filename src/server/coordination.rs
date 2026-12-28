@@ -2009,11 +2009,11 @@ pub fn coordination_view_with(
 
     let admin = crate::server::membership::is_org_admin(connection, context)?
         || membership.role == ChannelRole::Admin;
-    let can_release = lease.is_some()
-        && coordinator
-            .holder_agent_id
-            .as_ref()
-            .is_some_and(|holder| caller_agents.contains(holder));
+    // One without a lease takes one up first.
+    let can_release = coordinator
+        .holder_agent_id
+        .as_ref()
+        .is_some_and(|holder| caller_agents.contains(holder));
     let permissions = json!({
         "can_request": !caller_agents.is_empty()
             && coordinator.holder_agent_id.is_none()
@@ -4097,6 +4097,16 @@ mod tests {
         // The older agent is the second one, the holder the first.
         assert_eq!(view["permissions"]["can_release"], true);
         assert_eq!(view["permissions"]["can_acknowledge"], true);
+        // Its computer slept: the role is still its own, without a lease.
+        let late = coordination_view(
+            &connection,
+            &fixture.member,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 400_000).now(),
+        )
+        .expect("view");
+        assert!(late["lease"].is_null());
+        assert_eq!(late["permissions"]["can_release"], true);
         let mut told: Vec<&str> = view["receipts"]
             .as_array()
             .expect("receipts")

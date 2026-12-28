@@ -1,0 +1,379 @@
+{
+ "summary": "The area is sound for release from what I read. The fixes of cycle 30 remove their causes; one of them is incomplete in what the operator sees afterwards (P4). One further P4: a manual release run on a tag publishes, against its own description. Nothing blocks the release. This is a review by reading only; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C31-OPS-001",
+   "title": "After an own message is published, status shows no error while the other role's folder still cannot be read",
+   "category": "reliability and recovery",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": "src/legacy/adapter.rs:946-967 (scan), src/service.rs:9667-9691 (Event::Published) and the Event::Resumed arm below it, src/service.rs:9583-9591 (Event::Scanned)",
+   "evidence": "The fix of C30-OPS-002 is incomplete. scan() sends Event::Problem for an unreadable or missing peer folder only when last_problem[\"\"] changes, so once. The service stores the code in legacy_attachments.last_error. Event::Published and Event::Resumed both set last_error = NULL, and neither clears last_problem[\"\"] in the adapter, so the code is never sent again. Publishing goes on, because probe() checks only the share root, channel.json and the own role folder. The opposite also holds: when the folder is readable again, scan() removes last_problem[\"\"] and sends Scanned, but the Scanned arm does not clear last_error, so the old code stays until the next ingest, publication, resume or start.",
+   "reproduction": "From the code, not run: 1. Attach a channel as OWNER and start it. 2. Make <share>/INFRA unreadable; legacy status shows last_error unreadable_role_dir. 3. Send one message from the OWNER agent; it is written to <share>/OWNER and Event::Published arrives. 4. legacy status now shows state running and last_error null, although INFRA is still unreadable and nothing is received. Only last_scan_at stands still. For the opposite case, skip step 3 and make INFRA readable again: last_error stays although scans succeed.",
+   "root_cause": "One last_error column holds problems of reading and of writing. A success in one direction clears a problem of the other, and the adapter reports a lasting problem only when it changes.",
+   "impact": "The operator sees a healthy channel while no message of the other side arrives. No message is lost: they are read once the folder is back. The remaining sign is an old last_scan_at.",
+   "recommendation": "Make a lasting folder problem survive. For example, let the service keep last_error on Published and Resumed when it is missing_role_dir or unreadable_role_dir, and clear exactly these two codes on Scanned.",
+   "tradeoffs": "Repeating the problem on every scan would also work but writes the journal at every poll. Keeping the two codes in the service costs a condition in three SQL statements.",
+   "verification": "A test through apply_legacy_events: Problem(unreadable_role_dir), then Published, and last_error is still the code; then Scanned, and it is NULL. The present test a_peer_folder_that_cannot_be_read_is_reported_once checks only the events of the adapter, not what the service keeps."
+  },
+  {
+   "id": "C31-OPS-002",
+   "title": "A manual Release run started on a version tag publishes, although the guide says that a manual run publishes nothing",
+   "category": "build, packaging, operations",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "location": ".github/workflows/release.yml:2-7, 83, 148; docs/publishing.md:30-32",
+   "evidence": "The header says \"A manual run does everything except publish\" and docs/publishing.md says of the manual run \"It publishes nothing\". The publish job is guarded only by `if: github.ref_type == 'tag'`, and sign chooses the release environment by the same test. GitHub lets workflow_dispatch be started on a tag, and ref_type is then 'tag'. No condition looks at github.event_name.",
+   "reproduction": "From the workflow text, not run: 1. Push tag v0.1.1 and let its run fail or be cancelled before publish. 2. In the Actions tab choose Release, Run workflow, and pick the tag v0.1.1 as the ref, meaning to rehearse. 3. sign uses the release environment and the real key, and publish runs.",
+   "root_cause": "The kind of ref is used in place of the event that started the run.",
+   "impact": "Somebody who means to rehearse can publish a release for all users. The required reviewer that docs/publishing.md asks for has to approve first, the tag must match the version, and a published version is refused, so it takes a mistaken approval too.",
+   "recommendation": "Require github.event_name == 'push' as well, in the condition of publish, in the choice of the environment and where sign requires the key. Or keep the behaviour and say in both places that a manual run on a tag publishes.",
+   "tradeoffs": "With the stricter condition a failed release is repeated with Re-run jobs, which keeps the push event, and not with a new manual run.",
+   "verification": "Read the conditions again; start a manual run on a tag of a test repository and see that sign uses the rehearsal environment and publish is skipped."
+  }
+ ],
+ "strengths": [
+  "Update and rollback go through a journal with a phase for each step, and recovery runs before the journal database is opened.",
+  "Release checks cover signature, key validity, revocation, expiry, target, schema, size, hash and replay, and the installer and the updater use the same signed bytes.",
+  "The cutover changes state by compare-and-set and checks the share again just before activation.",
+  "The rollback bundle is written aside, verified and only then moved into place, never in the share.",
+  "Workflow actions, build images and the Rust toolchain are pinned."
+ ],
+ "coverage": [
+  {
+   "module": "C30-OPS-001",
+   "depth": "full",
+   "note": "Cause gone. enqueue_publication refuses a sender that is not of the own role, a retired attachment queues nothing, pending_publish_jobs passes over other roles, queue_messages_since tolerates the refusal, and schema 20 deletes waiting rows of the other role. Read the three named tests; each asserts a result that the old behaviour would break."
+  },
+  {
+   "module": "C30-OPS-002",
+   "depth": "full",
+   "note": "The scan no longer counts and the problem is sent once; the named test would fail without the fix. What the service keeps of it is incomplete: see C31-OPS-001."
+  },
+  {
+   "module": "3SM30-01",
+   "depth": "full",
+   "note": "One reader, uploads::active_leases, is used by sweep, purge and retention; an error counts as a running backup. The test covers read, purge state and sweep."
+  },
+  {
+   "module": "C29-OPS-001",
+   "depth": "full",
+   "note": "lock_after_a_stop looks for the managed program before and after it takes the lock. The test removes the program while a start waits and would fail without the second look."
+  },
+  {
+   "module": "C27-OPS-001",
+   "depth": "full",
+   "note": "unresolved_share_ids uses parents_first, the rule of the import, so replies to an unresolved reply count too. The test has an orphan and an answer to it and expects parity_ok with 2."
+  },
+  {
+   "module": "C22-OPS-001",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C21-OPS-001",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C21-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C21-OPS-003",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C23-OPS-001",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C23-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C25-OPS-001",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C25-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C26-OPS-001",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C27-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C20-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C13-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C14-OPS-002",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "PQ-030",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "PQ-032",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "PQ-061",
+   "depth": "partial",
+   "note": "Code only: the fix is in place. I did not check whether its test can fail."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "full",
+   "note": "Production code, a few lines at the seams of my reading excepted; tests not read."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Lines 1-350."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "full",
+   "note": "Production code to the word checks at the end; the last lines before the tests were cut off. Tests not read."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "full",
+   "note": "macOS and Linux parts and part of the tests."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "full",
+   "note": "Production code and the tests of the C30 fixes."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "full",
+   "note": "Production code; tests not read."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "From line 230 to the tests; the type definitions before it not read."
+  },
+  {
+   "module": "src/legacy/inventory.rs",
+   "depth": "partial",
+   "note": "From line 100 to the tests."
+  },
+  {
+   "module": "src/legacy/protocol.rs, share.rs, writer.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only start and lock, legacy attach, detach, import, the first cutover commands, channel start and stop, and the adapter events."
+  },
+  {
+   "module": "src/schema_020.sql",
+   "depth": "full",
+   "note": "With its upgrade test."
+  },
+  {
+   "module": "src/server/uploads.rs, purge.rs, mod.rs, routes/retention.rs",
+   "depth": "partial",
+   "note": "Only the places that read leases."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Lock, trust, replay and uninstall."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "provision.sh, pilot-check.sh, unit, firewall, templates, README and rollback guide."
+  },
+  {
+   "module": "scripts/",
+   "depth": "partial",
+   "note": "release.py, host_pilot.py, sprint_workflow.py, sync_agent_skills.py and verify.py read; their tests not read."
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "release.yml and preview.yml."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "Cargo.lock",
+   "depth": "skimmed",
+   "note": "376 of 377 packages come from crates.io and each of these has a checksum. Not compared with advisories."
+  },
+  {
+   "module": "web/package-lock.json",
+   "depth": "skimmed",
+   "note": "All 243 resolved entries come from registry.npmjs.org and there are as many integrity values. Not compared with advisories."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Very long lines of docs/release were cut at 1500 characters."
+  },
+  {
+   "module": "tests/",
+   "depth": "skimmed",
+   "note": "Only a_delta_with_an_unresolved_reply_goes_on_to_parity read."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "evidence.md, and findings.md by search and by the rows of cycles 27-30. changes.diff, baseline.md and coverage.md not read, apart from the list of files in the diff."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, awk, grep, head, tail, wc and ls inside the checkout",
+  "Counted sources, checksums and integrity values in both lock files by search",
+  "Parsed this report and compared its fields with the schema by a short Python script"
+ ],
+ "limitations": [
+  "No build, test, product run, network, git or docker, as the brief demands. Both findings come from reading the code, not from a run.",
+  "The test results in review-context/evidence.md are claims of the implementer; I did not repeat them.",
+  "For most fixes before cycle 27 I saw only that the code is in place, not that the regression test can fail. Older ids not listed in coverage were not checked one by one.",
+  "Dependencies were not compared with an advisory database.",
+  "The behaviour of GitHub for a manual run on a tag is from general knowledge, not tried.",
+  "Slip against the rules: while writing this report I created one empty temporary file in the rev folder and removed it at once. Nothing else was written besides this report."
+ ],
+ "release_blockers": []
+}

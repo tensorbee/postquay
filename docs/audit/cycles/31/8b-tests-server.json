@@ -1,0 +1,225 @@
+{
+ "summary": "One small gap in the web tests (P4); no defect in the product was found through this part. The earlier fixes that were looked at hold in the current code. Nothing was run.",
+ "findings": [
+  {
+   "id": "TESTA31-01",
+   "severity": "P4",
+   "status": "confirmed",
+   "confidence": "high",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "The web test of turning off a key never checks that the server was asked to do it",
+   "category": "tests",
+   "location": "web/src/pages/pages.test.tsx:564-600; web/src/pages/computers.tsx:134-140 and 247-252; web/src/pages/people.tsx:287-292",
+   "evidence": "The test 'what cannot be undone is asked first and says what stops' prepares an answer for 'DELETE /keys/k1' and asserts that it is not asked before the confirmation (line 593). After press('Turn off') it only waits until no dialog is open (line 596). It never asserts that asked contains 'DELETE /keys/k1'. The dialog is closed by setEnding, a statement of its own after the api call in computers.tsx, so it closes without the call too. No other web test names 'DELETE /keys/k1', and none names a DELETE of /computers or /people; in the same test 'Sign out Web browser' only opens the question.",
+   "reproduction": "By reading, not run: take the line await api('DELETE', `/keys/${ending.key_id}`) out of computers.tsx. setEnding(undefined) still closes the dialog and keys.reload() still reads the same list, so every assertion of the test holds.",
+   "root_cause": "The test takes the closed dialog as proof of the action.",
+   "impact": "A change that closes the question without turning the key off would pass the web tests, although the person was told that scripts using the key stop now. The product code is right today; only the protection is missing. The same requests for disconnecting a computer and removing a person are not held by a page test.",
+   "recommendation": "After press('Turn off') add expect(asked).toContain('DELETE /keys/k1'). In the same way confirm 'Sign out' for the computer and expect 'DELETE /computers/d1', and do the same once for removing a person.",
+   "tradeoffs": "None of note; a few lines in existing tests.",
+   "verification": "The extended test passes on the present code and fails when the api call is taken out."
+  }
+ ],
+ "strengths": [
+  "Races, lost answers and restarts are exercised against the real program and its database.",
+  "Checks for secrets and message text want something to look at first.",
+  "Client flows on Linux run with their own home folder, session bus and keyring."
+ ],
+ "coverage": [
+  {
+   "module": "tests/support/*",
+   "depth": "full",
+   "note": "Read in full; sound."
+  },
+  {
+   "module": "web/src/lib/*.test.ts",
+   "depth": "full",
+   "note": "Read in full; sound."
+  },
+  {
+   "module": "web/src/pages/pages.test.tsx",
+   "depth": "full",
+   "note": "Read in full; TESTA31-01."
+  },
+  {
+   "module": "tests/server.rs, web.rs, backup.rs, sync.rs, server_sync.rs, server_stream.rs, operational_drills.rs, server_retention.rs",
+   "depth": "full",
+   "note": "Read in full; sound."
+  },
+  {
+   "module": "tests/exit_s07.rs, exit_s08.rs, exit_s09.rs, exit_s10.rs, exit_s11.rs",
+   "depth": "full",
+   "note": "Read from beginning to end in a condensed view. exit_s10 checks only that the rollback bundle agrees with itself; tests/legacy_cutover.rs:912-956 holds its contents."
+  },
+  {
+   "module": "tests/server_messages.rs, server_uploads.rs, server_membership.rs, server_tenancy.rs, server_trim.rs, server_deletions.rs, server_purge.rs, server_claims.rs, server_account_leave.rs",
+   "depth": "partial",
+   "note": "Every test body was read, in a condensed view of the source; the request helpers above them were skipped."
+  },
+  {
+   "module": "tests/server_leave.rs, server_coordination.rs, server_lifecycle.rs, server_transfers.rs, server_transitions.rs",
+   "depth": "partial",
+   "note": "Every test body was read, in a condensed view of the source; the request helpers above them were skipped."
+  },
+  {
+   "module": "src/ and web/src/ product code",
+   "depth": "partial",
+   "note": "Only to follow calls: coordination notices, restore target, login unit lookup, rollback export, computers and people pages."
+  },
+  {
+   "module": "PQ-001",
+   "depth": "full",
+   "note": "tests/server.rs repeats a signal straight after the ready line 40 times and wants exit 0; able to fail."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "The races in server_claims, server_purge, server_coordination and server_leave start both sides from a barrier. The two accepts in server_transfers start as plain threads and still want exactly one commit."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "server_sync.rs counts repeats across pages before it removes duplicates."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "server_stream.rs fails on a text frame where a close is expected."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "web.rs reads the log after the stop and wants it non-empty."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "server_uploads.rs uses a real file and a real upload."
+  },
+  {
+   "module": "TESTA23-01",
+   "depth": "full",
+   "note": "The seeded profile in sync.rs is signed out."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "The drill counts only samples taken while the transfer runs and wants at least one."
+  },
+  {
+   "module": "TESTA24-02",
+   "depth": "full",
+   "note": "tests/support/scratch.rs removes its folders."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "server_account_leave.rs:914-947: one member of both organisations on one server; refused elsewhere, also for the stored answer, and accepted in the right one."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "full",
+   "note": "server_membership.rs and server_tenancy.rs use the secrets first and want a log. The part in tests/auth.rs is outside this part and was not read."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "server_account_leave.rs claims the question first: one active claim, then none."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "full",
+   "note": "The part in server_tenancy.rs uses the secrets first and wants a log; tests/auth.rs was not read."
+  },
+  {
+   "module": "TESTA27-01",
+   "depth": "full",
+   "note": "src/server/coordination.rs:3308: old revisions are refused for request, grant, release and lease, and no lease is added."
+  },
+  {
+   "module": "TESTA27-02",
+   "depth": "full",
+   "note": "server_purge.rs compares time, reference and number of the proofs after more than a second."
+  },
+  {
+   "module": "TESTA28-01",
+   "depth": "full",
+   "note": "src/server/uploads.rs:3083: refused at 14 of 100 with no row, accepted at 30."
+  },
+  {
+   "module": "TESTA28-02",
+   "depth": "full",
+   "note": "src/server/membership.rs:2471-2483: with room among the active agents, the limit of all agents ever still refuses."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "server_retention.rs adds a browser device and wants the right number of devices."
+  },
+  {
+   "module": "PQ-026",
+   "depth": "full",
+   "note": "server_purge.rs holds the honest failure of a purge."
+  },
+  {
+   "module": "SC28-002",
+   "depth": "full",
+   "note": "The test in sync.rs is present and able to fail."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "backup.rs restores with a bare name."
+  },
+  {
+   "module": "WT17-03",
+   "depth": "full",
+   "note": "src/server/routes/uploads.rs:1101 compares the exact header, also with direction characters."
+  },
+  {
+   "module": "WT16-01",
+   "depth": "full",
+   "note": "server_leave.rs:732-760 wants the names in both the events and the snapshot after a leave."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "exit_s07.rs:1005-1033 wants the set-aside send in the export (exported is 1). The unit test in src/bindings.rs exists; it was not read."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "server_lifecycle.rs:1042-1069: an archive leaves no open session, claim or unsettled effect, and a heartbeat is refused."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "server_leave.rs:1357 and server_account_leave.rs:831-892 refuse a leave with an unsettled effect, also after the work moved away."
+  },
+  {
+   "module": "WT29-01",
+   "depth": "full",
+   "note": "Its test is present in pages.test.tsx."
+  },
+  {
+   "module": "WT29-02",
+   "depth": "full",
+   "note": "Its test is present in pages.test.tsx."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "full",
+   "note": "The page tests with axe are present. The gap in TESTA31-01 is a separate one."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the source in the review checkout; the report was parsed as JSON and compared with the required fields."
+ ],
+ "limitations": [
+  "The product and its tests were not built or run, as the brief demands, so no test was seen to pass or fail; the reproduction of TESTA31-01 is by reading.",
+  "In 14 server test files the request helpers were skipped.",
+  "Findings of cycle 30 whose tests lie outside this part, and the parts of TESTA25-02 and TESTA26-02 in tests/auth.rs, were not verified here.",
+  "One empty file, /tmp/.x, was created by mistake and removed at once, against the rule on scratch files."
+ ],
+ "release_blockers": []
+}

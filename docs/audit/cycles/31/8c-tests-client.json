@@ -1,0 +1,247 @@
+{
+ "summary": "One P4 finding: the check of documented commands passes over some lines and two deploy documents. The commands there are correct today. In the parts I read, I found no test that hides a defect of the product and none that reaches real data. The earlier fixes I checked are in place; the refused-send part of PQ-089 was not checked. Everything here comes from reading: no test was run, and nine test files were only searched.",
+ "findings": [
+  {
+   "id": "TESTB31-001",
+   "title": "The document check passes over commands that start with a variable or a full path, and never opens the deploy documents",
+   "category": "tests",
+   "location": "tests/guide.rs:341-354 (command_paths), tests/guide.rs:641-667 (documents_show_only_commands_that_work); docs/host-pilot.md:72-73; deploy/README.md:102,161,171,174; deploy/rollback.md:13,39,62,85",
+   "evidence": "command_paths drops a `runuser ... --` prefix and then does `if tokens.first() != Some(\"postquay\") { continue; }`. A line that begins with `POSTQUAY_HOME=\"$SECOND_HOME\" postquay ...` or with `/usr/local/bin/postquay` is therefore skipped without a word. docs/host-pilot.md:72-73 has two such lines in a `sh` block. The list of files is README.md and docs/*.md only, so deploy/README.md and deploy/rollback.md are not read; their commands are mostly in running text. tests/test_deploy.py::test_every_documented_restore_can_run checks only that restore lines name a deletions choice and are not behind runuser. The ledger row CLI28-003 says the test checks each command block of README and docs, which is not so for those two lines.",
+   "reproduction": "By reading, not run: change `--stdin` to `--from-stdin` in docs/host-pilot.md:72, or `--output` to `--out` in the `backup create` command of deploy/rollback.md:13. No check in tests/guide.rs, tests/deploy.rs or tests/test_deploy.py looks at either, so the tests should still pass.",
+   "root_cause": "Lines that are not recognised as a postquay command are ignored, and only one kind of prefix is stripped.",
+   "impact": "A later change of a flag could leave a refused command in the pilot instructions or in the backup and rollback steps without a failing test. Compared with the help in src/cli.rs, the commands I looked at are correct today, so no user is affected now.",
+   "recommendation": "In command_paths, also strip leading NAME=value words and accept a first word whose file name is `postquay`. Add the two deploy documents, including their inline commands. Extend a_command_that_does_not_exist_is_noticed with one line of each form.",
+   "tradeoffs": "Inline code in the deploy documents also holds shortened forms such as `postquay server`, which need to be left out or allowed.",
+   "verification": "With the change, each of the two edits under reproduction must make documents_show_only_commands_that_work fail, and the unedited documents must pass.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests use disposable folders, and CI fails when the Secret Service is missing instead of skipping quietly.",
+  "Terminal tests mostly check the stored state as well as the text on the screen.",
+  "Tests of refusals usually check the error code and that nothing was changed.",
+  "Leak checks look at the database and its write-ahead log."
+ ],
+ "coverage": [
+  {
+   "module": ".github/workflows/preview.yml, release.yml",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/verify.py, release.py, test_sprint_workflow.py, test_sync_agent_skills.py, test_host_pilot.py",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "scripts/host_pilot.py",
+   "depth": "partial",
+   "note": "Lines 1-560 of 578."
+  },
+  {
+   "module": "scripts/sprint_workflow.py, scripts/sync_agent_skills.py",
+   "depth": "not_read",
+   "note": "Only their tests were read."
+  },
+  {
+   "module": "tests/support/{agent,leak,mod,scratch,skip,terminal,host}.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/support/proxy.rs",
+   "depth": "partial",
+   "note": "All but lines 11-59."
+  },
+  {
+   "module": "tests/support/server.rs",
+   "depth": "not_read",
+   "note": "Only seen through its callers."
+  },
+  {
+   "module": "tests/{tui_wake,tui_coordination,agent_contract,agent_wait,cli_retention,exit_s11,release_reproduction,queue,wake,doctor,guide,auth,native_macos,web,credential_store,installer,deploy,retention_eligibility}.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/{test_installer,test_pipe_install,test_release,test_preview,test_deploy}.py, tests/linux_reboot/test_linux_reboot.py",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/self_update.rs",
+   "depth": "partial",
+   "note": "All but about lines 30-60."
+  },
+  {
+   "module": "tests/{legacy_adapter,exit_s07,exit_s08,exit_s09,exit_s10,retirement_convergence,restore_regression,trim_job,attachments,attribution,operational_drills,claims,detach,sync,retention_policy,local_trim,tui_lifecycle,onboard,backup,skills}.rs",
+   "depth": "partial",
+   "note": "The test bodies were read; the helpers at the top of each file were not, or only in part."
+  },
+  {
+   "module": "tests/service.rs",
+   "depth": "partial",
+   "note": "Lines 330-2483; the helpers at the top were not read."
+  },
+  {
+   "module": "tests/{leave,profiles,threads,session}.rs",
+   "depth": "partial",
+   "note": "leave 380-950, profiles 420-960, threads 300-790, session 330-900."
+  },
+  {
+   "module": "tests/tui.rs",
+   "depth": "partial",
+   "note": "Lines 735-1010, 1180-1500, 1600-1630 and 1790-2005, and a little around 1500-1540."
+  },
+  {
+   "module": "tests/{tui_retention,purge_job,release,cli}.rs",
+   "depth": "partial",
+   "note": "tui_retention 380-560, purge_job 440-510, release 35-110 and 900-1066, cli 285-335."
+  },
+  {
+   "module": "tests/{cli_lifecycle,coordination,journal_schema,legacy_cutover,legacy_import,legacy_inventory,lifecycle,lifecycle_admin,transitions}.rs",
+   "depth": "not_read",
+   "note": "Only searched for patterns such as fixed waits, ignored results, skips and real paths."
+  },
+  {
+   "module": "tests/fixtures/**",
+   "depth": "not_read",
+   "note": "Contents not read."
+  },
+  {
+   "module": "src/",
+   "depth": "skimmed",
+   "note": "Only followed calls: parts of service.rs, wake.rs, supervisor.rs, cli.rs, tui.rs, server/retention.rs, release.rs. Test modules inside src were not reviewed."
+  },
+  {
+   "module": "TESTB30-001",
+   "depth": "full",
+   "note": "tests/tui_wake.rs waits for the whole line of counts, and the counts match the seeded rows. In place, can fail. Checked by reading."
+  },
+  {
+   "module": "TESTB30-002",
+   "depth": "full",
+   "note": "tests/tui_coordination.rs: the stand-down test needs the delivered and acknowledged numbers before and after, and checks that `coordinator` is an object. In place, can fail. Checked by reading."
+  },
+  {
+   "module": "ARCH30-001",
+   "depth": "full",
+   "note": "src/service.rs resume_uploads looks at upload_retry_at before it calls is_behind. In place. Checked by reading."
+  },
+  {
+   "module": "PQ-089",
+   "depth": "partial",
+   "note": "Claim part only: record_claimed leaves the row unchanged on an error and cancels only on Ok(false). The part about a refused send was not checked. Checked by reading."
+  },
+  {
+   "module": "TESTB29-003",
+   "depth": "full",
+   "note": "The colour check covers NO_COLOR and four colour sequences. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB28-002",
+   "depth": "full",
+   "note": "The attach test compares every entry that is not under OWNER. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB28-003",
+   "depth": "full",
+   "note": "tests/guide.rs strips `runuser ... --`, and a_command_that_does_not_exist_is_noticed covers it. The fix is right; other prefixes are still passed over, see TESTB31-001. Checked by reading."
+  },
+  {
+   "module": "CLI28-003",
+   "depth": "full",
+   "note": "documents_show_only_commands_that_work is there and can fail. Two lines in docs/host-pilot.md escape it, see TESTB31-001. Checked by reading."
+  },
+  {
+   "module": "TESTB27-004",
+   "depth": "full",
+   "note": "The test waits for the masked invitation. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB26-003",
+   "depth": "full",
+   "note": "Same wait for the masked invitation as TESTB27-004. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB26-002",
+   "depth": "full",
+   "note": "The launcher folder is searched for the PWNED marker, seen in tests/exit_s09.rs. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB25-002",
+   "depth": "full",
+   "note": "Uses let_it_wait. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB23-005",
+   "depth": "full",
+   "note": "Uses let_it_wait. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB23-004",
+   "depth": "full",
+   "note": "The test needs two answered calls. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB23-001",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "TESTB23-002",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "TESTB24-001",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "TESTB24-002",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "TESTB24-003",
+   "depth": "full",
+   "note": "The test runs with a HOME of its own. In place. Checked by reading."
+  },
+  {
+   "module": "TESTB24-004",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "TESTB22-003",
+   "depth": "full",
+   "note": "CI requires the Secret Service, and scripts/verify.py prints NOT RUN for what was left out. In place. Checked by reading."
+  },
+  {
+   "module": "ARCH27-001",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  },
+  {
+   "module": "C26-OPS-002",
+   "depth": "full",
+   "note": "Fix found in the current code. Checked by reading."
+  }
+ ],
+ "checks_run": [
+  "Read files and searched them with cat, sed, grep, awk, ls and wc.",
+  "Compared the skipped document commands with the help text in src/cli.rs.",
+  "Parsed this report as JSON and compared its keys and enum values with schema.json."
+ ],
+ "limitations": [
+  "No build, test, product run, browser, network, git or docker: the brief forbids them. Whether a test can fail was judged from its code.",
+  "Files not read or read in part are listed in coverage.",
+  "Three tests depend on speed, and I have no evidence that any of them fails: tests/attachments.rs:692 needs a 256 MiB copy to outlast three commands; two race tests in tests/web.rs wait 700 ms, and one in tests/legacy_adapter.rs waits 900 ms, so on a slow computer they could pass without reaching the race."
+ ],
+ "release_blockers": []
+}

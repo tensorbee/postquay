@@ -920,18 +920,18 @@ impl ErrorBody {
         )
     }
 
-    /// The local client stopped waiting before the daemon answered a command
-    /// that a profile worker performs. A write may still finish, so the
+    /// The local service took a command and gave no answer: the client stopped
+    /// waiting, or the service ended. A write may still finish, so the
     /// description names the command that shows the settled state; a read is
     /// simply retried.
     pub fn remote_pending(command: &str) -> Self {
         let mut read = false;
         let description = match command {
             "profile_logout" => {
-                "The local service did not answer within its remote timeout. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
+                "The local service did not answer. The logout may still complete in the background; check with `postquay profile list --all` before retrying."
             }
             "channel_create_remote" | "channel_join" => {
-                "The local service did not answer within its remote timeout. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
+                "The local service did not answer. The remote operation may still complete in the background; check with `postquay channel list --all` before retrying."
             }
             "agent_coordination"
             | "agent_transition_preview"

@@ -5657,6 +5657,10 @@ fn service_error_body(error: service::ServiceError) -> ErrorBody {
         service::ServiceError::ClientTimeout {
             command,
             operation_id,
+        }
+        | service::ServiceError::Ended {
+            command,
+            operation_id,
         } => {
             let error = ErrorBody::remote_pending(&command);
             match operation_id {

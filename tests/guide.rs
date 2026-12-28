@@ -349,7 +349,16 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
         {
             tokens.drain(..=end);
         }
-        if tokens.first().map(String::as_str) != Some("postquay") {
+        // `NAME=value` in front sets a variable for this command.
+        let variables = tokens.iter().take_while(|word| {
+            word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+            })
+        });
+        let variables = variables.count();
+        tokens.drain(..variables);
+        let program = tokens.first().and_then(|word| word.rsplit('/').next());
+        if program != Some("postquay") {
             continue;
         }
         let args: Vec<String> = tokens.into_iter().skip(1).collect();
@@ -499,6 +508,8 @@ fn a_command_that_does_not_exist_is_noticed() {
         "postquay web bogus",
         "postquay agent claim \\\n  SYNTHETIC --json\npostquay agent bogus --json",
         "runuser -u postquay -- postquay server set-up",
+        "runuser -u postquay -- /usr/local/bin/postquay server set-up",
+        "POSTQUAY_HOME=\"$HOME/x\" postquay web bogus",
         // It exists, and it is refused without --json.
         "postquay agent claim SYNTHETIC",
     ] {
@@ -641,7 +652,9 @@ fn installer_snippets_are_posix_sh() {
 fn documents_show_only_commands_that_work() {
     let help = help_text();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![root.join("README.md")];
+    let mut files = ["README.md", "deploy/README.md", "deploy/rollback.md"]
+        .map(|name| root.join(name))
+        .to_vec();
     for entry in fs::read_dir(root.join("docs")).expect("docs") {
         let path = entry.expect("entry").path();
         if path.extension().is_some_and(|kind| kind == "md") {
@@ -651,19 +664,32 @@ fn documents_show_only_commands_that_work() {
     let mut checked = 0;
     for path in files {
         let text = fs::read_to_string(&path).expect("document");
+        let mut commands = Vec::new();
         for block in text.split("```").skip(1).step_by(2) {
             // The first line names the language. One without is a drawing.
-            let Some(("console" | "sh", block)) = block.split_once('\n') else {
-                continue;
-            };
-            let block = block
+            if let Some(("console" | "sh", block)) = block.split_once('\n') {
+                commands.push(block);
+            }
+        }
+        // The deploy documents name whole commands in their steps.
+        let deploy = path.starts_with(root.join("deploy"));
+        if deploy {
+            let prose = text.split("```").step_by(2);
+            let inline = prose.flat_map(|prose| prose.split('`').skip(1).step_by(2));
+            commands
+                .extend(inline.filter(|code| code.contains("postquay ") && code.contains(" --")));
+        }
+        let before = checked;
+        for command in commands {
+            let command = command
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            checked += command_paths(&format!("<pre class=\"cmd\">{block}</pre>"), &help).len();
+            checked += command_paths(&format!("<pre class=\"cmd\">{command}</pre>"), &help).len();
         }
+        assert!(!deploy || checked >= before + 3, "{}", path.display());
     }
-    assert!(checked >= 20, "{checked}");
+    assert!(checked >= 30, "{checked}");
 }
 
 #[test]

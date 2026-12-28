@@ -594,9 +594,14 @@ test('what cannot be undone is asked first and says what stops', async () => {
   await isAccessible()
   press('Turn off')
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(asked).toContain('DELETE /keys/k1')
+  answers['DELETE /computers/d1'] = () => ({})
   fireEvent.click(screen.getByRole('button', { name: 'Sign out Web browser' }))
   await screen.findByText(/ends every web session/)
   await isAccessible()
+  expect(asked).not.toContain('DELETE /computers/d1')
+  press('Sign out')
+  await waitFor(() => expect(asked).toContain('DELETE /computers/d1'))
 })
 
 test('an administrator is asked before giving up their own rights', async () => {
@@ -632,6 +637,35 @@ test('an administrator is asked before giving up their own rights', async () => 
   // The page then offers nothing that would be refused.
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Add person' })).toBeNull())
   expect(screen.queryByRole('dialog')).toBeNull()
+  history.pushState(null, '', '/')
+})
+
+test('a person is removed only after the question', async () => {
+  answers['GET /state'] = () => ({ ...state, me: { ...me, admin: true } })
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'a2',
+        handle: 'sam',
+        name: 'Sam',
+        role: 'member',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: true,
+        workload: false,
+      },
+    ],
+  })
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['DELETE /people/a2'] = () => ({})
+  history.pushState(null, '', '/people')
+  render(<App />)
+  fireEvent.keyDown(await screen.findByRole('button', { name: 'Change Sam' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: /^Remove/ }))
+  await screen.findByRole('dialog', { name: 'Remove Sam?' })
+  expect(asked).not.toContain('DELETE /people/a2')
+  press('Remove')
+  await waitFor(() => expect(asked).toContain('DELETE /people/a2'))
   history.pushState(null, '', '/')
 })
 

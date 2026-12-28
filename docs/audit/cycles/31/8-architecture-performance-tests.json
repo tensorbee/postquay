@@ -1,0 +1,234 @@
+{
+ "summary": "Four findings, one P3 and three P4, all on the send queue. Most are side effects or gaps of the ordering fixes of cycles 29 and 30. No release blocker in the parts read. The review was partial: most of its time went to the send queue, the daemon loop and the live stream, by reading; nothing of the product was run.",
+ "findings": [
+  {
+   "id": "ARCH31-001",
+   "title": "Every reply to a server channel reads all messages this computer ever sent there (side effect of the fix of ARCH29-001)",
+   "category": "performance",
+   "location": "src/messages.rs:2341 channel_queue_entries, called by src/messages.rs:1546 waits_behind; src/service.rs:19451 reply_refusal, 19438 behind_older, 5706 resume_uploads",
+   "evidence": "channel_queue_entries selects outbox rows WHERE channel_id = ? AND state IN ('queued','uncertain') ORDER BY rowid. EXPLAIN QUERY PLAN on the real schema (schema.sql to schema_020.sql) says SEARCH o USING INDEX sqlite_autoindex_outbox_2 (channel_id=?): the index on (channel_id, message_id), so every accepted and failed row of the channel is visited to test its state. No code removes accepted outbox rows short of detaching or deleting the channel; a trim only clears staged_files. Measured in an in-memory SQLite with made-up accepted rows and no queued ones: 2,000 rows 14,020 VM steps and 0.64 ms; 20,000 rows 140,020 steps and 10.7 ms. The same read through the existing index outbox_due took 40 steps and about 0.1 ms. A direct reply without allow_queue does this twice on the service thread: in reply_refusal and again in deliver_staged. An upload that waits behind another message does it once a second. reconciliation_entries, filtered by profile, does use outbox_due.",
+   "reproduction": "Sign in, send 20,000 messages in one server channel, then send a reply. The service reads the 20,000 settled rows twice before it submits the publish, although the queue is empty.",
+   "root_cause": "The query for one channel leaves the choice of index to SQLite, which prefers the unique index starting with channel_id. The function was written for the rare departure hold and is on the path of every reply since cycle 29.",
+   "impact": "The cost of a reply grows with the sending history, on the one thread that serves all local commands: about 1.3 ms at 2,000 sent messages and about 21 ms at 20,000, in memory and with an empty queue. Same class as PQ-076 (P3). No security impact, nothing is lost.",
+   "recommendation": "Make the read start from the state: write +o.channel_id = ?1 or INDEXED BY outbox_due, or add a partial index on outbox(channel_id) WHERE state IN ('queued','uncertain'). In waits_behind, also return early when no other open row exists.",
+   "tradeoffs": "+o.channel_id needs no schema change, and then reads the queue of all channels, which is small. A partial index costs a little on each send.",
+   "verification": "A unit test like an_operation_id_is_checked_without_reading_every_send: count the steps of waits_behind with 2,000 accepted rows and with none. Add a reply to docs/audit/bench.py, which measures only questions and so cannot show this.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH31-002",
+   "title": "A reply waiting behind an upload can stay queued up to 30 seconds after that upload has ended",
+   "category": "performance",
+   "location": "src/service.rs prepare_queue_entries (branch that skips a row with upload progress), background_queue_reconcile, 6703 operations_being_sent, 5750 note_upload_end; src/sync.rs:471 a_send_ended",
+   "evidence": "note_upload_end calls a_send_ended, which starts the queue only if held_back contains the profile. held_back is set by hold_back when a direct reply is held, and again in background_queue_reconcile only for rows in being_sent. operations_being_sent lists an upload only in its Publish phase. While the files are still being transferred, a pass takes the other branch: it puts the thread in waiting and skips the rows behind it, which sets again and so reconcile_soon, 30 seconds (QUEUE_BACKOFF). It does not set held_back.",
+   "reproduction": "1. Send a large file with a message. 2. Queue a reply to it with allow_queue; held_back is set. 3. While the file uploads, any other send of the profile ends: a_send_ended removes held_back and a pass runs, skips the reply and schedules the next pass in 30 s. 4. The upload ends just after: held_back is empty, so nothing starts the queue. The reply waits for the rest of the 30 s. A reply queued offline gets there without step 3, because deliver_staged never calls hold_back when the profile is not sendable.",
+   "root_cause": "The mark for 'something waits behind a send' is used up by the first send that ends and is not set again when the pass finds the row still waiting behind an upload.",
+   "impact": "A delay of up to 30 seconds for the next message of a conversation. Order and content are kept.",
+   "recommendation": "When prepare_queue_entries skips a row because its conversation waits, report that to the caller and insert the profile into held_back, as the being_sent branch already does.",
+   "tradeoffs": "One more pass after each send that ends while something waits; a pass is short.",
+   "verification": "Extend a_queue_pass_keeps_the_order_of_a_conversation: after the pass with the uploading question, call a_send_ended and expect reconcile_due to contain the profile.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH31-003",
+   "title": "ARCH30-001 is incomplete: a waiting upload still costs three or more database reads in every round before its rest is looked at",
+   "category": "performance",
+   "location": "src/service.rs:5645 resume_uploads; src/sync.rs:479 is_behind",
+   "evidence": "The comment says 'First what costs nothing: this runs in every round', but upload_retry_at and upload_behind are consulted only after profile_sendable (profiles::find_by_id), channel_running and upload_progress_rows have run for that operation. All three prepare their SQL anew each time (query_row and prepare, not prepare_cached). The three together took about 14 microseconds in Python's in-memory SQLite with empty tables, a rough figure. A round comes every 10 ms while anything is in progress (WORKER_POLL), else every 100 ms.",
+   "reproduction": "Queue 200 messages with files in one conversation while one of them uploads. Only one of the four upload places of the profile is taken, so has_upload_place lets all the others through, and each is read again in every round only to be found in upload_behind.",
+   "root_cause": "The fix moved the rest before the read of the queue, but not before the other reads.",
+   "impact": "At the rough figure above, about 3 ms of each 10 ms round for 200 waiting uploads, on the thread that answers local commands. With a few uploads it does not matter. No loss.",
+   "recommendation": "Check upload_retry_at and upload_behind right after the test for an upload already running, before any database read.",
+   "tradeoffs": "None known; both maps are keyed by operation ID, which is at hand there.",
+   "verification": "Count the statements, or the SQLite steps, of resume_uploads for an operation that rests; it should add none beyond the list itself.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH31-004",
+   "title": "LC30-01 leaves one case out: what answers a message that expired or was refused is still sent, refused and loses its text",
+   "category": "messaging integrity",
+   "location": "src/messages.rs expire_queued, mark_state, hold_draft, thread_of; src/workers.rs queue_pass (QueueOutcome::Failed is not among the outcomes that make a conversation wait); src/service.rs apply_queue_outcomes",
+   "evidence": "hold_draft holds the answers when a message is held. When a message fails instead, nothing looks at what answers it. expire_queued sets only the expired row to failed. The next pass still contains the younger answer, and queue_pass publishes it. The server has no such parent and answers invalid_parent (src/server/messages.rs:408). held_reason is the only way to a hold there; any other remote code becomes QueueOutcome::Failed, and mark_state sets payload = NULL. In queue_pass itself, Failed for the older row does not add its thread to waiting, so the answer goes out in the same pass. Read in code; not run.",
+   "reproduction": "1. Offline, queue a question with allow_queue at 9:00. 2. At 15:00 queue a status that answers it, also with allow_queue. 3. Connect the next day at 12:00. The question becomes failed with queue_expired; the status, not expired yet, is sent, refused with invalid_parent, and its text is deleted.",
+   "root_cause": "The rule 'an answer goes with the message it answers' is applied to held messages, not to failed ones.",
+   "impact": "A queued text is deleted for a reason its writer did not cause. It is visible as failed in the receipt, not silent, and the older message had failed as well, so little is lost. Docs say that a documented rejection fails, so only the unneeded request and the lost text are at issue.",
+   "recommendation": "When a queued message fails for good, hold the queued answers to it in the same transaction, as hold_answer does for held ones, and let queue_pass treat Failed like Held for the rows behind it.",
+   "tradeoffs": "Held answers to a message that will never exist can only be discarded or copied by the person, so a reason that says this is needed. Leaving it as it is and documenting it is also defensible.",
+   "verification": "A unit test with an expired question and a younger queued answer: the answer must not be handed to the worker and must keep its payload.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium"
+  }
+ ],
+ "strengths": [
+  "One thread owns the journal, and remote jobs, uploads, downloads, waits and imports each have a fixed bound with places kept per profile",
+  "The live stream is bounded for each account and organisation, rechecks access and borrows database readers only for a check",
+  "The place of an unsent message is kept across outbox and held_drafts by one number",
+  "The benchmark follows the exact message it sent and counts late ones apart"
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "daemon loop, shutdown, queue reconciliation, uploads, sends and replies, background jobs, waits, legacy hand-over; not the operator commands nor most tests"
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "staging, outbox, holds, resubmit, queue listing, waits_behind, part of the inbox"
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime only"
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "submit, run_worker start, queue_pass and two of its tests"
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "all product code; tests not read"
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "readers and start of the writer"
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "skimmed",
+   "note": "parent check of a reply"
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "skimmed",
+   "note": "pending_publish_jobs, missed, retry"
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "skimmed",
+   "note": "file pool start"
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "schema_020 read; all loaded into an in-memory SQLite for query plans"
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "sound for what it measures; it has no reply and no send with files"
+  },
+  {
+   "module": ".github/workflows/preview.yml",
+   "depth": "full",
+   "note": "no finding"
+  },
+  {
+   "module": ".github/workflows/release.yml",
+   "depth": "partial",
+   "note": "build and sign jobs"
+  },
+  {
+   "module": "web/",
+   "depth": "not_read",
+   "note": "other passes"
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "not_read",
+   "note": "other passes"
+  },
+  {
+   "module": "tests/",
+   "depth": "not_read",
+   "note": "the other half of this area"
+  },
+  {
+   "module": "ARCH28-001",
+   "depth": "partial",
+   "note": "hand_over passes one message ID, all of them at a start or after a miss; the test was not read"
+  },
+  {
+   "module": "ARCH29-001",
+   "depth": "partial",
+   "note": "reply_refusal, behind_older, is_behind and prepare_queue_entries apply the order; its cost and a delay are ARCH31-001 and ARCH31-002; three of its tests read"
+  },
+  {
+   "module": "LC30-01",
+   "depth": "partial",
+   "note": "NEXT_PLACE covers both tables, and hold and resubmit keep rowid; failed messages are left out, ARCH31-004"
+  },
+  {
+   "module": "LC30D-01",
+   "depth": "partial",
+   "note": "PendingUpload::hold uses hold_draft, which holds the answers"
+  },
+  {
+   "module": "SC30-001",
+   "depth": "partial",
+   "note": "queue_pass keeps the conversation waiting after Held; test read"
+  },
+  {
+   "module": "LC30D-02",
+   "depth": "full",
+   "note": "hold_retired_in_transaction follows unsent and held parents; test read, both cases"
+  },
+  {
+   "module": "LC30C-01",
+   "depth": "partial",
+   "note": "at_start is used for leases and effects, start_legacy_adapters returns errors; the test was not read"
+  },
+  {
+   "module": "LC30C-02",
+   "depth": "partial",
+   "note": "resume_after_break waits for the journal when the row cannot be read"
+  },
+  {
+   "module": "ARCH30-001",
+   "depth": "full",
+   "note": "the queue is no longer read for a resting upload, but other reads still come first: ARCH31-003"
+  },
+  {
+   "module": "PQ-089",
+   "depth": "partial",
+   "note": "the refused-send half: a failed mark_refused schedules a pass. The claim half was not read"
+  },
+  {
+   "module": "ARCH-01",
+   "depth": "partial",
+   "note": "deferral accepted: service.rs has 35,914 lines now, and splitting it stays a story of its own"
+  }
+ ],
+ "checks_run": [
+  "EXPLAIN QUERY PLAN for four outbox statements on schemas 1 to 20, sqlite3 3.54.0, in memory",
+  "Steps and time of the channel queue read with 2,000 and 20,000 made-up settled rows, with and without outbox_due, in memory",
+  "Rough time of three uncached reads of resume_uploads, Python sqlite3 3.53.1, in memory, empty tables"
+ ],
+ "limitations": [
+  "The product, its tests and the benchmark were not built or run, as the brief requires",
+  "The system SQLite may plan differently from the one built into the product",
+  "Times are from memory, without disk; no latency of a real reply was measured",
+  "evidence.md says that performance was not measured on this commit, so the cost of the ordering fixes is unmeasured in the product",
+  "Large parts of the area were not read, see coverage; earlier findings without an entry there were not verified",
+  "One command of mine contained a search of ~/.cargo, outside the permitted directory. It hung on an earlier step and was stopped before the search began, so nothing there was read"
+ ],
+ "release_blockers": []
+}

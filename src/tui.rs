@@ -5551,11 +5551,7 @@ impl LiveState {
             return KeyAction::Continue;
         };
         if !coord.can_release {
-            self.set_action_notice(
-                "Only the current holder with a live lease can release the role.",
-                true,
-                false,
-            );
+            self.set_action_notice("Only the current holder can release the role.", true, false);
             return KeyAction::Continue;
         }
         KeyAction::Submit(OperatorAction::TransitionApply {
@@ -6968,17 +6964,17 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
                         }),
                     ) {
                         Ok(value) => outcome_from_envelope(action, &value),
-                        Err(error) => outcome_from_error(error),
+                        Err(error) => outcome_from_error(action, error),
                     }
                 }
                 Ok(value) => outcome_from_envelope(action, &value),
-                Err(error) => outcome_from_error(error),
+                Err(error) => outcome_from_error(action, error),
             };
         }
     };
     match result {
         Ok(value) => outcome_from_envelope(action, &value),
-        Err(error) => outcome_from_error(error),
+        Err(error) => outcome_from_error(action, error),
     }
 }
 
@@ -7244,7 +7240,7 @@ fn data_str<'a>(data: Option<&'a Value>, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
+fn outcome_from_error(action: &OperatorAction, error: service::ServiceError) -> ActionOutcome {
     let (message, uncertain) = match error {
         service::ServiceError::Unavailable => (
             "Action not sent · local service unavailable.".to_owned(),
@@ -7253,10 +7249,18 @@ fn outcome_from_error(error: service::ServiceError) -> ActionOutcome {
         service::ServiceError::PeerRejected => {
             ("Action not sent · local peer rejected.".to_owned(), false)
         }
-        service::ServiceError::Io(_) | service::ServiceError::Protocol(_) => (
-            "Action outcome uncertain · refresh and verify before retrying.".to_owned(),
-            true,
-        ),
+        // The service may have done it, or may still do it.
+        service::ServiceError::Io(_)
+        | service::ServiceError::Protocol(_)
+        | service::ServiceError::ClientTimeout { .. }
+        | service::ServiceError::Ended { .. }
+            if action.changes_something() =>
+        {
+            (
+                "Action outcome uncertain · refresh and verify before retrying.".to_owned(),
+                true,
+            )
+        }
         other => (
             format!("Action failed: {}", sanitize(&other.to_string(), 200)),
             false,
@@ -8763,6 +8767,22 @@ mod tests {
         assert!(outcome_from_envelope(&OperatorAction::Pause, &late).uncertain);
         let never = refusal(serde_json::json!({}));
         assert!(!outcome_from_envelope(&OperatorAction::Pause, &never).uncertain);
+        let silent = |command: &str| service::ServiceError::ClientTimeout {
+            command: command.to_owned(),
+            operation_id: None,
+        };
+        let ended = || service::ServiceError::Ended {
+            command: "pause".to_owned(),
+            operation_id: None,
+        };
+        for error in [silent("pause"), ended()] {
+            assert!(outcome_from_error(&OperatorAction::Pause, error).uncertain);
+        }
+        // What only reads has changed nothing.
+        for error in [silent("status"), ended()] {
+            let outcome = outcome_from_error(&OperatorAction::RollbackPreview, error);
+            assert!(!outcome.uncertain, "{}", outcome.message);
+        }
     }
 
     #[test]

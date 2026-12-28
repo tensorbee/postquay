@@ -1,0 +1,93 @@
+{
+  "summary": "Specialist pass 2 (sync client) of cycle 31, by reading only. The fixes of cycles 28 to 30 in this area are present and hold for the cases they name. Two gaps remain. SC31-001: LC30-01 keeps an answer back while the message it answers is held or waits, but not when that message leaves the queue unsent (discarded, refused, not committed or expired); the answer then goes out, is refused with invalid_parent and its text is deleted. SC31-002: the same fix leaves a younger message of the conversation in the queue after an older one was held, and nothing schedules another pass for it. Neither blocks a release by itself; the first deletes a text that a person wrote. Nothing was built or run.",
+  "findings": [
+    {
+      "id": "SC31-001",
+      "title": "An answer to a message that left the queue unsent is still sent, refused and its text deleted (LC30-01 is incomplete)",
+      "category": "data integrity / offline queue",
+      "location": "src/messages.rs: discard (2688), refuse_before_older (3052), resubmit_commit (3100), expire_queued (1769), mark_state (1133), hold_answer (1962); src/workers.rs: queue_pass (4858), the match that fills `waiting`",
+      "evidence": "The comment of hold_answer states the rule: \"The server refuses an answer to a message it does not have, and then its text is gone. So it is set aside with that message.\" It is applied only when the older message is held. (1) discard deletes the row of the older message and its upload progress and does not look at queued or held answers to it. (2) refuse_before_older tells the person to \"Resubmit or discard that one first\"; after the discard no older held row is left, so resubmit_commit queues the answer. (3) queue_pass puts a conversation into `waiting` only after Retry, Uncertain or Held; after Failed or NotCommitted the answer is published in the same pass. (4) expire_queued fails the older row by its own expiry while a younger answer has time left. The server answers a missing parent with InvalidParent (src/server/messages.rs 408 and 460, status 400). held_reason has no entry for that code, so queue_pass returns Failed, and mark_state('failed') sets payload = NULL and staged_files = '[]'. The guard in stage_remote refuses only a new reply to a message in held_drafts; it is not reached by an answer that is already stored.",
+      "reproduction": "Offline, with a signed-in profile and allow_queue: queue message A; queue B as a reply to A (possible while A is queued). Run `postquay queue discard <operation of A>`. Reconnect. The queue pass finds no receipt for B, publishes it, gets 400 invalid_parent and records B as failed without its payload. Second way: let A and B be held (for example membership_revoked), follow the error text of `queue resubmit B` and discard A, then resubmit B: it answers `queued` and ends the same way. Derived from the code; not executed.",
+      "root_cause": "The rule that an answer shares the fate of the unsent message it answers is tied to the state `held` instead of to the fact that the older message will never reach the server.",
+      "impact": "The text and files of the answer are lost although the person only took back, or lost, another message, in one case by doing what the error message says. The sender sees `failed` with invalid_parent and cannot resubmit. No wrong delivery and no security effect.",
+      "recommendation": "Whenever an unsent message ends without delivery (discard, failed, not committed, expired), move the waiting answers to it, also indirect ones, to held_drafts in the same transaction, with a reason of its own. In queue_pass treat Failed and NotCommitted like Held for the rows behind them that answer that message. Let resubmit refuse a draft whose parent is neither a stored accepted message nor a waiting one, and keep the draft. Change the text of refuse_before_older so that it says what a discard means for the answers.",
+      "tradeoffs": "One more held reason to document and show. Answers that hang on a discarded message can then only be read or discarded, or written anew against another parent. Messages of the same conversation that answer something the server has should go on, so the check has to follow the parent and not the whole conversation.",
+      "verification": "Journal tests: queue A and B (reply to A); discard A, expire A, mark A failed; in each case B is held with its payload and files. Resubmit of B after a discard of a held A is refused and keeps the draft. A worker test in which the server refuses the first of two rows for its content and the second answers it: exactly one publish.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    },
+    {
+      "id": "SC31-002",
+      "title": "A message left waiting behind one that was held is not looked at again and can expire on a working connection",
+      "category": "reliability / offline queue",
+      "location": "src/workers.rs: queue_pass (4858), branch `waiting.contains`; src/service.rs: note_queue_pass (21605), QueueReconcile (17039); src/messages.rs: hold_draft (1932)",
+      "evidence": "Since LC30-01 a Held outcome puts its conversation into `waiting`, and a younger row of it that is not itself barred becomes Retry. `again` stays None: it is set by the time limit, by an unanswered or passing publish, or by `passing`, and none of these applies. note_queue_pass schedules a pass only when `again` is set and ignores Retry; a_send_ended acts only on a profile in held_back. hold_draft then moves only the answers to the held message. A younger row that answers another message of the conversation stays `queued`, nothing older waits before it any more, and no pass is due. The purge check that a membership_revoked outcome asks for does not start the queue either. The test what_stands_behind_a_held_message_is_not_sent expects [Held, Retry] and does not look at the time of the next pass.",
+      "reproduction": "One person has two agents in a channel. Offline, agent one and then agent two queue a reply to the same message of a colleague. Agent one was removed from the channel elsewhere. On reconnect the lookup for agent one is refused with not_found, so its row is Held with membership_revoked; the row of agent two is not barred (Blocked is per agent) but its conversation is in `waiting`, so it is Retry. It is now sendable and stays queued until something else starts a pass: a reconnect, a sign-in, a start of the channel or service, or another send that ends uncertain. Without one, expire_queued ends it after 24 hours and removes its payload. Derived from the code; not executed.",
+      "root_cause": "Retry has two meanings: the server could not take it now, which schedules a pass, and an older message is in the way, which relied on that older message scheduling one. A held message schedules none.",
+      "impact": "A message that could be delivered at once is delayed for an unknown time and, on a connection that stays up for a day, given up as queue_expired with its text removed. It needs two own agents, or a conversation retired on the server, in the same conversation, so it is rare.",
+      "recommendation": "When a row is skipped only because an older one of its conversation was held in this pass, return `again` as Duration::ZERO, or insert the profile into reconcile_due after apply_queue_outcomes has stored a Held outcome while rows of that conversation still wait. The held row is out of the outbox by then, so this ends after one more pass.",
+      "tradeoffs": "One more short pass after a hold. It must be scheduled only after the hold was written, otherwise the same row is met again; the existing error path already sets reconcile_due when the write fails.",
+      "verification": "Extend what_stands_behind_a_held_message_is_not_sent to require a next pass. Add a service test with two own agents and one common parent: the first is held, and the second is accepted without a reconnect.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "One place number for outbox and held_drafts, used by both product inserts, gives a message one lasting position without depending on the clock.",
+    "One function decides for every refusal in a queue pass, per agent and per channel, and a refused lookup never counts as proof that a message did not arrive.",
+    "A 401, 403, 404, 409 or 410 without an error code of the server is not taken for a decision of the server, in HTTP and in the live connection.",
+    "The result of a download is stored in one transaction together with the check that the channel and message still exist, and a file that comes too late is removed.",
+    "The wake supervisor never opens the journal, orders launches and cancellations by one sequence number, and a late report cannot undo a cancellation."
+  ],
+  "coverage": [
+    {"module": "SC28-001", "depth": "full", "note": "Verified. Every reading of the queue orders by rowid. the_queue_keeps_the_order_of_the_sends uses falling IDs and a clock set back, so an order by ID or time fails it."},
+    {"module": "ARCH29-001", "depth": "full", "note": "Verified for queue pass, uploads and direct sends: waits_behind and the waiting set. Its tests were found; most of their bodies were not read. An older message that ends without delivery is not covered: SC31-001."},
+    {"module": "SC29-001", "depth": "full", "note": "Same code as ARCH29-001; same result."},
+    {"module": "LC29D-01", "depth": "full", "note": "Same code as ARCH29-001, for uploads and direct sends; cause gone."},
+    {"module": "LC30-01", "depth": "full", "note": "The place is kept through hold and resubmit, and answers are held with a held message; a_message_keeps_its_place_until_it_is_sent can fail. Incomplete for a discarded, failed or expired message (SC31-001), and the new Held entry in `waiting` leaves rows without a next pass (SC31-002)."},
+    {"module": "SC30-001", "depth": "full", "note": "Fixed with LC30-01; same two gaps."},
+    {"module": "LC30D-01", "depth": "full", "note": "An upload whose message was held stops and keeps its files; a failed one deletes them, see SC31-001."},
+    {"module": "LC30D-02", "depth": "full", "note": "Verified. hold_retired_in_transaction follows unsent parents; a_retired_conversation_holds_what_answers_an_unsent_message tests three links, held before or not."},
+    {"module": "LC30C-02", "depth": "full", "note": "Verified in code: the upload waits for the journal instead of giving up. The test exists; its body was not read in full."},
+    {"module": "LC30C-01", "depth": "partial", "note": "Start of the service read: profiles and waiting messages are read through at_start and a failure ends the start. The share adapter itself was not read."},
+    {"module": "ARCH30-001", "depth": "full", "note": "Verified in code: the rest of an upload is looked at before the queue is read. No test of its own, as stated."},
+    {"module": "PQ-089", "depth": "full", "note": "Verified in code: record_claimed changes nothing on a read error, and a refusal that could not be written schedules another pass. No test of its own, as stated."},
+    {"module": "Other ids of the sync client (SC2 to SC27, SYNC, LC-001 to LC-013)", "depth": "partial", "note": "Rows read. Their code was passed while reading the modules below and no regression was seen, but they were not verified one by one. Seen directly: LC-001 (pause and resume leave purged, revoked, archived, detached and provisioning channels alone), SC25-001 (403 without a server code keeps polling), SC2-006 (a lost sign-in resets the download instead of blaming the file)."},
+    {"module": "src/sync.rs", "depth": "full", "note": "Nearly all product code (380-1235, 1333-3030); tests not read."},
+    {"module": "src/workers.rs", "depth": "partial", "note": "Read 1-2000, 2810-3340, 3657-5070 and tests 8040-8420. Not read: about 2000-2810, 3340-3657 and most tests."},
+    {"module": "src/messages.rs", "depth": "partial", "note": "The remote queue: stage, hold, expire, discard, resubmit, reconcile, order, and its tests from 6019. Inbox, search and local sends only where a path led there."},
+    {"module": "src/service.rs", "depth": "partial", "note": "Start, uploads, hydration, waits, queue passes, worker replies, purge and retirement checks, heartbeats. The other commands were not read."},
+    {"module": "src/client/ws.rs", "depth": "full", "note": "Product code from line 60 read; tests not read."},
+    {"module": "src/client/http.rs", "depth": "partial", "note": "15-45, 95-166 and 200-385."},
+    {"module": "src/client/mod.rs", "depth": "partial", "note": "First 150 lines."},
+    {"module": "src/client/credential.rs", "depth": "skimmed", "note": "List of functions only."},
+    {"module": "src/profiles.rs", "depth": "full", "note": "Product code read; tests not read."},
+    {"module": "src/snapshot.rs", "depth": "partial", "note": "Coordination cache, channel rows, queue counts, roster, start of bindings. Threads and the size budget not read."},
+    {"module": "src/attachments.rs", "depth": "full", "note": "Product code from line 138 read; tests not read."},
+    {"module": "src/wake.rs", "depth": "partial", "note": "60 to about 1520: settings, records, supervisor, most of the request path. The end of request_one, the sweep and the tests were not read."},
+    {"module": "src/sync_quarantine.rs", "depth": "partial", "note": "First 200 lines."},
+    {"module": "src/schema_020.sql", "depth": "full", "note": "Renumbering of held drafts and the new columns; no defect found."},
+    {"module": "src/server/messages.rs", "depth": "partial", "note": "335-470, for what the server answers to a missing parent."},
+    {"module": "src/spool.rs", "depth": "not_read", "note": "Only seen through its callers."},
+    {"module": "review-context/changes.diff", "depth": "not_read", "note": "The current code was read instead."}
+  ],
+  "checks_run": [
+    "Reading and text search only (sed, grep).",
+    "Search for all inserts into outbox and held_drafts: both product inserts of new messages use the common place number.",
+    "Search for VACUUM on the client journal, which could renumber rows: none in product code.",
+    "Search for guards that would stop SC31-001 in discard, resubmit, expiry and the queue pass: none found.",
+    "Search for everything that starts a queue pass, for SC31-002: nothing follows a pass that ends with Held and Retry."
+  ],
+  "limitations": [
+    "The brief forbids building and running the product and its tests, so both findings are proven by reading and not by execution, and no test result was confirmed by this pass.",
+    "Most tests were identified by name and not read; the coverage entries say where a test body was read.",
+    "No statement is made about Windows, performance or real networks."
+  ],
+  "release_blockers": []
+}

@@ -175,7 +175,11 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 fn service_answers() -> bool {
     match service::snapshot() {
         Ok(answer) => error_code(&answer) != "service_unavailable",
-        Err(service::ServiceError::Unavailable | service::ServiceError::Io(_)) => false,
+        Err(
+            service::ServiceError::Unavailable
+            | service::ServiceError::Io(_)
+            | service::ServiceError::Ended { .. },
+        ) => false,
         Err(_) => true,
     }
 }

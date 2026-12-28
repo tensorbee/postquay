@@ -29,7 +29,7 @@ To use your own domain, point it at the Pages site and set the variable `POSTQUA
 
 ## Rehearse
 
-Run the **Release** workflow by hand from the Actions tab. It builds all four targets, signs them, then installs, checks and uninstalls each one on its own kind of machine. It publishes nothing. Without a signing key it uses a throwaway one.
+Run the **Release** workflow by hand from the Actions tab. It builds all four targets, signs them, then installs, checks and uninstalls each one on its own kind of machine. It publishes nothing, also when you start it on a tag. Without a signing key it uses a throwaway one.
 
 ## Release
 

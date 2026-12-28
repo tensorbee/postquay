@@ -1,0 +1,84 @@
+{
+ "summary": "Read src/messages.rs (non-test code) and lines 1-4155 of src/service.rs in full, and followed sends, replies, the queue pass, holds, resubmits, discards, uploads and shutdown out of them. The fixes of cycles 28 to 30 that belong to this code hold in the code. Two small gaps remain, both P4: answers to a message that a person discards still go out, are refused and lose their text (LC30-01 is incomplete there), and a resubmit can set aside a message that is on its way, whose success is then not recorded. No release blocker. Everything is by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "LC31-01",
+   "title": "LC30-01 is incomplete: discarding a message leaves its waiting answers to be sent, refused and deleted",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:2688 (discard), 3052 (refuse_before_older), 3100 (resubmit_commit); src/service.rs:7003 (queue_discard)",
+   "evidence": "`discard` deletes the row from held_drafts or outbox and does not look for unsent rows whose payload `reply_to` names its message. Afterwards `thread_of` finds the parent neither in messages, in the queue nor in held_drafts, so `waits_behind` and `refuse_before_older` find nothing older and let the answer go. The server refuses a reply to an unknown message with `invalid_parent` (src/server/messages.rs:396-410). In `queue_pass` that is a `WorkerFailure::Remote` without a `held_reason`, hence `QueueOutcome::Failed`, and `mark_state(.., \"failed\", ..)` sets `payload = NULL`. `stage_remote` refuses an answer to a held message for this very reason, and `refuse_before_older` tells the person to 'Resubmit or discard that one first', which leads into the loss.",
+   "reproduction": "1. Offline, an agent sends question Q with allow_queue, then a status S that answers Q, also with allow_queue. 2. The person runs `queue discard Q`. 3. The profile connects: S is published, refused with invalid_parent, marked failed, and its text is gone. Held variant: Q and S are both held; `queue resubmit S` answers not_resubmittable and names Q; the person runs `queue discard Q`, then `queue resubmit S`, which reports `queued`; the next pass loses S the same way. Traced in the code, not run.",
+   "root_cause": "The rule that an answer shares the fate of an unsent message it answers is applied when that message is held, but not when it is discarded.",
+   "impact": "The text of a message that the person did not discard is deleted, after the command reported success. Rare: it needs an answer to a message that was itself never sent. The sender can see `failed` with `invalid_parent` in the receipt.",
+   "recommendation": "In the transaction of `discard`, look for queued, uncertain or held rows of the channel that answer this message. If there is one, refuse with `not_discardable` and name its operation ID, so that the youngest is discarded first. Change the text of `refuse_before_older` when the older message is the one being answered: it then has to be resubmitted, or both discarded.",
+   "tradeoffs": "Discarding a chain takes one command per message. Discarding the answers along with it would be shorter but removes texts the person did not name.",
+   "verification": "Unit test in messages.rs: queue Q and S, discard Q, expect the refusal naming S and both rows unchanged; the same with both held; then discard S and Q in that order.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC31-02",
+   "title": "`queue resubmit` can set aside a message that is being sent, and its delivery is then not recorded",
+   "category": "messaging integrity",
+   "location": "src/service.rs:13822-13866 (queue_resubmit_command); src/service.rs:21633 (apply_queue_outcomes)",
+   "evidence": "`queue_discard` refuses an operation in `sync_runtime.being_sent`, and `hold_profile_drafts` leaves such an operation out. `queue_resubmit_command` is not given `sync_runtime`: with a barrier present it calls `messages::hold_draft` at once for a queued row. The `being_sent` check for a resubmit stands only in the `OperationMissing` branch of `resolve_deferred` (line 17176), which this path never reaches. When the pass then reports `Accepted`, `messages::queue_entry` finds no outbox row and `apply_queue_outcomes` skips it. `move_to_held` copies `may_have_arrived` from the row, which is 0 for a first attempt.",
+   "reproduction": "1. A queue pass is publishing the consented message X. 2. The open connection reports `membership_lapsed` or a revoked device; the profile is marked revoked and `hold_profile_drafts` leaves X alone because it is being sent. 3. Before the pass reports, the person runs `queue resubmit X`; `barrier_for` returns `grant_revoked` and X moves to held_drafts. 4. The server had accepted X just before the revocation, and the pass reports Accepted, which is dropped. X stays listed as held, and `queue discard X` answers `may_have_arrived: false`. Traced in the code, not run.",
+   "root_cause": "The check for a message that is on its way comes after the barrier hold, and only on the path that asks the server.",
+   "impact": "A delivered message is shown as not sent, and a discard says that it cannot have arrived, so a person may send it again under a new ID. The window is the few seconds of one pass, together with a revocation and a manual command. A later resubmit after a new sign-in finds the receipt and corrects it.",
+   "recommendation": "Pass `sync_runtime` to `queue_resubmit_command` and answer `being_sent()` before anything is held, as `queue_discard` does. In `resolve_deferred`, move the existing check in front of the barrier hold for a source that is not held.",
+   "tradeoffs": "None worth naming; the command is retryable.",
+   "verification": "Extend `a_message_on_its_way_cannot_be_discarded`: with the operation in `being_sent` and a revoked profile, a resubmit answers `being_sent` and the row stays in the outbox; an Accepted outcome then settles it.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox row, files and the hand-over to an old share commit in one transaction.",
+  "One place number is shared by outbox and held_drafts, so order no longer depends on clocks or IDs, and a hold or resubmit keeps it.",
+  "An unknown outcome is kept apart from a refusal nearly everywhere: may_have_arrived, uncertain and receipt lookups before any replay.",
+  "Threads for reading and answering are bounded, and a slow client does not block the service thread.",
+  "Queue listings and receipts carry no message text."
+ ],
+ "coverage": [
+  {"module": "src/messages.rs", "depth": "partial", "note": "Lines 1-4543 (all non-test code) read in full. Of the tests only a_message_keeps_its_place_until_it_is_sent and most of a_retired_conversation_holds_what_answers_an_unsent_message were read."},
+  {"module": "src/service.rs lines 1-4155", "depth": "full", "note": "Read in full: errors, start, daemon loop, attendants, accept loop, client functions, request and response checks, deferred kinds, attachment staging."},
+  {"module": "src/service.rs after line 4155", "depth": "partial", "note": "Only followed calls: 5267-5440, 5545-5765, 6497-6535, 6640-6730, 6995-7025, 8684-9010, 13765-13897, 16059-16156, 16840-17260, 19380-19740, 21070-21206, 21419-21735, and the test at 27053. The rest was not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Lines 4600-5090 (queue pass and refusal mapping) and the test at 8223."},
+  {"module": "src/sync.rs, src/bindings.rs, src/sync_quarantine.rs, src/profiles.rs, src/server/messages.rs", "depth": "skimmed", "note": "Only the short passages reached from the reviewed code."},
+  {"module": "src/schema_020.sql", "depth": "full", "note": "Read for the place numbers, triggers and may_have_arrived."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs", "depth": "not_read", "note": "Left to the other parts of this area."},
+  {"module": "LC30-01", "depth": "partial", "note": "Place kept in both tables, answers held with their message, new answers to a held one refused, held ones go back oldest first: seen in the code, and the test asserts each. Incomplete for a discard, see LC31-01."},
+  {"module": "SC30-001", "depth": "full", "note": "A new answer to a held message is refused in stage_remote before anything is written."},
+  {"module": "LC30D-01", "depth": "partial", "note": "PendingUpload::hold goes through the same hold_draft, which also takes the waiting answers. No upload test for it was read."},
+  {"module": "LC30D-02", "depth": "full", "note": "hold_retired_in_transaction uses the conversation found through queued and held messages; the test covers both."},
+  {"module": "LC30C-01", "depth": "partial", "note": "at_start stands around profiles, queue, leases, effects and old shares in run_daemon and daemon_loop. The test was not read."},
+  {"module": "LC30C-02", "depth": "full", "note": "resume_after_break, fail and hold wait for the journal on a failed read or write; the test breaks both and can fail."},
+  {"module": "ARCH29-001", "depth": "partial", "note": "waits_behind is used by the direct send, the reply refusal, the end of an attachment copy and resume_uploads; prepare_queue_entries and queue_pass keep a waiting set. Of its tests none was read."},
+  {"module": "SC28-001", "depth": "partial", "note": "All readings of the queue in messages.rs order by rowid. The test was not read."},
+  {"module": "ARCH30-001", "depth": "full", "note": "resume_uploads looks at the rest before is_behind reads the queue."},
+  {"module": "PQ-089", "depth": "partial", "note": "Both Failed branches of a publish treat a failed mark_refused as still to be asked for. The claim part was not read."},
+  {"module": "PQ-087", "depth": "partial", "note": "lock_after_a_stop waits only for a service with a manual stop and looks for the program before and after the lock. The test was not read."},
+  {"module": "CLI29-001", "depth": "partial", "note": "request_at_with turns an empty answer into UnexpectedEof. The test was not read."},
+  {"module": "LC-005", "depth": "partial", "note": "keep_for_a_late_result and settle_unanswered mark the send uncertain and schedule a pass. The test was not read."},
+  {"module": "LC-012", "depth": "partial", "note": "The end of daemon_loop answers every kind of waiting caller, records unanswered sends, and run_daemon waits for answers and workers. The test was not read."},
+  {"module": "LC-003", "depth": "partial", "note": "handle_failure ends the upload on a lost sign-in and keeps its progress. The test was not read."},
+  {"module": "LC-006", "depth": "skimmed", "note": "The loop sets the *_full flags before each command; it still has a second bound after the dispatch. start_hydration was not read."},
+  {"module": "LC-010", "depth": "full", "note": "resume_uploads counts all running uploads against the limit."}
+ ],
+ "checks_run": [
+  "Reading and text search only"
+ ],
+ "limitations": [
+  "The product and its tests were not built or run, as the brief asks. Both findings are traced in the code, not reproduced.",
+  "Earlier findings about parts of the area outside messages.rs and lines 1-4155 of service.rs were not verified in this pass.",
+  "Older findings already marked independently verified were not verified again one by one.",
+  "review-context/changes.diff was not used."
+ ],
+ "release_blockers": []
+}

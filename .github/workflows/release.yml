@@ -79,8 +79,9 @@ jobs:
   sign:
     needs: build
     runs-on: ubuntu-24.04
-    # Only a tag can reach the release environment, which holds the key.
-    environment: ${{ github.ref_type == 'tag' && 'release' || 'rehearsal' }}
+    # Only a pushed tag gets the release environment, which holds the key. A
+    # manual run may be started on a tag too, and is still a rehearsal.
+    environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -96,7 +97,7 @@ jobs:
           if [ -n "$RELEASE_KEY" ]; then
             printf '%s\n' "$RELEASE_KEY" > "$key"
             ssh-keygen -y -f "$key" > "$key.pub"
-          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
             echo 'the POSTQUAY_RELEASE_KEY secret is required for a release' >&2
             exit 1
           else
@@ -145,7 +146,7 @@ jobs:
 
   publish:
     needs: try
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     environment: release
     permissions:

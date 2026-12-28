@@ -65,6 +65,12 @@ pub enum ServiceError {
         /// The one the caller needs to ask what became of it.
         operation_id: Option<String>,
     },
+    /// The service ended after it took a command and before it answered. Whether
+    /// it carried the command out is not known.
+    Ended {
+        command: String,
+        operation_id: Option<String>,
+    },
     Protocol(String),
     /// An interrupted self-update could not be recovered before the daemon
     /// opened the journal (F-062).
@@ -95,6 +101,10 @@ impl fmt::Display for ServiceError {
             Self::ClientTimeout { command, .. } => write!(
                 formatter,
                 "the local service did not answer {command} before the remote timeout"
+            ),
+            Self::Ended { command, .. } => write!(
+                formatter,
+                "the local service ended before it answered {command}"
             ),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
             Self::Update(error) => write!(formatter, "self-update error: {}", error.description),
@@ -3077,7 +3087,10 @@ fn change_lifecycle(
         let answer = request_at(path, command, json!({}), false);
         let is_away = match &answer {
             Ok(value) => value["error"]["code"] == "service_unavailable",
-            Err(error) => matches!(error, ServiceError::Unavailable | ServiceError::Io(_)),
+            Err(error) => matches!(
+                error,
+                ServiceError::Unavailable | ServiceError::Io(_) | ServiceError::Ended { .. }
+            ),
         };
         if !is_away {
             return answer;
@@ -3292,6 +3305,10 @@ fn request_at_with(
     connection.send(text.as_bytes())?;
     connection.finish_send()?;
 
+    let ended = |operation_id| ServiceError::Ended {
+        command: command.to_owned(),
+        operation_id,
+    };
     let buffer = match connection.recv(RESPONSE_LIMIT) {
         Ok(buffer) => buffer,
         // The daemon may still finish this remote operation on its worker, so
@@ -3302,11 +3319,11 @@ fn request_at_with(
                 operation_id,
             });
         }
+        Err(ipc::Error::Io(_)) => return Err(ended(operation_id)),
         Err(error) => return Err(error.into()),
     };
     if buffer.is_empty() {
-        // It ended before it took the request.
-        return Err(ServiceError::Io(io::ErrorKind::UnexpectedEof.into()));
+        return Err(ended(operation_id));
     }
     // The response has been read; confirm it so the Windows server can
     // disconnect without discarding buffered pipe data.
@@ -5673,6 +5690,14 @@ fn resume_uploads(
         if !has_upload_place(pending_uploads, &operation.profile_id) {
             continue;
         }
+        // Before the journal is read: this runs in every round.
+        let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
+        let retry_at = retry_at.copied();
+        if retry_at.is_some_and(|at| Instant::now() < at)
+            || sync_runtime.was_behind(&operation.operation_id)
+        {
+            continue;
+        }
         if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
             continue;
         }
@@ -5694,12 +5719,6 @@ fn resume_uploads(
             continue;
         };
         if progress.is_empty() {
-            continue;
-        }
-        // First what costs nothing: this runs in every round.
-        let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
-        let retry_at = retry_at.copied();
-        if retry_at.is_some_and(|at| Instant::now() < at) {
             continue;
         }
         // Its files wait as well, so nothing of it goes out too early.
@@ -5856,18 +5875,18 @@ fn attachment_to_check(
     channel_id: &str,
     message_id: &str,
     file_id: i64,
-) -> Option<PathBuf> {
-    let row = attachments::load_attachment(journal.connection(), channel_id, message_id, file_id)
-        .ok()
-        .flatten()?;
-    let path = if row.origin == "local" {
-        spool.file_path(row.spool_id.as_deref()?)
-    } else if row.state == attachments::VerificationState::Verified.as_str() {
-        PathBuf::from(row.cache_path?)
-    } else {
-        return None;
-    };
-    (!is_gone(&path)).then_some(path)
+) -> Result<Option<PathBuf>, ErrorBody> {
+    let row = attachments::load_attachment(journal.connection(), channel_id, message_id, file_id)?;
+    let path = row.and_then(|row| {
+        if row.origin == "local" {
+            Some(spool.file_path(row.spool_id.as_deref()?))
+        } else if row.state == attachments::VerificationState::Verified.as_str() {
+            row.cache_path.map(PathBuf::from)
+        } else {
+            None
+        }
+    });
+    Ok(path.filter(|path| !is_gone(path)))
 }
 
 /// A file that cannot be looked at now may still be there.
@@ -5881,28 +5900,27 @@ fn evidence_to_check(
     spool: &Spool,
     context: &bindings::Context,
     fields: &Map<String, Value>,
-) -> Vec<PathBuf> {
-    let Some(evidence) = fields
+) -> Result<Vec<PathBuf>, ErrorBody> {
+    // What is wrong with the list itself is said later.
+    let evidence = fields
         .get("evidence")
         .and_then(|value| given_evidence(value).ok())
-    else {
-        return Vec::new();
-    };
-    evidence
-        .iter()
-        .filter_map(|item| {
-            let row = attachments::load_attachment(
-                journal.connection(),
-                &context.channel_id,
-                &item.message_id,
-                item.file_id,
-            )
-            .ok()
-            .flatten()?;
-            let path = spool.file_path(row.spool_id.as_deref()?);
-            (row.origin == "local" && !is_gone(&path)).then_some(path)
-        })
-        .collect()
+        .unwrap_or_default();
+    let mut paths = Vec::new();
+    for item in &evidence {
+        let row = attachments::load_attachment(
+            journal.connection(),
+            &context.channel_id,
+            &item.message_id,
+            item.file_id,
+        )?;
+        let spool_id = row
+            .filter(|row| row.origin == "local")
+            .and_then(|row| row.spool_id);
+        paths.extend(spool_id.map(|spool_id| spool.file_path(&spool_id)));
+    }
+    paths.retain(|path| !is_gone(path));
+    Ok(paths)
 }
 
 /// The checksum the file pool made for this command, or `None` when the file is
@@ -5910,9 +5928,10 @@ fn evidence_to_check(
 fn checksum(sync_runtime: &SyncRuntime, path: &Path) -> Result<Option<(u64, String)>, ErrorBody> {
     match sync_runtime.checksums.get(path) {
         Some(Ok(found)) => Ok(Some(found.clone())),
+        Some(Err(FileFailure::Changed)) => Ok(None),
         // One that was gone before was not read at all.
-        Some(Err(FileFailure::Changed)) | None => Ok(None),
-        Some(Err(_)) => Err(files_unread()),
+        None if is_gone(path) => Ok(None),
+        Some(Err(_)) | None => Err(files_unread()),
     }
 }
 
@@ -6370,25 +6389,16 @@ fn start_hydration(
             "The attachment cache directory could not be prepared.",
         ));
     }
-    // A retry replaces the previous corrupt record. Only a corrupt row is
-    // cleaned here: a verified file is never removed because its state is not
-    // `corrupt`. Both a quarantined file and a changed file still inside the
-    // valid cache path are removed before the fresh download starts.
-    if row.state == attachments::VerificationState::Corrupt.as_str()
-        && let Some(previous) = row.cache_path.as_deref()
-        && Path::new(previous).starts_with(spool.state_dir().join(attachments::CACHE_DIR))
-    {
-        files.remove(Path::new(previous));
-    }
-    if !matches!(
-        attachments::mark_hydrating(
-            journal.connection(),
-            &context.channel_id,
-            message_id,
-            file_id
-        ),
-        Ok(true)
+    let started = match attachments::mark_hydrating(
+        journal.connection(),
+        &context.channel_id,
+        message_id,
+        file_id,
     ) {
+        Ok(started) => started,
+        Err(error) => return reply(error),
+    };
+    if !started {
         // Another path settled the row first; report its current state.
         return match attachments::load_attachment(
             journal.connection(),
@@ -6412,6 +6422,16 @@ fn start_hydration(
             Ok(None) => reply(attachments::attachment_not_found()),
             Err(error) => reply(error),
         };
+    }
+    // A retry replaces the previous corrupt record. Only a corrupt row is
+    // cleaned here: a verified file is never removed because its state is not
+    // `corrupt`. Both a quarantined file and a changed file still inside the
+    // valid cache path are removed before the fresh download starts.
+    if row.state == attachments::VerificationState::Corrupt.as_str()
+        && let Some(previous) = row.cache_path.as_deref()
+        && Path::new(previous).starts_with(spool.state_dir().join(attachments::CACHE_DIR))
+    {
+        files.remove(Path::new(previous));
     }
     let nonce = Uuid::new_v4().to_string();
     let temp = attachments::cache_temp_file(spool.state_dir(), &context.channel_id, &nonce);
@@ -7427,12 +7447,12 @@ fn dispatch_async(
                 }
                 // F-056: detaching abandons a non-terminal cutover without an
                 // export and stops the writer; the share is never modified.
-                let _ = crate::legacy::cutover::close_on_detach(
-                    journal.connection(),
-                    &resolved.channel_id,
-                );
-                journal
-                    .connection()
+                let transaction = journal
+                    .connection_mut()
+                    .transaction()
+                    .map_err(|_| bindings::journal_error())?;
+                crate::legacy::cutover::close_on_detach(&transaction, &resolved.channel_id)?;
+                transaction
                     .execute(
                         "UPDATE legacy_publish
                          SET state = 'failed', last_error = 'detached',
@@ -7441,18 +7461,16 @@ fn dispatch_async(
                         rusqlite::params![resolved.channel_id],
                     )
                     .map_err(|_| bindings::journal_error())?;
-                journal
-                    .connection()
+                transaction
                     .execute(
                         "DELETE FROM legacy_attachments WHERE channel_id = ?1",
                         rusqlite::params![resolved.channel_id],
                     )
                     .map_err(|_| bindings::journal_error())?;
-                let _ = bindings::set_resolved_state(
-                    journal.connection(),
-                    resolved.clone(),
-                    "stopped",
-                )?;
+                bindings::set_resolved_state(&transaction, resolved.clone(), "stopped")?;
+                transaction
+                    .commit()
+                    .map_err(|_| bindings::journal_error())?;
                 Ok(json!({
                     "channel_id": resolved.channel_id,
                     "channel": resolved.name,
@@ -8940,7 +8958,10 @@ fn dispatch_async(
                 Ok((context, grant, payload(value), profile_id))
             })();
             if let Ok((context, _, fields, _)) = &parsed {
-                let paths = evidence_to_check(journal, spool_dir, context, fields);
+                let paths = match evidence_to_check(journal, spool_dir, context, fields) {
+                    Ok(paths) => paths,
+                    Err(error) => return DispatchResult::Reply(failure(request_id, error), false),
+                };
                 let missing = missing_checksums(sync_runtime, paths);
                 if !missing.is_empty() {
                     return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
@@ -9079,13 +9100,18 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
                 Ok((context, grant, message_id, file_id)) => {
-                    let path = attachment_to_check(
+                    let path = match attachment_to_check(
                         journal,
                         spool_dir,
                         &context.channel_id,
                         &message_id,
                         file_id,
-                    );
+                    ) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            return DispatchResult::Reply(failure(request_id, error), false);
+                        }
+                    };
                     let missing = missing_checksums(sync_runtime, path.into_iter().collect());
                     if !missing.is_empty() {
                         return DispatchResult::DeferredChecksums(Box::new(PendingChecksums::new(
@@ -9578,12 +9604,122 @@ fn apply_legacy_events(
     for channel_id in legacy.take_missed() {
         hand_over(journal, legacy, spool_dir, &channel_id, None);
     }
+    // What cannot be written now is written later, in its order for the channel.
+    let mut unwritten: Vec<Event> = Vec::new();
     while let Some(event) = legacy.try_event() {
+        if unwritten
+            .iter()
+            .any(|earlier| earlier.channel_id() == event.channel_id())
+        {
+            match event {
+                Event::Scanned { .. } => {}
+                Event::Ingested {
+                    channel_id,
+                    records,
+                } => {
+                    let ids = records.into_iter().map(|record| record.message_id);
+                    legacy.retry(&channel_id, ids.collect());
+                }
+                event => unwritten.push(event),
+            }
+            continue;
+        }
+        let written = match &event {
+            Event::Problem {
+                channel_id, code, ..
+            } => write_legacy(
+                journal,
+                "UPDATE legacy_attachments
+                 SET last_error = ?2,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE channel_id = ?1",
+                rusqlite::params![channel_id, code],
+            ),
+            Event::Published {
+                channel_id,
+                message_id,
+            } => write_legacy(
+                journal,
+                "UPDATE legacy_publish
+                 SET state = 'published', published_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     last_error = NULL,
+                     share_channel_id = (SELECT legacy_channel_id FROM legacy_attachments
+                                         WHERE channel_id = ?1),
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE channel_id = ?1 AND message_id = ?2",
+                rusqlite::params![channel_id, message_id],
+            )
+            .and_then(|()| {
+                write_legacy(
+                    journal,
+                    "UPDATE legacy_attachments
+                     SET last_publish_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                         last_error = NULL,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id],
+                )
+            }),
+            Event::PublishFailed {
+                channel_id,
+                message_id,
+                class,
+                permanent,
+            } => crate::legacy::adapter::publish_failed(
+                journal.connection(),
+                channel_id,
+                message_id,
+                class,
+                *permanent,
+            )
+            .and_then(|()| {
+                write_legacy(
+                    journal,
+                    "UPDATE legacy_attachments
+                     SET last_error = ?2,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE channel_id = ?1",
+                    rusqlite::params![channel_id, class],
+                )
+            }),
+            // The channel may have been stopped or moved since, here and below.
+            Event::Frozen {
+                channel_id,
+                reason,
+                code,
+            } => write_legacy(
+                journal,
+                "UPDATE legacy_attachments
+                 SET state = 'frozen', freeze_reason = ?2, last_error = ?3,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE channel_id = ?1 AND state IN ('running', 'frozen')
+                   AND freeze_reason IS NOT 'cutover'",
+                rusqlite::params![channel_id, reason, code],
+            ),
+            Event::Resumed { channel_id } => write_legacy(
+                journal,
+                "UPDATE legacy_attachments
+                 SET state = 'running', freeze_reason = NULL, last_error = NULL,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE channel_id = ?1 AND state = 'frozen'
+                   AND freeze_reason IS NOT 'cutover'",
+                rusqlite::params![channel_id],
+            ),
+            // The next one says the same, and what was read is looked at below.
+            Event::Scanned { .. } | Event::Ingested { .. } => Ok(()),
+        };
+        if written.is_err() {
+            unwritten.push(event);
+            continue;
+        }
         match event {
             Event::Scanned { channel_id, at } => {
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
                      SET last_scan_at = ?2,
+                         last_error = CASE
+                             WHEN last_error IN ('missing_role_dir', 'unreadable_role_dir')
+                             THEN NULL ELSE last_error END,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1",
                     rusqlite::params![channel_id, at],
@@ -9653,90 +9789,29 @@ fn apply_legacy_events(
                     }
                 }
             }
-            Event::Problem {
-                channel_id, code, ..
-            } => {
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET last_error = ?2,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
-                    rusqlite::params![channel_id, code],
-                );
-            }
-            Event::Published {
-                channel_id,
-                message_id,
-            } => {
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_publish
-                     SET state = 'published', published_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                         last_error = NULL,
-                         share_channel_id = (SELECT legacy_channel_id FROM legacy_attachments
-                                             WHERE channel_id = ?1),
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1 AND message_id = ?2",
-                    rusqlite::params![channel_id, message_id],
-                );
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET last_publish_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                         last_error = NULL,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
-                    rusqlite::params![channel_id],
-                );
-            }
-            Event::PublishFailed {
-                channel_id,
-                message_id,
-                class,
-                permanent,
-            } => {
-                let _ = crate::legacy::adapter::publish_failed(
-                    journal.connection(),
-                    &channel_id,
-                    &message_id,
-                    class,
-                    permanent,
-                );
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET last_error = ?2,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1",
-                    rusqlite::params![channel_id, class],
-                );
-            }
-            // The channel may have been stopped or moved since, here and below.
-            Event::Frozen {
-                channel_id,
-                reason,
-                code,
-            } => {
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET state = 'frozen', freeze_reason = ?2, last_error = ?3,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1 AND state IN ('running', 'frozen')
-                       AND freeze_reason IS NOT 'cutover'",
-                    rusqlite::params![channel_id, reason, code],
-                );
-            }
+            // One that opens for the first time knows of none of these.
             Event::Resumed { channel_id } => {
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_attachments
-                     SET state = 'running', freeze_reason = NULL, last_error = NULL,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1 AND state = 'frozen'
-                       AND freeze_reason IS NOT 'cutover'",
-                    rusqlite::params![channel_id],
-                );
-                // One that opens for the first time knows of none of these.
                 hand_over(journal, legacy, spool_dir, &channel_id, None);
             }
+            Event::Problem { .. }
+            | Event::Published { .. }
+            | Event::PublishFailed { .. }
+            | Event::Frozen { .. } => {}
         }
     }
+    legacy.keep(unwritten);
+}
+
+fn write_legacy(
+    journal: &Journal,
+    sql: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<(), ErrorBody> {
+    journal
+        .connection()
+        .execute(sql, values)
+        .map(|_| ())
+        .map_err(|_| bindings::journal_error())
 }
 
 /// Write one content-free legacy problem code to the attachment row.
@@ -10102,12 +10177,15 @@ impl PendingImport {
                     }
                 };
                 if self.dry_run || plan.new_messages.is_empty() {
-                    if let Some(cutover_id) = &self.cutover_id {
-                        let _ = crate::legacy::cutover::complete_delta(
+                    if let Some(cutover_id) = &self.cutover_id
+                        && let Err(error) = crate::legacy::cutover::complete_delta(
                             journal.connection(),
                             cutover_id,
                             None,
-                        );
+                        )
+                    {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
                     }
                     self.outcome = Some(Envelope::success(
                         self.request_id.clone(),
@@ -10367,15 +10445,16 @@ impl PendingImport {
                             };
                             // A reply without its parent does not hold the cutover up here:
                             // parity counts it, and the activation asks about it.
-                            if let Some(cutover_id) = &self.cutover_id
-                                && !plan.has_more
-                            {
-                                let _ = crate::legacy::cutover::complete_delta(
-                                    journal.connection(),
-                                    cutover_id,
-                                    Some(&batch_id),
-                                );
-                            }
+                            let moved_on = match &self.cutover_id {
+                                Some(cutover_id) if !plan.has_more => {
+                                    crate::legacy::cutover::complete_delta(
+                                        journal.connection(),
+                                        cutover_id,
+                                        Some(&batch_id),
+                                    )
+                                }
+                                _ => Ok(()),
+                            };
                             let _ = crate::legacy::import::finish_batch(
                                 journal.connection(),
                                 &batch_id,
@@ -10396,11 +10475,16 @@ impl PendingImport {
                                 self.skipped_extra,
                                 self.honoured_extra,
                             );
-                            self.outcome = Some(Envelope::success(
-                                self.request_id.clone(),
-                                json!({"service": "local"}),
-                                data,
-                            ));
+                            // The messages stay. A second run finds none that is
+                            // new and only takes the step that is missing.
+                            self.outcome = Some(match moved_on {
+                                Ok(()) => Envelope::success(
+                                    self.request_id.clone(),
+                                    json!({"service": "local"}),
+                                    data,
+                                ),
+                                Err(error) => failure(self.request_id.clone(), error),
+                            });
                             self.phase = ImportPhase::Done;
                             return true;
                         }
@@ -11271,7 +11355,12 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "queue_resubmit" => Some(queue_resubmit_command(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         _ => None,
     }
@@ -13825,10 +13914,14 @@ fn queue_resubmit_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
         let operation_id = &*standard_id(field(value, "operation_id")?);
+        if sync_runtime.being_sent.contains(operation_id) {
+            return Err(being_sent());
+        }
         // Expiry and barriers are evaluated before the receipt lookup; a row
         // that can no longer be sent is never replayed late.
         let _ = messages::expire_queued(journal.connection());
@@ -13840,6 +13933,10 @@ fn queue_resubmit_command(
         // until the operator discards it (F-047, S8-R9).
         if source.held && source.reason.as_deref() == Some("thread_retired") {
             return Err(ErrorBody::thread_retired());
+        }
+        // Neither is one whose question the server never got.
+        if source.held && source.reason.as_deref() == Some("invalid_parent") {
+            return Err(barrier_body("invalid_parent"));
         }
         messages::refuse_before_older(journal.connection(), &source)?;
         if let Some(reason) = messages::barrier_for(
@@ -16919,19 +17016,10 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) if allow_queue => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
                         let archived = crate::workers::archived_refusal(&worker_failure);
-                        match messages::queue_entry(journal.connection(), &operation_id) {
-                            Ok(Some(entry)) => {
-                                let held = if archived {
-                                    messages::hold_draft_archived(journal.connection_mut(), &entry)
-                                } else {
-                                    messages::hold_draft(journal.connection_mut(), &entry, reason)
-                                };
-                                if let Err(error) = held {
-                                    return failure(request_id, error);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) => return failure(request_id, error),
+                        if let Err(error) = hold_refused(journal, &operation_id, reason, archived) {
+                            // What could not be written is looked at again.
+                            sync_runtime.reconcile_due.insert(profile_id.clone());
+                            return failure(request_id, error);
                         }
                         return failure(request_id, barrier_body(reason));
                     }
@@ -17140,6 +17228,12 @@ fn resolve_deferred(
                         Err(error) => failure(request_id, error),
                     }
                 }
+                // An attempt that began meanwhile says itself what became of it.
+                WorkerOutcome::OperationMissing | WorkerOutcome::Failed(_)
+                    if sync_runtime.being_sent.contains(&source.operation_id) =>
+                {
+                    failure(request_id, being_sent())
+                }
                 WorkerOutcome::OperationMissing => {
                     // Re-read the server-observed barriers after the lookup;
                     // a refusal or revocation recorded meanwhile wins.
@@ -17150,31 +17244,16 @@ fn resolve_deferred(
                         source.generation,
                     ) {
                         Ok(Some(reason)) => {
-                            if !source.held {
-                                match messages::queue_entry(
-                                    journal.connection(),
-                                    &source.operation_id,
-                                ) {
-                                    Ok(Some(entry)) => {
-                                        if let Err(error) = messages::hold_draft(
-                                            journal.connection_mut(),
-                                            &entry,
-                                            reason,
-                                        ) {
-                                            return failure(request_id, error);
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => return failure(request_id, error),
-                                }
+                            if !source.held
+                                && let Err(error) =
+                                    hold_refused(journal, &source.operation_id, reason, false)
+                            {
+                                return failure(request_id, error);
                             }
                             return failure(request_id, barrier_body(reason));
                         }
                         Err(error) => return failure(request_id, error),
                         Ok(None) => {}
-                    }
-                    if sync_runtime.being_sent.contains(&source.operation_id) {
-                        return failure(request_id, being_sent());
                     }
                     let operation_id =
                         match messages::resubmit_commit(journal.connection_mut(), &source) {
@@ -17206,30 +17285,12 @@ fn resolve_deferred(
                 }
                 WorkerOutcome::Failed(worker_failure) => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
-                        if !source.held {
-                            let archived = crate::workers::archived_refusal(&worker_failure);
-                            match messages::queue_entry(journal.connection(), &source.operation_id)
-                            {
-                                Ok(Some(entry)) => {
-                                    let held = if archived {
-                                        messages::hold_draft_archived(
-                                            journal.connection_mut(),
-                                            &entry,
-                                        )
-                                    } else {
-                                        messages::hold_draft(
-                                            journal.connection_mut(),
-                                            &entry,
-                                            reason,
-                                        )
-                                    };
-                                    if let Err(error) = held {
-                                        return failure(request_id, error);
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => return failure(request_id, error),
-                            }
+                        let archived = crate::workers::archived_refusal(&worker_failure);
+                        if !source.held
+                            && let Err(error) =
+                                hold_refused(journal, &source.operation_id, reason, archived)
+                        {
+                            return failure(request_id, error);
                         }
                         return failure(request_id, barrier_body(reason));
                     }
@@ -21540,7 +21601,9 @@ fn background_queue_reconcile(
         checked.sort_by_key(|entry| unanswered.get(&entry.thread_id).copied());
         let (prepared, again) = prepare_queue_entries(journal, checked, waiting);
         if again {
+            // Or earlier: when the send ends that they stand behind.
             sync_runtime.reconcile_soon(&profile_id);
+            sync_runtime.held_back.insert(profile_id.clone());
         }
         if prepared.is_empty() {
             continue;
@@ -21675,16 +21738,7 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
                 reason,
                 archived,
                 ..
-            } => {
-                let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
-                    continue;
-                };
-                if *archived {
-                    messages::hold_draft_archived(journal.connection_mut(), &entry)?;
-                } else {
-                    messages::hold_draft(journal.connection_mut(), &entry, reason)?;
-                }
-            }
+            } => hold_refused(journal, operation_id, reason, *archived)?,
             QueueOutcome::Failed { operation_id, code } => {
                 let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
                     continue;
@@ -21717,6 +21771,24 @@ fn apply_queue_outcomes(journal: &mut Journal, outcomes: &[QueueOutcome]) -> Res
     Ok(())
 }
 
+/// Set a message aside that the server refused, unless it left the queue
+/// meanwhile.
+fn hold_refused(
+    journal: &mut Journal,
+    operation_id: &str,
+    reason: &str,
+    archived: bool,
+) -> Result<(), ErrorBody> {
+    let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? else {
+        return Ok(());
+    };
+    if archived {
+        messages::hold_draft_archived(journal.connection_mut(), &entry)
+    } else {
+        messages::hold_draft(journal.connection_mut(), &entry, reason)
+    }
+}
+
 /// The error body for one S4-R3 barrier reason.
 fn barrier_body(reason: &str) -> ErrorBody {
     match reason {
@@ -21724,6 +21796,11 @@ fn barrier_body(reason: &str) -> ErrorBody {
         "membership_revoked" => ErrorBody::membership_revoked(),
         "profile_logged_out" => ErrorBody::profile_logged_out(),
         "stale_generation" => ErrorBody::stale_generation(),
+        "invalid_parent" => ErrorBody::new(
+            "invalid_parent",
+            false,
+            "The message this answers never reached the server, so this one cannot be sent. Its text is kept until it is discarded.",
+        ),
         _ => ErrorBody::new(
             "not_resubmittable",
             false,
@@ -23694,7 +23771,10 @@ mod tests {
                  FROM outbox WHERE operation_id = '{question}';"
             ))
             .expect("progress");
+        sync_runtime.held_back.clear();
         assert_eq!(pass(&mut journal, &mut sync_runtime), [other.as_str()]);
+        // The end of the upload starts the queue again.
+        assert!(sync_runtime.held_back.contains(&profile_id));
         workers.stop_all();
     }
 
@@ -23997,7 +24077,7 @@ mod tests {
     #[test]
     fn a_message_on_its_way_cannot_be_discarded() {
         let mut harness = Harness::new();
-        let (journal, _, channel_id, agent_id) = queue_environment();
+        let (journal, profile_id, channel_id, agent_id) = queue_environment();
         let operation_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
         harness.journal = journal;
         let discard = json!({
@@ -24016,11 +24096,34 @@ mod tests {
         assert_eq!(refused.code, "being_sent");
         assert_eq!(refused.exit_code(), 4);
         assert!(refused.retryable);
+        // Nor set aside: the server may just have taken it.
+        let set = |harness: &Harness, state: &str| {
+            let connection = harness.journal.connection();
+            connection
+                .execute("UPDATE channels SET observed_state = ?1", [state])
+                .expect("state");
+        };
+        set(&harness, "membership_revoked");
         capitals["command"] = json!("queue_resubmit");
+        let refused = harness.dispatch(&capitals).error.expect("refused");
+        assert_eq!(refused.code, "being_sent");
+        let source = messages::resubmit_source(harness.journal.connection(), &operation_id);
+        let kind = DeferredKind::Resubmit {
+            source: Box::new(source.expect("source")),
+        };
+        let report = WorkerReport {
+            outcome: WorkerOutcome::OperationMissing,
+            status: WorkerStatus::Connected,
+            last_sync: None,
+        };
+        let refused = harness.finish(kind, &profile_id, report, None);
+        assert_eq!(refused.error.expect("refused").code, "being_sent");
+        assert_eq!(harness.count("outbox"), 1);
+        set(&harness, "running");
+        harness.sync_runtime.being_sent.clear();
         let refused = harness.dispatch(&capitals).error.expect("no sign-in here");
         assert_ne!(refused.code, "unknown_receipt", "the message is found");
         assert_eq!(harness.count("outbox"), 1);
-        harness.sync_runtime.being_sent.clear();
         assert!(harness.dispatch(&discard).error.is_none());
         assert_eq!(harness.count("outbox"), 0);
     }
@@ -24754,9 +24857,181 @@ mod tests {
         rename(&harness, "unreadable", "legacy_attachments");
         assert_eq!(round(&mut harness), 0);
 
+        // What became of a message is written once that works again, in its order.
+        let on = |message: &str| Event::Published {
+            channel_id: channel_id.clone(),
+            message_id: message.to_owned(),
+        };
+        let events = [
+            Event::Problem {
+                channel_id: channel_id.clone(),
+                code: "unreadable_role_dir",
+                role: None,
+                relative_dir: None,
+            },
+            on(&id),
+        ];
+        legacy.keep(events.to_vec());
+        rename(&harness, "legacy_attachments", "unreadable");
+        round(&mut harness);
+        let kept: Vec<Event> = std::iter::from_fn(|| legacy.try_event()).collect();
+        assert_eq!(kept, events);
+        legacy.keep(kept);
+        rename(&harness, "unreadable", "legacy_attachments");
+        round(&mut harness);
+        assert!(legacy.try_event().is_none());
+
         // A service that cannot read what it has to go on with does not start.
         rename(&harness, "legacy_attachments", "unreadable");
         assert!(start_legacy_adapters(&harness.journal, &legacy, &harness.spool_dir).is_err());
+    }
+
+    /// A local channel with an old share and a cutover in this state.
+    fn attached(harness: &mut Harness, workspace: &Path, cutover: &str) -> (String, String) {
+        harness.local_capabilities(workspace);
+        let connection = harness.journal.connection();
+        let channel_id: String = connection
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        let cutover_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO legacy_attachments (channel_id, share_root, role, role_map_json,
+                     legacy_channel_id, protocol_version, state, attached_at, updated_at)
+                 VALUES (?1, '/synthetic', 'OWNER', '{\"OWNER\":\"alpha\",\"INFRA\":\"beta\"}',
+                         ?2, 1, 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [&channel_id, &Uuid::new_v4().to_string()],
+            )
+            .expect("attachment");
+        connection
+            .execute(
+                "INSERT INTO legacy_cutovers (cutover_id, channel_id, legacy_channel_id,
+                     share_root, role, role_map_json, state, plan_at, plan_message_count,
+                     plan_ordered_digest, updated_at)
+                 VALUES (?1, ?2, ?1, '/synthetic', 'OWNER',
+                         (SELECT role_map_json FROM legacy_attachments), ?3, '2026-01-01T00:00:00Z', 0,
+                         printf('%064d', 0), '2026-01-01T00:00:00Z')",
+                [&cutover_id, &channel_id, cutover],
+            )
+            .expect("cutover");
+        (channel_id, cutover_id)
+    }
+
+    #[test]
+    fn a_folder_that_can_be_read_again_is_no_problem_any_more() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (channel_id, _) = attached(&mut harness, workspace.path(), "planned");
+        for (code, left) in [
+            ("unreadable_role_dir", None),
+            ("missing_role_dir", None),
+            ("legacy_conflict", Some("legacy_conflict")),
+        ] {
+            let channel_id = channel_id.clone();
+            let (legacy, _) = crate::legacy::LegacyRuntime::with_events(vec![
+                crate::legacy::adapter::Event::Problem {
+                    channel_id: channel_id.clone(),
+                    code,
+                    role: None,
+                    relative_dir: None,
+                },
+                crate::legacy::adapter::Event::Scanned {
+                    channel_id,
+                    at: "2026-01-01T00:00:00Z".into(),
+                },
+            ]);
+            apply_legacy_events(
+                &mut harness.journal,
+                &legacy,
+                &harness.spool_dir,
+                &mut Vec::new(),
+            );
+            let shown: Option<String> = harness
+                .journal
+                .connection()
+                .query_row("SELECT last_error FROM legacy_attachments", [], |row| {
+                    row.get(0)
+                })
+                .expect("row");
+            assert_eq!(shown.as_deref(), left);
+        }
+    }
+
+    /// All of it happens or none, or its messages are given up for a share the
+    /// channel still has.
+    #[test]
+    fn a_share_is_detached_in_one_step() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        for (table, change) in [
+            ("legacy_attachments", "DELETE"),
+            ("legacy_cutovers", "UPDATE"),
+            ("channels", "UPDATE"),
+        ] {
+            let mut harness = Harness::new();
+            attached(&mut harness, workspace.path(), "frozen");
+            let connection = harness.journal.connection();
+            connection
+                .execute_batch(&format!(
+                    "CREATE TRIGGER full BEFORE {change} ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'full'); END"
+                ))
+                .expect("trigger");
+            let mut detach = request("legacy_detach");
+            detach["channel"] = json!("local");
+            let state = |harness: &Harness| -> (i64, String) {
+                harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT (SELECT count(*) FROM legacy_attachments), state
+                         FROM legacy_cutovers",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("state")
+            };
+            assert!(harness.dispatch(&detach).error.is_some(), "{table}");
+            assert_eq!(state(&harness), (1, "frozen".to_owned()), "{table}");
+            let connection = harness.journal.connection();
+            connection.execute_batch("DROP TRIGGER full").expect("room");
+            let done = harness.dispatch(&detach);
+            assert!(done.error.is_none(), "{table}: {done:?}");
+            assert_eq!(state(&harness), (0, "rolled_back".to_owned()), "{table}");
+        }
+    }
+
+    /// They would compare or finish what the import still writes.
+    #[test]
+    fn a_cutover_step_waits_for_a_running_import() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (channel_id, _) = attached(&mut harness, workspace.path(), "parity_ok");
+        for command in ["legacy_cutover_parity", "legacy_cutover_activate"] {
+            let mut step = request(command);
+            step["channel"] = json!("local");
+            let answer = dispatch_async(
+                &step,
+                &mut harness.journal,
+                &mut harness.lifecycle,
+                &mut harness.sessions,
+                harness.store.as_ref(),
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.preflight,
+                &mut harness.sync_runtime,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.coordination,
+                None,
+                None,
+                &HashSet::from([channel_id.clone()]),
+            );
+            let DispatchResult::Reply(answer, _) = answer else {
+                panic!("{command} began");
+            };
+            let refused = answer.error.expect("refused");
+            assert_eq!(refused.code, import_running().code, "{command}");
+        }
     }
 
     /// An import whose end could not be written must not close its channel.
@@ -24856,8 +25131,23 @@ mod tests {
         let (calls, received) = mpsc::channel();
         let accept = AcceptLoop::start(folder.path().to_path_buf(), calls).expect("accept");
         thread::spawn(move || drop(received.recv_timeout(Duration::from_secs(20))));
-        let answer = request_at(folder.path(), "snapshot", json!({}), false);
-        assert!(matches!(answer, Err(ServiceError::Io(_))), "{answer:?}");
+        let answer = request_at(
+            folder.path(),
+            "claim",
+            json!({"operation_id": "synthetic"}),
+            false,
+        );
+        let Err(ServiceError::Ended {
+            command,
+            operation_id,
+        }) = answer
+        else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            (&*command, operation_id.as_deref()),
+            ("claim", Some("synthetic"))
+        );
         accept.stop(folder.path());
     }
 
@@ -32605,6 +32895,62 @@ mod tests {
         );
     }
 
+    /// A journal that fails once must not make a good file count as missing.
+    #[test]
+    fn a_file_that_was_not_looked_at_is_not_missing() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, _) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Evidence.txt", b"evidence bytes");
+        let sent = harness.send(&capability, &Uuid::new_v4().to_string(), &["Evidence.txt"]);
+        let message_id = sent.data.expect("sent")["message_id"]
+            .as_str()
+            .expect("message id")
+            .to_owned();
+        let binding: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT binding_id FROM bindings ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("binding");
+        let context =
+            bindings::binding_context(harness.journal.connection(), &binding).expect("context");
+        let evidence = json!({"evidence": [{"message_id": message_id, "file_id": 1}]});
+        let evidence = evidence.as_object().expect("fields");
+        let look = |harness: &Harness| {
+            let (journal, spool) = (&harness.journal, &harness.spool_dir);
+            let one = attachment_to_check(journal, spool, &context.channel_id, &message_id, 1);
+            let all = evidence_to_check(journal, spool, &context, evidence);
+            (one, all)
+        };
+        let (one, all) = look(&harness);
+        let path = one.expect("read").expect("a file");
+        assert_eq!(all.expect("read"), [&*path]);
+        // Nobody read it, and it is there.
+        assert_eq!(
+            checksum(&harness.sync_runtime, &path)
+                .expect_err("unknown")
+                .code,
+            "service_busy"
+        );
+        let gone = path.with_extension("gone");
+        assert!(
+            checksum(&harness.sync_runtime, &gone)
+                .expect("known")
+                .is_none()
+        );
+
+        let connection = harness.journal.connection();
+        connection
+            .execute_batch("ALTER TABLE message_attachments RENAME TO unreadable")
+            .expect("rename");
+        let (one, all) = look(&harness);
+        assert!(one.is_err() && all.is_err());
+    }
+
     /// Whoever lost the answer asks again. That is no second message.
     #[test]
     fn a_repeated_send_is_no_new_delivery() {
@@ -33339,6 +33685,59 @@ mod tests {
                 .unwrap();
             assert_eq!(state, expected, "{told}");
             assert_eq!(answer.error.is_none(), expected == "queued", "{told}");
+        }
+    }
+
+    /// What answers a message the server never got keeps its text.
+    #[test]
+    fn a_refused_answer_is_set_aside_with_its_text() {
+        for journal_fails in [false, true] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let operation_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            if journal_fails {
+                let connection = harness.journal.connection();
+                connection
+                    .execute_batch(
+                        "CREATE TRIGGER full BEFORE INSERT ON held_drafts
+                         BEGIN SELECT RAISE(ABORT, 'full'); END",
+                    )
+                    .expect("trigger");
+            }
+            let kind = DeferredKind::Publish {
+                channel_id,
+                agent_id,
+                message_id: Uuid::new_v4().to_string(),
+                operation_id: operation_id.clone(),
+                allow_queue: true,
+                thread_id: Uuid::new_v4().to_string(),
+                kind: "answer".into(),
+            };
+            let report = WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote("invalid_parent".into())),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            };
+            let refused = harness.finish(kind, &profile_id, report, None).error;
+            let again = harness.sync_runtime.reconcile_due.contains(&profile_id);
+            assert_eq!(again, journal_fails, "it is looked at again");
+            if journal_fails {
+                assert_eq!(harness.count("outbox"), 1);
+                continue;
+            }
+            assert_eq!(refused.expect("refused").code, "invalid_parent");
+            let payload: String = harness
+                .journal
+                .connection()
+                .query_row("SELECT payload FROM held_drafts", [], |row| row.get(0))
+                .expect("held");
+            assert!(payload.contains("body"), "{payload}");
+            let mut resubmit = request("queue_resubmit");
+            resubmit["operation_id"] = json!(operation_id);
+            let refused = harness.dispatch(&resubmit).error.expect("refused");
+            assert_eq!(refused.code, "invalid_parent");
+            assert_eq!(harness.count("held_drafts"), 1);
         }
     }
 
