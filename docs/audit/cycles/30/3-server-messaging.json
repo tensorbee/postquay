@@ -1,0 +1,517 @@
+{
+ "summary": "The server messaging area looks sound. No earlier fix that was checked was found wrong. One small new finding: an unreadable maintenance lease counts as no lease. Most earlier fixes were checked in the code only, without opening their tests, and a few were not checked; see coverage.",
+ "findings": [
+  {
+   "id": "3SM30-01",
+   "title": "A maintenance lease that cannot be read counts as no lease, so files a running backup needs may be deleted",
+   "category": "reliability and recovery",
+   "location": "src/server/uploads.rs:1290 (active_leases), src/server/mod.rs:670-686, src/server/uploads.rs:1510-1515 (recheck in apply_sweep), src/server/purge.rs:2403 (lease_state) and 2612-2660, src/server/retention.rs:2772, 2898, 2944",
+   "evidence": "active_leases returns an empty list when read_dir fails, drops directory entries that fail (entries.flatten()) and skips a lease file that read_to_string cannot read. lease_state does the same and returns (0, None). The comment at the sweep in mod.rs promises the opposite: \"A lease read that could not complete fails closed ... A transient read failure must never delete bytes a backup might be reading\". Only a panic of the blocking task takes that branch. The recheck in apply_sweep calls the same function. The purge drain, the purge deletion and the trim use lease_state, and the purge even turns a panic into (0, None).",
+   "reproduction": "By reading, not run. 1. A backup holds maintenance/lease-<id>.json and has taken its snapshot; read_snapshot lists every blob that a message or an upload names. 2. While it copies, the server cannot open the directory or the lease file, for example because it has no free file descriptor (EMFILE) or gets EIO. 3. A sweep, a purge in its drain or deletion step, or a trim reads the leases then, gets zero, and unlinks files (the sweep: its candidates; a purge or trim: files that the snapshot still names). The sweep reads twice, so both reads have to fail; a purge that is already draining needs both of its reads to fail as well. 4. copy_file in backup.rs cannot open the missing file and returns source_corrupt.",
+   "root_cause": "Both functions return a plain list or count, so an I/O error cannot be told from \"no lease\".",
+   "impact": "The running backup fails and has to be repeated, with an error that says the source is corrupt. No file that a live message names is lost through the sweep, because its candidates are unreferenced. It needs an I/O error at the wrong moment, so it is rare.",
+   "recommendation": "Let both functions return a Result. Treat NotFound of the directory or of a single file as no lease. Treat every other I/O error as held: the sweep sets block_blobs, the trim defers its files, and the purge waits and tries again. Keep ignoring expired and malformed leases as documented. One shared reader would do for both.",
+   "tradeoffs": "A lease file that stays unreadable would hold back reclamation and purges until somebody repairs it, so log its ID at warning level.",
+   "verification": "Unit test: put a directory named lease-<uuid>.json in maintenance/ (reading it fails for every user, root included), and assert that apply_sweep keeps a due blob and that the purge and trim do not delete. It must fail with the current code.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every change goes through one writer transaction, and hints are sent only after the commit.",
+  "Receipts make repeated operations give the first answer, also for long lists.",
+  "The leave path checks held revisions, open effects and consent before it writes anything.",
+  "Migrations check the schema before and after, each in one transaction."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "Production code read; the unit tests in the file were not reviewed as a whole."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Nearly all production code read, including leave, preview, apply and override. Parts of the digests near the start and the end of preview were not. Four of its tests read."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "partial",
+   "note": "Nearly all production code."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Readers, writer start and shutdown, requests; not every dispatch arm."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Start, sweep loop and shutdown."
+  },
+  {
+   "module": "src/server/http.rs",
+   "depth": "partial",
+   "note": "Router, limits, timeouts and drain."
+  },
+  {
+   "module": "src/server/routes",
+   "depth": "partial",
+   "note": "claims, coordination, transitions, uploads, messages and channels read; the sessions route and others not."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 006, 007, 008, 018 and the list of indexes."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "All production code; its tests only in part."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Lease, snapshot blob list and copy only."
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "skimmed",
+   "note": "Only the use of leases."
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "skimmed",
+   "note": "Only the use of leases."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "skimmed",
+   "note": "Only places_taken and its test."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "check_quota leaves out the upload that is started again. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "partial",
+   "note": "restore() moves the blob back; an early completion keeps the bytes. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "PQ-001",
+   "depth": "partial",
+   "note": "Signals are listened for before anything else in serve_async. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "partial",
+   "note": "receipt_id() is used for the lookup. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "partial",
+   "note": "The channel is checked before the file is touched and again on commit. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "takes_chunk is checked again under the lock. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "partial",
+   "note": "close_session ends claims and the role lease. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "bounded_push and the omitted counts bound the view. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "partial",
+   "note": "Stream, background work, readers and writer stop in this order. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "partial",
+   "note": "restore() as for PQ-010. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "partial",
+   "note": "As 3SM2-01. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "partial",
+   "note": "Renaming an agent that is not active is refused. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "resolve_effect looks at all agents of the caller. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "partial",
+   "note": "Archived channels refuse; a replay finds its receipt first. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "partial",
+   "note": "require_heard is applied throughout. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Transfer events are cut in parts of 500. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "partial",
+   "note": "As 3SM2-07. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "returned and is_open_to_others are used. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "partial",
+   "note": "The abandoned_effect query covers it. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "partial",
+   "note": "A silent session is replaced. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "partial",
+   "note": "One sender for each organisation, sends limited to 10 s. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "partial",
+   "note": "As 3SM2-02. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "partial",
+   "note": "settle() is spawned and keeps the lock until the writer has answered. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "As 3SM4-01. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "As 3SM2-05. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "As 3SM3-07. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "The view says truncated. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "saturating_add is used. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "partial",
+   "note": "reply_recipient sends a clarification by the requester to the current holder. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "item_to_close lets a drifted proposal be closed. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "The error body stops at 500 items. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "WriterGuard reports that the writer ended. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "As 3SM4-01. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "reply_recipient falls back to the recipient of the root only if the author left or the message is its own. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "An answer to a question addressed to the requester goes to the requester. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "partial",
+   "note": "is_uuid asks for 36 characters. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "partial",
+   "note": "newest_open is used. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "partial",
+   "note": "finish_writes flushes and syncs. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "partial",
+   "note": "The indexes are in 018, and migrate.rs checks that they exist. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "partial",
+   "note": "hand_over waits within a limit and checks again. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "partial",
+   "note": "As 3SM10-02. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "partial",
+   "note": "The same lease and reference are required. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "partial",
+   "note": "All holders in a proposal get a notice. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "partial",
+   "note": "Order and the limit of one day are there. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "partial",
+   "note": "The receipt is found by the account that acted. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "partial",
+   "note": "Space is kept for receipts. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "partial",
+   "note": "stored_receipt checks the kind. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "partial",
+   "note": "As 3SM3-03. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "partial",
+   "note": "A claim on a resolved thread is refused as resolved. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "As 3SM2-07. Seen in the code; its regression test was not opened."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "Long lists are left out of the receipt and read back from its events. The unit test covers lists below and above both limits, replay and lookup, and can fail. The test for people with many agents was only located."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "commit_leave checks unreconciled_effect_of_agent. The test leaves with a started effect on a question for all and expects a refusal; without the check it fails. The account variant was not opened."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Both the named and the held items are sorted before they are compared. The test names them in both orders."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and open invitations, with 10,000 for all there ever were. The test covers full, over the total, and room again."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "full",
+   "note": "The test now runs in both orders and one of them fails without sorting."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "commit_leave writes checked and unchecked items in separate events. The test has one of each and can fail."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "db.rs publishes a member change after a rename; the test waits for the hint."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "routes/coordination.rs reads the whole view in one transaction. It has no test, as recorded."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "parse_apply does not allow a lease or a number, so both are refused. Only the server side was read."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "partial",
+   "note": "Server stream seen; the feed of the web app was not read."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "The server side of the override preview was read; the command and its tests were only located."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "not_read",
+   "note": "The fix is on the client side. Its test was located by name; neither was read."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "not_read",
+   "note": "The fix is on the client side. Its test was located by name; neither was read."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "not_read",
+   "note": "The fix is on the client side. Its test was located by name; neither was read."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "not_read",
+   "note": "Not followed to LC16-01."
+  },
+  {
+   "module": "3SM25-02",
+   "depth": "not_read",
+   "note": "The corrected documents were not compared."
+  },
+  {
+   "module": "PQ-004",
+   "depth": "not_read",
+   "note": "Not confirmed in this pass."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "partial",
+   "note": "Rejection not challenged: accounts are invited and each has at most 100 live connections."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the code with shell commands (sed, grep, head, awk).",
+  "Parsed this report and compared its fields and values with the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, server, git, network or docker. The finding is traced by reading only.",
+  "The results in the evidence file are claims of the implementer and were not repeated.",
+  "Rule broken by mistake: one search ran over the scratchpad folder instead of the checkout. It listed the file names there and printed 13 matching rows of an older findings list, audit.bak12/findings.md, which is outside the allowed directory. The rows were then read again from review-context/findings.md in the checkout, and nothing in this report rests on the older copy. No report of another reviewer was opened.",
+  "Not read: account_leave.rs, lifecycle.rs, most of membership.rs, purge.rs and retention.rs, the sessions route, the client side, review-context/changes.diff and baseline.md."
+ ],
+ "release_blockers": []
+}

@@ -1,0 +1,70 @@
+{
+ "summary": "The sync client area is sound apart from one remaining hole in the ordering rule of SC28-001 / ARCH29-001 / SC29-001. `queue resubmit` of a message that is still queued deletes and re-inserts its outbox row, so it gets a new rowid and falls behind younger messages of its own conversation. The younger one is then sent first and the server can refuse the older one, whose text is deleted. The other earlier fixes that were checked in the code are in place. Everything here comes from reading the code; nothing was built or run.",
+ "findings": [
+  {
+   "id": "SC30-001",
+   "title": "SC28-001 / ARCH29-001 incomplete: `queue resubmit` of a queued message moves it behind younger messages of its conversation",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:3022 resubmit_commit (DELETE and INSERT on outbox); called from src/service.rs:17180 (DeferredKind::Resubmit) after src/service.rs:13825 queue_resubmit_command",
+   "evidence": "Every reader of the queue orders by `o.rowid` (reconciliation_entries, channel_queue_entries, pending_upload_operations), and waits_behind, name_threads, is_behind and prepare_queue_entries rely on that order. For a source that is not held, resubmit_commit runs `DELETE FROM outbox ... AND state = 'queued'` and then `INSERT INTO outbox`. The new row gets a rowid above all others, so a younger row of the same conversation now counts as the older one. queue_resubmit_command and the Resubmit resolution check expiry, barriers, retirement and `being_sent`, but not whether other messages of the conversation are queued. docs/agents.md:185 promises that a message waits while an older one of the same conversation is still queued or uploads its files.",
+   "reproduction": "By reading, not run. 1. In an answered thread the requester sends a clarification C with a file and allow_queue; its upload keeps failing and rests for a minute. 2. The requester sends a resolution R with allow_queue; it is queued behind C. 3. The operator sees C waiting and runs `postquay queue resubmit <C>`. The server has no receipt for C, so resubmit_commit deletes and re-inserts the row. 4. R now has the lower rowid. is_behind holds back the upload of C, and the next queue pass finds nothing before R and sends it. 5. The server accepts R and the thread is resolved. 6. C is sent and validate_reply refuses it with thread_resolved. The row becomes `failed`, its payload is set to NULL and its files are released. The same happens with a plain C that rests in the queue's backoff.",
+   "root_cause": "SC28-001 made the insertion order the order of the queue, but resubmit still replaces the row instead of renewing it.",
+   "impact": "The command meant to help a waiting message can cause its refusal and the loss of its text, and the conversation is closed without it. It needs a manual resubmit while a younger message of the same conversation waits, so it is rare. No security impact.",
+   "recommendation": "When the source is not held, renew the queued row in place: UPDATE queued_at, expires_at, allow_queue, may_have_arrived and updated_at WHERE state = 'queued', require one changed row, and keep the rowid. Keep the insertion for held drafts, which are no longer in the queue.",
+   "tradeoffs": "Two short branches instead of one shared INSERT. A resubmitted held draft still goes to the end; that is the choice of the person who resubmits it.",
+   "verification": "Unit test next to `the_queue_keeps_the_order_of_the_sends`: queue a message and a reply to it, resubmit the first with resubmit_source and resubmit_commit, then assert that reconciliation_entries still lists it first, that waits_behind is false for it and that it is true for the reply. The test must fail with the present DELETE and INSERT.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One service thread writes the journal; workers and the wake supervisor only report to it.",
+  "An unanswered send is settled by its receipt before anything is sent again, with the same operation and message IDs.",
+  "The rule that a message waits behind an older one of its conversation is applied in direct sends, queue passes and uploads.",
+  "Responses, pages, downloads, snapshots and the launch queue all have explicit limits.",
+  "Answers of a proxy are told apart from decisions of the server.",
+  "Downloads are checked for size and digest before they get their final name.",
+  "Wake cancellation uses one sequence for launches and cancellations, so a late report cannot undo a cancellation."
+ ],
+ "coverage": [
+  {"module": "SC28-001", "depth": "full", "note": "All queue readers order by rowid. The test uses falling IDs and a changed clock, so it can fail. Incomplete for resubmit: SC30-001."},
+  {"module": "ARCH29-001", "depth": "full", "note": "Rule found in deliver_staged, reply_refusal, resume_uploads, prepare_queue_entries and queue_pass. The five named tests were read; their assertions depend on the rule. Incomplete for resubmit: SC30-001."},
+  {"module": "SC29-001", "depth": "full", "note": "Fixed with ARCH29-001; same remaining gap, SC30-001."},
+  {"module": "LC29D-01", "depth": "full", "note": "Uploads and direct sends wait. A direct reply without consent is refused before anything is stored; the test covers both cases."},
+  {"module": "SC28-002", "depth": "full", "note": "ingest_snapshot stops the channel when any page shows a newer generation. The test covers the last page, a middle page and an unchanged generation."},
+  {"module": "SC27-001", "depth": "full", "note": "An empty file is created and then checked for size and digest. The test also covers an empty answer for a file that has bytes."},
+  {"module": "SC25-001, SC26-001, SC26-002", "depth": "partial", "note": "from_a_proxy, refusal and decided_elsewhere in http.rs and the mapping in workers.rs read; they agree. Tests of http.rs not read."},
+  {"module": "SC2-002, SC3-002, SC3-005, SC3-006, SC3-007, SC8-002", "depth": "partial", "note": "Fix seen in the current code; regression tests not read."},
+  {"module": "SC4-003, SC5-002, SC5-006, SC6-001, SC6-002, SC6-003, SC6-004, SC6-005", "depth": "partial", "note": "Fix seen in the current code; regression tests not read."},
+  {"module": "SC8-001, SC10-001, SC10-002, SC10-003, SC11-002, SC17-002", "depth": "partial", "note": "Fix seen in the current code; regression tests not read."},
+  {"module": "SC15-001, SC25-002, SC16-001, SC17-001, SC17-003, SC20-001, SC24-001", "depth": "partial", "note": "Fix seen in the current code; regression tests not read."},
+  {"module": "PQ-017, PQ-022, PQ-024", "depth": "partial", "note": "Fix seen in the current code; regression tests not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "All production code read; of the tests only those named above and their neighbours."},
+  {"module": "src/sync.rs", "depth": "partial", "note": "Production code read except a few lines at the start of repair(); one test read."},
+  {"module": "src/sync_quarantine.rs", "depth": "full", "note": "Production code read; tests not read."},
+  {"module": "src/client/mod.rs, src/client/credential.rs, src/client/ws.rs", "depth": "full", "note": "Production code read; tests of ws.rs not read."},
+  {"module": "src/client/http.rs", "depth": "partial", "note": "Shared request, refusal, streaming and credential code and most routes read; lines 381-640 and 1360-1560 (trait defaults and similar route wrappers) and the tests not read."},
+  {"module": "src/profiles.rs", "depth": "full", "note": "Production code read; tests not read."},
+  {"module": "src/snapshot.rs", "depth": "full", "note": "Production code read; tests not read."},
+  {"module": "src/attachments.rs", "depth": "full", "note": "Production code read; tests not read."},
+  {"module": "src/wake.rs", "depth": "full", "note": "Production code read; tests not read."},
+  {"module": "src/messages.rs", "depth": "partial", "note": "Queue, outbox, upload progress, held drafts, resubmit and local reply rules read; the rest not."},
+  {"module": "src/service.rs", "depth": "partial", "note": "Daemon loop, uploads, deferred results of publish, receipt, reconcile, resubmit and sync, and the background passes read; the rest not."},
+  {"module": "src/threads.rs, src/server/messages.rs", "depth": "partial", "note": "validate_reply and its use on the server read, to prove SC30-001."},
+  {"module": "review-context", "depth": "partial", "note": "findings.md (rows of this area) and evidence.md read; baseline.md, coverage.md and changes.diff not read."},
+  {"module": "tests/", "depth": "skimmed", "note": "Only searched. tests/queue.rs has refused resubmits and no test of the order after one."}
+ ],
+ "checks_run": [
+  "Read-only shell commands (cat, sed, grep, ls, wc) on the checkout, and a JSON parse of this report. No build, test or product run."
+ ],
+ "limitations": [
+  "The brief forbids building, running, network, git and docker, so no fix was confirmed by a test run and no performance was measured.",
+  "The results in review-context/evidence.md are the implementer's and were not checked.",
+  "Many older fixes were only seen in the code, without reading their regression tests; earlier ids of this area that are not listed in the coverage were not verified one by one.",
+  "One directory listing showed the file names in the folder above the checkout, which holds the briefs of other passes. None of their contents were opened."
+ ],
+ "release_blockers": []
+}

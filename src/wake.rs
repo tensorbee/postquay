@@ -712,9 +712,13 @@ pub fn record_claimed(
     binding_id: &str,
     issued_at_millis: u64,
 ) {
-    if !channel_running(connection, channel_id).unwrap_or(false) {
-        let _ = cancel_binding(connection, binding_id, CLASS_CHANNEL_STOPPED);
-        return;
+    match channel_running(connection, channel_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = cancel_binding(connection, binding_id, CLASS_CHANNEL_STOPPED);
+            return;
+        }
+        Err(_) => return,
     }
     let _ = connection.execute(
         &format!(

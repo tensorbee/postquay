@@ -1958,7 +1958,31 @@ mod tests {
                      VALUES ('c', '77777777-7777-4777-8777-777777777777',
                              '77777777-7777-4777-8777-777777777777', 'OWNER', '2026-01'),
                             ('c', '88888888-8888-4888-8888-888888888888',
-                             '88888888-8888-4888-8888-888888888888', 'OWNER', '2026-03');",
+                             '88888888-8888-4888-8888-888888888888', 'OWNER', '2026-03');
+                     INSERT INTO messages (channel_id, message_id, thread_id, sender_agent_id,
+                                           kind, created_at)
+                     VALUES ('old', '77777777-7777-4777-8777-777777777777',
+                             '77777777-7777-4777-8777-777777777777', 'a', 'status', 'now'),
+                            ('old', '88888888-8888-4888-8888-888888888888',
+                             '88888888-8888-4888-8888-888888888888', 'b', 'status', 'now');
+                     INSERT INTO legacy_attachments (channel_id, share_root, role, role_map_json,
+                         legacy_channel_id, protocol_version, state, attached_at, updated_at)
+                     VALUES ('old', '/synthetic', 'OWNER', '{\"OWNER\":\"one\",\"INFRA\":\"two\"}',
+                             '66666666-6666-4666-8666-666666666666', 1, 'idle', '2026-02', 'now');
+                     INSERT INTO memberships (channel_id, agent_id, display_name, joined_at)
+                     VALUES ('old', 'a', 'one', 'now'), ('old', 'b', 'two', 'now');
+                     INSERT INTO legacy_publish (channel_id, message_id, state, attempts,
+                                                 created_at, updated_at)
+                     SELECT channel_id, message_id, 'pending', 0, 'now', 'now'
+                     FROM messages WHERE channel_id = 'old';
+                     INSERT INTO held_drafts (channel_id, sender_agent_id, operation_id,
+                         message_id, generation, digest, payload, reason, held_at)
+                     VALUES ('c', 'a', 'b0000000-0000-4000-8000-000000000000',
+                             'b0000000-0000-4000-8000-000000000000', 1, 'd', '{}',
+                             'grant_revoked', 'now'),
+                            ('c', 'a', 'a0000000-0000-4000-8000-000000000000',
+                             'a0000000-0000-4000-8000-000000000000', 1, 'd', '{}',
+                             'grant_revoked', 'now');",
                 )
                 .unwrap();
             for (channel, message, state) in [
@@ -1990,6 +2014,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(from_now, "8", "the other came before this share");
+        // What was set aside before stands before all that still waits.
+        let places: String = connection
+            .query_row(
+                "SELECT group_concat(substr(operation_id, 1, 1) || place) FROM
+                 (SELECT operation_id, rowid AS place FROM held_drafts
+                  UNION ALL SELECT operation_id, rowid FROM outbox ORDER BY place LIMIT 3)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(places, "b-2,a-1,21");
+        let to_publish: String = connection
+            .query_row(
+                "SELECT group_concat(substr(message_id, 1, 1)) FROM legacy_publish",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(to_publish, "7", "only the own role goes to the old share");
         let named: String = connection
             .query_row(
                 "SELECT group_concat(state) FROM
@@ -2005,7 +2048,7 @@ mod tests {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = OFF; DELETE FROM outbox;
-                 DELETE FROM messages WHERE channel_id = 'gone';",
+                 DELETE FROM messages WHERE channel_id IN ('gone', 'old');",
             )
             .unwrap();
         let place = || -> Option<i64> {

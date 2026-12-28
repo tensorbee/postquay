@@ -197,11 +197,13 @@ fn thread_message(message: &RetentionMessage) -> ThreadMessage {
 }
 
 /// A standalone informational thread is one message that is not a question,
-/// requires no reply and has no replies.
+/// requires no reply and has no replies. An answer never stands alone: the rest
+/// of its thread cannot be read here, so nobody knows whether it is over.
 fn standalone_informational(thread: &RetentionThread) -> bool {
     thread.messages.len() == 1
         && thread.messages[0].kind != QUESTION
         && !thread.messages[0].requires_response
+        && thread.messages[0].parent_id.is_none()
 }
 
 fn state_reason(state: ThreadState) -> &'static str {
@@ -1915,10 +1917,24 @@ mod tests {
                 "2026-01-01T00:00:00Z",
             )],
         };
-        let result = evaluate(&input(vec![open, acknowledged, answered, standalone]));
+        // The question it answers cannot be read here.
+        let mut answer = message(
+            "far",
+            "far-a",
+            8,
+            "clarification",
+            false,
+            "2026-01-01T00:00:00Z",
+        );
+        answer.parent_id = Some("far".to_owned());
+        let far = RetentionThread {
+            thread_id: "far".to_owned(),
+            messages: vec![answer],
+        };
+        let result = evaluate(&input(vec![open, acknowledged, answered, standalone, far]));
         assert_eq!(result.counts.threads, 1);
         assert_eq!(result.eligible_threads, vec!["status".to_owned()]);
-        assert_eq!(reason(&result, "open"), 1);
+        assert_eq!(reason(&result, "open"), 2);
         assert_eq!(reason(&result, "acknowledged"), 1);
         assert_eq!(reason(&result, "answered"), 1);
         assert_eq!(reason(&result, "pinned"), 0);

@@ -2899,7 +2899,7 @@ async fn run_trim_job(
                     crate::server::purge::lease_state(&directory, now_seconds)
                 })
                 .await
-                .unwrap_or((0, None));
+                .unwrap_or(crate::server::purge::LEASES_UNKNOWN);
                 let directory = data_dir.to_path_buf();
                 let channel = channel_id.clone();
                 let report = tokio::task::spawn_blocking(move || {

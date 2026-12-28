@@ -910,8 +910,28 @@ mod acceptance {
         expect(&view_a, "H · HANDOVER", "A handover view");
         expect(&view_a, "Pending proposals", "A handover read");
         expect(&view_a, "stand_down", "A stand-down receipt");
-        expect(&view_a, "delivered", "A delivery state");
-        expect(&view_a, "acknowledged", "A acknowledgement state");
+        // The line has a time or a dash for each of the two.
+        let stand_down = |view: &mut Pty, acknowledged: bool| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                view.send(b"r");
+                let text = view.text();
+                let line = text.lines().find(|line| line.contains("stand_down"));
+                if line.is_some_and(|line| {
+                    line.contains("delivered 20")
+                        && line.contains("acknowledged 20") == acknowledged
+                        && line.contains("acknowledged —") != acknowledged
+                }) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "acknowledged {acknowledged}:\n{text}"
+                );
+                sleep(Duration::from_millis(500));
+            }
+        };
+        stand_down(&mut view_a, false);
 
         // A acknowledges the stand-down through its agent CLI; the receipt is
         // then acknowledged while the holder is unchanged.
@@ -936,6 +956,15 @@ mod acceptance {
             &["agent", "transition", "acknowledge", &event_id, "--json"],
         ));
         assert_eq!(acknowledged["ok"].as_bool(), Some(true), "{acknowledged}");
+        stand_down(&mut view_a, true);
+        let after = envelope(&session_run(
+            &home_a,
+            workspace_a.path(),
+            &binding_a,
+            &["agent", "coordination", "--json"],
+        ));
+        assert!(read["data"]["coordinator"].is_object(), "{read}");
+        assert_eq!(after["data"]["coordinator"], read["data"]["coordinator"]);
 
         // B, a non-admin, opens C and has no grant action; the policy is shown.
         view_b.send(b"\x1b");

@@ -1,0 +1,171 @@
+{
+ "summary": "src/messages.rs (non-test code) and src/service.rs lines 1-4151 were read in full, and calls were followed into the send, reply, resolve, queue, resubmit, upload and wait paths. One defect still needs a change: a resubmit does not respect the order of a conversation that cycle 29 introduced, and the text of the overtaking message is deleted. The earlier fixes checked for this part are otherwise present and correct in the code.",
+ "findings": [
+  {
+   "id": "LC30-01",
+   "title": "A resubmit breaks the order of a conversation: the reply goes out before the message it answers, is refused, and its text is deleted (ARCH29-001 incomplete)",
+   "category": "messaging integrity",
+   "location": "src/messages.rs:3022 resubmit_commit; src/messages.rs:1499 waits_behind; src/messages.rs:2460 queue_values; src/service.rs:13825 queue_resubmit_command; src/service.rs:17103 DeferredKind::Resubmit",
+   "evidence": "The rule of ARCH29-001 orders a conversation by outbox.rowid and looks only at rows of the outbox. resubmit_commit deletes the row and inserts a new one, so a resubmitted message gets the highest rowid and stands behind its own younger replies. A draft that is still in held_drafts is not seen at all by channel_queue_entries, waits_behind or prepare_queue_entries. Neither queue_resubmit_command nor the Resubmit arm checks for an older or a held message of the same conversation. The queue pass then publishes the reply first. The server refuses an unknown parent with invalid_parent (src/server/messages.rs:391-409), and a reply after a resolution with thread_resolved. held_reason (src/workers.rs:4671) knows neither code, so queue_reconcile returns Failed, and apply_queue_outcomes calls mark_state('failed'), which sets payload = NULL and staged_files = '[]'. In addition, queue list shows held drafts by (held_at, operation_id). Drafts held together have the same second, so their order is that of random IDs. held_drafts gets its rows in queue order, but that order is not used. bindings.rs:650 (export) and snapshot.rs (held_drafts) sort the same way, so the part of SC28-001 about the export of drafts is not complete for held ones.",
+   "reproduction": "Case A, held: 1. Offline, an agent sends question Q with allow_queue, then a status R that answers Q's message_id, also with allow_queue. 2. Both are held together, for example as grant_revoked by hold_profile_drafts at the next sign-in. 3. The operator resubmits R before Q; queue list gives no hint of the order and shows R first in about half of the cases. 4. FetchOperation finds nothing, resubmit_commit queues R, and the pass sends it. 5. The server answers invalid_parent; R is failed and its payload is gone. Case B, queued: 1. Q and R are queued in a channel that is stopped here. 2. The operator resubmits Q, which is allowed for a queued row. 3. Q now has a higher rowid than R; both have thread_id = Q's message_id. 4. After channel start the pass sends R first, with the same result. A clarification and a later resolution of the same thread end the same way with thread_resolved. Traced in the code, not run.",
+   "root_cause": "The place in the queue is the rowid, which a resubmit does not keep, and the ordering rule does not cover messages that are held.",
+   "impact": "The text of a message whose sender agreed to queueing, and that a person explicitly asked to send, is deleted for good. A resubmit that was meant to rescue the message causes this. The answer to the command was 'queued'; the loss shows only in a later receipt. It needs two unsent messages of one conversation and a resubmit, so it is not frequent.",
+   "recommendation": "For a row that is still queued, update it in place (new queued_at, expires_at, allow_queue = 1) so that it keeps its rowid. For a held draft, refuse the resubmit while an older draft of the same conversation is still held, and name the operation to resubmit first. Keep a resubmitted message in front of its younger ones that are already queued. List and export held drafts by rowid instead of (held_at, operation_id).",
+   "tradeoffs": "A refusal adds a step for the operator, but names the ID to use. An alternative is to hold a message that is refused with invalid_parent or thread_resolved instead of failing it. That keeps the text but leaves a draft that may never be sendable.",
+   "verification": "Two tests next to a_message_waits_behind_an_older_one_of_its_conversation: resubmit a queued question that has a queued reply and check that channel_queue_entries still gives question, reply; hold both, resubmit the reply first and check that it is refused with the ID of the question and stays held with its payload. A third: hold several messages in one second with falling IDs and check the order of queue list and of the export.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Local message, event, outbox row and attachment rows commit in one transaction, and a repeat returns the stored receipt or operation_conflict.",
+  "Outcomes from workers are applied to rows that are read again at that moment, so a discarded, held or settled message is not written back.",
+  "The doubt that a message may have arrived is kept through queue, hold, quarantine, resubmit and discard.",
+  "The service thread is the only writer of the journal in the paths read; waits, uploads, downloads and commands have separate limits, and callers are answered at shutdown."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "full",
+   "note": "Lines 1-4438 read. Of the tests (4439-7049) only the ones on repeats, ordering and resubmit named here."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Lines 1-4151 read in full. Beyond that only what calls led to: about 4155-4560, 5130-5720, 6640-6720, 6960-7060, 8440-9080, 13820-13910, 16780-17260, 19400-19700, 21130-21200, 21370-21730, and tests of cycle 29. The rest was not read."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "held_reason, is_passing, remote_failure and queue_reconcile only."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Only the parent check of a reply (380-470)."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "validate_session_context, part of bind, part of the export of drafts."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "hold_back, a_send_ended, reconcile_soon and is_behind only."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Belong to other parts of this area; only searched for constants and names."
+  },
+  {
+   "module": "ARCH29-001",
+   "depth": "partial",
+   "note": "One rule in waits_behind, prepare_queue_entries, queue_reconcile, resume_uploads, deliver_staged and reply_refusal. The five named tests exist; the four in messages.rs and service.rs were read and would fail without the rule. Incomplete for resubmits: LC30-01."
+  },
+  {
+   "module": "SC29-001",
+   "depth": "partial",
+   "note": "Same rule as ARCH29-001; same gap."
+  },
+  {
+   "module": "LC29D-01",
+   "depth": "full",
+   "note": "Direct sends and uploads both ask waits_behind; tests a_direct_reply_does_not_overtake_a_waiting_message and an_upload_waits_for_the_older_message_of_its_conversation read."
+  },
+  {
+   "module": "SC28-001",
+   "depth": "partial",
+   "note": "Queue reads use o.rowid. Held drafts are still listed and exported by (held_at, operation_id): in LC30-01."
+  },
+  {
+   "module": "LC29-01",
+   "depth": "full",
+   "note": "change_lifecycle asks again until an answer or a free lock, with a deadline. The test holds the lock and checks the stored stop; it can fail."
+  },
+  {
+   "module": "C29-OPS-001",
+   "depth": "full",
+   "note": "lock_after_a_stop looks for the program before and after it takes the lock; the test removes the program while the lock is held."
+  },
+  {
+   "module": "CLI29-001",
+   "depth": "full",
+   "note": "An empty answer becomes ServiceError::Io; the test closes the line without an answer."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "full",
+   "note": "validate_local_reply lets a stored operation through to publish, which compares the digest; test read."
+  },
+  {
+   "module": "PQ-063",
+   "depth": "full",
+   "note": "resubmit_commit requires that its delete took exactly one row."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "full",
+   "note": "The operation ID stays in resubmit_commit."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "full",
+   "note": "expire_queued turns rows that may have arrived into uncertain, except those with unfinished files."
+  },
+  {
+   "module": "LC15-02",
+   "depth": "full",
+   "note": "accept_held handles a draft that is already back in the outbox; test read."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "mark_refused keeps a send in doubt uncertain."
+  },
+  {
+   "module": "LC22-01",
+   "depth": "full",
+   "note": "may_have_arrived covers outbox, held drafts and quarantine, and discard reads it before it deletes."
+  },
+  {
+   "module": "LC24-01",
+   "depth": "full",
+   "note": "thread() pages by count and bytes; one message always fits; test read."
+  },
+  {
+   "module": "LC24-02",
+   "depth": "full",
+   "note": "move_to_held leaves a failed row alone."
+  },
+  {
+   "module": "LC25-01",
+   "depth": "full",
+   "note": "queue_values limits each kind to 200 and gives totals and more."
+  },
+  {
+   "module": "LC26-01",
+   "depth": "full",
+   "note": "inbox and thread place messages without an event last, with only_here."
+  },
+  {
+   "module": "LC27-01",
+   "depth": "full",
+   "note": "A cursor above the head is refused, and a wait answers position_lost."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search only, in the exported checkout.",
+  "The report was parsed as JSON after writing."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires. LC30-01 is traced in the code, not reproduced.",
+  "Whether the regression tests fail without their fix was judged by reading.",
+  "Findings of cycle 29 about imports, evidence and legacy shares (LC29C-01 to LC29C-04) lie outside this part and were not verified."
+ ],
+ "release_blockers": []
+}

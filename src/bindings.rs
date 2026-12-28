@@ -647,7 +647,7 @@ fn export_pending(
             .prepare(
                 "SELECT operation_id, message_id, payload FROM held_drafts
                  WHERE channel_id = ?1
-                 ORDER BY held_at, operation_id",
+                 ORDER BY rowid",
             )
             .map_err(|_| journal_error())?;
         let iter = statement
@@ -670,7 +670,7 @@ fn export_pending(
             .prepare(
                 "SELECT operation_id, message_id, staged_files, payload FROM sync_quarantine
                  WHERE channel_id = ?1
-                 ORDER BY quarantined_at, operation_id",
+                 ORDER BY rowid",
             )
             .map_err(|_| journal_error())?;
         let iter = statement

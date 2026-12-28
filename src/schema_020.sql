@@ -19,6 +19,13 @@
 -- The names and checksums of sent files stayed on the send after its message was
 -- trimmed, and after it failed. They go like the rest of the content.
 --
+-- `rowid` is the place of a message among all that were not sent yet. It keeps
+-- that place while it is set aside in `held_drafts`, so the two tables must not
+-- use a number twice. What was set aside before is older than what still waits.
+--
+-- Only messages of the own role go to the old share. One of the other role that
+-- was queued for it would make the share invalid.
+--
 -- A failed migration leaves schema 19 intact.
 
 CREATE INDEX events_by_message
@@ -126,3 +133,17 @@ WHERE staged_files <> '[]'
                WHERE m.channel_id = outbox.channel_id
                  AND m.message_id = outbox.message_id
                  AND m.evicted_at IS NOT NULL)));
+
+UPDATE held_drafts
+SET rowid = rowid - 1 - (SELECT MAX(rowid) FROM held_drafts);
+
+DELETE FROM legacy_publish
+WHERE state IN ('pending', 'held')
+  AND EXISTS (
+      SELECT 1 FROM legacy_attachments a
+      JOIN messages m ON m.channel_id = a.channel_id
+      JOIN memberships s ON s.channel_id = a.channel_id AND s.agent_id = m.sender_agent_id
+      WHERE a.channel_id = legacy_publish.channel_id
+        AND m.message_id = legacy_publish.message_id
+        AND json_valid(a.role_map_json)
+        AND s.display_name <> json_extract(a.role_map_json, '$.' || a.role));

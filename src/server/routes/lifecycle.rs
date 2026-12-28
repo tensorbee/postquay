@@ -167,7 +167,7 @@ async fn merge_purge_observations(
         crate::server::purge::lease_state(&data_dir, now_seconds)
     })
     .await
-    .unwrap_or((0, None));
+    .unwrap_or(crate::server::purge::LEASES_UNKNOWN);
     object.insert("backup_in_progress".into(), json!(leases.0 > 0));
     object.insert("backup_expiry".into(), json!(leases.1));
     object.insert("backup_expiry_known".into(), json!(true));

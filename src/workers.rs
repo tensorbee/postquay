@@ -4876,12 +4876,11 @@ fn queue_pass(
     for (index, entry) in entries.iter().enumerate() {
         let channel_id = entry.channel_id.clone();
         let operation_id = entry.operation_id.clone();
-        if let Some(QueueOutcome::Retry { .. } | QueueOutcome::Uncertain { .. }) = outcomes.last() {
+        if let Some(
+            QueueOutcome::Retry { .. } | QueueOutcome::Uncertain { .. } | QueueOutcome::Held { .. },
+        ) = outcomes.last()
+        {
             waiting.insert(&entries[index - 1].thread_id);
-        }
-        if waiting.contains(entry.thread_id.as_str()) {
-            outcomes.push(QueueOutcome::Retry { operation_id });
-            continue;
         }
         if again.is_none() && !outcomes.is_empty() && started.elapsed() >= limit {
             again = Some(Duration::ZERO);
@@ -4901,6 +4900,10 @@ fn queue_pass(
             } else {
                 QueueOutcome::Retry { operation_id }
             });
+            continue;
+        }
+        if waiting.contains(entry.thread_id.as_str()) {
+            outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
 
@@ -8213,6 +8216,45 @@ mod tests {
             );
             assert_eq!(remote.fetches.load(Ordering::SeqCst), 1);
         }
+    }
+
+    /// The server has no use for an answer to a message that is held here.
+    #[test]
+    fn what_stands_behind_a_held_message_is_not_sent() {
+        let remote = ScriptedRemote {
+            fetch: Some(lookup_missing),
+            session: scripted_session(),
+            publish: Some(|_| Ok(refused_response(409, "thread_retired"))),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        store
+            .store("postquay/profile", "pqr_SYNTHETIC")
+            .expect("store synthetic secret");
+        let ids = [1, 2].map(|n| format!("00000000-0000-4000-8000-0000000000f{n}"));
+        let entries = ids.each_ref().map(|operation_id| QueueReconcileEntry {
+            channel_id: publish_request().channel_id,
+            agent_id: publish_request().agent_id,
+            message_id: publish_request().message_id,
+            thread_id: "one".to_owned(),
+            operation_id: operation_id.clone(),
+            allow_queue: true,
+            replay: Some(replay_request(operation_id)),
+        });
+        let (outcomes, _status) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &entries,
+        );
+        assert!(matches!(
+            &outcomes[..],
+            [QueueOutcome::Held { .. }, QueueOutcome::Retry { .. }]
+        ));
+        assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
     }
 
     /// One person may have two agents in a channel.

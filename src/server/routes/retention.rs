@@ -107,7 +107,7 @@ async fn merge_backup_observations(
         crate::server::purge::lease_state(&data_dir, now_seconds)
     })
     .await
-    .unwrap_or((0, None));
+    .unwrap_or(crate::server::purge::LEASES_UNKNOWN);
     object.insert("held_backups".into(), json!(leases.0));
     object.insert("backup_expiry".into(), Value::Null);
     object.insert("backup_expiry_known".into(), json!(false));

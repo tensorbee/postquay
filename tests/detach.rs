@@ -316,9 +316,9 @@ fn seed_held(
     connection
         .execute(
             "INSERT INTO held_drafts
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, reason, held_at)
-             VALUES (?1, ?2, ?3, ?4, 7, ?5, ?6, ?7, ?8)",
+             VALUES ((SELECT 1000 + COUNT(*) FROM held_drafts), ?1, ?2, ?3, ?4, 7, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 channel_id,
                 AGENT_ID,

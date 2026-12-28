@@ -1,0 +1,443 @@
+{
+ "summary": "One finding (P3): a local cleanup can clear an unanswered reply whose conversation start this account may not read. No wrong or incomplete earlier fix was found among those checked in these files. This was a static review; nothing was run.",
+ "findings": [
+  {
+   "id": "LC30B-01",
+   "title": "A local cleanup removes an unanswered reply when the start of its conversation cannot be read here",
+   "category": "correctness / retention",
+   "location": "src/retention.rs:201-205 (standalone_informational), 274-284 (evaluate), 574-578 (local_preview_inner); src/sync.rs insert_unreadable and insert_message",
+   "evidence": "standalone_informational() accepts any single message that is not a question and has requires_response = 0. It does not look at parent_id. Every reply kind (clarification, ack, answer, status) is stored with requires_response = 0 (src/server/messages.rs: i64::from(kind == QUESTION)). When a reply is addressed to an own agent in a thread this account may not read, sync.rs stores stand-ins for the root and the parent with evicted_at set. local_preview_inner reads only rows with evicted_at IS NULL, so the engine sees one message with parent_id set. evaluate() then skips derive_state and checks only the barriers. With two such replies derive_state finds no root and answers Open, so the thread is kept. The inbox also derives the state with derive_state (messages.rs thread_summary) and does not show such a thread as resolved. docs/retention.md allows only resolved threads and standalone informational messages that need no reply.",
+   "reproduction": "Not run; follows from the code. 1. An agent is handed over to an account that joined the channel later. 2. A peer sends it a clarification in a thread that began before that account could read the channel; the reply is stored next to two stand-ins (the state of the test a_reply_to_an_unreadable_message_still_reaches_its_agent). 3. Nobody answers. 4. Once it is older than the cutoff, run a local history preview and apply, or let a local policy run. The thread is counted as eligible, and its subject, body and attachment rows are cleared.",
+   "root_cause": "The rule for a standalone message is judged from the number of readable rows, not from whether the message is the start of its thread.",
+   "impact": "A question that still waits for this agent loses its text on this computer and leaves `inbox --open`, by hand or by the scheduled policy without anybody looking. Only handed-over agents with one readable reply in such a thread are affected. The server copy is not touched, and `history retrieve` probably brings the text back; I did not follow that to the end.",
+   "recommendation": "Require messages[0].parent_id.is_none() in standalone_informational. Such a thread then goes through derive_state, which answers Open, and is kept.",
+   "tradeoffs": "Such replies are then never trimmed locally, as is already so when there are two of them. The function is shared with the server, where a thread normally still has its root; check that no server test relies on a lone reply being eligible.",
+   "verification": "Add to the retention tests: a stand-in root and parent with evicted_at set and one old clarification with a published event; local_preview must report it as open and not as eligible. The test must fail without the parent_id condition. Keep the case of a standalone status without a parent.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Trims, policy changes and migrations commit as whole units, and a stopped trim reports what it did.",
+  "The local daemon and the server share one eligibility engine.",
+  "Files are deleted only after the rows are committed and no other row names them.",
+  "The local socket checks the user ID of the other side before any request is read."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "partial",
+   "note": "All product code (1-1768) read in full. Of the tests, only parts were read."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "partial",
+   "note": "All product code (1-923) read in full; tests not read."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "All product code (1-2245) read in full; of the tests, about 2300-2732 were read."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "partial",
+   "note": "All product code (1-486) read in full; test bodies not read."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "All product code (1-779) read in full; test bodies not read."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full, including tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full, including tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full, including tests."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full, including tests."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full, including tests."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only the callers: history preview, apply, retrieve, policy scheduler, channel create and lifecycle, detach, start and stop, accept loop."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "insert_unreadable, insert_message, rehydrate_thread and one test."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Send and reply preparation, inbox, thread_summary."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "partial",
+   "note": "derive_state and root_of."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "The cache helpers that retention and detach call."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "share_in_use, messages_on_share, has_pending_publication."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "partial",
+   "note": "Lines 1-130."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "About lines 380-520."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Short excerpts on requires_response and recipients."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "schema.sql and migrations 008, 010 (part), 011-015, 017, 018, 019 (end), 020."
+  },
+  {
+   "module": "docs/retention.md, docs/removal.md",
+   "depth": "partial",
+   "note": "First 28 KB of each."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "Searched for the entries of this area; not read as a whole."
+  },
+  {
+   "module": "review-context/evidence.md",
+   "depth": "partial",
+   "note": "Read with long lines cut off."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "Not opened."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Files are deleted only if the cache was cleared (bindings.rs 530-537)."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "The roster reads origin and binding_count in the right order; the test only_this_computers_agent_stands_for_a_remote_channel checks both."
+  },
+  {
+   "module": "SYNC-012",
+   "depth": "full",
+   "note": "Same place and test as LC-007."
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "The helper counts by local channel ID, and the caller passes local_channel_id (seen in search output only)."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Export, discard and the counts include quarantined sends; test read, and it would fail without them."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "full",
+   "note": "Same as LC-009; the spool sweep also checks the quarantine."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "A second private folder is used when the first name is taken; test read and able to fail."
+  },
+  {
+   "module": "SYNC-003",
+   "depth": "full",
+   "note": "Both target queries require origin remote_self; test read, with a peer that joined first."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "set_resolved_state keeps archived, provisioning and purged and returns the stored state; test read."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "full",
+   "note": "Same place as LC2-07."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "partial",
+   "note": "A detach is refused while a message is being sent; wakes are read before and cancelled after. Test not read."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "partial",
+   "note": "Same place as LC3-04. Test not read."
+  },
+  {
+   "module": "LC6-03",
+   "depth": "partial",
+   "note": "Only uncertain effects without a resolution protect a thread. Local test not found by me."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "free_the_name and resting_remote_channel are in place; a_new_channel_takes_the_name_of_a_deleted_one read."
+  },
+  {
+   "module": "LC8-01",
+   "depth": "full",
+   "note": "Same place as LC7-03."
+  },
+  {
+   "module": "LC9-03",
+   "depth": "full",
+   "note": "Same place as LC7-03."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone and its test read."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "partial",
+   "note": "read_chunk and hash_file tell a changed or missing file from another read error. Test not read."
+  },
+  {
+   "module": "LC10-03",
+   "depth": "partial",
+   "note": "Same place as LC8-03. Test not read."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "The export and new parent folders are synced. No test looked for."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "Same place as LC10-04."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative export path. Test not read."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "partial",
+   "note": "interrupted() clears all pending rows at the start. Test not read."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "The table of server errors and its test were read."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "only_own_agent and is_own_agent are in place."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Same place as LC12B-002."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "A stopped trim keeps what was committed and reports it; test read and able to fail."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Only new folders get mode 0700; the test checks an existing folder and a new one."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "partial",
+   "note": "bind_resolved refuses a detached channel. Test not read."
+  },
+  {
+   "module": "LC16-01",
+   "depth": "full",
+   "note": "The transition fields are absent from the contract allowlists."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "free_agent_name runs on adoption; a_name_that_the_server_gave_again_moves_to_the_new_agent read."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "trim_thread and schema 20 clear staged_files; the test counts the names that are left."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "partial",
+   "note": "A policy change and its record are one transaction. Test found, body not read."
+  },
+  {
+   "module": "LC18B-01",
+   "depth": "full",
+   "note": "The wording in docs/retention.md matches the code."
+  },
+  {
+   "module": "LC18B-02",
+   "depth": "full",
+   "note": "The create handler has its own message for operation_conflict."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "partial",
+   "note": "resolve_legacy_channel is in place. Test not read."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "partial",
+   "note": "abandon_interrupted_trims runs at the start and at an import. Test not read."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "partial",
+   "note": "history retrieve refuses a detached channel. Test not read."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "partial",
+   "note": "detach --remove-cache works on a detached channel. Test not read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "Only a share in use counts as a second copy; the last part of an_attached_share_only_frees_messages_it_holds covers a cutover."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "Each message is compared by share ID; the same test moves to another share and back."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "partial",
+   "note": "The purged state survives a detach and a stop in the SQL. Test not read."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "Detach counts what may have arrived and the export names each; the test checks the count and the export."
+  },
+  {
+   "module": "LC26B-01",
+   "depth": "full",
+   "note": "Trims commit in groups with a savepoint for each thread; the test counts the commits."
+  },
+  {
+   "module": "LC28B-01",
+   "depth": "full",
+   "note": "set_observed_lifecycle keeps membership_revoked; test read and able to fail."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "messages_on_share works by share ID."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "The read loop in slices and its test were read."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "collect_parent reads reply_to, the name that messages.rs writes."
+  },
+  {
+   "module": "PQ-084",
+   "depth": "full",
+   "note": "unless_closed ignores the refusal to set a time limit on a closed connection."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "partial",
+   "note": "The connection limits were seen in the accept loop; the rest is outside this half."
+  },
+  {
+   "module": "ARCH25-001",
+   "depth": "partial",
+   "note": "file_io.rs allows two import copies at a time. Test found, body not read."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "partial",
+   "note": "Waiting jobs are dropped and running copies check the stop flag. Test found, body not read."
+  },
+  {
+   "module": "LC27B-01",
+   "depth": "partial",
+   "note": "bindings.rs only; the shared expression for all three places was not traced."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "partial",
+   "note": "Only the file_io side: a missing file is told from another error. The caller was not read."
+  },
+  {
+   "module": "LC29C-02",
+   "depth": "partial",
+   "note": "Only the file_io side, as for LC28C-03."
+  },
+  {
+   "module": "Other local core entries of cycles 21-29",
+   "depth": "not_read",
+   "note": "They concern the service, claims, sync and legacy code outside this half. Their entries were read, but the fixes were not verified."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with cat, sed, grep and short Python scripts that only read.",
+  "Compared the retryable flag of literal error constructors with the exit code table by script; the differences were not followed up and are not reported as findings.",
+  "Checked that this report parses and has the keys and values the schema asks for."
+ ],
+ "limitations": [
+  "No build, test, lint, product run, network, git, docker or process command was used, as the brief requires. The finding is derived from the code and was not reproduced.",
+  "Most regression tests were not read in full; the coverage notes say which.",
+  "Whether history retrieve restores the text in the case of LC30B-01 was not followed on the server side.",
+  "Windows code was read only."
+ ],
+ "release_blockers": []
+}

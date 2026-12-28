@@ -2401,42 +2401,17 @@ pub(crate) fn sweep_checkpoint(data_dir: &Path) -> Option<String> {
 /// The maintenance lease state a drain waits on. Only lease IDs and expiry
 /// timestamps are used.
 pub fn lease_state(data_dir: &Path, now_seconds: i64) -> (i64, Option<String>) {
-    let directory = data_dir.join(crate::server::uploads::MAINTENANCE_DIR);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return (0, None);
-    };
-    let mut count = 0;
-    let mut latest: Option<String> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(crate::server::uploads::LEASE_PREFIX) || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(expires_at) = value.get("expires_at").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(expires) = crate::server::sessions::parse_rfc3339_seconds(expires_at) else {
-            continue;
-        };
-        if expires > now_seconds {
-            count += 1;
-            latest = Some(match latest {
-                Some(current) if current.as_str() >= expires_at => current,
-                _ => expires_at.to_owned(),
-            });
-        }
+    match crate::server::uploads::active_leases(data_dir, now_seconds) {
+        Ok(leases) => (
+            leases.len() as i64,
+            leases.into_iter().map(|(_, expires_at)| expires_at).max(),
+        ),
+        Err(_) => LEASES_UNKNOWN,
     }
-    (count, latest)
 }
+
+/// One backup is assumed while nobody can say, since what it reads must stay.
+pub const LEASES_UNKNOWN: (i64, Option<String>) = (1, None);
 
 /// WAL bytes for the honest residual report. A missing sidecar is zero.
 pub fn wal_bytes(database: &Path) -> i64 {
@@ -2615,7 +2590,7 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 let leases =
                     tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
                         .await
-                        .unwrap_or((0, None));
+                        .unwrap_or(LEASES_UNKNOWN);
                 let streams = state.downloads().count(&channel_id);
                 if leases.0 == 0 && streams == 0 {
                     if let Ok(receiver) = writer.try_purge_drain_clear(job_id.to_owned())
@@ -2646,7 +2621,7 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 let (held_backups, latest) =
                     tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
                         .await
-                        .unwrap_or((0, None));
+                        .unwrap_or(LEASES_UNKNOWN);
                 if held_backups > 0 {
                     if let Ok(receiver) = writer.try_purge_drain_wait(
                         job_id.to_owned(),

@@ -13,7 +13,7 @@ use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_BODY: usize = crate::contract::BODY_BYTES;
@@ -733,6 +733,17 @@ fn stage_remote(
         return Err(operation_conflict());
     }
 
+    if let Some(parent) = &reply_to
+        && attachments::message_thread(&transaction, &context.channel_id, parent)?.is_none()
+        && is_held(&transaction, &context.channel_id, parent)?
+    {
+        return Err(ErrorBody::new(
+            "invalid_parent",
+            false,
+            "The message this answers was not sent and waits for a person. Answer it once it was sent.",
+        ));
+    }
+
     let message_id = Uuid::new_v4().to_string();
     let digest = digest_as(&message_id);
     let staged_files = attachments::staged_files(staged);
@@ -747,11 +758,12 @@ fn stage_remote(
     }
     transaction
         .execute(
-            "INSERT INTO outbox
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+            &format!(
+                "INSERT INTO outbox
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
               payload, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8,
+             VALUES ({NEXT_PLACE}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8,
                      CASE WHEN ?8 = 1
                           THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                           ELSE NULL END,
@@ -760,7 +772,8 @@ fn stage_remote(
                           ELSE NULL END,
                      ?10,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"
+            ),
             params![
                 &context.channel_id,
                 &context.agent_id,
@@ -1328,9 +1341,25 @@ fn send_held(waiting: &SetAside) -> ErrorBody {
     }))
 }
 
+/// The place of a new message behind all others that were sent or set aside. A
+/// message keeps its place when it moves between the two tables.
+const NEXT_PLACE: &str = "(SELECT 1 + MAX(
+     (SELECT COALESCE(MAX(rowid), 0) FROM outbox),
+     (SELECT COALESCE(MAX(rowid), 0) FROM held_drafts)))";
+
 const OPERATION_IN_USE: &str = "SELECT EXISTS(SELECT 1 FROM outbox WHERE operation_id = ?1)
      OR EXISTS(SELECT 1 FROM held_drafts WHERE operation_id = ?1)
      OR EXISTS(SELECT 1 FROM sync_quarantine WHERE operation_id = ?1)";
+
+fn is_held(connection: &Connection, channel_id: &str, message_id: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM held_drafts WHERE channel_id = ?1 AND message_id = ?2)",
+            params![channel_id, message_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
+}
 
 /// Whether any send on this computer, in any channel, has used this ID.
 fn operation_in_use(connection: &Connection, operation_id: &str) -> Result<bool, ErrorBody> {
@@ -1464,12 +1493,7 @@ pub fn channels_with_pending(connection: &Connection) -> Result<Vec<String>, Err
 fn name_threads(connection: &Connection, entries: &mut [QueueEntry]) -> Result<(), ErrorBody> {
     let mut waiting: HashMap<String, String> = HashMap::new();
     for entry in entries {
-        let parent = entry
-            .payload
-            .as_deref()
-            .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
-            .and_then(|payload| payload["reply_to"].as_str().map(str::to_owned));
-        entry.thread_id = match parent {
+        entry.thread_id = match reply_to(entry.payload.as_deref()) {
             None => entry.message_id.clone(),
             Some(parent) => thread_of(connection, &entry.channel_id, parent, &waiting)?,
         };
@@ -1478,17 +1502,40 @@ fn name_threads(connection: &Connection, entries: &mut [QueueEntry]) -> Result<(
     Ok(())
 }
 
+/// What a stored message that was not sent yet answers.
+fn reply_to(payload: Option<&str>) -> Option<String> {
+    let payload: Value = serde_json::from_str(payload?).ok()?;
+    payload["reply_to"].as_str().map(str::to_owned)
+}
+
 fn thread_of(
     connection: &Connection,
     channel_id: &str,
     parent: String,
     waiting: &HashMap<String, String>,
 ) -> Result<String, ErrorBody> {
-    if let Some(thread_id) = waiting.get(&parent) {
-        return Ok(thread_id.clone());
+    let mut parent = parent;
+    loop {
+        if let Some(thread_id) = waiting.get(&parent) {
+            return Ok(thread_id.clone());
+        }
+        if let Some(thread_id) = attachments::message_thread(connection, channel_id, &parent)? {
+            return Ok(thread_id);
+        }
+        // It may be set aside, and answer another one in turn.
+        let held: Option<String> = connection
+            .query_row(
+                "SELECT payload FROM held_drafts WHERE channel_id = ?1 AND message_id = ?2",
+                params![channel_id, &parent],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| journal_error())?;
+        match reply_to(held.as_deref()) {
+            Some(older) if older != parent => parent = older,
+            _ => return Ok(parent),
+        }
     }
-    let known = attachments::message_thread(connection, channel_id, &parent)?;
-    Ok(known.unwrap_or(parent))
 }
 
 /// Whether an older message of the same conversation still waits to be sent. A
@@ -1889,6 +1936,13 @@ pub fn hold_draft(
 ) -> Result<(), ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, reason)?;
+    // The other reasons bar the whole channel or profile anyway.
+    if matches!(reason, "thread_retired" | "membership_revoked") {
+        let mut held = HashSet::from([entry.message_id.clone()]);
+        for answer in channel_queue_entries(&transaction, &entry.channel_id)? {
+            hold_answer(&transaction, &answer, &mut held, reason)?;
+        }
+    }
     // Only this agent was refused. Another one of the same person may still be
     // there, and then stands for them.
     if reason == "membership_revoked" {
@@ -1899,6 +1953,23 @@ pub fn hold_draft(
         }
     }
     transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// The server refuses an answer to a message it does not have, and then its text
+/// is gone. So it is set aside with that message. The rows are given in the order
+/// of the queue, where an answer stands behind what it answers.
+fn hold_answer(
+    transaction: &rusqlite::Transaction<'_>,
+    entry: &QueueEntry,
+    held: &mut HashSet<String>,
+    reason: &str,
+) -> Result<(), ErrorBody> {
+    let waits = entry.allow_queue || entry.staged_files != "[]";
+    if waits && reply_to(entry.payload.as_deref()).is_some_and(|parent| held.contains(&parent)) {
+        move_to_held(transaction, entry, reason)?;
+        held.insert(entry.message_id.clone());
+    }
     Ok(())
 }
 
@@ -1929,9 +2000,13 @@ pub fn hold_agent_drafts(
     }
     let entries = channel_queue_entries(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let mut held = HashSet::new();
     for entry in &entries {
         if entry.sender_agent_id == agent_id {
             move_to_held(&transaction, entry, "membership_revoked")?;
+            held.insert(entry.message_id.clone());
+        } else {
+            hold_answer(&transaction, entry, &mut held, "membership_revoked")?;
         }
     }
     give_up_agent(&transaction, channel_id, agent_id)?;
@@ -2061,17 +2136,23 @@ pub fn hold_retired_in_transaction(
     retired_messages: &std::collections::BTreeSet<String>,
 ) -> Result<usize, ErrorBody> {
     let mut held = 0;
+    // A row belongs to a retired thread when its own message, its parent or its
+    // conversation was retired. The parent may itself be unsent.
+    let is_retired = |message_id: &String, parent: Option<&String>, thread_id: &String| {
+        [Some(message_id), parent, Some(thread_id)]
+            .into_iter()
+            .flatten()
+            .any(|id| retired_messages.contains(id))
+            || retired_threads.contains(thread_id)
+    };
+    let mut waiting = HashMap::new();
     for entry in channel_queue_entries(transaction, channel_id)? {
-        if row_touches_retirement(
-            transaction,
-            channel_id,
-            &entry,
-            retired_threads,
-            retired_messages,
-        )? {
+        let parent = reply_to(entry.payload.as_deref());
+        if is_retired(&entry.message_id, parent.as_ref(), &entry.thread_id) {
             move_to_held(transaction, &entry, "thread_retired")?;
             held += 1;
         }
+        waiting.insert(entry.message_id, entry.thread_id);
     }
     // A row already held for another reason becomes `thread_retired` in place.
     let existing: Vec<(String, String, String)> = {
@@ -2090,14 +2171,12 @@ pub fn hold_retired_in_transaction(
             .map_err(|_| journal_error())?
     };
     for (operation_id, message_id, payload) in existing {
-        if retirement_reference(
-            transaction,
-            channel_id,
-            &message_id,
-            &payload,
-            retired_threads,
-            retired_messages,
-        )? {
+        let parent = reply_to(Some(&payload));
+        let thread_id = match &parent {
+            Some(parent) => thread_of(transaction, channel_id, parent.clone(), &waiting)?,
+            None => message_id.clone(),
+        };
+        if is_retired(&message_id, parent.as_ref(), &thread_id) {
             transaction
                 .execute(
                     "UPDATE held_drafts SET reason = 'thread_retired'
@@ -2109,61 +2188,6 @@ pub fn hold_retired_in_transaction(
         }
     }
     Ok(held)
-}
-
-fn row_touches_retirement(
-    connection: &Connection,
-    channel_id: &str,
-    entry: &QueueEntry,
-    retired_threads: &std::collections::BTreeSet<String>,
-    retired_messages: &std::collections::BTreeSet<String>,
-) -> Result<bool, ErrorBody> {
-    retirement_reference(
-        connection,
-        channel_id,
-        &entry.message_id,
-        entry.payload.as_deref().unwrap_or("{}"),
-        retired_threads,
-        retired_messages,
-    )
-}
-
-/// True when a stored row belongs to a retired thread: its own message was
-/// retired, its parent was retired, or its parent's local thread was retired.
-fn retirement_reference(
-    connection: &Connection,
-    channel_id: &str,
-    message_id: &str,
-    payload: &str,
-    retired_threads: &std::collections::BTreeSet<String>,
-    retired_messages: &std::collections::BTreeSet<String>,
-) -> Result<bool, ErrorBody> {
-    if retired_messages.contains(message_id) {
-        return Ok(true);
-    }
-    let reply_to = serde_json::from_str::<Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("reply_to")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let Some(reply_to) = reply_to else {
-        return Ok(false);
-    };
-    if retired_messages.contains(&reply_to) {
-        return Ok(true);
-    }
-    let thread: Option<String> = connection
-        .query_row(
-            "SELECT thread_id FROM messages WHERE channel_id = ?1 AND message_id = ?2",
-            params![channel_id, reply_to],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| journal_error())?;
-    Ok(thread.is_some_and(|thread| retired_threads.contains(&thread)))
 }
 
 /// Move every queued or uncertain row of one channel whose stored generation is
@@ -2226,6 +2250,10 @@ fn move_to_held(
         )
         .optional()
         .map_err(|_| journal_error())?;
+    // It was set aside meanwhile, together with the message it answers.
+    if stored.is_none() && is_held(transaction, &entry.channel_id, &entry.message_id)? {
+        return Ok(());
+    }
     // Its time ran out while the server was asked. Its content is gone, so
     // nobody could send it again.
     if matches!(stored, Some((_, _, true))) {
@@ -2240,9 +2268,11 @@ fn move_to_held(
     transaction
         .execute(
             "INSERT INTO held_drafts
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, payload, reason, may_have_arrived, held_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+             VALUES ((SELECT rowid FROM outbox
+                      WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3),
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
                 &entry.channel_id,
@@ -2457,7 +2487,7 @@ pub fn queue_values(
              LEFT JOIN profiles p ON p.profile_id = c.profile_id
              WHERE (?1 IS NULL OR c.name = ?1)
                AND (?2 IS NULL OR p.name = ?2)
-             ORDER BY h.held_at, h.operation_id LIMIT ?3",
+             ORDER BY h.rowid LIMIT ?3",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
@@ -3016,7 +3046,55 @@ pub fn source_expired(connection: &Connection, source: &ResubmitSource) -> Resul
         .map_err(|_| journal_error())
 }
 
-/// Commit a fresh consented outbox row with the stored payload, replacing the held draft or old queued row in one transaction. The
+/// Refuse to send a message that was set aside while an older one of its
+/// conversation still is. The server would refuse an answer to a message it does
+/// not have, or the older one after the resolution, and then a text is gone.
+pub fn refuse_before_older(
+    connection: &Connection,
+    source: &ResubmitSource,
+) -> Result<(), ErrorBody> {
+    if !source.held {
+        return Ok(());
+    }
+    let waiting = channel_queue_entries(connection, &source.channel_id)?
+        .into_iter()
+        .map(|entry| (entry.message_id, entry.thread_id))
+        .collect();
+    let thread = |message_id: &str, payload: &str| match reply_to(Some(payload)) {
+        Some(parent) => thread_of(connection, &source.channel_id, parent, &waiting),
+        None => Ok(message_id.to_owned()),
+    };
+    let own = thread(&source.message_id, &source.payload)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT operation_id, message_id, payload FROM held_drafts
+             WHERE channel_id = ?1
+               AND rowid < (SELECT rowid FROM held_drafts
+                            WHERE channel_id = ?1 AND operation_id = ?2)
+             ORDER BY rowid",
+        )
+        .map_err(|_| journal_error())?;
+    let older = statement
+        .query_map(params![&source.channel_id, &source.operation_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<(String, String, String)>, _>>())
+        .map_err(|_| journal_error())?;
+    for (operation_id, message_id, payload) in older {
+        if thread(&message_id, &payload)? == own {
+            return Err(ErrorBody::new(
+                "not_resubmittable",
+                false,
+                "An older message of this conversation is held too. Resubmit or discard that one first; its operation ID is in the details.",
+            )
+            .with_details(json!({ "operation_id": operation_id })));
+        }
+    }
+    Ok(())
+}
+
+/// Send a message again with its stored payload: a held draft goes back to its
+/// place in the queue, and a queued row gets new time where it stands. The
 /// message ID is reused because the original receipt lookup proved it never
 /// committed.
 pub fn resubmit_commit(
@@ -3024,6 +3102,7 @@ pub fn resubmit_commit(
     source: &ResubmitSource,
 ) -> Result<String, ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
+    refuse_before_older(&transaction, source)?;
     // The operation ID stays. An agent that repeats its send then finds this
     // one, and the server's reservation of files is keyed by it, so an upload
     // resumes instead of reserving the bytes again.
@@ -3043,38 +3122,32 @@ pub fn resubmit_commit(
     let in_doubt = may_have_arrived(&transaction, &operation_id)?;
     // The server was asked in between. If the row was discarded or settled
     // meanwhile, writing it again would send a message nobody wants sent.
-    let taken = if source.held {
-        "DELETE FROM held_drafts
-         WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3"
+    let place: Option<i64> = if source.held {
+        transaction
+            .query_row(
+                "DELETE FROM held_drafts
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+                 RETURNING rowid",
+                params![
+                    &source.channel_id,
+                    &source.sender_agent_id,
+                    &source.operation_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| journal_error())?
     } else {
-        "DELETE FROM outbox
-         WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-           AND state = 'queued'"
+        None
     };
-    let taken = transaction
-        .execute(
-            taken,
-            params![
-                &source.channel_id,
-                &source.sender_agent_id,
-                &source.operation_id
-            ],
-        )
-        .map_err(|_| journal_error())?;
-    if taken != 1 {
-        return Err(ErrorBody::new(
-            "not_resubmittable",
-            false,
-            "This message was discarded or settled while the server was asked. Nothing was queued.",
-        ));
-    }
-    transaction
-        .execute(
+    let expiry = format!("+{QUEUE_EXPIRY_HOURS} hours");
+    let written = match place {
+        Some(place) => transaction.execute(
             "INSERT INTO outbox
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, queued_at, expires_at,
               payload, may_have_arrived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', 1,
+             VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', 1,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?8),
                      ?9, ?10,
@@ -3088,12 +3161,38 @@ pub fn resubmit_commit(
                 source.generation,
                 &source.digest,
                 &source.staged_files,
-                format!("+{QUEUE_EXPIRY_HOURS} hours"),
+                expiry,
                 &source.payload,
                 in_doubt,
+                place,
             ],
-        )
-        .map_err(|_| journal_error())?;
+        ),
+        None if source.held => Ok(0),
+        None => transaction.execute(
+            "UPDATE outbox
+             SET allow_queue = 1, may_have_arrived = ?5,
+                 queued_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?4),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+               AND state = 'queued'",
+            params![
+                &source.channel_id,
+                &source.sender_agent_id,
+                &operation_id,
+                expiry,
+                in_doubt,
+            ],
+        ),
+    }
+    .map_err(|_| journal_error())?;
+    if written != 1 {
+        return Err(ErrorBody::new(
+            "not_resubmittable",
+            false,
+            "This message was discarded or settled while the server was asked. Nothing was queued.",
+        ));
+    }
     if !has_progress {
         // A row staged before F-029 may have a manifest but no progress rows.
         // Recreate them at offset zero so the daemon schedules the upload.
@@ -3144,24 +3243,27 @@ pub fn accept_held(
         );
     }
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    transaction
-        .execute(
+    let place: Option<i64> = transaction
+        .query_row(
             "DELETE FROM held_drafts
-             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+             WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+             RETURNING rowid",
             params![
                 &source.channel_id,
                 &source.sender_agent_id,
                 &source.operation_id
             ],
+            |row| row.get(0),
         )
+        .optional()
         .map_err(|_| journal_error())?;
     transaction
         .execute(
             "INSERT INTO outbox
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, allow_queue, remote_seq, result,
               created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
+             VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                      strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
              ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE
@@ -3175,6 +3277,7 @@ pub fn accept_held(
                 source.generation,
                 &source.digest,
                 remote_seq,
+                place,
             ],
         )
         .map_err(|_| journal_error())?;
@@ -3799,12 +3902,14 @@ fn publish(
         .map_err(|_| journal_error())?;
     transaction
         .execute(
-            "INSERT INTO outbox
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
+            &format!(
+                "INSERT INTO outbox
+             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
               digest, staged_files, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'accepted', ?8,
+             VALUES ({NEXT_PLACE}, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'accepted', ?8,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            ),
             params![
                 &context.channel_id,
                 &context.agent_id,
@@ -5967,6 +6072,149 @@ mod tests {
             .execute("UPDATE outbox SET state = 'accepted'", [])
             .unwrap();
         assert!(!behind(&last.operation_id, Some(&reply.message_id)));
+    }
+
+    #[test]
+    fn a_message_keeps_its_place_until_it_is_sent() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        // Falling, so that no order by ID can pass.
+        let mut next = 0xffff;
+        let mut send = |journal: &mut crate::journal::Journal, parent: Option<&str>| {
+            next -= 1;
+            let operation_id = format!("{next:08x}-0000-4000-8000-000000000000");
+            let mut fields = send_fields(&operation_id, true, "synthetic");
+            let Some(parent) = parent else {
+                return send_remote(journal.connection_mut(), &context, &fields);
+            };
+            fields.remove("to");
+            fields.insert("parent_id".into(), json!(parent));
+            fields.insert("kind".into(), json!("status"));
+            fields.insert("subject".into(), json!("working"));
+            fields.insert("requires_response".into(), json!(false));
+            reply_remote(journal.connection_mut(), &context, &fields)
+        };
+        let queued = |journal: &crate::journal::Journal| -> Vec<String> {
+            channel_queue_entries(journal.connection(), &context.channel_id)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.operation_id)
+                .collect()
+        };
+        let resubmit = |journal: &mut crate::journal::Journal, operation_id: &str| {
+            let source = resubmit_source(journal.connection(), operation_id).unwrap();
+            resubmit_commit(journal.connection_mut(), &source)
+        };
+        let zero = send(&mut journal, None).unwrap().operation_id;
+        let question = send(&mut journal, None).unwrap();
+        let reply = send(&mut journal, Some(&question.message_id)).unwrap();
+        let last = send(&mut journal, Some(&reply.message_id)).unwrap();
+        let [one, two, three] = [&question, &reply, &last].map(|sent| sent.operation_id.clone());
+
+        // One that still waits gets new time where it stands.
+        let connection = journal.connection();
+        connection
+            .execute("UPDATE outbox SET allow_queue = 0, expires_at = NULL", [])
+            .unwrap();
+        resubmit(&mut journal, &one).unwrap();
+        assert_eq!(
+            queued(&journal),
+            [&zero, &one, &two, &three].map(Clone::clone)
+        );
+        let renewed = queue_entry(journal.connection(), &one).unwrap().unwrap();
+        assert!(renewed.allow_queue && renewed.expires_at.is_some());
+        journal
+            .connection()
+            .execute("UPDATE outbox SET allow_queue = 1", [])
+            .unwrap();
+
+        // What answers a message is set aside with it.
+        let entry = queue_entry(journal.connection(), &one).unwrap().unwrap();
+        hold_draft(journal.connection_mut(), &entry, "thread_retired").unwrap();
+        assert_eq!(queued(&journal), [&*zero]);
+        // Once more changes nothing.
+        hold_draft(journal.connection_mut(), &entry, "thread_retired").unwrap();
+        let listed = queue_values(journal.connection(), None, None).unwrap();
+        let held: Vec<_> = listed["held"].as_array().unwrap().iter().collect();
+        let ids: Vec<_> = held
+            .iter()
+            .map(|row| row["operation_id"].as_str())
+            .collect();
+        assert_eq!(ids, [Some(&*one), Some(&*two), Some(&*three)]);
+
+        // Meanwhile another one is sent, and nobody can answer what is held.
+        let other = send(&mut journal, None).unwrap().operation_id;
+        let refused = send(&mut journal, Some(&reply.message_id)).unwrap_err();
+        assert_eq!(refused.code, "invalid_parent");
+
+        // They go back in their order only, and to their places.
+        for (younger, older) in [(&three, &one), (&two, &one)] {
+            let refused = resubmit(&mut journal, younger).unwrap_err();
+            assert_eq!(refused.code, "not_resubmittable");
+            assert_eq!(refused.details.unwrap()["operation_id"], json!(older));
+        }
+        resubmit(&mut journal, &one).unwrap();
+        assert_eq!(
+            resubmit(&mut journal, &three).unwrap_err().code,
+            "not_resubmittable"
+        );
+        resubmit(&mut journal, &two).unwrap();
+        // One that had arrived keeps its number too.
+        let source = resubmit_source(journal.connection(), &three).unwrap();
+        accept_held(journal.connection_mut(), &source, 9).unwrap();
+        assert_eq!(
+            queued(&journal),
+            [&zero, &one, &two, &other].map(Clone::clone)
+        );
+        let next = send(&mut journal, None).unwrap().operation_id;
+        assert_eq!(queued(&journal), [zero, one, two, other, next]);
+    }
+
+    /// A trim on the server names messages, and an answer to one that was not sent
+    /// yet belongs to the same conversation.
+    #[test]
+    fn a_retired_conversation_holds_what_answers_an_unsent_message() {
+        for held_before in [false, true] {
+            let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+            let (context, _) = remote_fixture(&mut journal);
+            let retired = Uuid::new_v4().to_string();
+            let mut parent = retired.clone();
+            for _ in 0..3 {
+                let mut fields = send_fields(&Uuid::new_v4().to_string(), true, "synthetic");
+                fields.remove("to");
+                fields.insert("parent_id".into(), json!(parent));
+                fields.insert("kind".into(), json!("status"));
+                fields.insert("subject".into(), json!("working"));
+                fields.insert("requires_response".into(), json!(false));
+                parent = reply_remote(journal.connection_mut(), &context, &fields)
+                    .unwrap()
+                    .message_id;
+            }
+            let fields = send_fields(&Uuid::new_v4().to_string(), true, "synthetic");
+            send_remote(journal.connection_mut(), &context, &fields).unwrap();
+            let transaction = journal.connection_mut().transaction().unwrap();
+            if held_before {
+                hold_channel_in_transaction(&transaction, &context.channel_id, "grant_revoked")
+                    .unwrap();
+            }
+            let threads = std::collections::BTreeSet::from([retired]);
+            let held = hold_retired_in_transaction(
+                &transaction,
+                &context.channel_id,
+                &threads,
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(held, 3);
+            let count: i64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM held_drafts WHERE reason = 'thread_retired'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 3);
+        }
     }
 
     /// Several in one second, and a clock that was set back in between.

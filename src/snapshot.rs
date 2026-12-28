@@ -610,7 +610,7 @@ fn held_drafts(connection: &Connection, channel_id: &str) -> Result<Value, Error
                     - CAST(strftime('%s', held_at) AS INTEGER)
              FROM held_drafts
              WHERE channel_id = ?1
-             ORDER BY held_at, operation_id
+             ORDER BY rowid
              LIMIT ?2",
         )
         .map_err(|_| journal_error())?;

@@ -724,9 +724,9 @@ mod acceptance {
             journal
                 .execute(
                     "INSERT INTO held_drafts
-                     (channel_id, sender_agent_id, operation_id, message_id,
+                     (rowid, channel_id, sender_agent_id, operation_id, message_id,
                       generation, digest, payload, reason, held_at)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'stale_generation', ?7)",
+                     VALUES (1000, ?1, ?2, ?3, ?4, 1, ?5, ?6, 'stale_generation', ?7)",
                     rusqlite::params![
                         channel_id,
                         agent_id,

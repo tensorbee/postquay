@@ -668,16 +668,16 @@ async fn serve_async(
                 let lease_seconds = crate::server::sessions::epoch_seconds(now);
                 let lease_dir = sweep_dir.clone();
                 let (block_blobs, lease_ids) = match tokio::task::spawn_blocking(move || {
-                    uploads::active_leases(&lease_dir, lease_seconds)
+                    uploads::active_leases(&lease_dir, lease_seconds).map(uploads::lease_ids_of)
                 })
                 .await
                 {
-                    Ok(ids) => (!ids.is_empty(), ids),
+                    Ok(Ok(ids)) => (!ids.is_empty(), ids),
                     // A lease read that could not complete fails closed for
                     // blob reclamation this tick; stage cleanup still runs. A
                     // transient read failure must never delete bytes a backup
                     // might be reading.
-                    Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         tracing::warn!(
                             "maintenance lease read failed; skipping blob reclamation this interval"
                         );

@@ -509,7 +509,10 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
         tui.text()
     );
     assert!(
-        tui.wait_text("counts", Duration::from_secs(30)),
+        tui.wait_text(
+            "received 2 · notified 2 · wake 2 · session 1 · claimed 0 · handled 1",
+            Duration::from_secs(30)
+        ),
         "the stage counts were not rendered: {:?}",
         tui.text()
     );

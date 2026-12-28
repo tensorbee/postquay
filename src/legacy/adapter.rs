@@ -945,7 +945,28 @@ fn scan(adapter: &mut Adapter, events: &SyncSender<Event>, waiting: &AtomicUsize
         return true;
     }
     let peer_dir = adapter.share_root.join(adapter.peer_role);
-    let listing = share::list_dir(&peer_dir).unwrap_or_default();
+    let listing = match share::list_dir(&peer_dir) {
+        Ok(listing) => {
+            // No message has an empty name.
+            adapter.last_problem.remove("");
+            listing
+        }
+        Err(error) => {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => "missing_role_dir",
+                _ => "unreadable_role_dir",
+            };
+            if adapter.last_problem.insert(String::new(), code) != Some(code) {
+                let _ = events.send(Event::Problem {
+                    channel_id: adapter.channel_id.clone(),
+                    code,
+                    role: Some(adapter.peer_role),
+                    relative_dir: None,
+                });
+            }
+            return true;
+        }
+    };
     if listing.invalid > 0 {
         if adapter.invalid_names_reported != listing.invalid {
             adapter.invalid_names_reported = listing.invalid;
@@ -1641,8 +1662,9 @@ pub fn feature_value(connection: &Connection, channel_id: &str) -> Value {
 }
 
 /// Insert one pending publish row inside the caller's message transaction. With
-/// no attachment the call is a no-op. An unmapped recipient is refused before
-/// the local message commits, so the local and share views cannot diverge.
+/// no attachment the call is a no-op. An unmapped recipient, or a sender that is
+/// not the agent of this device's role, is refused before the local message
+/// commits, so the local and share views cannot diverge.
 pub fn enqueue_publication(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -1671,6 +1693,13 @@ pub fn enqueue_publication(
         .optional()
         .map_err(|_| crate::bindings::journal_error())?
         .ok_or_else(crate::bindings::journal_error)?;
+    // This device writes only the folder of its own role. A message of the other
+    // one in there makes the whole share invalid for its readers.
+    if role_for_agent(transaction, channel_id, &row.role_map, &sender_agent_id)
+        != Some(row.role.as_str())
+    {
+        return Err(ErrorBody::legacy_role_map_conflict());
+    }
     let _recipient_role = recipient_role_for(
         transaction,
         channel_id,
@@ -2091,12 +2120,10 @@ pub fn pending_publish_jobs(
             sender_agent_id,
             recipient_agent_id,
         ) = row.map_err(|_| crate::bindings::journal_error())?;
-        let Ok(sender_role) =
-            role_for_agent(connection, channel_id, &att.role_map, &sender_agent_id)
-                .ok_or_else(ErrorBody::legacy_role_map_conflict)
-        else {
+        let sender_role = role_for_agent(connection, channel_id, &att.role_map, &sender_agent_id);
+        if sender_role != Some(att.role.as_str()) {
             continue;
-        };
+        }
         let Ok(recipient_role) = recipient_role_for(
             connection,
             channel_id,
@@ -2119,7 +2146,7 @@ pub fn pending_publish_jobs(
             body,
             requires_response: requires_response != 0,
             created_at,
-            sender_role: sender_role.to_owned(),
+            sender_role: att.role.clone(),
             recipient_role: recipient_role.to_owned(),
             attachments,
         });
@@ -3199,6 +3226,8 @@ mod tests {
         // Going back: what the share can hold is published after all.
         for (sender, since, expected) in [
             ("55555555-5555-4555-8555-555555555555", "2000", 0),
+            // The other role writes its own folder.
+            (INFRA_AGENT, "2000", 0),
             (OWNER_AGENT, "2099-01-01T00:00:00.000Z", 0),
             (OWNER_AGENT, "2000-01-01T00:00:00.000Z", 1),
         ] {
@@ -3310,19 +3339,83 @@ mod tests {
         assert!(given_up.load(Ordering::SeqCst));
     }
 
-    /// Somebody waits, so the thread leaves its work for later and says so.
+    /// This device writes the folder of its own role only.
     #[test]
-    fn long_work_makes_room_for_a_command() {
-        let share = tempfile::tempdir().expect("share");
-        for role in ["owner", "infra"] {
-            std::fs::create_dir(share.path().join(role)).expect("role");
-        }
-        let lock = writer::lock_role(&share.path().join("infra"));
-        let mut adapter = Adapter {
+    fn a_message_of_the_other_role_is_not_for_this_share() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "status", None);
+        let of = |sender: &str, journal: &Journal| {
+            let sql = "UPDATE messages SET recipient_agent_id = NULL, sender_agent_id = ?1";
+            journal.connection().execute(sql, [sender]).expect("sender");
+        };
+        let queue = |journal: &mut Journal| {
+            let transaction = journal.connection_mut().transaction().expect("tx");
+            let queued = enqueue_publication(&transaction, CHANNEL, MESSAGE);
+            transaction.commit().expect("commit");
+            queued
+        };
+        let jobs = |journal: &Journal| {
+            pending_publish_jobs(journal.connection(), CHANNEL, Path::new("/synthetic"), None)
+                .expect("jobs")
+                .len()
+        };
+        of(INFRA_AGENT, &journal);
+        let refused = queue(&mut journal).expect_err("the other role");
+        assert_eq!(refused.code, "legacy_role_map_conflict");
+        of(OWNER_AGENT, &journal);
+        queue(&mut journal).expect("the own role");
+        assert_eq!(jobs(&journal), 1);
+        // The channel was attached as the other role when this was queued.
+        of(INFRA_AGENT, &journal);
+        assert_eq!(jobs(&journal), 0);
+    }
+
+    #[test]
+    fn a_peer_folder_that_cannot_be_read_is_reported_once() {
+        let folder = tempfile::tempdir().expect("share");
+        let share = fs::canonicalize(folder.path()).expect("its real path");
+        let channel = json!({
+            "protocol_version": 1, "channel_id": CHANNEL, "title": "synthetic",
+            "roles": ["OWNER", "INFRA"], "created_at": "2026-01-01T00:00:00.000Z",
+            "poll_interval_ms": 1000,
+        });
+        fs::write(share.join("channel.json"), channel.to_string()).expect("channel");
+        fs::create_dir(share.join("INFRA")).expect("role");
+        let mut adapter = test_adapter(&share, "INFRA", "OWNER");
+        let (events, receiver) = mpsc::sync_channel(8);
+        let mut round = || {
+            assert!(scan(&mut adapter, &events, &AtomicUsize::new(0)));
+            let mut told = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                told.push(match event {
+                    Event::Problem { code, .. } => code,
+                    Event::Scanned { .. } => "scanned",
+                    _ => "other",
+                });
+            }
+            told
+        };
+        let peer = share.join("OWNER");
+        assert_eq!(round(), ["missing_role_dir"]);
+        assert_eq!(round(), [""; 0]);
+        fs::write(&peer, b"").expect("not a folder");
+        assert_eq!(round(), ["unreadable_role_dir"]);
+        fs::remove_file(&peer).expect("removed");
+        fs::create_dir(&peer).expect("the folder");
+        assert_eq!(round(), ["scanned"]);
+        fs::remove_dir(&peer).expect("removed");
+        fs::write(&peer, b"").expect("not a folder again");
+        assert_eq!(round(), ["unreadable_role_dir"]);
+    }
+
+    fn test_adapter(share: &Path, role: &str, peer_role: &'static str) -> Adapter {
+        let lock = writer::lock_role(&share.join(role));
+        Adapter {
             channel_id: CHANNEL.to_owned(),
-            share_root: share.path().to_path_buf(),
-            role: "infra".to_owned(),
-            peer_role: "owner",
+            share_root: share.to_path_buf(),
+            role: role.to_owned(),
+            peer_role,
             legacy_channel_id: CHANNEL.to_owned(),
             poll_interval: Duration::from_millis(MIN_POLL_INTERVAL_MS),
             _lock: lock.unwrap_or_else(|_| panic!("lock")),
@@ -3331,15 +3424,26 @@ mod tests {
             retry_attempts: HashMap::new(),
             last_problem: HashMap::new(),
             invalid_names_reported: 0,
-            publishes: VecDeque::from([PublishJob {
-                message_id: MESSAGE.to_owned(),
-                ..PublishJob::default()
-            }]),
+            publishes: VecDeque::new(),
             processed: Vec::new(),
             last_scan: Instant::now(),
             frozen: None,
             next_publish_attempt: Instant::now(),
-        };
+        }
+    }
+
+    /// Somebody waits, so the thread leaves its work for later and says so.
+    #[test]
+    fn long_work_makes_room_for_a_command() {
+        let share = tempfile::tempdir().expect("share");
+        for role in ["owner", "infra"] {
+            std::fs::create_dir(share.path().join(role)).expect("role");
+        }
+        let mut adapter = test_adapter(share.path(), "infra", "owner");
+        adapter.publishes.push_back(PublishJob {
+            message_id: MESSAGE.to_owned(),
+            ..PublishJob::default()
+        });
         let (events, receiver) = mpsc::sync_channel(8);
         let waiting = AtomicUsize::new(1);
         assert!(!process_publishes(&mut adapter, &events, &waiting));

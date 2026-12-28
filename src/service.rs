@@ -262,6 +262,12 @@ fn lock_after_a_stop(state: &Path, program: Option<&Path>) -> Result<std::fs::Fi
     }
 }
 
+/// What the service has to go on with is read once, when it starts. Without it a
+/// part of the work would lie still and nobody would be told, so the start fails.
+fn at_start<T>(read: Result<T, ErrorBody>) -> Result<T, ServiceError> {
+    read.map_err(|error| ServiceError::Protocol(format!("start failed: {}", error.code)))
+}
+
 fn uninstalled() -> ServiceError {
     ServiceError::Update(ErrorBody::new(
         "service_unavailable",
@@ -428,28 +434,28 @@ fn run_daemon(
     // Reconcile only after readiness, on the workers. Replaying a provisioning
     // row or refreshing connection status never delays the ready line, and a
     // worker panic or authentication failure pauses only its own profile.
-    if let Ok(rows) = profiles::list(journal.connection()) {
-        for row in rows {
-            if row.desired_state != profiles::SIGNED_IN {
-                continue;
-            }
-            let paused = profiles
-                .by_id(&row.profile_id)
-                .map(|entry| entry.status.clone())
-                .is_some_and(|status| {
-                    status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
-                });
-            if paused {
-                continue;
-            }
-            if let Some(deferred) = background_reconcile(&journal, &row, &mut workers) {
-                pending.push(PendingRemote {
-                    deferred,
-                    connection: None,
-                    deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
-                    waited_longer: false,
-                });
-            }
+    for row in
+        at_start(profiles::list(journal.connection()).map_err(|_| bindings::journal_error()))?
+    {
+        if row.desired_state != profiles::SIGNED_IN {
+            continue;
+        }
+        let paused = profiles
+            .by_id(&row.profile_id)
+            .map(|entry| entry.status.clone())
+            .is_some_and(|status| {
+                status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
+            });
+        if paused {
+            continue;
+        }
+        if let Some(deferred) = background_reconcile(&journal, &row, &mut workers) {
+            pending.push(PendingRemote {
+                deferred,
+                connection: None,
+                deadline: Instant::now() + WORKER_RESULT_TIMEOUT,
+                waited_longer: false,
+            });
         }
     }
 
@@ -470,9 +476,8 @@ fn run_daemon(
     // reconcile queued and uncertain rows once the ready line is out. This is
     // bounded per profile and never delays startup.
     let _ = messages::expire_queued(journal.connection());
-    if let Ok(profiles_with_queue) = messages::profiles_with_queue(journal.connection()) {
-        sync_runtime.reconcile_due.extend(profiles_with_queue);
-    }
+    let profiles_with_queue = at_start(messages::profiles_with_queue(journal.connection()))?;
+    sync_runtime.reconcile_due.extend(profiles_with_queue);
     for deferred in background_purge_checks(
         &journal,
         &profiles,
@@ -555,7 +560,7 @@ fn run_daemon(
     // A channel that was running before a restart resumes its adapter here. A
     // held lock or a missing share leaves the channel running but frozen with a
     // content-free last error; the next `channel start` retries.
-    start_legacy_adapters(&mut journal, &legacy_runtime, spool.root());
+    at_start(start_legacy_adapters(&journal, &legacy_runtime, &spool))?;
 
     let result = daemon_loop(
         &mut journal,
@@ -711,9 +716,8 @@ fn daemon_loop(
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
     // What was open when the service started. It takes its places like any other
     // work of the service, so a silent server leaves some for the others.
-    let mut renewals_due = crate::claims::active_leases(journal.connection()).unwrap_or_default();
-    let mut effects_due =
-        crate::claims::uncertain_effects(journal.connection()).unwrap_or_default();
+    let mut renewals_due = at_start(crate::claims::active_leases(journal.connection()))?;
+    let mut effects_due = at_start(crate::claims::uncertain_effects(journal.connection()))?;
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
     let mut last_wake_check = Instant::now();
@@ -5397,7 +5401,10 @@ impl PendingUpload {
                 &self.agent_id,
                 &self.operation_id,
             );
-            let waiting = waiting.ok().flatten();
+            let Ok(waiting) = waiting else {
+                self.wait_for_journal();
+                return true;
+            };
             if waiting.is_some_and(|waiting| waiting.allow_queue) {
                 self.end = UploadEnd::Waiting;
             } else if waiting.is_some_and(|waiting| waiting.may_have_arrived) {
@@ -5429,8 +5436,11 @@ impl PendingUpload {
         spool_dir: &Spool,
         code: &str,
     ) -> bool {
-        let queue_expired =
-            messages::queue_expired(journal.connection(), &self.operation_id).unwrap_or(true);
+        let Ok(queue_expired) = messages::queue_expired(journal.connection(), &self.operation_id)
+        else {
+            self.wait_for_journal();
+            return true;
+        };
         let already_reset = self
             .entries
             .get(self.current)
@@ -5480,8 +5490,11 @@ impl PendingUpload {
         spool_dir: &Spool,
         code: &str,
     ) -> bool {
-        let queue_expired =
-            messages::queue_expired(journal.connection(), &self.operation_id).unwrap_or(true);
+        let Ok(queue_expired) = messages::queue_expired(journal.connection(), &self.operation_id)
+        else {
+            self.wait_for_journal();
+            return true;
+        };
         if queue_expired || self.publish_resets >= 1 {
             self.fail(journal, files, spool_dir, code);
             return true;
@@ -5550,7 +5563,7 @@ impl PendingUpload {
         self.phase = UploadPhase::Done;
     }
 
-    /// The journal could not be written, which says nothing about the message. It
+    /// The journal could not be used, which says nothing about the message. It
     /// stays in the queue with its files and goes on later from what is stored.
     fn wait_for_journal(&mut self) {
         self.phase = UploadPhase::Done;
@@ -5683,12 +5696,14 @@ fn resume_uploads(
         if progress.is_empty() {
             continue;
         }
-        // Its files wait as well, so nothing of it goes out too early.
-        if sync_runtime.is_behind(journal.connection(), &operation) {
+        // First what costs nothing: this runs in every round.
+        let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
+        let retry_at = retry_at.copied();
+        if retry_at.is_some_and(|at| Instant::now() < at) {
             continue;
         }
-        let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
-        if retry_at.is_some_and(|at| Instant::now() < *at) {
+        // Its files wait as well, so nothing of it goes out too early.
+        if sync_runtime.is_behind(journal.connection(), &operation) {
             continue;
         }
         let mut upload = PendingUpload::from_operation(operation, progress);
@@ -9497,28 +9512,17 @@ fn hand_over(
 /// a share that went away. A retired attachment starts as a plain local channel and is
 /// skipped.
 fn start_legacy_adapters(
-    journal: &mut Journal,
+    journal: &Journal,
     legacy: &crate::legacy::LegacyRuntime,
-    spool_root: &Path,
-) {
-    let Ok(rows) = crate::legacy::adapter::all_attachments(journal.connection()) else {
-        return;
-    };
-    for row in rows {
+    spool: &Spool,
+) -> Result<(), ErrorBody> {
+    for row in crate::legacy::adapter::all_attachments(journal.connection())? {
         if row.state == crate::legacy::adapter::STATE_RETIRED
             || row.freeze_reason.as_deref() == Some(crate::legacy::adapter::FREEZE_CUTOVER)
         {
             continue;
         }
-        let running: bool = journal
-            .connection()
-            .query_row(
-                "SELECT desired_state = 'running' FROM channels WHERE channel_id = ?1",
-                rusqlite::params![row.channel_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !running {
+        if !crate::wake::channel_running(journal.connection(), &row.channel_id)? {
             continue;
         }
         let request = crate::legacy::adapter::StartRequest {
@@ -9528,8 +9532,7 @@ fn start_legacy_adapters(
             role_map: row.role_map.clone(),
             legacy_channel_id: row.legacy_channel_id.clone(),
             poll_interval_ms: row.poll_interval_ms,
-            known: crate::legacy::adapter::known_ingest_ids(journal.connection(), &row.channel_id)
-                .unwrap_or_default(),
+            known: crate::legacy::adapter::known_ingest_ids(journal.connection(), &row.channel_id)?,
         };
         match legacy.start_channel(request.clone()) {
             Ok(()) => {
@@ -9540,14 +9543,7 @@ fn start_legacy_adapters(
                      WHERE channel_id = ?1",
                     rusqlite::params![row.channel_id],
                 );
-                if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
-                    journal.connection(),
-                    &row.channel_id,
-                    spool_root,
-                    None,
-                ) {
-                    legacy.reconcile(&row.channel_id, jobs);
-                }
+                hand_over(journal, legacy, spool, &row.channel_id, None);
             }
             Err(error) => {
                 let _ = journal.connection().execute(
@@ -9565,6 +9561,7 @@ fn start_legacy_adapters(
             }
         }
     }
+    Ok(())
 }
 
 /// Apply one legacy supervisor event in a short journal transaction. Live
@@ -13844,6 +13841,7 @@ fn queue_resubmit_command(
         if source.held && source.reason.as_deref() == Some("thread_retired") {
             return Err(ErrorBody::thread_retired());
         }
+        messages::refuse_before_older(journal.connection(), &source)?;
         if let Some(reason) = messages::barrier_for(
             journal.connection(),
             &source.profile_id,
@@ -16945,7 +16943,8 @@ fn resolve_deferred(
                         &operation_id,
                         body.code,
                     )
-                    .unwrap_or(false)
+                    // What could not be written is looked at again.
+                    .unwrap_or(true)
                     {
                         sync_runtime.reconcile_due.insert(profile_id.clone());
                     }
@@ -16960,7 +16959,8 @@ fn resolve_deferred(
                         &operation_id,
                         body.code,
                     )
-                    .unwrap_or(false)
+                    // What could not be written is looked at again.
+                    .unwrap_or(true)
                     {
                         sync_runtime.reconcile_due.insert(profile_id.clone());
                     }
@@ -24753,6 +24753,10 @@ mod tests {
         assert_eq!(round(&mut harness), 1, "it is tried again");
         rename(&harness, "unreadable", "legacy_attachments");
         assert_eq!(round(&mut harness), 0);
+
+        // A service that cannot read what it has to go on with does not start.
+        rename(&harness, "legacy_attachments", "unreadable");
+        assert!(start_legacy_adapters(&harness.journal, &legacy, &harness.spool_dir).is_err());
     }
 
     /// An import whose end could not be written must not close its channel.
@@ -27062,6 +27066,28 @@ mod tests {
             journal("DROP TRIGGER full", &fixture);
             assert_eq!(fixture.outbox_state().0, "queued", "{table}");
             assert!(fixture.spool_exists(), "{table}: the only copy is kept");
+        }
+        // What cannot be read is no proof that the message is over, so nothing of
+        // it is given up on the word of the server or after the last attempt.
+        for (publishes, attempts) in [(false, 0), (true, 0), (false, MAX_UPLOAD_ATTEMPTS)] {
+            let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+            let rename = |from: &str, to: &str, fixture: &UploadFixture| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                fixture.journal.connection().execute_batch(&sql).unwrap();
+            };
+            rename("outbox", "unreadable", &fixture);
+            fixture.upload.attempts = attempts;
+            let (journal, files, spool) =
+                (&mut fixture.journal, &fixture.files, &fixture.spool_dir);
+            let upload = &mut fixture.upload;
+            assert!(match (publishes, attempts) {
+                (true, _) => upload.reset_publish_expired(journal, files, spool, "upload_expired"),
+                (_, 0) => upload.reset_expired(journal, files, spool, "upload_expired"),
+                _ => upload.resume_after_break(journal, files, spool),
+            });
+            assert_eq!(fixture.upload.end, UploadEnd::Waiting);
+            rename("unreadable", "outbox", &fixture);
+            assert_eq!(fixture.outbox_state().0, "queued");
         }
         // Refused for good, but that could not be written either.
         let mut fixture = UploadFixture::new(b"evidence", 0, 0);

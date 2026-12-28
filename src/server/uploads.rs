@@ -1282,67 +1282,53 @@ pub struct SweepReport {
     pub ran_at: String,
 }
 
-/// Read the maintenance leases under `maintenance/lease-<id>.json` and return
-/// the IDs of the unexpired ones. An unparseable or expired lease is ignored;
-/// only the lease ID is ever used, never its owner or any content. The read
-/// happens before the writer transaction so the plan can gate the reclaim state
-/// change on it (F-030).
-pub(crate) fn active_leases(data_dir: &Path, now_seconds: i64) -> Vec<String> {
-    let directory = data_dir.join(MAINTENANCE_DIR);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return Vec::new();
+pub(crate) fn lease_ids_of(leases: Vec<(String, String)>) -> Vec<String> {
+    leases.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The unexpired maintenance leases under `maintenance/lease-<id>.json`: ID and
+/// expiry, never the owner or any content. An unparseable or expired lease is
+/// ignored. An error means that nobody knows whether a backup is reading, so no
+/// file may be deleted.
+pub(crate) fn active_leases(
+    data_dir: &Path,
+    now_seconds: i64,
+) -> std::io::Result<Vec<(String, String)>> {
+    let is_gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(data_dir.join(MAINTENANCE_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if is_gone(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     let mut active = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
         let Some(id) = name
-            .strip_prefix(LEASE_PREFIX)
+            .to_str()
+            .and_then(|name| name.strip_prefix(LEASE_PREFIX))
             .and_then(|name| name.strip_suffix(".json"))
         else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+        let bytes = match std::fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            // The backup ended meanwhile.
+            Err(error) if is_gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let expiry = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value["expires_at"].as_str().map(str::to_owned))
+            .and_then(|at| Some((crate::server::sessions::parse_rfc3339_seconds(&at)?, at)));
+        match expiry {
+            Some((seconds, at)) if seconds > now_seconds => active.push((id.to_owned(), at)),
+            Some(_) => {}
             // Only the lease ID is logged; its path, owner and content never are.
-            tracing::info!(
-                lease_id = %id,
-                "ignoring an unreadable maintenance lease"
-            );
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            tracing::info!(
-                lease_id = %id,
-                "ignoring a malformed maintenance lease"
-            );
-            continue;
-        };
-        let Some(expires_at) = value.get("expires_at").and_then(|value| value.as_str()) else {
-            tracing::info!(
-                lease_id = %id,
-                "ignoring a maintenance lease without an expiry"
-            );
-            continue;
-        };
-        let Some(expires) = crate::server::sessions::parse_rfc3339_seconds(expires_at) else {
-            tracing::info!(
-                lease_id = %id,
-                "ignoring a maintenance lease with an unparseable expiry"
-            );
-            continue;
-        };
-        if expires > now_seconds {
-            active.push(id.to_owned());
-        } else {
-            tracing::info!(
-                lease_id = %id,
-                "ignoring an expired maintenance lease"
-            );
+            None => tracing::info!(lease_id = %id, "ignoring a malformed maintenance lease"),
         }
     }
-    active
+    Ok(active)
 }
 
 /// Run one maintenance sweep: expire due reservations, remove unreferenced
@@ -1511,7 +1497,8 @@ pub fn apply_sweep(
     // the plan is still unexpired here. An unparseable plan timestamp fails
     // closed: the bytes are never deleted on an unknown lease decision.
     let rechecked = crate::server::sessions::parse_rfc3339_seconds(&plan.ran_at)
-        .map(|seconds| active_leases(data_dir, seconds));
+        .and_then(|seconds| active_leases(data_dir, seconds).ok())
+        .map(lease_ids_of);
     let blocked = block_blobs || !matches!(&rechecked, Some(ids) if ids.is_empty());
 
     let mut reclaimed_blobs = 0;
@@ -1640,7 +1627,7 @@ pub fn sweep(
     now: SystemTime,
 ) -> Result<SweepReport, AuthError> {
     let now_seconds = crate::server::sessions::epoch_seconds(now);
-    let lease_ids = active_leases(data_dir, now_seconds);
+    let lease_ids = lease_ids_of(active_leases(data_dir, now_seconds).expect("the leases"));
     let block_blobs = !lease_ids.is_empty();
     let plan = sweep_plan(connection, now, block_blobs)?;
     save_for_readers(connection, data_dir);
@@ -3623,6 +3610,41 @@ mod tests {
             .unwrap();
         assert_eq!(state, "expired");
         assert_eq!(blob_id, None);
+    }
+
+    #[test]
+    fn leases_that_cannot_be_read_keep_every_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path();
+        let state = || crate::server::purge::lease_state(data_dir, 0);
+        assert_eq!(state(), (0, None), "no backup ever ran");
+        let maintenance = data_dir.join(MAINTENANCE_DIR);
+        std::fs::write(&maintenance, b"").unwrap();
+        assert!(active_leases(data_dir, 0).is_err());
+        assert_eq!(state(), (1, None));
+        std::fs::remove_file(&maintenance).unwrap();
+        // Of these only the second one matters.
+        std::fs::create_dir_all(&maintenance).unwrap();
+        std::fs::write(maintenance.join("lease-malformed.json"), b"\xff").unwrap();
+        let held = r#"{"expires_at":"2026-01-02T00:00:00Z"}"#;
+        std::fs::write(maintenance.join("lease-held.json"), held).unwrap();
+        assert_eq!(state(), (1, Some("2026-01-02T00:00:00Z".to_owned())));
+        std::fs::remove_file(maintenance.join("lease-held.json")).unwrap();
+        assert_eq!(state(), (0, None));
+        std::fs::create_dir(maintenance.join("lease-unreadable.json")).unwrap();
+
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+        let blob_id = Uuid::new_v4().to_string();
+        insert_blob(&fixture, &blob_id, "2026-01-01T00:00:00Z");
+        let blob = blob_path(data_dir, &fixture.channel_id, &blob_id);
+        std::fs::write(&blob, b"abcd").unwrap();
+        let now = FixedClock::at(1_800_000_000).now();
+        let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
+        assert_eq!(plan.blob_candidates.len(), 1);
+        save_for_readers(&fixture.connection, data_dir);
+        apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("sweep");
+        assert!(blob.exists());
     }
 
     #[test]

@@ -127,34 +127,8 @@ fn quarantine_rows(
     channel_id: &str,
     reason: &str,
 ) -> Result<QuarantineReport, ErrorBody> {
-    let queued = transaction
-        .execute(
-            "INSERT OR REPLACE INTO sync_quarantine
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
-              digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at, may_have_arrived)
-             SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
-                    digest, payload, staged_files, 'queued', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
-             FROM outbox
-             WHERE channel_id = ?1 AND state = 'queued'",
-            params![channel_id, reason],
-        )
-        .map_err(|_| journal_error())?;
-    let uncertain = transaction
-        .execute(
-            "INSERT OR REPLACE INTO sync_quarantine
-             (channel_id, sender_agent_id, operation_id, message_id, generation,
-              digest, payload, staged_files, source_state, original_reason, reason,
-              quarantined_at, may_have_arrived)
-             SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
-                    digest, payload, staged_files, 'uncertain', state, ?2,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
-             FROM outbox
-             WHERE channel_id = ?1 AND state = 'uncertain'",
-            params![channel_id, reason],
-        )
-        .map_err(|_| journal_error())?;
+    // In the order they were written, which an export keeps: what is set aside or
+    // in doubt keeps the younger messages of its conversation waiting.
     let held = transaction
         .execute(
             "INSERT OR REPLACE INTO sync_quarantine
@@ -169,7 +143,35 @@ fn quarantine_rows(
                     'held', reason, ?2,
                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
              FROM held_drafts
-             WHERE channel_id = ?1",
+             WHERE channel_id = ?1 ORDER BY rowid",
+            params![channel_id, reason],
+        )
+        .map_err(|_| journal_error())?;
+    let uncertain = transaction
+        .execute(
+            "INSERT OR REPLACE INTO sync_quarantine
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, payload, staged_files, source_state, original_reason, reason,
+              quarantined_at, may_have_arrived)
+             SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
+                    digest, payload, staged_files, 'uncertain', state, ?2,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
+             FROM outbox
+             WHERE channel_id = ?1 AND state = 'uncertain' ORDER BY rowid",
+            params![channel_id, reason],
+        )
+        .map_err(|_| journal_error())?;
+    let queued = transaction
+        .execute(
+            "INSERT OR REPLACE INTO sync_quarantine
+             (channel_id, sender_agent_id, operation_id, message_id, generation,
+              digest, payload, staged_files, source_state, original_reason, reason,
+              quarantined_at, may_have_arrived)
+             SELECT channel_id, sender_agent_id, operation_id, message_id, generation,
+                    digest, payload, staged_files, 'queued', state, ?2,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
+             FROM outbox
+             WHERE channel_id = ?1 AND state = 'queued' ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;

@@ -727,20 +727,27 @@ postquay agent receipt OPERATION_ID --json</pre>
 
 <p><strong>Handover.</strong> A transfer moves exact work, duties and optionally the coordinator role. Preview first; the preview is expiring and actor-bound. A work or duty transfer needs a committed <code>status</code> handover reference; a coordinator-only transfer does not.</p>
 
+<p>A new channel has no coordinator, so machine A first takes the role. Then it offers the role alone.</p>
+
+<pre class="cmd">postquay agent transition request --json</pre>
+
 <pre><code>{
   "action": "offer",
   "target_agent_id": "REPLACE_WITH_OWNER_AGENT_ID",
-  "work_ids": ["REPLACE_WITH_WORK_ID"],
+  "work_ids": [],
   "duty_ids": [],
-  "include_coordinator": true,
-  "handover_ref": "REPLACE_WITH_STATUS_MESSAGE_ID"
+  "include_coordinator": true
 }</code></pre>
+
+<p>Work can be offered only by the agent that holds it; a question is held by its recipient. To offer work, put its ID into <code>work_ids</code>, and into <code>handover_ref</code> the message ID of a <code>status</code> message with the handover. <code>offer.json</code> applies the preview and holds nothing but its ID and the same action:</p>
+
+<pre><code>{"action": "offer", "preview_id": "REPLACE_WITH_PREVIEW_ID"}</code></pre>
 
 <pre class="cmd">postquay agent transition-preview --stdin --json &lt; preview.json
 postquay agent transition --stdin --json &lt; offer.json
 postquay agent receipt OPERATION_ID --json</pre>
 
-<p>The incoming side previews and accepts the proposal. The completing accept commits the bundle in one transaction and returns the new work, duty and coordinator revisions. A stale preview, a changed revision, an unconsenting successor or an unresolved uncertain effect refuses without moving anything.</p>
+<p>The incoming side previews and accepts the proposal: <code>accept-preview.json</code> has the action <code>accept</code> and the <code>proposal_id</code>, and <code>accept.json</code> has the <code>preview_id</code> as well. The completing accept commits the bundle in one transaction and returns the new work, duty and coordinator revisions. A stale preview, a changed revision, an unconsenting successor or an unresolved uncertain effect refuses without moving anything.</p>
 
 <pre class="cmd">postquay agent transition-preview --stdin --json &lt; accept-preview.json
 postquay agent transition --stdin --json &lt; accept.json
