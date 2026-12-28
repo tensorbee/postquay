@@ -66,7 +66,7 @@ class PipeInstallTests(unittest.TestCase):
         key = self.temp / "keys" / "key"
         release.keygen(key)
         binary = self.temp / "postquay-fake"
-        binary.write_text("#!/bin/sh\necho postquay 9.9.9\n")
+        binary.write_text("#!/bin/sh\necho postquay 9.9.9\n", encoding="utf-8")
         binary.chmod(0o755)
         release.build_release(
             target=f"{MACHINES[platform.machine().lower()]}-{SYSTEMS[platform.system()]}",
@@ -90,14 +90,14 @@ class PipeInstallTests(unittest.TestCase):
         }
 
     def test_rendered_installer_has_no_placeholder(self):
-        text = self.installer.read_text()
+        text = self.installer.read_text(encoding="utf-8")
         self.assertNotIn("placeholder ssh-ed25519", text)
         self.assertNotIn("get.postquay.dev", text)
         self.assertIn(f"DEFAULT_BASE_URL=file://{self.site}\n", text)
 
     def test_banner_matches_the_client_and_needs_a_colour_terminal(self):
-        art = (ROOT / "src" / "banner.txt").read_text()
-        self.assertIn(art, self.installer.read_text())
+        art = (ROOT / "src" / "banner.txt").read_text(encoding="utf-8")
+        self.assertIn(art, self.installer.read_text(encoding="utf-8"))
         env = {**self.env, "TERM": "xterm-256color"}
         command = f"cat '{self.installer}' | sh -s -- --yes --no-path"
         code, output = run_on_terminal(command, env, [])
@@ -113,7 +113,7 @@ class PipeInstallTests(unittest.TestCase):
         self.assertIn("Install Postquay 9.9.9", output)
         result = subprocess.run([self.command], capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, "postquay 9.9.9\n")
-        self.assertIn(".local/bin", (self.home / ".profile").read_text())
+        self.assertIn(".local/bin", (self.home / ".profile").read_text(encoding="utf-8"))
 
     def test_piped_install_respects_no(self):
         code, output = run_on_terminal(f"cat '{self.installer}' | sh", self.env, ["n", "n"])

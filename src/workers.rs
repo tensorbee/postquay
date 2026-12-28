@@ -4684,6 +4684,12 @@ fn claim_lease(
     }
 }
 
+/// The server has the message, and refused the answer for what it is.
+fn not_answerable(failure: &WorkerFailure) -> bool {
+    matches!(failure, WorkerFailure::RemoteDetailed { details, .. }
+        if details.reason.as_deref() == Some(crate::threads::NOT_ANSWERABLE))
+}
+
 /// The S4-R3 refusal mapping: which documented server answer holds a row and
 /// whether the refusal applies to the whole profile or one channel. A
 /// `channel_not_open` refusal is a channel-scoped hold with `stale_generation`
@@ -4700,7 +4706,9 @@ pub(crate) fn held_reason(failure: &WorkerFailure) -> Option<(&'static str, bool
         "membership_revoked" | "not_found" => Some(("membership_revoked", false)),
         "thread_retired" => Some(("thread_retired", false)),
         // What it answers was discarded, expired or refused before it was sent.
-        // That is no reason to lose the text of the answer.
+        // Or the server lost it and was restored. That is no reason to lose the
+        // text of the answer, unless the server says that it has the message.
+        "invalid_parent" if not_answerable(failure) => None,
         "invalid_parent" => Some(("invalid_parent", false)),
         "stale_generation" | "channel_not_open" => Some(("stale_generation", false)),
         _ => None,
@@ -5064,9 +5072,12 @@ fn queue_pass(
             }
         }
     }
-    let again = again
-        .or(passing.then_some(QUEUE_BACKOFF))
-        .or(free_soon.then_some(QUEUE_AFTER_HELD));
+    // A pass that also ran out of time still gives the server its rest.
+    let again = if passing {
+        again.max(Some(QUEUE_BACKOFF))
+    } else {
+        again.or(free_soon.then_some(QUEUE_AFTER_HELD))
+    };
     (outcomes, status, again)
 }
 
@@ -7690,6 +7701,18 @@ mod tests {
             assert!(remote.publishes.load(Ordering::SeqCst) <= 1);
             let kept = |outcome: &QueueOutcome| matches!(outcome, QueueOutcome::Retry { .. });
             assert!(outcomes.iter().all(kept), "{outcomes:?}");
+            // The same when the pass ran out of time after the first message.
+            let (outcomes, _, next) = queue_pass(
+                &mut cache,
+                &mut sessions,
+                &identity(),
+                &store,
+                &remote,
+                &entries,
+                Duration::ZERO,
+            );
+            assert_eq!(next, Some(QUEUE_BACKOFF));
+            assert!(outcomes.iter().all(kept), "{outcomes:?}");
         }
         // A proxy speaks for a server that is away. Our own refusals are final.
         for status in [408, 429, 500, 502, 503, 504] {
@@ -8326,6 +8349,18 @@ mod tests {
         ));
         assert_eq!(remote.publishes.load(Ordering::SeqCst), 1);
         assert_eq!(again, Some(QUEUE_AFTER_HELD), "it may be free to go now");
+    }
+
+    /// It has the message, so the answer itself is wrong. Without that word the
+    /// text of the answer is kept.
+    #[test]
+    fn an_answer_that_is_refused_for_its_kind_is_not_set_aside() {
+        let mut answer = refused_response(400, "invalid_parent");
+        assert!(held_reason(&remote_failure(&answer)).is_some());
+        answer.body["reason"] = "another".into();
+        assert!(held_reason(&remote_failure(&answer)).is_some());
+        answer.body["reason"] = crate::threads::NOT_ANSWERABLE.into();
+        assert!(held_reason(&remote_failure(&answer)).is_none());
     }
 
     /// One person may have two agents in a channel.

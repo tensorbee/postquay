@@ -1,0 +1,247 @@
+{
+ "summary": "The CLI and agent integration are sound. The fixes of cycles 29 to 32 that were still pending review (CLI29-001, CLI31-001, CLI32-001 and the related tests) are complete in the current code. The fresh review found one small matter: output into a pipe that closed early ends in a panic with an undocumented exit code. Everything was checked by reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "CLI33-001",
+   "severity": "P4",
+   "title": "A command whose output is cut short by the next program ends with a panic and exit code 101",
+   "category": "CLI contracts",
+   "location": "src/cli.rs:4092 (print_json), src/cli.rs:5556 (print_service_value), src/cli.rs:502/682/689 (help); src/main.rs (no handling of a closed output)",
+   "evidence": "All normal output of the CLI goes through println!/print!, e.g. print_json is `println!(\"{}\", printable(&value.to_string()))`. The Rust runtime ignores SIGPIPE at start, so a write to a closed pipe returns EPIPE, and println!/print! panic on a write error. A search of src/ finds no place that restores the default of SIGPIPE and none that handles BrokenPipe for this output; main.rs sets no panic hook and catches nothing. The panic message goes to standard error and the process ends with 101. No row of review-context/findings.md mentions it.",
+   "reproduction": "Not run (the brief forbids running the product); follows from the code and the documented behaviour of the standard library. Always: `(sleep 1; postquay --version) | true` in bash, then `echo ${PIPESTATUS[0]}`: a panic text 'failed printing to stdout: Broken pipe' and 101. In use: inside a session, `postquay agent thread THREAD_ID --json | head -c 200` with an answer larger than the pipe holds (about 64 KB).",
+   "root_cause": "println!/print! are used for output that may be a pipe, and the error of a closed pipe is not treated as the normal end of the reader.",
+   "impact": "A person sees a crash message with a source location, and a script with pipefail gets 101, which is not in the documented exit codes. The command itself has already done its work, so nothing is lost or repeated by Postquay. Small outputs that are written before the reader ends are not affected.",
+   "recommendation": "Write command output through one function that uses write_all on standard output and, on BrokenPipe, ends quietly without a panic. Do not simply restore SIGPIPE for the whole process: the service, the server and the launcher of a session share this binary, and the launcher must live until its program ends to close the session.",
+   "tradeoffs": "About 49 println! calls are in src/cli.rs; it is enough to change the ones that can print much (print_json, print_service_value, the help). Leaving it as it is would also be defensible for this release.",
+   "verification": "A test that starts the binary with standard output connected to a pipe whose reading end is already closed, for `--version` and one JSON answer, and checks that standard error has no 'panicked' and that the exit code is the chosen one.",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "One table maps error codes to exit codes, and unknown codes have a defined result",
+  "The answer after a lost connection or a timeout always carries the operation ID and names the way to check",
+  "The session secret never goes through arguments, environment or logs; the launcher's socket answers only descendants of the launcher",
+  "The wake supervisor orders cancellations and launches by one sequence number, so a cancelled launch cannot start later",
+  "Tests check the commands shown in README, docs and skills against the real parser"
+ ],
+ "coverage": [
+  {
+   "module": "CLI32-001",
+   "depth": "full",
+   "note": "Fixed. The help of `agent wait` names position_lost and says what to do. Text only, no test, as stated."
+  },
+  {
+   "module": "CLI31-001",
+   "depth": "full",
+   "note": "Fixed. The release checks the holder, takes a lease up first when there is none and then releases with it, each with its own operation ID. a_holder_without_a_lease_can_release_the_role checks the order of the two actions and would fail without the fix."
+  },
+  {
+   "module": "CLI31-002",
+   "depth": "full",
+   "note": "Fixed. An input/output error or an empty answer becomes ServiceError::Ended with command and operation ID, answered as remote_pending. a_line_closed_without_an_answer_is_a_broken_one read in full: it drops the call unanswered and checks both values."
+  },
+  {
+   "module": "CLI29-001",
+   "depth": "full",
+   "note": "Fixed, by the same change: a service that closed the line counts as away, also in change_lifecycle."
+  },
+  {
+   "module": "TESTB31-001",
+   "depth": "full",
+   "note": "Fixed. tests/guide.rs handles runuser, variables, paths and options of choice."
+  },
+  {
+   "module": "TESTB32-004",
+   "depth": "full",
+   "note": "Fixed. A missing --json is noticed; a_command_that_does_not_exist_is_noticed holds the negative cases."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "full",
+   "note": "Fixed. device, agent rename and agent assign are refused in a session; test present."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Fixed. The skills name no command that does not exist; tests/guide.rs checks them."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "Fixed. Without --host only the roots of the manifest are looked at."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "full",
+   "note": "Fixed. self update --json without --yes answers confirmation_required."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "Fixed. Service errors use domain::exit_code_for."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "Fixed. run starts the program in the current folder."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "full",
+   "note": "Fixed. A malformed job ID is invalid_payload."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "Fixed. Flags given twice or taken for a value are refused; arguments of a launched program are not ours."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "full",
+   "note": "Fixed. The profile choice distinguishes organisations and waits only for refusals that pass."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "full",
+   "note": "Fixed. A secret that is too long is refused, not cut."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "full",
+   "note": "Fixed. server approve takes a link or an ID; help and documents agree."
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "full",
+   "note": "Still fixed. The launcher answers on a socket only to its descendants, and goes on after running out of file handles."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "full",
+   "note": "Still fixed. session_revoke with `ended` does not cancel wakes."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "full",
+   "note": "Still fixed. A failure before anything was read is launch_failed and counts towards the limit."
+  },
+  {
+   "module": "CLI11-001",
+   "depth": "full",
+   "note": "Still fixed. A launch waits while another program works for the same binding or in the same folder."
+  },
+  {
+   "module": "CLI11-003",
+   "depth": "full",
+   "note": "Still fixed. A program is asked to end and killed after two seconds."
+  },
+  {
+   "module": "CLI12-001",
+   "depth": "full",
+   "note": "Still fixed. stop_closed looks at the state of the channel."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "full",
+   "note": "Still fixed. Only a request that is otherwise fine leads to the question."
+  },
+  {
+   "module": "CLI15-002",
+   "depth": "full",
+   "note": "Still fixed. stop_closed also covers a binding that was switched off."
+  },
+  {
+   "module": "CLI29-002",
+   "depth": "full",
+   "note": "Still fixed. The operator reference says how to run server commands as the service user."
+  },
+  {
+   "module": "CLI30-001",
+   "depth": "full",
+   "note": "Still fixed. The worked example takes the role first and offers it alone."
+  },
+  {
+   "module": "Other CLI findings of cycles 2 to 28",
+   "depth": "skimmed",
+   "note": "Their rows were read; all are independently verified by earlier cycles. The code was read, but they were not checked one by one."
+  },
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 6640 read in full (all parsing, commands and help). Of the tests only some were read."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/contract.rs, src/main.rs, src/coordinator.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "The code was read except for a few lines (about 520 to 560); the tests were not."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Client functions and the handlers of wake_configure, session_launch, session_revoke, bind and folder_binding."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "bind_resolved and for_folder."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "partial",
+   "note": "remote_pending and the table of exit codes."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Launcher socket, accept, check of descendants, connection."
+  },
+  {
+   "module": "src/workers.rs, src/server/coordination.rs",
+   "depth": "partial",
+   "note": "Only the release of the coordinator role and its tests."
+  },
+  {
+   "module": "skills/, prompts/README.md, README.md, docs/agents.md",
+   "depth": "full",
+   "note": "Compared with the code."
+  },
+  {
+   "module": "docs/guide/index.html, docs/guide/operator-reference.html",
+   "depth": "full",
+   "note": "The text was read in full, without images, and compared with the commands."
+  },
+  {
+   "module": "tests/guide.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "tests/cli.rs, tests/skills.rs, tests/session.rs, tests/onboard.rs, tests/wake.rs",
+   "depth": "not_read",
+   "note": "Only names of tests were looked up."
+  },
+  {
+   "module": "src/doctor.rs, src/ipc/windows.rs, review-context/changes.diff",
+   "depth": "not_read",
+   "note": "Not read, apart from the file list of the diff. Windows is unsupported in this release."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching with cat, sed, grep, wc and a Python one-liner that strips HTML tags",
+  "Check that this report parses as JSON"
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, product, network, git or docker",
+  "CLI33-001 was not reproduced; it follows from the code and the behaviour of the standard library",
+  "Real coding tools and macOS or Windows behaviour were not observed"
+ ],
+ "release_blockers": []
+}

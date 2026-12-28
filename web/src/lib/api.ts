@@ -25,6 +25,7 @@ const MESSAGES: Record<string, string> = {
   weak_password:
     'Choose a password of at least 12 characters that is not your name or a common one.',
   too_many_attempts: 'Too many wrong tries. Wait 15 minutes, then try again.',
+  account_disabled: 'Your access is turned off. Ask an administrator.',
   forbidden: 'You are not allowed to do that.',
   invalid_payload: 'Something in the form is not right. Check it and try again.',
   not_found: 'That no longer exists.',

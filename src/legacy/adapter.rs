@@ -1821,7 +1821,7 @@ pub fn enqueue_publication(
         .ok_or_else(crate::bindings::journal_error)?;
     // This device writes only the folder of its own role. A message of the other
     // one in there makes the whole share invalid for its readers.
-    if role_for_agent(transaction, channel_id, &row.role_map, &sender_agent_id)
+    if role_for_agent(transaction, channel_id, &row.role_map, &sender_agent_id)?
         != Some(row.role.as_str())
     {
         return Err(ErrorBody::legacy_role_map_conflict());
@@ -1909,13 +1909,26 @@ fn attachment_on(
     }))
 }
 
+/// The share of a stopped channel is neither read nor written.
+pub fn set_idle(connection: &Connection, channel_id: &str) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE legacy_attachments
+             SET state = 'idle', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1",
+            [channel_id],
+        )
+        .map(|_| ())
+        .map_err(|_| crate::bindings::journal_error())
+}
+
 fn role_for_agent(
     connection: &Connection,
     channel_id: &str,
     role_map: &RoleMap,
     agent_id: &str,
-) -> Option<&'static str> {
-    let name: String = connection
+) -> Result<Option<&'static str>, ErrorBody> {
+    let name: Option<String> = connection
         .query_row(
             "SELECT display_name FROM memberships
              WHERE channel_id = ?1 AND agent_id = ?2",
@@ -1923,8 +1936,8 @@ fn role_for_agent(
             |row| row.get(0),
         )
         .optional()
-        .ok()??;
-    role_map.role_for_name(&name)
+        .map_err(|_| crate::bindings::journal_error())?;
+    Ok(name.and_then(|name| role_map.role_for_name(&name)))
 }
 
 /// Resolve the peer role a locally committed message is addressed to. A status
@@ -1941,7 +1954,7 @@ fn recipient_role_for(
     sender_agent_id: &str,
     recipient_agent_id: Option<&str>,
 ) -> Result<&'static str, ErrorBody> {
-    let sender_role = role_for_agent(connection, channel_id, role_map, sender_agent_id)
+    let sender_role = role_for_agent(connection, channel_id, role_map, sender_agent_id)?
         .ok_or_else(ErrorBody::legacy_role_map_conflict)?;
     if kind == crate::threads::STATUS {
         return peer_role(sender_role).ok_or_else(ErrorBody::legacy_role_map_conflict);
@@ -1957,16 +1970,16 @@ fn recipient_role_for(
             .optional()
             .map_err(|_| crate::bindings::journal_error())?
             .ok_or_else(invalid_parent)?;
-        let parent_sender_role = role_for_agent(connection, channel_id, role_map, &parent.0);
+        let parent_sender_role = role_for_agent(connection, channel_id, role_map, &parent.0)?;
         if let Some(parent_sender_role) = parent_sender_role
             && parent_sender_role != sender_role
         {
             return Ok(parent_sender_role);
         }
-        let parent_recipient_role = parent
-            .1
-            .as_deref()
-            .and_then(|agent_id| role_for_agent(connection, channel_id, role_map, agent_id));
+        let parent_recipient_role = match parent.1.as_deref() {
+            Some(agent_id) => role_for_agent(connection, channel_id, role_map, agent_id)?,
+            None => None,
+        };
         if let Some(parent_recipient_role) = parent_recipient_role
             && parent_recipient_role != sender_role
         {
@@ -1977,12 +1990,26 @@ fn recipient_role_for(
     let Some(recipient_agent_id) = recipient_agent_id else {
         return Err(ErrorBody::legacy_role_map_conflict());
     };
-    let recipient_role = role_for_agent(connection, channel_id, role_map, recipient_agent_id)
+    let recipient_role = role_for_agent(connection, channel_id, role_map, recipient_agent_id)?
         .ok_or_else(ErrorBody::legacy_role_map_conflict)?;
     if recipient_role == sender_role {
         return Err(ErrorBody::legacy_role_map_conflict());
     }
     Ok(recipient_role)
+}
+
+/// `None` for a message that has no place in the share. That it could not be read
+/// says nothing about that.
+fn unless_unmapped(
+    role: Result<&'static str, ErrorBody>,
+) -> Result<Option<&'static str>, ErrorBody> {
+    match role {
+        Ok(role) => Ok(Some(role)),
+        Err(error) if matches!(error.code, "legacy_role_map_conflict" | "invalid_parent") => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Recompute the legacy manifest digest the writer published for one journal
@@ -2044,11 +2071,11 @@ pub fn published_manifest_digest(
     else {
         return Ok(None);
     };
-    let Some(sender_role) = role_for_agent(connection, channel_id, role_map, &sender_agent_id)
+    let Some(sender_role) = role_for_agent(connection, channel_id, role_map, &sender_agent_id)?
     else {
         return Ok(None);
     };
-    let Ok(recipient_role) = recipient_role_for(
+    let Some(recipient_role) = unless_unmapped(recipient_role_for(
         connection,
         channel_id,
         role_map,
@@ -2056,7 +2083,8 @@ pub fn published_manifest_digest(
         parent_id.as_deref(),
         &sender_agent_id,
         recipient_agent_id.as_deref(),
-    ) else {
+    ))?
+    else {
         return Ok(None);
     };
     let message_json = json!({
@@ -2246,11 +2274,11 @@ pub fn pending_publish_jobs(
             sender_agent_id,
             recipient_agent_id,
         ) = row.map_err(|_| crate::bindings::journal_error())?;
-        let sender_role = role_for_agent(connection, channel_id, &att.role_map, &sender_agent_id);
+        let sender_role = role_for_agent(connection, channel_id, &att.role_map, &sender_agent_id)?;
         if sender_role != Some(att.role.as_str()) {
             continue;
         }
-        let Ok(recipient_role) = recipient_role_for(
+        let Some(recipient_role) = unless_unmapped(recipient_role_for(
             connection,
             channel_id,
             &att.role_map,
@@ -2258,7 +2286,8 @@ pub fn pending_publish_jobs(
             parent_id.as_deref(),
             &sender_agent_id,
             recipient_agent_id.as_deref(),
-        ) else {
+        ))?
+        else {
             continue;
         };
         let attachments = publish_attachments(connection, channel_id, &message_id, spool_root)?;
@@ -3830,5 +3859,19 @@ mod tests {
         assert_eq!(jobs[0].recipient_role, "INFRA");
         assert_eq!(jobs[0].attachments.len(), 1);
         assert_eq!(jobs[0].attachments[0].path, temp.path().join(spool_id));
+        // A role that cannot be read is no role that is missing.
+        let connection = journal.connection();
+        connection
+            .execute(
+                "UPDATE memberships SET display_name = CAST(x'ff' AS TEXT) WHERE agent_id = ?1",
+                [INFRA_AGENT],
+            )
+            .expect("no text");
+        assert!(pending_publish_jobs(connection, CHANNEL, temp.path(), None).is_err());
+        let roles = attachment(connection, CHANNEL)
+            .expect("read")
+            .expect("share")
+            .role_map;
+        assert!(published_manifest_digest(connection, CHANNEL, MESSAGE, &roles).is_err());
     }
 }

@@ -1853,3 +1853,20 @@ fn an_argument_that_is_not_text_is_refused() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(told.contains("invalid_request"), "{output:?}");
 }
+
+/// `head` closes the pipe once it has read enough. That is no fault of ours.
+#[test]
+fn a_reader_that_leaves_early_is_no_crash() {
+    for (args, code) in [(&["--help"][..], 0), (&["unknown-verb"], 2)] {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().expect("the same pipe"))
+            .stderr(writer)
+            .status()
+            .expect("run");
+        assert_eq!(output.code(), Some(code), "{args:?}");
+    }
+}

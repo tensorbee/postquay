@@ -1,0 +1,310 @@
+{
+ "summary": "The ten assigned files were read in full. The earlier fixes in this area that were checked are present in the current code, and nothing was found that still needs a change. This rests on reading only; nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "Each migration and its version number are one transaction, and an incomplete or newer schema is refused.",
+  "A local trim keeps threads with unfinished work or without a second copy, and accounts for a trim that stops half way.",
+  "A download that finishes after a detach or trim removes its file and records nothing as verified.",
+  "Local socket reads are bounded by one deadline for the whole message, and the peer user is checked."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "Read in full, tests included. Weighed and not reported: trim_thread leaves legacy_import_messages.manifest_json. Imported threads with attachments are kept out of a local trim by the spool_files barrier, so for a trimmed thread only the fixed file names, size and digest of message.json and the body can stay, no attachment name and no text."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "Read in full, tests included."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "Read in full; Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only followed calls: start-up, hydration settlement, detach, history apply and finish, local policy run, reconcile."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "partial",
+   "note": "Only the parts that download, verify and mark files."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Only messages_on_share."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Only the parts that store a message and its provenance."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "partial",
+   "note": "Outbox in schema.sql and migrations 8, 9, 11, 12, 14, 18 and 20."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. local_only_history asks messages_on_share for the share attached now; an_attached_share_only_frees_messages_it_holds covers another share, import, ingest and a retired share."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. local_only_history asks messages_on_share for the share attached now; an_attached_share_only_frees_messages_it_holds covers another share, import, ingest and a retired share."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Reads go in short slices under one whole deadline; a_missed_wake_up_does_not_lose_a_complete_message is present."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Detach sweeps the cache folders only if cache_cleared; tests/detach.rs has both a kept and a removed cache."
+  },
+  {
+   "module": "LC31B-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Detach sweeps the cache folders only if cache_cleared; tests/detach.rs has both a kept and a removed cache."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Origin and binding_count are read from the right columns; the roster test asserts both."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Export and discard include sync_quarantine; test present."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Client and service try the runtime folders in the same order; test present."
+  },
+  {
+   "module": "LC-013",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Schema 20 event_sequence, triggers and indexes are present and validated on open; the 19 to 20 test checks both write orders."
+  },
+  {
+   "module": "PERF-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Schema 20 event_sequence, triggers and indexes are present and validated on open; the 19 to 20 test checks both write orders."
+  },
+  {
+   "module": "PQ-075",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Schema 20 event_sequence, triggers and indexes are present and validated on open; the 19 to 20 test checks both write orders."
+  },
+  {
+   "module": "PQ-021",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Schema 20 event_sequence, triggers and indexes are present and validated on open; the 19 to 20 test checks both write orders."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Queued, uncertain and held work protects its thread through reply_to; the preview test covers the queued case."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. State changes keep purged and membership_revoked in last_error; an_archive_does_not_forget_that_the_person_left covers the archive case."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. State changes keep purged and membership_revoked in last_error; an_archive_does_not_forget_that_the_person_left covers the archive case."
+  },
+  {
+   "module": "LC28B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. State changes keep purged and membership_revoked in last_error; an_archive_does_not_forget_that_the_person_left covers the archive case."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Detach refuses while a send is under way and cancels wakes only after it succeeded."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Detach refuses while a send is under way and cancels wakes only after it succeeded."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A relative export folder is refused by the service."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. The start-up sweep removes all pending spool rows."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Reattach and target selection use only this computer's own agent; only_this_computers_agent_stands_for_a_remote_channel covers the selection."
+  },
+  {
+   "module": "LC13B-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Reattach and target selection use only this computer's own agent; only_this_computers_agent_stands_for_a_remote_channel covers the selection."
+  },
+  {
+   "module": "LC13B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A stopped trim reports what it removed and removes those files; a_trim_that_stops_tells_what_it_removed is present."
+  },
+  {
+   "module": "LC14B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Only folders made for the export get 0700; the export test checks an existing folder keeps its mode."
+  },
+  {
+   "module": "LC15B-001",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. bind_resolved refuses a detached channel."
+  },
+  {
+   "module": "LC16B-001",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Adoption frees a name that the server gave again; test present."
+  },
+  {
+   "module": "LC17B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. trim_thread and migration 20 clear outbox.staged_files; both have a test."
+  },
+  {
+   "module": "LC17B-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A policy change and its audit row share one transaction; the test refuses the audit insert."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Local and legacy channel resolution are separate and used by the callers that were followed."
+  },
+  {
+   "module": "LC19B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. abandon_interrupted_trims runs at start and at import."
+  },
+  {
+   "module": "LC20B-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. Detach with remove_cache is allowed for a channel that is already detached."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. may_have_arrived is counted and exported; the export test asserts it."
+  },
+  {
+   "module": "LC28C-03",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A file that changed or is gone is told apart from a read error, and a read error gives files_unread."
+  },
+  {
+   "module": "LC29C-02",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A file that changed or is gone is told apart from a read error, and a read error gives files_unread."
+  },
+  {
+   "module": "LC31C-01",
+   "depth": "full",
+   "note": "Fixed in the current code, from reading. A file that changed or is gone is told apart from a read error, and a read error gives files_unread."
+  },
+  {
+   "module": "LC-008",
+   "depth": "not_read",
+   "note": "Not verified: the lookup sits in src/service.rs and was not followed."
+  },
+  {
+   "module": "LC-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  },
+  {
+   "module": "LC30C-02",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  },
+  {
+   "module": "LC31-01",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  },
+  {
+   "module": "LC31C-04",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  },
+  {
+   "module": "LC32-02",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "not_read",
+   "note": "Not verified in this pass: the code is outside the ten assigned files."
+  }
+ ],
+ "checks_run": [
+  "Read the ten assigned files in full, including their tests.",
+  "Followed selected calls into the service, attachments, legacy adapter, import and schema files.",
+  "Compared the code with the earlier findings of this area, docs/retention.md and parts of docs/legacy-protocol.md.",
+  "Checked that this report parses as JSON and has the required fields."
+ ],
+ "limitations": [
+  "Nothing was built and no test was run, as the brief requires; that the regression tests pass or can fail was judged only by reading.",
+  "Some regression tests outside the assigned files were not opened; of tests/detach.rs only a part was read.",
+  "src/service.rs, src/attachments.rs and the legacy files were read only where a call led there.",
+  "LC-001, LC-008, LC30C-02, LC31-01, LC31C-04, LC32-02 and LC32C-01 were not verified."
+ ],
+ "release_blockers": []
+}

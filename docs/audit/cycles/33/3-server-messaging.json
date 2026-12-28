@@ -1,0 +1,620 @@
+{
+ "summary": "No finding. The production code of messages, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster and migrate, and the writer and reader design in db.rs, was read. Earlier fixes in this area are in place in the code, except the few marked partial or not_read in the coverage. No defect could be shown with a concrete path. This rests on reading alone: nothing was built or run.",
+ "findings": [],
+ "strengths": [
+  "One writer thread with immediate transactions; membership, device, session and channel state are checked again inside each transaction",
+  "Receipts are tied to channel, sender or account, kind and content digest, so a replay cannot stand for another change",
+  "Hints carry no content, are bounded per organisation and are published after commit; the ordered feed stays the source of truth",
+  "The loss of the writer thread ends the server, and shutdown stops workers, sockets and readers before the writer",
+  "The schema check is tested by dropping every index in turn"
+ ],
+ "coverage": [
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "check_quota runs again for a restarted upload"
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "a lost writer answer leads to restore(), which only moves the file back when the row is not complete"
+  },
+  {
+   "module": "PQ-015",
+   "depth": "full",
+   "note": "goes_on repeats the session and membership check during a download"
+  },
+  {
+   "module": "PQ-041",
+   "depth": "full",
+   "note": "receipt lookup is limited to channel and sending agent (ReceiptScope)"
+  },
+  {
+   "module": "PQ-042",
+   "depth": "full",
+   "note": "attribution_as names the acting agent"
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "claims and unsettled effects are looked up for the whole thread, in publish and in claim"
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "a no-op rename or assignment also writes a receipt"
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "close_open_proposals is called on archive and restore"
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "can_take_work requires an active agent, channel membership and organisation membership; used by messages, duties, grants and transfers"
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "require_can_answer guards every hand-over"
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "items are bounded by MAX_LISTED_ITEMS and whole_result rebuilds the rest from events"
+  },
+  {
+   "module": "PQ-049",
+   "depth": "full",
+   "note": "the view counts what it leaves out; transfers are found by a partial index"
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "a page without an undelivered notice submits no write (has_undelivered_notice and the route)"
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "an attachment read error fails the page"
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "the sweep decides again under the upload lock (stage_is_over)"
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "remove_unrecorded_blobs reclaims files without a record after the grace period"
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "operation IDs that are not UUIDs are mapped to a receipt ID"
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "open channel and active member are required for chunks and completion"
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "full",
+   "note": "chunk, completion and cancel share the upload lock and re-check the row"
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "closing a session ends its claims and marks its effects"
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "full",
+   "note": "the view is bounded and counts omissions"
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "full",
+   "note": "large departures are rebuilt from events; account_leave stores the event sequence above 50 agents"
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "the hub stops sockets, background tasks are shut down and readers closed before the writer"
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "the feed has a queue of 4, a send timeout and remembers hidden channels"
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "an early completion is refused and keeps the bytes"
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "receipt_id accepts every permitted operation ID"
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "a retired agent gets membership_revoked"
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "full",
+   "note": "caller_channel_agents covers all agents of the account; the view test uses two"
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "require_open_channel is applied to sessions and claims"
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "a silent session is closed and replaced"
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "unreconciled_effect_of_agent blocks agent and account departure"
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "full",
+   "note": "events are split at 500 items"
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "deliver() ends on stop or send timeout; read its test"
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "full",
+   "note": "work::is_open_to_others decides who may take returned work"
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "abandoned_effect is used by the view and by settling"
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "require_heard is applied to every session action"
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "one bounded sender per organisation; a feed that fell behind checks its session before reload"
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "the channel is checked before bytes are written, and growth is bounded"
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "settle keeps the upload lock until the writer answered"
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "server part only: reply_recipient; the client part in src/sync.rs was not read"
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "full",
+   "note": "reply_recipient follows the present holder"
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "full",
+   "note": "effects are listed first and counted"
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "answers are bounded"
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "the roster route returns truncated"
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "cursor arithmetic saturates"
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "reply_recipient follows the present holder on earlier answers"
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "item_to_close accepts a vacant coordinator role"
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "in_order sorts the named items"
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "refusals are bounded"
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "places_taken counts active agents and pending invitations, with a separate limit for names ever used"
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "WriterGuard notifies and serve_async ends with writer_down; read its test, which fails without the notice"
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "full",
+   "note": "follow-ups in returned broadcast threads use is_open_to_others"
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "partial",
+   "note": "the test exists; relied on the recorded check that it fails without the fix"
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "reply_recipient falls back to the author"
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "the asker at the time is answered"
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "is_uuid accepts only the stored spelling"
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "newest_open looks at every session of the agent"
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "finish_writes flushes and reports the last error"
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "the index list is complete; every_index_belongs_to_the_schema_check drops each index in turn and can fail"
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "hand_over gives up on a reader that stands still"
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "the three indexes are in schema 018 and in the check"
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "the same action ID with another lease or reference is refused"
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "the route reads the whole view in one transaction"
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "checked and unchecked work are returned separately, so the mark stays"
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "the apply route no longer accepts a lease or fencing field"
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "full",
+   "note": "the override preview exists on the server"
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "proposal_holders tells every agent that loses work"
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "leaving publishes a hint after commit; the client side that refreshes the view was not read"
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "proposals waiting for the caller are listed first"
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "partial",
+   "note": "assignment and rename publish members_changed; the client side that refreshes the view was not read"
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "rename publishes members_changed unless it was a replay"
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "the receipt is found through the account of the event"
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "full",
+   "note": "a receipt asked for by name has reserved space"
+  },
+  {
+   "module": "3SM25-01",
+   "depth": "full",
+   "note": "stored_receipt checks the kind"
+  },
+  {
+   "module": "3SM26-02",
+   "depth": "full",
+   "note": "a claim in a resolved thread is refused"
+  },
+  {
+   "module": "3SM30-01",
+   "depth": "full",
+   "note": "an unreadable lease blocks reclamation; the test creates such a lease and expects the file to stay"
+  },
+  {
+   "module": "3SM31-01",
+   "depth": "full",
+   "note": "the name is looked up before the organisation limit"
+  },
+  {
+   "module": "CLI31-001",
+   "depth": "full",
+   "note": "server: can_release is true for a holder without a lease, and the lease route issues one. Read both named tests: each asserts the broken case and can fail"
+  },
+  {
+   "module": "OPS-11",
+   "depth": "full",
+   "note": "events_work_transferred is in the version 18 list; the test over all indexes can fail"
+  },
+  {
+   "module": "OPS-09",
+   "depth": "partial",
+   "note": "only checked that migrate.rs exposes the constant at 18; the pilot script was not read"
+  },
+  {
+   "module": "PERF-03",
+   "depth": "partial",
+   "note": "the shared reader pool is in place; the page's own fetching was not read"
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "server reads run in spawn_blocking and background tasks are shut down; the purge and trim workers themselves were not read"
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "not_read",
+   "note": "Same as LC16-01, which belongs to another area; not verified"
+  },
+  {
+   "module": "3SM25-02",
+   "depth": "not_read",
+   "note": "Documentation fix; not verified"
+  },
+  {
+   "module": "3SM26-01",
+   "depth": "partial",
+   "note": "server part: parse_effect_resolve checks only the list of allowed fields; the client side was not read"
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "production code; one regression test read"
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "production code; tests only by name"
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "read whole"
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "production code; one regression test read"
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "writer loop, readers, shutdown, queue and their tests read; the repetitive request enum and try_* wrappers seen only as signatures"
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "production code; index test read"
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "read whole"
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "read whole"
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "state, startup, sweep loop and shutdown read"
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "create, redeem, join, resolution, admission and helper functions read; invitation creation, preview and lists not read"
+  },
+  {
+   "module": "src/server/routes/messages.rs",
+   "depth": "full",
+   "note": "read whole"
+  },
+  {
+   "module": "src/server/routes/uploads.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "full",
+   "note": "read whole"
+  },
+  {
+   "module": "src/server/routes/coordination.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/routes/sessions.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/routes/claims.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/routes/transitions.rs",
+   "depth": "partial",
+   "note": "all but the end of the override handler"
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "messages, live feed and approvals reads only"
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "production code"
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "006, 008 and 018 read; the others not read"
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "not_read",
+   "note": "only its calls to close_open_proposals were located"
+  },
+  {
+   "module": "src/server/retention.rs",
+   "depth": "not_read",
+   "note": "only searched for deletions"
+  },
+  {
+   "module": "src/server/purge.rs",
+   "depth": "not_read",
+   "note": "only searched for deletions"
+  },
+  {
+   "module": "tests/ (integration)",
+   "depth": "not_read",
+   "note": "only checked that named regression tests exist"
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "not_read",
+   "note": "84,717 lines; the present code was read instead"
+  }
+ ],
+ "checks_run": [
+  "Read and search commands on the checkout only",
+  "Checked that the regression tests named in findings.md for the 3SM findings and for PQ-009, 010, 015 and 041 to 053 exist",
+  "Read in full the tests for CLI31-001 (two), OPS-11/3SM10-02, 3SM30-01 and 3SM7-02, and part of those for 3SM31-01 and 3SM3-08",
+  "Parsed this report and compared its fields with the schema"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured; races, timing and crash recovery were judged from the code",
+  "For most earlier fixes only the existence of the regression test was checked, not whether it can fail",
+  "Purge, retention and lifecycle internals, the client side and the integration tests were not read"
+ ],
+ "release_blockers": []
+}

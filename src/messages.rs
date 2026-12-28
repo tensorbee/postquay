@@ -1572,24 +1572,6 @@ pub fn waits_behind(
     }))
 }
 
-/// Whether the server has the message that this one answers. It then refused the
-/// answer for what it is, and no later moment changes that.
-pub fn parent_arrived(connection: &Connection, entry: &QueueEntry) -> Result<bool, ErrorBody> {
-    let Some(parent) = reply_to(entry.payload.as_deref()) else {
-        return Ok(false);
-    };
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages
-                           WHERE channel_id = ?1 AND message_id = ?2 AND remote_seq IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM outbox
-                           WHERE channel_id = ?1 AND message_id = ?2 AND state = 'accepted')",
-            params![entry.channel_id, parent],
-            |row| row.get(0),
-        )
-        .map_err(|_| journal_error())
-}
-
 /// One stored queued or uncertain row by operation ID, or `None`.
 pub fn queue_entry(
     connection: &Connection,

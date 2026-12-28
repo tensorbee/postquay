@@ -453,7 +453,16 @@ pub fn publish_with_hints(
             work_holder.as_deref(),
             &input.subject,
         )
-        .map_err(reply_error)?;
+        .map_err(|error| match reply_error(error) {
+            AuthError::InvalidParent
+                if thread
+                    .iter()
+                    .any(|message| message.message_id == *parent_id && message.visible) =>
+            {
+                AuthError::NotAnswerable
+            }
+            error => error,
+        })?;
         let parent = thread
             .iter()
             .find(|message| message.message_id == *parent_id)
@@ -2665,7 +2674,7 @@ mod tests {
                 "",
                 "",
             ),
-            AuthError::InvalidParent,
+            AuthError::NotAnswerable,
         );
         let answer = reply_input(
             &fixture,
@@ -2694,7 +2703,7 @@ mod tests {
                 "",
                 "",
             ),
-            AuthError::InvalidParent,
+            AuthError::NotAnswerable,
         );
         // Only the requester resolves.
         assert_refused(

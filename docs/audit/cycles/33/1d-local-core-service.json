@@ -1,0 +1,174 @@
+{
+ "summary": "Lines 12947-22344 of src/service.rs were read in full. The cycle 31 and 32 fixes checked there hold, and the four regression tests read in full can fail. Two rare P4 gaps remain, both a failed journal read taken for an answer: a dropped change hint and a queue pass that treats an unreadable channel as stopped. Nothing blocks the release. No test was run.",
+ "findings": [
+  {
+   "id": "LC33D-01",
+   "title": "A change hint or `ready` entry is dropped when the journal cannot be read at that moment, so new messages wait for the next hint or reconnect",
+   "category": "reliability",
+   "location": "src/service.rs:20804-20839 drain_worker_events (WorkerEvent::Hint, WorkerEvent::Ready)",
+   "evidence": "Hint: `if let Ok(Some(channel_id)) = bindings::local_channel(..)` ignores Err. Ready: `.ok().flatten()` removes the channel from the list. The event has already been taken from the channel and nothing notes that a fetch is owed. poll_sync (20958) skips every channel of a connected profile that has neither a hint nor a ready entry, and follow_up_sync only visits channels in `more`. submit_sync, follow_up_sync, background_purge_checks and background_retirement_checks all treat a failed read as 'ask again later'; this place does not. `a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up` covers those, not the hints.",
+   "reproduction": "By code trace, not run: socket connected, no fetch in flight. Make the read of `channels` fail (that test renames the table), send WorkerEvent::Hint, call drain_worker_events, restore the table, call poll_sync and follow_up_sync: neither submits a fetch. The same with WorkerEvent::Ready after a short socket outage.",
+   "root_cause": "A failed lookup of the local channel is treated like a channel that this computer does not hold.",
+   "impact": "The message is not lost, but it is not shown, does not end a `wait` and starts no wake until another hint for the channel or the next reconnect. The server closes a socket when its access token expires (900 seconds by default), so the delay is typically bounded by about 15 minutes. It needs a momentary journal read error, which is rare.",
+   "recommendation": "On Err, keep the need for a fetch: for example mark the profile and, on a later round, call note_ready for all its running targets. Ok(None) stays ignored.",
+   "tradeoffs": "One extra fetch per running channel of the profile after a read error.",
+   "verification": "Extend a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up: send Hint and Ready while the table is unreadable, restore it, and expect a fetch to become due.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC33D-02",
+   "title": "A queue pass takes a failed read of the channel state for a stopped channel and does not look at the message again",
+   "category": "reliability",
+   "location": "src/service.rs:21271-21276 prepare_queue_entries; 19493-19502 channel_running",
+   "evidence": "channel_running ends in `.unwrap_or(false)`. prepare_queue_entries then does `continue` without setting `again` and without adding the conversation to `waiting`. Its comment says that `channel start` schedules the row again, which is true only for a channel that really is stopped. The neighbouring reads in the same function (upload_progress_rows, barrier_for) set `again` and `waiting` on an error. background_queue_reconcile has already removed the profile from reconcile_due and the elapsed entry from reconcile_later, so with `again` false nothing schedules another pass. The two upload callers of channel_running are not affected, because resume_uploads runs in every round.",
+   "reproduction": "By code trace, not run: one consented queued row, running channel, profile connected. barrier_for succeeds and the following read in channel_running fails. The function returns ([], false), background_queue_reconcile continues at `prepared.is_empty()`, and reconcile_due and reconcile_later are both empty for the profile. If the read fails for a question and works for its answer, the answer is also prepared ahead of it, because the conversation is not in `waiting`.",
+   "root_cause": "channel_running cannot express 'not known'. PQ-089 looked for this pattern and missed this caller.",
+   "impact": "The message stays queued until an unrelated trigger (another send that schedules a pass, a reconnect, a restart), and can reach its expiry while the server is reachable. If its answer overtakes it, the server refuses the answer and it is set aside. It needs a read error between two reads of the same row, so it is very unlikely.",
+   "recommendation": "Let channel_running return a Result here, as crate::wake::channel_running does, and treat Err like the Err arm of barrier_for: again = true and waiting.insert(entry.thread_id).",
+   "tradeoffs": "None of note; the upload callers can keep `unwrap_or(false)`.",
+   "verification": "A unit test needs a fault between the two reads, for example an injected reader or a split of the decision into a function that takes the Result. Assert that `again` is true and that an answer in the same conversation is not prepared.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "A repeated send is settled by its receipt first, and operation and message IDs are kept over retries, holds and resubmits.",
+  "Late results of changes are still applied, and callers get the operation ID with a timeout.",
+  "Purge and retirement checks gate queue replay, and an inconclusive answer never counts as a pass.",
+  "Pages planned before a repair, a detach or a deletion are discarded instead of applied."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs lines 12947-22344",
+   "depth": "full",
+   "note": "Read completely, in pieces of about 600 lines."
+  },
+  {
+   "module": "src/service.rs lines 1-12946",
+   "depth": "partial",
+   "note": "Only 1080-1420, 1444-1490, 4850-4885, 5290-5345, 5640-5800 and 6640-6750, to follow calls. The rest was not read."
+  },
+  {
+   "module": "src/service.rs mod tests (from 22345)",
+   "depth": "partial",
+   "note": "Only the regression tests named below and a_failed_read_does_not_pass_for_a_check_or_end_a_catch_up."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox state changes, expiry, barriers, hold functions, waits_behind, parent_arrived, resubmit and accept_held."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "SyncRuntime scheduling state and plan(); not the ingest code."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "queue_pass, Blocked, held_reason, is_passing, publish_message and part of reconcile_publish."
+  },
+  {
+   "module": "src/bindings.rs, src/claims.rs, src/retention.rs",
+   "depth": "skimmed",
+   "note": "Only set_observed_lifecycle, local_channel, active_leases, local_policy_due and the entry of local_preview."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/spool.rs, src/file_io.rs",
+   "depth": "not_read",
+   "note": "Outside this part of the pass."
+  },
+  {
+   "module": "LC32D-01",
+   "depth": "full",
+   "note": "set_profile_connected reopens the channels before it writes the state, and the state in memory changes last, so an error is seen as a reconnect again. The test aborts updates of channels and would fail with the old order."
+  },
+  {
+   "module": "LC32-01",
+   "depth": "full",
+   "note": "reason_to_hold and answers_what_arrived are used for a direct send, an upload and a queue pass. A read error keeps the text. The test covers the direct send and the queue pass; the upload path was read only."
+  },
+  {
+   "module": "SC32-001",
+   "depth": "full",
+   "note": "note_queue_pass starts the queue again only when nothing is left and no rest is asked for. The test asserts both cases."
+  },
+  {
+   "module": "ARCH32-001",
+   "depth": "full",
+   "note": "Same code as SC32-001."
+  },
+  {
+   "module": "ARCH31-002",
+   "depth": "full",
+   "note": "note_upload_end calls a_send_ended when an upload has settled."
+  },
+  {
+   "module": "LC31-01",
+   "depth": "full",
+   "note": "A refused answer is held with its text and with what answers it (hold_draft, hold_answer); resubmit refuses it."
+  },
+  {
+   "module": "LC31D-01",
+   "depth": "full",
+   "note": "The deferred Publish uses the same rule."
+  },
+  {
+   "module": "LC31D-02",
+   "depth": "full",
+   "note": "An error of hold_refused puts the profile into reconcile_due; the test covers it with a failing insert."
+  },
+  {
+   "module": "SC31-001",
+   "depth": "full",
+   "note": "apply_queue_outcomes holds the row through hold_refused."
+  },
+  {
+   "module": "LC30-01",
+   "depth": "partial",
+   "note": "move_to_held, resubmit_commit and accept_held carry the rowid; refuse_before_older is checked before and inside the transaction. Its tests were not read."
+  },
+  {
+   "module": "LC32-02",
+   "depth": "partial",
+   "note": "age_seconds takes the first 19 characters, so milliseconds do no harm. Its test was not read."
+  },
+  {
+   "module": "ARCH31-001",
+   "depth": "partial",
+   "note": "WAITING_OF_CHANNEL avoids the channel index as described. The query plan was not measured."
+  },
+  {
+   "module": "PQ-089",
+   "depth": "partial",
+   "note": "mark_refused errors put the profile into reconcile_due. The search for failed reads missed prepare_queue_entries: LC33D-02."
+  },
+  {
+   "module": "LC-005",
+   "depth": "partial",
+   "note": "A publish without an answer becomes uncertain and is scheduled for its receipt. The test exists; its body was not read."
+  },
+  {
+   "module": "LC-008",
+   "depth": "full",
+   "note": "The roster counts bindings with local_channel_id."
+  }
+ ],
+ "checks_run": [
+  "Static reading and text search only",
+  "The report was parsed as JSON and its keys and enum values were compared with schema.json"
+ ],
+ "limitations": [
+  "The product and its tests were not built or run, as the brief requires. Both findings are proven by code trace only.",
+  "Fixes outside the listed lines were not verified, among them LC-001 to LC-004, LC-006, LC-007, LC-009 to LC-012, LC28C-03, LC29C-01, LC30C-02, LC31B-01, LC31C-01, LC31C-04 and LC32C-01.",
+  "review-context/changes.diff and evidence.md were not read."
+ ],
+ "release_blockers": []
+}

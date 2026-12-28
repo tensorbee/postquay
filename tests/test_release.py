@@ -38,7 +38,7 @@ def fake_binary(directory: pathlib.Path) -> pathlib.Path:
 class DownloadSiteTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the site is published from Linux")
     def test_a_new_release_keeps_the_key_rotation(self):
-        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         clean = [line.strip() for line in workflow.splitlines() if "find public" in line]
         self.assertEqual(len(clean), 1)
         with tempfile.TemporaryDirectory() as temp:
@@ -46,9 +46,9 @@ class DownloadSiteTests(unittest.TestCase):
             pinned = stable.parent / "releases" / VERSION
             for folder in (stable, pinned):
                 folder.mkdir(parents=True)
-                (folder / "manifest.json").write_text("{}")
+                (folder / "manifest.json").write_text("{}", encoding="utf-8")
             for name in ("rotation.json", "rotation.json.sig", "old.tar.gz"):
-                (stable / name).write_text("{}")
+                (stable / name).write_text("{}", encoding="utf-8")
             subprocess.run(["sh", "-c", clean[0]], cwd=temp, check=True)
             left = sorted(path.name for path in stable.iterdir())
             self.assertEqual(left, ["rotation.json", "rotation.json.sig"])
@@ -57,7 +57,7 @@ class DownloadSiteTests(unittest.TestCase):
 
     def test_only_a_pushed_tag_is_published(self):
         # A manual run may be started on a tag as well, and is a rehearsal.
-        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("\n  push:\n    tags: ['v[0-9]*']\n  workflow_dispatch:\n", workflow)
         self.assertIn(
             "environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}",
@@ -68,7 +68,7 @@ class DownloadSiteTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "the site is published from Linux")
     def test_a_publication_that_stopped_after_the_push_can_go_on(self):
-        lines = (ROOT / ".github" / "workflows" / "release.yml").read_text().splitlines()
+        lines = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").splitlines()
         at = lines.index("      - name: Push to the download site") + 2
         script = []
         for line in lines[at:]:
@@ -81,7 +81,7 @@ class DownloadSiteTests(unittest.TestCase):
             release = temp / "site" / TARGET / "releases" / VERSION
             release.mkdir(parents=True)
             (temp / "public").mkdir()
-            (release / "manifest.json").write_text("{}")
+            (release / "manifest.json").write_text("{}", encoding="utf-8")
 
             def publish():
                 return subprocess.run(
@@ -100,17 +100,17 @@ class DownloadSiteTests(unittest.TestCase):
             stable = pathlib.Path(TARGET) / "stable" / "manifest.json"
             for site, seq in (("site", 2), ("public", 3)):
                 (temp / site / stable).parent.mkdir(parents=True, exist_ok=True)
-                (temp / site / stable).write_text(json.dumps({"release_seq": seq}))
+                (temp / site / stable).write_text(json.dumps({"release_seq": seq}), encoding="utf-8")
             shutil.rmtree(temp / "public" / TARGET / "releases")
             older = publish()
             self.assertEqual(older.returncode, 1, older.stdout)
             self.assertIn("a newer release", older.stderr)
-            kept = json.loads((temp / "public" / stable).read_text())
+            kept = json.loads((temp / "public" / stable).read_text(encoding="utf-8"))
             self.assertEqual(kept["release_seq"], 3)
-            (temp / "public" / stable).write_text(json.dumps({"release_seq": 1}))
+            (temp / "public" / stable).write_text(json.dumps({"release_seq": 1}), encoding="utf-8")
             newer = publish()
             self.assertEqual(newer.returncode, 0, newer.stderr)
-            (release / "manifest.json").write_text("another build")
+            (release / "manifest.json").write_text("another build", encoding="utf-8")
             other = publish()
             self.assertEqual(other.returncode, 1)
             self.assertIn("already published", other.stderr)
@@ -212,7 +212,7 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertFalse(result["signed"])
             for path in (temp / "out").rglob("*"):
                 if path.is_file():
-                    self.assertNotIn("PRIVATE KEY", path.read_text(errors="ignore"))
+                    self.assertNotIn("PRIVATE KEY", path.read_text(encoding="utf-8", errors="ignore"))
                     self.assertNotIn(path.name, {"id_ed25519", "id_rsa", "signing.key"})
 
     @unittest.skipIf(os.name == "nt", "Windows has no owner-only file mode")
@@ -255,9 +255,9 @@ class ReleaseScriptTests(unittest.TestCase):
             stable_signature = pathlib.Path(result["stable"]).with_name("stable.json.sig")
             self.assertEqual(signature.read_bytes(), stable_signature.read_bytes())
 
-            public_key = pathlib.Path(str(key) + ".pub").read_text().strip()
+            public_key = pathlib.Path(str(key) + ".pub").read_text(encoding="utf-8").strip()
             allowed = temp / "allowed_signers"
-            allowed.write_text(f"test-key {public_key}\n")
+            allowed.write_text(f"test-key {public_key}\n", encoding="utf-8")
             verified = subprocess.run(
                 [
                     "ssh-keygen",
@@ -305,7 +305,7 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(len(result["rotation"]), len(release.SUPPORTED_TARGETS))
             for path in map(pathlib.Path, result["rotation"]):
                 self.assertEqual(path.parent.name, "stable")
-                content = json.loads(path.read_text())
+                content = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual(content["rotation_seq"], 1)
                 self.assertEqual(content["revoke_keys"], [])
                 self.assertEqual(
@@ -358,7 +358,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 )
 
     def test_script_never_uses_the_network(self):
-        source = SCRIPT.read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
         for marker in ("urllib", "http.client", "socket", "requests", "https://", "http://"):
             self.assertNotIn(marker, source)
 

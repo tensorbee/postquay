@@ -1,0 +1,73 @@
+{
+ "summary": "Specialist pass 8c, client-side tests, scripts and workflows. One defect was proven: a test added on this branch reads UTF-8 documents with the platform's default encoding, so the blocking Windows job of the preview workflow fails, and the release workflow depends on that workflow. The earlier test fixes that were checked hold. About a third of the client test files were read in full; many were read in part or not at all, as the coverage list says.",
+ "findings": [
+  {
+   "id": "TESTB33-001",
+   "title": "A new test reads UTF-8 documents without naming the encoding, so the blocking Windows checks fail and no release can be built",
+   "category": "tests",
+   "location": "tests/test_deploy.py:123 (test_every_documented_restore_can_run); .github/workflows/preview.yml, job python-reference; .github/workflows/release.yml:15-18",
+   "evidence": "The test calls (ROOT / name).read_text() with no encoding on deploy/README.md, deploy/rollback.md, docs/digitalocean.md and docs/guide/operator-reference.html. The job python-reference runs 'python -m unittest discover -s tests -v' on windows-latest with Python 3.10 and 3.13. Both use the locale encoding, cp1252 on such a machine, unless UTF-8 mode is on. The workflow does not set PYTHONUTF8. The only continue-on-error in the workflows (preview.yml:44) is not in this job. The test has no Windows skip. Decoding the files as cp1252 here gave: docs/digitalocean.md cannot decode byte 0x90 at position 413; docs/guide/operator-reference.html cannot decode byte 0x90 at position 35296. The two deploy files decode.",
+   "reproduction": "1. Push the branch or open a pull request, so that preview.yml runs. 2. On windows-latest the job python-reference reaches test_every_documented_restore_can_run. 3. The subtests for docs/digitalocean.md and docs/guide/operator-reference.html raise UnicodeDecodeError and the job fails. Equivalent local check: python3 -c \"open('docs/digitalocean.md', encoding='cp1252').read()\".",
+   "root_cause": "Path.read_text() without an encoding uses the platform's default, while the documents are UTF-8 and contain characters whose bytes cp1252 does not define.",
+   "impact": "The preview workflow is red for every change. release.yml calls preview.yml as its job 'check', and 'build' needs 'check', so a pushed tag would build, sign and publish nothing until this is fixed. No user data is affected.",
+   "recommendation": "Use read_text(encoding=\"utf-8\") at this place, and for consistency at the other read_text calls in the file.",
+   "tradeoffs": "None of note. Skipping the test on Windows would also work but would hide the same mistake in later tests.",
+   "verification": "Run the file with PYTHONUTF8=0 on Windows with Python 3.10 and 3.13, or watch the python-reference job turn green. The failure was derived from the workflow and from decoding the files; the workflow itself was not run.",
+   "severity": "P2",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The tests that were read use disposable homes, synthetic keys and synthetic content; self_update.rs also redirects HOME for the installed program.",
+  "Most negative content checks that were read are preceded by proof that the content exists or that the screen has loaded.",
+  "Update tests interrupt a real updater at recorded phases and then check the link, the record, the replay floor and the queue.",
+  "The fixed waits that were read mostly precede a negative check that is backed by a journal or state check."
+ ],
+ "coverage": [
+  {"module": "TESTB31-001", "depth": "full", "note": "guide.rs strips runuser, leading variables and a path before postquay; a_command_that_does_not_exist_is_noticed has a case of each, and the deploy documents must give at least three commands. Holds."},
+  {"module": "TESTB32-001", "depth": "full", "note": "tui_retention.rs and the History test in tui.rs wait for 'local retention preview ready' before checking that no seeded content is shown. Holds."},
+  {"module": "TESTB32-002", "depth": "full", "note": "queue.rs shows that both operations are listed before it checks that no subject or body is. Holds."},
+  {"module": "TESTB32-003", "depth": "full", "note": "src/tui.rs what_follows_a_wide_name_stays_in_its_column compares every cell after the name with the same screen for a five-cell plain name, and requires at least one row. It would notice a wrong width. Holds."},
+  {"module": "TESTB32-004", "depth": "full", "note": "guide.rs checks commands in running text that carry an option, and needs_json refuses a missing --json. Holds."},
+  {"module": "C31-OPS-002", "depth": "partial", "note": "test_only_a_pushed_tag_is_published is present in the release tests and was read; the workflow was not run."},
+  {"module": "TESTB24-003", "depth": "partial", "note": "release.rs sets HOME for the programs it starts, in the part of the file that was read."},
+  {"module": "C31-OPS-001", "depth": "skimmed", "note": "Only seen that the named regression tests exist in src/legacy/adapter.rs and src/service.rs. The fix was not verified."},
+  {"module": "C32-OPS-001", "depth": "skimmed", "note": "Only seen that the named regression tests exist. The fix was not verified."},
+  {"module": "LC32C-01", "depth": "skimmed", "note": "Only seen that a_share_that_could_not_be_let_go_is_read_on exists. The fix was not verified."},
+  {"module": "WT32-01", "depth": "skimmed", "note": "Only seen that a_change_that_timed_out_is_uncertain exists. The fix was not verified."},
+  {"module": "tests/guide.rs, queue.rs, agent_contract.rs, agent_wait.rs, attachments.rs, cli.rs, onboard.rs, doctor.rs, tui_retention.rs, exit_s11.rs", "depth": "full", "note": "Read in full. Fixtures of agent_contract were read with long lines cut."},
+  {"module": "tests/support (mod, leak, scratch, skip, terminal, host, agent, proxy)", "depth": "full", "note": "Read in full."},
+  {"module": "tests/support/server.rs", "depth": "partial", "note": "Lines 1-250."},
+  {"module": "tests/self_update.rs", "depth": "partial", "note": "Read from line 240 to the end; not the first helpers."},
+  {"module": "tests/tui.rs", "depth": "partial", "note": "Read from line 1130 to the end."},
+  {"module": "tests/legacy_adapter.rs", "depth": "partial", "note": "Read from line 560 to the end."},
+  {"module": "tests/session.rs", "depth": "partial", "note": "Read from line 640 to the end."},
+  {"module": "tests/exit_s07.rs", "depth": "partial", "note": "Read from line 500 to the end."},
+  {"module": "tests/wake.rs, tui_lifecycle.rs, tui_coordination.rs, release.rs", "depth": "partial", "note": "Large parts read, not whole files."},
+  {"module": "tests/profiles.rs, credential_store.rs, attribution.rs, trim_job.rs", "depth": "partial", "note": "Selected ranges around waits and negative checks."},
+  {"module": "tests/exit_s09.rs, exit_s10.rs, local_trim.rs, operational_drills.rs, purge_job.rs, service.rs, tui_wake.rs, web.rs, detach.rs, backup.rs, installer.rs, leave.rs, skills.rs, auth.rs", "depth": "skimmed", "note": "Only short passages around some fixed waits and negative checks that a search found."},
+  {"module": "tests/exit_s08.rs, sync.rs, threads.rs, transitions.rs, claims.rs, cli_lifecycle.rs, cli_retention.rs, coordination.rs, deploy.rs, journal_schema.rs, legacy_cutover.rs, legacy_import.rs, legacy_inventory.rs, lifecycle.rs, lifecycle_admin.rs, native_macos.rs, release_reproduction.rs, restore_regression.rs, retention_eligibility.rs, retention_policy.rs, retirement_convergence.rs", "depth": "not_read", "note": "Not read, apart from lines that searches showed."},
+  {"module": "tests/server*.rs", "depth": "not_read", "note": "Taken to belong to the sibling pass on server tests."},
+  {"module": "tests/test_deploy.py, test_installer.py, test_pipe_install.py, test_preview.py, test_release.py", "depth": "full", "note": "Read in full."},
+  {"module": "scripts (verify, release, host_pilot, sprint_workflow, sync_agent_skills, test_sprint_workflow, test_sync_agent_skills)", "depth": "full", "note": "Read in full."},
+  {"module": "scripts/test_host_pilot.py", "depth": "skimmed", "note": "About the first 60 lines."},
+  {"module": "tests/linux_reboot/test_linux_reboot.py", "depth": "not_read", "note": "Effectively not read."},
+  {"module": ".github/workflows/preview.yml, release.yml", "depth": "full", "note": "Read in full."}
+ ],
+ "checks_run": [
+  "Read-only searches and reading in the checkout.",
+  "python3 -I one-liner that decodes four documents as cp1252: docs/digitalocean.md and docs/guide/operator-reference.html fail, deploy/README.md and deploy/rollback.md pass.",
+  "Compared the local schema maximum in scripts/release.py with SCHEMA_VERSION in src/journal.rs: both are 20."
+ ],
+ "limitations": [
+  "The product, its tests and the workflows were not built or run, as the brief requires. Whether other Python tests also fail on Windows is not known.",
+  "A large part of the client tests was read in part or not at all; see coverage. No statement is made about those parts.",
+  "The fixes of C31-OPS-001, C32-OPS-001, LC32C-01 and WT32-01 were not verified in this pass."
+ ],
+ "release_blockers": [
+  "TESTB33-001: the release workflow needs the preview checks, and their Windows Python job fails."
+ ]
+}

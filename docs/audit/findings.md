@@ -1137,7 +1137,7 @@ A review of `1a17399` in all eight areas by Claude subagents. The reports are in
 | SC29-001 | P2 | The same gap, found from the side of the sync client, with three ways to reach it | sync client | independently verified | fixed with ARCH29-001 |
 | 4SS29-001 | P4 | A web link that waited behind the sign-out of its computer was still made | server security | independently verified | the link needs an access token that is still good when it is written; `a_link_from_the_command_line_opens_a_view_only_session_once` |
 | C29-OPS-001 | P3 | A `service start` that waited for the lock could start the program that an uninstall had just removed | operations | independently verified | it looks for its program before and after it takes the lock; `a_start_that_waited_does_not_outlive_an_uninstall` |
-| CLI29-001 | P4 | CLI28-002 was incomplete: a stopping service that closed the line without an answer counted as running | CLI and agents | fixed pending review | an empty answer is a broken connection; `a_line_closed_without_an_answer_is_a_broken_one` |
+| CLI29-001 | P4 | CLI28-002 was incomplete: a stopping service that closed the line without an answer counted as running | CLI and agents | independently verified | an empty answer is a broken connection; `a_line_closed_without_an_answer_is_a_broken_one` |
 | CLI29-002 | P4 | The operator reference showed server commands without the user they must run as | CLI and agents | independently verified | the reference says it; text only, no test |
 | WT29-01 | P3 | Choosing another channel with the keyboard dropped the focus | web and TUI | independently verified | it stays on the link that was used; `the keyboard stays on the channel link that was used` |
 | WT29-02 | P4 | The join page sent a person to an administrator who could not help | web and TUI | independently verified | it names whoever runs the server and the command; `a used join link names somebody who can help` |
@@ -1153,7 +1153,7 @@ A review of `01505db` in all eight areas by Claude subagents. The reports are in
 
 | ID | Severity | What was wrong | Source | Status | Fix and test |
 |---|---|---|---|---|---|
-| LC30-01 | P3 | ARCH29-001 was incomplete: a message lost its place in the queue when it was set aside or resubmitted, so an answer could go out before what it answers, be refused and lose its text | local core | fixed pending review | a message keeps one place in both tables until it is sent, what answers a held message is held with it or refused, and held ones of a conversation go back oldest first; `a_message_keeps_its_place_until_it_is_sent`, `what_stands_behind_a_held_message_is_not_sent` |
+| LC30-01 | P3 | ARCH29-001 was incomplete: a message lost its place in the queue when it was set aside or resubmitted, so an answer could go out before what it answers, be refused and lose its text | local core | independently verified | a message keeps one place in both tables until it is sent, what answers a held message is held with it or refused, and held ones of a conversation go back oldest first; `a_message_keeps_its_place_until_it_is_sent`, `what_stands_behind_a_held_message_is_not_sent` |
 | LC30B-01 | P3 | A local cleanup removed an open question to an agent when the start of its conversation cannot be read here | local core | independently verified | an answer never counts as a message that stands alone; `resolved_and_standalone_status_are_eligible_but_open_work_is_not` |
 | LC30C-01 | P4 | LC29C-04 was incomplete: a failed read at the start of the service left messages of an old share unsent until the next start | local core | independently verified | what the service has to go on with is read when it starts, and without it the start fails with the reason; `a_message_of_an_old_share_survives_a_failed_read`. The same now holds for profiles, waiting messages, claims and effects |
 | LC30C-02 | P4 | A failed read of the journal gave up a message and its files after a broken upload | local core | fixed pending review | it waits for the journal; `an_upload_waits_for_a_journal_that_cannot_be_written` |
@@ -1179,27 +1179,27 @@ A review of `d4f3400` in all eight areas by Claude subagents. The reports are in
 | LC31-02 | P4 | `queue resubmit` could set a message aside that was being sent just then | local core | independently verified | it answers `being_sent`, before and after the question to the server; `a_message_on_its_way_cannot_be_discarded` |
 | LC31B-01 | P4 | The same failed read later deleted the file | local core | fixed pending review | fixed with LC31C-01; a corrupt file goes only after its new download is written down |
 | LC31B-02 | P4 | No test that a detach keeps the downloaded files unless asked | local core | independently verified | tests/detach.rs looks for the file after the service ended |
-| LC31C-01 | P4 | One failed read of the journal marked a good file as missing | local core | fixed pending review | the command answers that it could not look; `a_file_that_was_not_looked_at_is_not_missing` |
+| LC31C-01 | P4 | One failed read of the journal marked a good file as missing | local core | independently verified | the command answers that it could not look; `a_file_that_was_not_looked_at_is_not_missing` |
 | LC31C-02 | P4 | What became of a message to the old share was lost when it could not be written | local core | independently verified | it is kept and written later, in its order; `a_message_of_an_old_share_survives_a_failed_read` |
 | LC31C-03 | P4 | `import-delta` reported success although the cutover had not moved on | local core | independently verified | the error is answered and the step can be repeated; tests/legacy_cutover.rs |
 | LC31C-04 | P4 | An old share was detached in separate steps | local core | fixed pending review | one transaction; `a_share_is_detached_in_one_step` |
 | LC31C-05 | P4 | No test that parity and activation wait for an import | local core | independently verified | `a_cutover_step_waits_for_a_running_import` |
-| LC31D-01 | P4 | The same gap, for a send that waits for its answer | local core | fixed pending review | fixed with LC31-01 |
+| LC31D-01 | P4 | The same gap, for a send that waits for its answer | local core | independently verified | fixed with LC31-01 |
 | LC31D-02 | P4 | A refused send that could not be set aside was not looked at again | local core | fixed pending review | the queue looks again; `a_refused_answer_is_set_aside_with_its_text` |
 | SC31-001 | P3 | The same gap, for a queued answer | sync client | fixed pending review | fixed with LC31-01 |
 | SC31-002 | P3 | What stood behind a message that was set aside waited for the next event | sync client | independently verified | the queue looks again after a second; `what_stands_behind_a_held_message_is_not_sent` |
 | 3SM31-01 | P3 | With 200 channels nobody could join an existing one by its name | server messaging | independently verified | the name is looked up before the limit; `the_simple_bounds_apply_to_creation_and_joining` |
 | C31-OPS-001 | P4 | The status of an old share forgot a lasting problem after an own message | operations | fixed pending review | it is told again; `a_peer_folder_that_cannot_be_read_is_reported_once`, `a_folder_that_can_be_read_again_is_no_problem_any_more` |
 | C31-OPS-002 | P4 | A manual run of the release workflow on a tag published | operations | independently verified | only a pushed tag does; `test_only_a_pushed_tag_is_published` |
-| CLI31-001 | P2 | A coordinator that an administrator had named, or whose computer slept, could not release the role | CLI and agents | fixed pending review | the release takes a lease up first; `a_holder_without_a_lease_can_release_the_role`, `the_view_covers_every_agent_the_account_runs` |
+| CLI31-001 | P2 | A coordinator that an administrator had named, or whose computer slept, could not release the role | CLI and agents | independently verified | the release takes a lease up first; `a_holder_without_a_lease_can_release_the_role`, `the_view_covers_every_agent_the_account_runs` |
 | CLI31-002 | P4 | A service that ended in the middle of a command gave `io_error` without the operation ID | CLI and agents | independently verified | the command answers as after a timeout, with the ID; `a_line_closed_without_an_answer_is_a_broken_one` |
 | WT31-01 | P3 | The terminal showed a change that got no answer as a plain failure | web and TUI | independently verified | it is uncertain, and what only reads is not; `a_change_that_timed_out_is_uncertain` |
-| ARCH31-001 | P3 | Every answer read all messages ever sent in its channel | architecture | fixed pending review | the few that wait are found by their index; `what_waits_is_found_without_reading_what_was_sent` |
-| ARCH31-002 | P4 | An answer behind an upload waited up to 30 seconds after its end | architecture | fixed pending review | the end of the upload starts the queue; `a_queue_pass_keeps_the_order_of_a_conversation` |
+| ARCH31-001 | P3 | Every answer read all messages ever sent in its channel | architecture | independently verified | the few that wait are found by their index; `what_waits_is_found_without_reading_what_was_sent` |
+| ARCH31-002 | P4 | An answer behind an upload waited up to 30 seconds after its end | architecture | independently verified | the end of the upload starts the queue; `a_queue_pass_keeps_the_order_of_a_conversation` |
 | ARCH31-003 | P4 | Uploads that wait cost three reads in every round | architecture | independently verified | what is in memory is looked at first; no test of its own |
 | ARCH31-004 | P4 | The same gap, for the text of the refusal | architecture | independently verified | fixed with LC31-01; the refusal says what discarding means |
-| TESTA31-01 | P4 | The web test of turning a key off never looked at the request | architecture | fixed pending review | it does, also for signing a computer out and removing a person; web/src/pages/pages.test.tsx |
-| TESTB31-001 | P4 | The check of the documents skipped commands with a variable or a path in front, and the deploy documents | architecture | fixed pending review | it reads them; `a_command_that_does_not_exist_is_noticed` |
+| TESTA31-01 | P4 | The web test of turning a key off never looked at the request | architecture | independently verified | it does, also for signing a computer out and removing a person; web/src/pages/pages.test.tsx |
+| TESTB31-001 | P4 | The check of the documents skipped commands with a variable or a path in front, and the deploy documents | architecture | independently verified | it reads them; `a_command_that_does_not_exist_is_noticed` |
 
 ## Cycle 32
 
@@ -1213,12 +1213,32 @@ A review of `f543a7c` in all eight areas by Claude subagents. The reports are in
 | LC32D-01 | P4 | A reconnect that could not be written was not seen again, so the queue waited for the next outage | local core | fixed pending review | what can fail is done first; `a_reconnect_that_cannot_be_written_is_seen_again` |
 | SC32-001 | P3 | ARCH31-002 went too far: while a message waited behind an upload, the queue skipped its rest and asked an overloaded server again at once | sync client | fixed pending review | a pass that leaves something keeps to its time; `a_queue_pass_keeps_the_order_of_a_conversation` |
 | C32-OPS-001 | P4 | C31-OPS-001 was incomplete: the status forgot a message of the old share that was refused for its files or its ID | operations | fixed pending review | the adapter keeps what the service refused and tells it again; `a_peer_folder_that_cannot_be_read_is_reported_once`, `a_delivery_from_a_share_leaves_room_for_other_files` |
-| CLI32-001 | P4 | The help of `agent wait` left out `position_lost` | CLI and agents | fixed pending review | added; text only |
+| CLI32-001 | P4 | The help of `agent wait` left out `position_lost` | CLI and agents | independently verified | added; text only |
 | WT32-01 | P4 | A rollback preview in the terminal first finishes an update that was cut off, and Q left in the middle of it | web and TUI | fixed pending review | Q waits for it; `a_change_that_timed_out_is_uncertain` |
 | ARCH32-001 | P3 | The same | architecture | fixed pending review | fixed with SC32-001 |
-| TESTA32-01 | P4 | No test sent a purge request under a legal hold | architecture | fixed pending review | `legal_hold_and_second_approver_refuse_the_request_without_writing` does |
-| TESTA32-02 | P4 | The web tests of a role change never looked at the role | architecture | fixed pending review | they do; web/src/pages/pages.test.tsx |
-| TESTB32-001 | P4 | The test of the history view could look before the preview was there | architecture | fixed pending review | it waits for it |
-| TESTB32-002 | P4 | The test that a queue listing has no content did not show that the messages are listed | architecture | fixed pending review | it does, and looks for the subject; tests/queue.rs |
-| TESTB32-003 | P4 | The test of wide channel names could not notice a wrong width | architecture | fixed pending review | `what_follows_a_wide_name_stays_in_its_column` compares every cell |
-| TESTB32-004 | P4 | Commands in the running text of the documents were not checked, and the help left out `--json` for nine commands | architecture | fixed pending review | they are checked; the help names it, and six commands in the documents that lacked it were corrected |
+| TESTA32-01 | P4 | No test sent a purge request under a legal hold | architecture | independently verified | `legal_hold_and_second_approver_refuse_the_request_without_writing` does |
+| TESTA32-02 | P4 | The web tests of a role change never looked at the role | architecture | independently verified | they do; web/src/pages/pages.test.tsx |
+| TESTB32-001 | P4 | The test of the history view could look before the preview was there | architecture | independently verified | it waits for it |
+| TESTB32-002 | P4 | The test that a queue listing has no content did not show that the messages are listed | architecture | independently verified | it does, and looks for the subject; tests/queue.rs |
+| TESTB32-003 | P4 | The test of wide channel names could not notice a wrong width | architecture | independently verified | `what_follows_a_wide_name_stays_in_its_column` compares every cell |
+| TESTB32-004 | P4 | Commands in the running text of the documents were not checked, and the help left out `--json` for nine commands | architecture | independently verified | they are checked; the help names it, and six commands in the documents that lacked it were corrected |
+
+## Cycle 33
+
+A review of `4965ff4` in all eight areas by Claude subagents. The reports are in [cycles/33](cycles/33).
+
+| ID | Severity | What was wrong | Source | Status | Fix and test |
+|---|---|---|---|---|---|
+| LC33-01 | P4 | When the part of the service that takes calls failed, the service ended without an error, so nothing started it again | local core | fixed pending review | the error is told and the program fails; `a_listener_that_ends_by_itself_says_why` proves the reason, not the exit |
+| LC33C-01 | P4 | LC32C-01 was incomplete: a cutover freeze or export that could not write down the stop left the old share unread while its channel counted as running | local core | fixed pending review | both use the same step as detach and stop; `a_share_that_could_not_be_let_go_is_read_on`, `an_export_that_cannot_stop_the_share_leaves_it_running` |
+| LC33D-01 | P4 | News of a channel was lost when the journal could not be read at that moment | local core | fixed pending review | the channels of that server are asked as soon as it can be read; `a_hint_for_the_servers_channel_id_schedules_the_local_channel` |
+| LC33D-02 | P4 | A queue pass took a channel whose state could not be read for a stopped one and left its messages | local core | fixed pending review | they wait for the next pass; `a_queued_message_whose_channel_cannot_be_read_waits` |
+| SC33-001 | P3 | LC32-01 was incomplete: after a restore of the server an answer to a message that the server had lost was failed and its text deleted | sync client | fixed pending review | the server says whether it has the message (`reason: not_answerable`); without that word the text is kept; the guess of LC32-01 is gone; `an_answer_that_is_refused_for_its_kind_is_not_set_aside`, `enforces_the_kind_parent_and_actor_table_inside_the_commit`, tests/server_messages.rs |
+| C33-OPS-001 | P4 | A role that could not be read counted as no role, so a message was left out of an old share without a word | operations | fixed pending review | the error is passed on and the message tried again; `pending_publish_jobs_carry_the_role_and_spool_paths` |
+| CLI33-001 | P4 | A command whose output was cut short, as by `head`, ended with a crash text | CLI and agents | fixed pending review | it ends as it would have; `a_reader_that_leaves_early_is_no_crash` |
+| WT33-01 | P4 | The link of a person who was turned off was shown as one that could not be checked, with a Try again | web and TUI | fixed pending review | it is shown as refused, with what to do; web/src/pages/pages.test.tsx |
+| WT33-02 | P4 | A local clean-up that ended after the server preview was asked for left a loading line on the History view | web and TUI | fixed pending review | it leaves the server view alone; `a_local_apply_leaves_the_server_view_alone` |
+| ARCH33-001 | P3 | While the journal could not be written, the queue asked the server about the same messages without a pause | architecture | fixed pending review | it rests for 30 seconds; `a_pass_whose_result_cannot_be_written_rests` |
+| ARCH33-002 | P4 | SC32-001 was incomplete: a pass that also ran out of time forgot the rest | architecture | fixed pending review | the longer wait counts; `a_passing_failure_keeps_a_queued_message_for_the_next_pass` |
+| TESTA33-01 | P4 | An exit test looked for the invitation secret in the wrong journal | architecture | fixed pending review | it looks in both journals and in the output of the join; tests/exit_s09.rs |
+| TESTB33-001 | P2 | A test read documents without naming the encoding, so it would fail on Windows and stop every release | architecture | fixed pending review | UTF-8 is named in all Python files; tests/test_portable.py checks that. Not run on Windows |

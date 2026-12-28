@@ -1,0 +1,59 @@
+{
+ "summary": "Server identity, authorisation and data deletion were reviewed by reading. No finding that needs a change was proven. The three test fixes still pending in or next to this area (TESTA32-01, TESTA32-02, TESTA31-01) are in place, and by reading each would fail if the behaviour it covers were removed. Nothing was built or run, and some neighbouring routes were not read or only in part; see coverage and limitations.",
+ "findings": [],
+ "strengths": [
+  "Tenant checks are made again inside the immediate writer transaction, not only in the extractor.",
+  "Purge, trim and standing policies check administrator rights, legal hold, typed phrase and the person's approval in the transaction that starts the deletion.",
+  "Purge and trim jobs resume from checkpoints, and a legal hold also stops a purge that was already requested, up to the end of deleting.",
+  "The blob sweep reads backup leases before planning and again before deleting, and treats an unreadable lease folder as a running backup.",
+  "Open downloads and WebSockets check the token or browser session, device grant and memberships again while they run.",
+  "The web app shows message text as React text, removes one-use codes from the address bar, and does not act for a person whom another tab signed in."
+ ],
+ "coverage": [
+  {"module": "TESTA32-01", "depth": "full", "note": "tests/server_purge.rs:678 makes the preview without a hold, restarts with legal_hold = true, sends the purge, and expects 409 legal_hold and phase archived. The restore deadline is already past, so without the guard in purge::request the answer would not be legal_hold. The test can fail."},
+  {"module": "TESTA32-02", "depth": "full", "note": "pages.test.tsx compares the bodies sent: role member at line 639 and role admin at line 857."},
+  {"module": "TESTA31-01", "depth": "full", "note": "pages.test.tsx checks that DELETE for the key, computer and person is not sent before the confirmation and is sent after it."},
+  {"module": "4SS28-001", "depth": "full", "note": "agents::assign ignores devices of platform web; assign_transfers_access_and_ends_sessions sets the platform to web and expects NoEligibleDevice."},
+  {"module": "4SS27-001", "depth": "partial", "note": "client::validate_origin allows only letters, digits, dot, dash and underscore in a host name. The body of its test was not read."},
+  {"module": "4SS25-001", "depth": "partial", "note": "lifecycle::computers leaves out platform web; one query serves lifecycle and retention. Test not read."},
+  {"module": "4SS26-001", "depth": "partial", "note": "parse_exchange refuses platform web. Test not read."},
+  {"module": "4SS28-002", "depth": "partial", "note": "The last line and last entry of X-Forwarded-For is used. Test not read."},
+  {"module": "4SS29-001", "depth": "partial", "note": "create_link checks the access token inside the transaction. Test not read."},
+  {"module": "4SS23-001 / 4SS24-001", "depth": "partial", "note": "purge::step returns Held under a legal hold. The sweep leaves stage files and unrecorded files of a channel with an unfinished purge alone, and skips recorded blobs of a purging channel. Tests not read."},
+  {"module": "WT25-01", "depth": "partial", "note": "The server computes expired, and the approval page uses it. Test not read."},
+  {"module": "3SM30-01", "depth": "partial", "note": "Unknown leases count as one backup in both previews. Test not read."},
+  {"module": "3SM31-01", "depth": "partial", "note": "The channel name is looked up before the channel limit. Test not read."},
+  {"module": "PQ-012", "depth": "partial", "note": "complete_through_revision is capped by the published revision. Test not read."},
+  {"module": "PQ-025 / PQ-026 / PQ-027", "depth": "partial", "note": "Every candidate is counted; an unreadable file is an error; the session is looked up again and the challenge is tied to it. Tests not read."},
+  {"module": "src/server/web (mod, sessions, passwords, passkeys, api)", "depth": "full", "note": "Product code read: cookies, CSRF and origin checks, limits, recent sign-in, session replacement, passkeys and passwords. Most unit tests not read."},
+  {"module": "src/server/auth", "depth": "full", "note": "Product code of tokens, extractor, config and mod read."},
+  {"module": "src/server/{people,approvals,invitations,account_leave,limiter,membership,http}.rs", "depth": "full", "note": "Product code read."},
+  {"module": "src/server/tenancy.rs", "depth": "full", "note": "Product code read. add_member accepts any account ID on the server. That needs an unguessable ID, and one account in several organisations is supported, so it is not reported."},
+  {"module": "src/server/lifecycle.rs", "depth": "full", "note": "Product code read."},
+  {"module": "src/server/purge.rs", "depth": "full", "note": "Product code read. Retention state, previews and policies go with the channel by foreign key; audit rows and purge approvals stay and have no message text."},
+  {"module": "src/server/retention.rs", "depth": "partial", "note": "Product code read except about lines 3450-3500: preview, trim, cancel, feed, policy change, scheduler and worker."},
+  {"module": "src/server/{config,context}.rs", "depth": "full", "note": "Product code read."},
+  {"module": "src/server/error.rs", "depth": "partial", "note": "Codes, status values and most descriptions read; the rest of the descriptions and the response bodies were cut off."},
+  {"module": "src/server/mod.rs", "depth": "partial", "note": "State, start order, pending deletions, sweep and scheduler read; the end of shutdown not read."},
+  {"module": "src/server/fs.rs", "depth": "partial", "note": "Data directory, lock and database checks read; the later inspection helpers not read."},
+  {"module": "src/server/uploads.rs", "depth": "partial", "note": "Leases, sweep and recheck_stream read; reservation, commit and publish of uploads not read."},
+  {"module": "src/server/{stream,sync}.rs", "depth": "full", "note": "Product code read for authorisation and visibility."},
+  {"module": "src/server/{sessions,agents,messages,roster}.rs", "depth": "partial", "note": "Only the authorisation parts of create_session, patch_device_label, assign and publish, and the start of roster."},
+  {"module": "src/server/routes/{admin,invitations,org,messages,retention}.rs", "depth": "full", "note": "Handlers and parsers read."},
+  {"module": "src/server/routes/{uploads,channels,sessions,lifecycle,transitions}.rs", "depth": "partial", "note": "Most handlers read. Not read: uploads.rs 470-560, the ends of channels.rs and lifecycle.rs, and the handlers of transitions.rs."},
+  {"module": "src/server/routes/{claims,coordination}.rs", "depth": "not_read", "note": "Not reviewed."},
+  {"module": "src/server/schema 012-018", "depth": "full", "note": "Read for foreign keys and delete triggers."},
+  {"module": "web/src sign-in and message text", "depth": "full", "note": "api, session, live, passkeys, approvals, router, threads, utils, clipboard, main, all pages, and the password, recent-sign-in, link and copy components. confirm, layout and ui components not read."}
+ ],
+ "checks_run": [
+  "Read and searched the source with sed, awk, grep, cat, find and wc",
+  "Searched web/src for raw HTML, window.open and browser storage: no match",
+  "Parsed this report as JSON after writing it"
+ ],
+ "limitations": [
+  "Nothing was built, run or tested, as the brief requires. Whether a test can fail was judged by reading.",
+  "For most earlier fixes only the current code was checked, not the regression test, as each coverage entry says. Earlier ids in this area that are not listed were not checked again one by one.",
+  "Dependencies were not checked against advisories, because the network was not allowed."
+ ],
+ "release_blockers": []
+}

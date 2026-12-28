@@ -94,6 +94,9 @@ pub enum AuthError {
     /// The reply target is unknown, not a question addressed to the sender, or
     /// belongs to another thread.
     InvalidParent,
+    /// The same for a reply target that the caller can read. A client that kept
+    /// the reply in its queue then knows that it can never be sent.
+    NotAnswerable,
     /// The message kind is not one of the six documented kinds.
     InvalidKind,
     /// The caller may not acknowledge, answer, clarify or resolve this thread:
@@ -275,7 +278,7 @@ impl AuthError {
             Self::OperationConflict => "operation_conflict",
             Self::StaleGeneration => "stale_generation",
             Self::InvalidRecipient => "invalid_recipient",
-            Self::InvalidParent => "invalid_parent",
+            Self::InvalidParent | Self::NotAnswerable => "invalid_parent",
             Self::InvalidKind => "invalid_kind",
             Self::NotRequester => "not_requester",
             Self::ThreadResolved => "thread_resolved",
@@ -347,6 +350,7 @@ impl AuthError {
             | Self::InvalidName
             | Self::InvalidRecipient
             | Self::InvalidParent
+            | Self::NotAnswerable
             | Self::InvalidKind
             | Self::WeakPassword
             | Self::MessageTooLarge => StatusCode::BAD_REQUEST,
@@ -510,7 +514,7 @@ impl AuthError {
             Self::InvalidRecipient => {
                 "The addressed agent is unknown, retired, inactive or the sender."
             }
-            Self::InvalidParent => {
+            Self::InvalidParent | Self::NotAnswerable => {
                 "The reply target is unknown, not a question addressed to the sender, or in another thread."
             }
             Self::InvalidKind => "The message kind is not one of the six documented kinds.",
@@ -686,6 +690,9 @@ impl IntoResponse for AuthError {
             } => {
                 body["holder_agent_id"] = json!(holder_agent_id);
                 body["revision"] = json!(revision);
+            }
+            Self::NotAnswerable => {
+                body["reason"] = json!(crate::threads::NOT_ANSWERABLE);
             }
             Self::StalePreview { reason } | Self::ProposalClosed { reason } => {
                 body["reason"] = json!(reason);
@@ -949,6 +956,7 @@ mod tests {
             AuthError::StaleGeneration,
             AuthError::InvalidRecipient,
             AuthError::InvalidParent,
+            AuthError::NotAnswerable,
             AuthError::InvalidKind,
             AuthError::NotRequester,
             AuthError::ThreadResolved,

@@ -13,6 +13,8 @@
 
 pub const QUESTION: &str = "question";
 pub const CLARIFICATION: &str = "clarification";
+/// Goes with `invalid_parent` when the message is there but takes no such reply.
+pub const NOT_ANSWERABLE: &str = "not_answerable";
 pub const ACK: &str = "ack";
 pub const ANSWER: &str = "answer";
 pub const RESOLUTION: &str = "resolution";

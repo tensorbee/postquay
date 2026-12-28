@@ -1,0 +1,238 @@
+{
+ "summary": "The structure is sound: one thread owns the journal, network and file work run on bounded threads or per-profile workers, and the queue fixes of cycles 31 and 32 are mostly right. Two retry paths of the queue still have no rest: one when the local journal cannot be written (P3), one when a pass reaches its time limit while the server is failing (P4). Neither loses messages. This is a code reading of the central paths, not of the whole area; nothing was run.",
+ "findings": [
+  {
+   "id": "ARCH33-001",
+   "title": "While the local journal cannot be written, a queue pass repeats itself without any rest and asks the server again for every waiting message (LC6-01 repeated the failed pass at once)",
+   "category": "resource lifecycle / retry loop",
+   "location": "src/service.rs:17165 and src/service.rs:17187 (resolve_deferred, DeferredKind::QueueReconcile); src/service.rs:21503 background_queue_reconcile",
+   "evidence": "Both error branches of a finished queue pass do `sync_runtime.reconcile_due.insert(profile_id)` and return. `reconcile_due` has no time: background_queue_reconcile takes it in the next round of daemon_loop (10 ms while work is pending, 100 ms otherwise). The rows are still queued or uncertain because the write failed, so the same pass is submitted again. The worker does GET /v1/operations for each row (workers.rs fetch_operation). The first branch is reached even when nothing in the queue changed, because set_profile_connected writes the profile row on every Connected report. In that branch note_queue_pass is not called, so a rest that the pass asked for (`again`) is lost as well. Other local failures in the same function use reconcile_soon (30 s), whose comment says 'Nothing else brings back a pass that failed on this side'.",
+   "reproduction": "1. Remote profile connected, at least one queued or uncertain message without files, channel checks done. 2. The disk of the journal is full, so UPDATE fails while reads work. 3. A pass runs and its report arrives. 4. apply_worker_status_guarded, or apply_queue_outcomes, returns an error; the profile becomes due. 5. The next round submits the same pass. This repeats for as long as the disk is full. No guard was found: expire_queued errors are ignored, purge_checked and retirement_applied stay set, the in-memory profile status stays connected and Room only limits parallel jobs.",
+   "root_cause": "A failure to write locally is treated like new work that is due now, not like a failed pass that needs a rest.",
+   "impact": "Continuous requests to the server (one lookup per waiting message, pass after pass, limited only by the round trip), a service that never goes idle, and other work of the profile queued behind the passes, during a fault that can last for hours. No message is lost: a receipt is found before anything is sent again.",
+   "recommendation": "Use sync_runtime.reconcile_soon(&profile_id) in both branches, and keep a longer rest from `again` if the pass asked for one.",
+   "tradeoffs": "After a single failed write the queue is settled up to 30 s later instead of at once.",
+   "verification": "Unit test with a trigger that aborts UPDATE on profiles, and one on outbox: finish a QueueReconcile job, assert that reconcile_due does not contain the profile and reconcile_later does.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "ARCH33-002",
+   "title": "A queue pass that reaches its 10 seconds forgets that the server asked for a rest and starts again at once (SC32-001 / ARCH32-001 incomplete)",
+   "category": "performance / backoff",
+   "location": "src/workers.rs:4884-4886 and src/workers.rs:5067-5069 (queue_pass)",
+   "evidence": "Passing failures of a lookup or of a session set `passing`, and the loop goes on with the next row; only a refused or unanswered publish sets `again` to QUEUE_BACKOFF. When the limit is reached `again` becomes Some(Duration::ZERO). The result is `again.or(passing.then_some(QUEUE_BACKOFF))`, so ZERO wins over the rest. note_queue_pass then stores reconcile_later = now + 0 and the next round starts the same pass from the first row. Passing failures with a server code (internal_error, queue_full) and InvalidResponse do not set blocked.unreachable, so nothing else ends the pass.",
+   "reproduction": "1. More than 100 messages wait and the round trip to the server is about 100 ms. 2. The server answers each receipt lookup with its own 500 internal_error. 3. Each row costs one request and stays; after 10 s the limit is reached with passing = true. 4. queue_pass returns again = ZERO and the next pass begins at once, for as long as the server has the fault. With few or fast rows the same fault correctly gives a rest of 30 s, which is all that a_passing_failure_keeps_a_queued_message_for_the_next_pass checks.",
+   "root_cause": "The limit in time and the rest for a server in trouble share one variable, and the shorter one has precedence.",
+   "impact": "A server that is already failing gets an unbroken stream of requests from each computer with a long queue, which is the case the rest exists for. Other jobs of the profile get a turn only between passes. No message is lost.",
+   "recommendation": "Let the rest win: when `passing` is set, return QUEUE_BACKOFF also if the limit was reached.",
+   "tradeoffs": "If only one row had a passing failure, the untouched rest of a long queue waits 30 s. If that matters, rest only when no row of the pass was settled.",
+   "verification": "Extend a_passing_failure_keeps_a_queued_message_for_the_next_pass with limit = Duration::ZERO and a lookup that answers internal_error: the first row is asked, and the returned time must be QUEUE_BACKOFF.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The service thread is the only journal writer; slow clients, network calls, credential stores and file copies have other threads.",
+  "Background work has limits for each profile and in all, and leaves places for commands.",
+  "Uploads, downloads and long histories do not queue with the other work of a profile.",
+  "Live hints are only wake-ups; a slow subscriber is closed and catches up from the durable feed.",
+  "The query for waiting messages has a test of its query plan."
+ ],
+ "coverage": [
+  {
+   "module": "SC32-001",
+   "depth": "full",
+   "note": "Incomplete, see ARCH33-002. note_queue_pass itself is right: held-back work starts the queue only when nothing is left and no rest was asked for, and the test checks both cases. A pass that ends by its time limit still returns no rest."
+  },
+  {
+   "module": "ARCH32-001",
+   "depth": "full",
+   "note": "Same as SC32-001."
+  },
+  {
+   "module": "LC6-01",
+   "depth": "partial",
+   "note": "The channel is freed and failed passes are repeated, but a pass whose result cannot be written is repeated without a rest, see ARCH33-001. The named test covers only the branch that rests."
+  },
+  {
+   "module": "ARCH31-001",
+   "depth": "full",
+   "note": "WAITING_OF_CHANNEL uses the state index (outbox_due); the test checks the query plan and would fail without the '+'."
+  },
+  {
+   "module": "ARCH31-002",
+   "depth": "full",
+   "note": "A settled upload calls a_send_ended through note_upload_end; hold_back keeps the 30 s fallback."
+  },
+  {
+   "module": "ARCH31-003",
+   "depth": "full",
+   "note": "resume_uploads looks at the retry time and was_behind in memory before it reads the journal. No test of its own, as stated."
+  },
+  {
+   "module": "ARCH30-001",
+   "depth": "full",
+   "note": "The rest is looked at before the queue is read, and is_behind reads at most once a second per upload."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "full",
+   "note": "A pass ends after 10 s or after one unanswered send; the rest after the time limit is the subject of ARCH33-002."
+  },
+  {
+   "module": "LC32-01",
+   "depth": "full",
+   "note": "answers_what_arrived is used by the queue, by direct sends and by uploads; a failed read keeps the text."
+  },
+  {
+   "module": "LC32C-01",
+   "depth": "partial",
+   "note": "stop_legacy_share stops, writes in one transaction and starts again on an error; channel_start falls back to start_when_ready. The cutover freeze and the rollback export do not use it: if their stop cannot be written the channel still counts as running, but the answer tells the person that it is stopped and to run channel start, so this is not reported."
+  },
+  {
+   "module": "LC32D-01",
+   "depth": "full",
+   "note": "reopen_profile_channels comes first and the in-memory status changes last; the test fails if that order is reversed."
+  },
+  {
+   "module": "C32-OPS-001",
+   "depth": "full",
+   "note": "The adapter keeps refused messages and tells them again after an own or a peer message."
+  },
+  {
+   "module": "ARCH5-001",
+   "depth": "full",
+   "note": "Answers beyond 32 slow clients wait for a thread and are never written by the service thread; open commands are limited to 128."
+  },
+  {
+   "module": "ARCH5-005",
+   "depth": "full",
+   "note": "bench.py looks for the message it sent, counts late ones apart and stops when a send fails."
+  },
+  {
+   "module": "ARCH17-001",
+   "depth": "full",
+   "note": "Room limits the service's own jobs to 48 in all and 16 for one profile, and every background scheduler that was read uses it."
+  },
+  {
+   "module": "ARCH16-001",
+   "depth": "full",
+   "note": "has_upload_place is checked in add_upload and resume_uploads."
+  },
+  {
+   "module": "ARCH8-001",
+   "depth": "full",
+   "note": "Overdue background reads are answered as unavailable and not made."
+  },
+  {
+   "module": "ARCH3-004",
+   "depth": "full",
+   "note": "A socket borrows a reader for each check and keeps none."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the daemon loop, shutdown, IPC accept and answer threads, upload state machine, queue passes, sync and stream scheduling, legacy events and most of the cutover steps, sign-in state. Not read: most command handlers and tests."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Read: registry, worker loop, sessions, failure classes, queue pass and its tests. Not read: most single jobs and most tests."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Read: SyncRuntime, page parsing, running_targets. Not read: applying pages."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Read: queue, uploads, expiry and hold queries. Not read: publishing, inbox, threads."
+  },
+  {
+   "module": "src/schema*.sql",
+   "depth": "skimmed",
+   "note": "Indexes, and the outbox and upload tables."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Read: the supervisor thread, commands, scan and publish loop."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "partial",
+   "note": "Read: the file operations. Not read: the pool itself and its tests."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "partial",
+   "note": "Read: the hub, checks and the socket loop. Not read: the end of the file and its tests."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Read: the end of the writer loop, shutdown and part of the writer client."
+  },
+  {
+   "module": "docs/audit/bench.py",
+   "depth": "full",
+   "note": "Read, not run."
+  },
+  {
+   "module": ".github/workflows/preview.yml",
+   "depth": "full",
+   "note": "Read, not run."
+  },
+  {
+   "module": ".github/workflows/release.yml",
+   "depth": "not_read",
+   "note": "Belongs to the operations pass."
+  },
+  {
+   "module": "review-context",
+   "depth": "partial",
+   "note": "evidence.md and baseline.md read; findings.md searched, its last two cycles and the architecture rows read; coverage.md skimmed; changes.diff only searched for two test names."
+  },
+  {
+   "module": "src/tui.rs, src/cli.rs, src/wake.rs, src/retention.rs, src/backup.rs",
+   "depth": "not_read",
+   "note": "At most a search for intervals. Not covered by this pass."
+  },
+  {
+   "module": "src/server (other modules)",
+   "depth": "not_read",
+   "note": "Only searched for error codes, timeouts and the shared read helper."
+  },
+  {
+   "module": "web/src",
+   "depth": "not_read",
+   "note": "Only searched for timers and live connections."
+  },
+  {
+   "module": "tests/",
+   "depth": "not_read",
+   "note": "Left to the other reviewer of this area."
+  }
+ ],
+ "checks_run": [
+  "Read the code and searched it with shell commands",
+  "Traced both findings through worker, report handling and scheduler, and looked for guards elsewhere",
+  "Compared the retry paths with their existing tests",
+  "Checked that the report parses as JSON and has the required fields"
+ ],
+ "limitations": [
+  "Nothing was built, run or measured, as the brief demands. Both findings are confirmed by reading only.",
+  "Performance has not been measured since cycle 10 (evidence.md and baseline.md), so no speed claim is made for this commit.",
+  "No SQLite query plan was run; the plan of pending_upload_operations, which runs in every round, was judged from the schema only.",
+  "Large parts of the area were not read, see coverage."
+ ],
+ "release_blockers": []
+}

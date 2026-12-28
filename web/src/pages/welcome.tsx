@@ -187,7 +187,8 @@ export function Join({
   }
   if (problem) {
     const refused =
-      problem instanceof ApiError && /^(invite_|not_found|invalid_payload)/.test(problem.code)
+      problem instanceof ApiError &&
+      /^(invite_|not_found|invalid_payload|account_disabled)/.test(problem.code)
     return (
       <Welcome title={refused ? 'This link does not work' : 'This link could not be checked'}>
         <Problem>{messageOf(problem)}</Problem>

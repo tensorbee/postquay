@@ -773,11 +773,15 @@ mod acceptance {
         let handler_home = home("handler");
         let handler_guard = start(&handler_home);
         login(&handler_home, &origin, HANDLER_SUBJECT);
-        let joined = envelope(&run_stdin(
+        let join = run_stdin(
             &handler_home,
             &["channel", "join", "--profile", PROFILE, "--stdin", "--yes"],
             format!("{invite}\n").as_bytes(),
-        ));
+        );
+        let mut captured: Vec<String> = [&join.stdout, &join.stderr]
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .into();
+        let joined = envelope(&join);
         assert!(
             joined["ok"].as_bool() == Some(true),
             "channel join failed: {joined}"
@@ -812,7 +816,6 @@ mod acceptance {
         let mut allowed_subjects: BTreeSet<String> = BTreeSet::new();
         // Answers and replies carry no subject; the server stores an empty one.
         allowed_subjects.insert(String::new());
-        let mut captured: Vec<String> = Vec::new();
         let mut work_ids: BTreeSet<String> = BTreeSet::new();
         let mut projects: Vec<tempfile::TempDir> = Vec::new();
         let mut codex: Option<(PathBuf, String, PathBuf, PathBuf, PathBuf)> = None;
@@ -1814,7 +1817,11 @@ mod acceptance {
                 "a captured output carries the repository path"
             );
         }
-        for database in [requester_home.join("journal.sqlite"), server.database()] {
+        for database in [
+            requester_home.join("journal.sqlite"),
+            handler_home.join("journal.sqlite"),
+            server.database(),
+        ] {
             let text = crate::support::leak::stored(&database);
             for secret in &secrets {
                 assert!(

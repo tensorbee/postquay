@@ -63,7 +63,7 @@ class InstallerScriptTests(unittest.TestCase):
         )
 
     def test_no_bash_only_constructs(self):
-        source = SCRIPT.read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
         code = "\n".join(
             line for line in source.splitlines() if not line.lstrip().startswith("#")
         )
@@ -88,7 +88,7 @@ class InstallerScriptTests(unittest.TestCase):
             )
 
     def test_pinned_key_block_and_verification_steps(self):
-        source = SCRIPT.read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
         self.assertIn("OPERATOR KEY CEREMONY REQUIRED", source)
         self.assertIn("allowed_signers", source)
         self.assertIn("ssh-keygen -Y verify", source)
@@ -112,8 +112,8 @@ class InstallerScriptTests(unittest.TestCase):
             self.assertIn(flag, source)
 
     def test_script_commands_exist_in_the_cli_help(self):
-        source = SCRIPT.read_text()
-        cli = (ROOT / "src" / "cli.rs").read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
+        cli = (ROOT / "src" / "cli.rs").read_text(encoding="utf-8")
         for verb, help_text in (
             ("--version", "postquay --version"),
             ("doctor", "postquay doctor"),

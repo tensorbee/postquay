@@ -375,6 +375,7 @@ fn thread_kinds_and_requester_rules_are_enforced_over_http() {
     );
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("invalid_parent"));
+    assert_eq!(refused["reason"], "not_answerable", "it is there");
 
     let answer_id = uuid::Uuid::new_v4().to_string();
     let (status, answer) = publish(
@@ -664,6 +665,10 @@ fn refusals_are_specific_and_write_nothing() {
     let (status, refused) = publish(&server, &token, &channel_id, &answer);
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("invalid_parent"));
+    assert!(
+        refused.get("reason").is_none(),
+        "it may only be lost: {refused}"
+    );
 
     // Caller identity fields are rejected before any lookup.
     for field in [

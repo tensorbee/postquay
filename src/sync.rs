@@ -320,6 +320,9 @@ pub struct SyncRuntime {
     pub last_activity: HashMap<String, std::time::Instant>,
     /// Channels named by a `ready` frame that still owe one fetch.
     pub ready_due: std::collections::HashSet<String>,
+    /// Profiles with news of a channel that could not be looked up. All of their
+    /// channels are asked once the journal can be read.
+    pub unread: std::collections::HashSet<String>,
     /// Profiles whose queued or uncertain rows need one receipt reconciliation
     /// pass. Filled at daemon start, on reconnect, on re-login and after a
     /// resubmit; process-local only.
@@ -412,6 +415,7 @@ impl Default for SyncRuntime {
             last_hint_at: HashMap::new(),
             last_activity: HashMap::new(),
             ready_due: std::collections::HashSet::new(),
+            unread: std::collections::HashSet::new(),
             reconcile_due: std::collections::HashSet::new(),
             failed_fetches: HashMap::new(),
             own_wait: std::collections::HashSet::new(),

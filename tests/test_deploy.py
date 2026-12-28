@@ -89,7 +89,7 @@ class DeployPackageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, f"{name}: {result.stdout}{result.stderr}")
 
     def test_systemd_unit(self):
-        unit = (DEPLOY / "postquay.service").read_text()
+        unit = (DEPLOY / "postquay.service").read_text(encoding="utf-8")
         for directive in UNIT_DIRECTIVES:
             self.assertIn(directive, unit)
         self.assertNotIn("User=root", unit)
@@ -105,7 +105,7 @@ class DeployPackageTests(unittest.TestCase):
                 "ExecStart=/bin/true",
             )
             path = Path(tmp) / "postquay.service"
-            path.write_text(rendered)
+            path.write_text(rendered, encoding="utf-8")
             result = subprocess.run(
                 [systemd_analyze, "verify", str(path)],
                 capture_output=True,
@@ -120,7 +120,7 @@ class DeployPackageTests(unittest.TestCase):
         documents.append("docs/guide/operator-reference.html")
         for name in documents:
             with self.subTest(document=name):
-                text = (ROOT / name).read_text()
+                text = (ROOT / name).read_text(encoding="utf-8")
                 commands = [
                     line for line in text.replace("`", "\n").splitlines()
                     if "backup restore --config" in line
@@ -130,11 +130,11 @@ class DeployPackageTests(unittest.TestCase):
                     self.assertRegex(command, "--deletions |--no-independent-deletions")
                     self.assertNotIn("runuser", command)
                 self.assertIn("chown -R postquay:postquay", text)
-        provision = (ROOT / "deploy/provision.sh").read_text()
+        provision = (ROOT / "deploy/provision.sh").read_text(encoding="utf-8")
         self.assertIn("-o postquay -g postquay /var/lib/postquay-backups", provision)
 
     def test_caddyfile(self):
-        caddyfile = (DEPLOY / "Caddyfile.template").read_text()
+        caddyfile = (DEPLOY / "Caddyfile.template").read_text(encoding="utf-8")
         for directive in CADDY_DIRECTIVES:
             self.assertIn(directive, caddyfile)
         self.assertNotIn("{http.request.body}", caddyfile)
@@ -148,7 +148,7 @@ class DeployPackageTests(unittest.TestCase):
                 "{$POSTQUAY_DOMAIN}", "comms.example.test"
             ).replace("{$POSTQUAY_ACME_EMAIL}", "ops@example.test")
             path = Path(tmp) / "Caddyfile"
-            path.write_text(rendered)
+            path.write_text(rendered, encoding="utf-8")
             result = subprocess.run(
                 [caddy, "validate", "--config", str(path), "--adapter", "caddyfile"],
                 capture_output=True,
@@ -157,8 +157,8 @@ class DeployPackageTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_scripts_never_provision_or_call_the_cloud_api(self):
-        provision = (DEPLOY / "provision.sh").read_text()
-        pilot = (DEPLOY / "pilot-check.sh").read_text()
+        provision = (DEPLOY / "provision.sh").read_text(encoding="utf-8")
+        pilot = (DEPLOY / "pilot-check.sh").read_text(encoding="utf-8")
         for text in (provision, pilot):
             self.assertIn("set -euo pipefail", text)
             for forbidden in (
@@ -198,7 +198,7 @@ class DeployPackageTests(unittest.TestCase):
         self.assertIn("127.0.0.1:8787", pilot)
 
     def test_firewall_is_static_and_default_drop(self):
-        firewall = (DEPLOY / "firewall.nft").read_text()
+        firewall = (DEPLOY / "firewall.nft").read_text(encoding="utf-8")
         self.assertIn("table inet postquay", firewall)
         self.assertIn("policy drop", firewall)
         self.assertIn("ip saddr @admin_v4 tcp dport 22 accept", firewall)

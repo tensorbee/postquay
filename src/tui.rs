@@ -4034,11 +4034,14 @@ impl LiveState {
                 }
             }
             OperatorAction::HistoryApply { .. } => {
-                self.history_loading = false;
+                // Meanwhile the preview of the server may have been asked for. What
+                // is shown and still read then belongs to that one.
+                let local = self.history_scope == "local";
+                self.history_loading &= !local;
                 if outcome.ok {
                     match outcome.data.as_ref().and_then(HistoryApplyView::from_value) {
                         Some(applied) => {
-                            if let Some(preview) = self.history.as_mut() {
+                            if local && let Some(preview) = self.history.as_mut() {
                                 preview.threads = applied.threads;
                                 preview.messages = applied.messages;
                                 preview.attachments = applied.attachments;
@@ -4048,8 +4051,10 @@ impl LiveState {
                                 preview.expires_at = None;
                             }
                             self.history_apply_result = Some(applied);
-                            self.history_error = None;
-                            if let Some((channel_id, _, _)) = self.history_target.clone() {
+                            if local {
+                                self.history_error = None;
+                            }
+                            if local && let Some((channel_id, _, _)) = self.history_target.clone() {
                                 self.history_policy_loading = true;
                                 self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
                                     channel: channel_id,
@@ -4063,7 +4068,7 @@ impl LiveState {
                                 Some("The local apply returned no usable data.".to_owned());
                         }
                     }
-                } else {
+                } else if local {
                     self.history_error = Some(outcome.message.clone());
                 }
             }
@@ -10857,6 +10862,51 @@ mod tests {
         assert!(!screen.contains("synthetic body"), "{screen}");
         assert!(!screen.contains("evidence.bin"), "{screen}");
         assert!(!screen.contains("/cache/"), "{screen}");
+    }
+
+    /// What was asked for last is shown, also when a change ends after it.
+    #[test]
+    fn a_local_apply_leaves_the_server_view_alone() {
+        for ok in [true, false] {
+            let mut state = LiveState::default();
+            state.apply(snapshot(vec![remote_channel(false)]));
+            state.handle_key(KeyCode::Char('z'));
+            state.history_scope = "local".to_owned();
+            state.history_target = Some(("c1".into(), "remote".into(), "ops".into()));
+            state.pending_action = None;
+            state.preview_history("server");
+            let server_policy = state.pending_action.clone();
+            assert!(matches!(
+                &server_policy,
+                Some(OperatorAction::HistoryPolicyStatus { scope, .. }) if scope == "server"
+            ));
+            state.apply_action(
+                &OperatorAction::HistoryApply {
+                    preview_id: "00000000-0000-4000-8000-0000000000a1".into(),
+                },
+                ActionOutcome {
+                    ok,
+                    message: "local history apply".into(),
+                    channel_id: Some("c1".into()),
+                    uncertain: false,
+                    data: Some(serde_json::json!({
+                        "state": "completed",
+                        "counts": {
+                            "threads": 2, "messages": 5, "attachments": 1,
+                            "files": 1, "bytes": 2048
+                        },
+                        "cache_bytes_remaining": 0,
+                        "sqlite_free_pages": 12,
+                        "wal_bytes": 4096,
+                    })),
+                },
+            );
+            assert_eq!(state.history_apply_result.is_some(), ok);
+            assert_eq!(state.pending_action, server_policy);
+            assert!(state.history_loading, "the preview is still on its way");
+            assert!(state.history_error.is_none());
+            assert!(state.action_notice.is_some(), "its end is told");
+        }
     }
 
     #[test]
