@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import subprocess
@@ -251,6 +252,29 @@ class ReleaseScriptTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
             )
             self.assertEqual(verified.returncode, 0, verified.stderr.decode())
+
+    def test_a_rotation_is_signed_for_every_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            old = release.keygen(temp / "old")["private_key"]
+            new = release.keygen(temp / "new")["public_key"]
+            with self.assertRaises(SystemExit):
+                release.rotate(old, temp / "site", 1)
+            with self.assertRaises(SystemExit):
+                release.rotate(old, temp / "site", 0, add_key=new)
+            result = release.rotate(old, temp / "site", 1, add_key=new)
+            self.assertEqual(len(result["rotation"]), len(release.SUPPORTED_TARGETS))
+            for path in map(pathlib.Path, result["rotation"]):
+                self.assertEqual(path.parent.name, "stable")
+                content = json.loads(path.read_text())
+                self.assertEqual(content["rotation_seq"], 1)
+                self.assertEqual(content["revoke_keys"], [])
+                self.assertEqual(
+                    content["add_keys"][0]["key_id"],
+                    release._signing_key_id(temp / "new"),
+                )
+                signature = path.with_name("rotation.json.sig").read_bytes()
+                self.assertTrue(signature.startswith(b"-----BEGIN SSH SIGNATURE-----"))
 
     def test_keygen_writes_a_disposable_key_outside_the_repository(self):
         with tempfile.TemporaryDirectory() as temp:

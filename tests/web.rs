@@ -924,8 +924,45 @@ fn a_secret_that_is_over_never_reaches_the_writer() {
     assert_eq!(get(server.address, "/v1/session", Some(token)).0, 200);
     let (_, first) = call("refresh", &reused);
     assert_eq!(first["error"]["code"], "refresh_reuse", "{first}");
+    // An invite that connected a computer, one that was withdrawn, and a key.
+    let used = invite(server.address, "sam", None);
+    let exchange = |secret: Value| {
+        let (status, body) = post(server.address, "/v1/auth/exchange", &secret, None);
+        (status, body["error"]["code"].clone())
+    };
+    let connect = json!({"invite": used, "device": {"hostname_label": "laptop"}});
+    assert_eq!(exchange(connect.clone()).0, 200);
+    let made = operator(
+        server.address,
+        &["key", "create", "--user", "sam", "--label", "nightly"],
+    );
+    let key = json!({"key": made["key"]});
+    assert_eq!(exchange(key.clone()).0, 200, "{made}");
     let busy = rusqlite::Connection::open(server.database()).expect("database");
+    let withdrawn = invite(server.address, "robin", None);
+    busy.execute_batch(
+        "UPDATE script_keys SET revoked_at = expires_at;
+         UPDATE invites SET revoked_at = expires_at WHERE connected_at IS NULL;",
+    )
+    .expect("revoke");
     busy.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    assert_eq!(exchange(connect), (410, json!("invite_consumed")));
+    assert_eq!(exchange(key), (401, json!("device_revoked")));
+    for path in ["join/start", "join"] {
+        let body = match path {
+            "join/start" => json!({"code": withdrawn}),
+            _ => json!({"code": withdrawn, "label": "laptop", "passkey": {}}),
+        };
+        let origin = format!("http://{}", server.address);
+        let request = agent()
+            .post(&format!("{origin}/web/api/{path}"))
+            .set("origin", &origin);
+        let answer = send(request, Some(body)).body;
+        assert_eq!(
+            answer["error"]["code"], "invite_consumed",
+            "{path}: {answer}"
+        );
+    }
     for secret in [&signed_out, &reused] {
         let (status, body) = call("logout", secret);
         assert_eq!((status, &body["revoked"]), (200, &json!(true)), "{body}");

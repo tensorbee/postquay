@@ -1,0 +1,399 @@
+{
+ "summary": "The non-test code of src/messages.rs and src/service.rs was read in full. The earlier fixes that belong to these files are present, and no way to lose, duplicate or wrongly settle a message was found. One defect of moderate weight remains: repeating a local send that was already stored starts the wake program of the recipient again, and such launches do not count towards the hourly limit. Two minor gaps remain in how repeated operations and operation IDs are handled.",
+ "findings": [
+  {
+   "id": "LC13-01",
+   "title": "Repeating a stored local send starts the recipient's wake program again, outside the hourly limit",
+   "category": "reliability and recovery",
+   "location": "src/service.rs:9084-9087 and 10661-10706 (wake_after_delivery), src/service.rs:767-769 (attachment sends); src/wake.rs:1484-1607 (request_one); src/messages.rs:3346-3352 (publish)",
+   "evidence": "For a repeated operation, messages::publish returns receipt_for_operation, which contains message_id, recipient_id, kind and thread_id like a first send. The dispatcher calls wake_after_delivery for every envelope of send, reply and resolve, and that calls record_delivery (INSERT OR IGNORE) and then request_wake without knowing that the message is old. request_one never looks at the record of this message: it only checks whether a launch still waits, whether a wake without a started session lies within the coalescing window, and the hourly count. Once the first wake has read its inbox (session_started_at set), pending_wake finds nothing and a second launch is submitted. The update of wake_requested_at has the guard 'wake_requested_at IS NULL', so the second launch leaves no trace there, and recent_wakes, which counts rows by wake_requested_at, does not grow. Remote messages do not have this problem, because apply_events_page only wakes for newly stored items.",
+   "reproduction": "1. Enable a host wake for agent B in a local channel. 2. As agent A, send a message to B with a fixed operation_id. B's launcher runs, its agent reads the inbox and ends. 3. Send the identical request with the same operation_id, as an agent does that lost the first answer. The answer is the stored receipt, but B's launcher starts again for the same message. 4. Repeat step 3 after each launch has ended: with the default limit of 6 an hour the count stays at 1 and every repetition launches. Derived from the code, not run.",
+   "root_cause": "The delivery steps after a local commit are tied to a successful answer and not to a newly stored message.",
+   "impact": "A documented, safe retry starts a coding agent again, without a new message and possibly at a cost. A sender that retries in a loop can start more launches than the operator's hourly limit allows. docs/system.md promises at most one launch per enabled binding for a stored item. No message is lost or duplicated. For replies, record_handled also runs again and can mark a later question in the same thread as handled in the wake counts.",
+   "recommendation": "Let publish say whether the message was newly stored, and call wake_after_delivery only then, for immediate and attachment sends alike. As a second guard, request_one can return when this message and binding already have wake_requested_at.",
+   "tradeoffs": "If the service ends between the commit and the wake request, a repeated send would no longer wake the recipient. The second guard alone keeps that recovery, because it only refuses a message that was already handed to a launcher, but it does not cover the repeated record_handled.",
+   "verification": "Traced from the dispatcher through publish, receipt_for_owner, wake_after_delivery, request_wake, request_one, pending_wake and recent_wakes. No guard for a repeated operation was found. No test in tests/wake.rs sends the same operation_id twice. A regression test would send twice with one ID, with the first session finished, and expect one launch.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC13-02",
+   "title": "Repeating a finished resolution is refused when its evidence file is no longer there",
+   "category": "functional correctness",
+   "location": "src/service.rs:5667-5790 (check_resolution_evidence) and the resolve command in dispatch (about 8715-8830); src/messages.rs:311-360",
+   "evidence": "The resolve command runs check_resolution_evidence before messages::resolve or resolve_remote, and only those look for an existing operation. The check returns evidence_unverified when the attachment row or its local file is gone, or invalid_parent when the parent message is gone. The digest of a resolution is made from the evidence references only, so the stored operation could be recognised without the file. docs/agents.md:180 says that the same operation ID sent again returns its stored receipt.",
+   "reproduction": "1. Resolve a question with an evidence attachment and a fixed operation_id; it is accepted. 2. Remove the local copy of that attachment. 3. Repeat the identical resolve. The answer is evidence_unverified, which is not retryable, and not the stored receipt. Derived from the code, not run.",
+   "root_cause": "The evidence is checked before the operation is looked up. PQ-007 fixed the same order for the parent of a reply, but not for evidence.",
+   "impact": "An agent that repeats a resolution is told it was refused although it was accepted or its outcome is still open. The receipt command still answers correctly, and nothing is sent twice. It needs a file that disappeared between the two attempts, so it is rare.",
+   "recommendation": "When the sender already has this operation in its outbox, skip the evidence check and let the existing digest comparison answer or refuse.",
+   "tradeoffs": "One more lookup per resolution with evidence. A stored queued row would be sent without checking the file again; it was checked when it was stored.",
+   "verification": "Read the order of calls in both the local and the remote branch, the check itself, and the digest in messages::resolve.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC13-03",
+   "title": "An operation ID in capital letters is accepted but not found by receipt lookup, discard and resubmit",
+   "category": "functional correctness",
+   "location": "src/service.rs:8985-8998 (receipt), 6713-6727 (queue_discard), 13399-13412 (queue_resubmit_command); src/messages.rs:1196-1210, 2475-2479, 2483-2536, 2591-2606",
+   "evidence": "Sends store the operation ID in lower case (operation_id_from uses Uuid::to_string). validate_full_id only checks that the text parses and throws the parsed value away, so discard and resubmit_source compare the text as typed with the stored lower-case value. The receipt command passes the typed text to outbox_state, which finds nothing, so the branch that asks the server about an uncertain send is skipped; messages::receipt then lowers the case itself and answers with the local state. The command line passes the ID on unchanged.",
+   "reproduction": "1. Make an ID with a tool that prints capital letters, such as uuidgen on macOS, and send with it; the send is stored. 2. Let it become queued or held and run postquay queue discard with the same ID: unknown_receipt. 3. For an uncertain send, ask for the receipt with that ID: the answer is uncertain and the server is not asked. Derived from the code, not run.",
+   "root_cause": "The ID is brought into one form where messages are stored, but not where they are looked up.",
+   "impact": "A person or program that keeps its own spelling of the ID is told the message does not exist, or does not get the promised lookup. The answers of the service show the lower-case ID, which works, and the background pass still settles an uncertain send.",
+   "recommendation": "Bring the ID into its standard form once when these three commands read it, before the check of being_sent and the lookups.",
+   "tradeoffs": "None of note. The answer would show the ID in lower case, as a send already does.",
+   "verification": "Followed the ID from src/cli.rs through the three commands to each SQL comparison.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An answer that comes late is waited for and applied, and what gets no answer at all is marked as doubtful and looked up instead of being sent again or given up.",
+  "Queued work is only sent after the checks for a deleted channel and for removed messages, and a failed local read no longer counts as a passed check.",
+  "Every page from the server is checked against a detach, a repair in between and the removal state before anything is stored.",
+  "One failed or locked profile stays separate: background work skips it without holding up the others."
+ ],
+ "coverage": [
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "All non-test code (lines 1-4084) read in full; the tests were not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "All non-test code (lines 1-21274) read in full; of the tests only a few were read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "partial",
+   "note": "Only the launch decision, its records and the supervisor queue, to follow wake_after_delivery."
+  },
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Only queue_pass and the sorting of failures."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Only parts of the retry, purge and removal bookkeeping."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "partial",
+   "note": "Only validate_session_context and searches."
+  },
+  {
+   "module": "PQ-005",
+   "depth": "partial",
+   "note": "Upload completion is matched by manifest index. Test not looked up."
+  },
+  {
+   "module": "PQ-006",
+   "depth": "partial",
+   "note": "A running upload no longer depends on the session. Test not looked up."
+  },
+  {
+   "module": "PQ-007",
+   "depth": "partial",
+   "note": "A repeated reply returns its receipt before the parent is checked. Evidence has the same problem, see LC13-02. Test not looked up."
+  },
+  {
+   "module": "PQ-008",
+   "depth": "partial",
+   "note": "Lease and fencing are accepted on a remote reply. Test not looked up."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Lookups carry channel, sender and message ID, and the result is compared with the stored message. Named test exists."
+  },
+  {
+   "module": "PQ-062",
+   "depth": "partial",
+   "note": "Full lists are refused before any work starts. Same as LC-006. Test not looked up."
+  },
+  {
+   "module": "PQ-063",
+   "depth": "partial",
+   "note": "resubmit_commit refuses when the row was discarded or settled meanwhile. Test not looked up."
+  },
+  {
+   "module": "PQ-064",
+   "depth": "partial",
+   "note": "Discard is refused while the message is being sent. Named test exists."
+  },
+  {
+   "module": "PQ-065",
+   "depth": "partial",
+   "note": "Resubmit keeps the files and their progress. Same as LC2-01. Test not looked up."
+  },
+  {
+   "module": "PQ-067",
+   "depth": "partial",
+   "note": "reconcile_waiting brings the profile back when a channel's checks are done. Named test exists."
+  },
+  {
+   "module": "PQ-068",
+   "depth": "partial",
+   "note": "Late results are waited for once more. Named test exists."
+  },
+  {
+   "module": "PQ-077",
+   "depth": "partial",
+   "note": "Uploads have a limit of attempts and a pause. Test not looked up."
+  },
+  {
+   "module": "PQ-082",
+   "depth": "partial",
+   "note": "Same code as LC4-03. Named test exists."
+  },
+  {
+   "module": "LC-003",
+   "depth": "partial",
+   "note": "A lost sign-in ends the upload and polling. Test not looked up."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Checksums run on the file pool with a deadline. Test not looked up."
+  },
+  {
+   "module": "LC-005",
+   "depth": "partial",
+   "note": "Unanswered work is kept and then marked as doubtful. Test not looked up."
+  },
+  {
+   "module": "LC-006",
+   "depth": "partial",
+   "note": "Limits are checked before a file is marked as loading. Test not looked up."
+  },
+  {
+   "module": "LC-007",
+   "depth": "partial",
+   "note": "The named test exists; bindings::roster itself was not read again."
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "The roster counts bindings by the local channel ID. No test of its own, as recorded."
+  },
+  {
+   "module": "LC-010",
+   "depth": "partial",
+   "note": "Resuming uploads counts the ones already running. Test not looked up."
+  },
+  {
+   "module": "LC-012",
+   "depth": "partial",
+   "note": "Shutdown answers all who wait. Test not looked up."
+  },
+  {
+   "module": "LC2-01",
+   "depth": "partial",
+   "note": "See PQ-065."
+  },
+  {
+   "module": "LC2-02",
+   "depth": "partial",
+   "note": "A full file queue or a read error leads to another try. Test not looked up."
+  },
+  {
+   "module": "LC2-03",
+   "depth": "partial",
+   "note": "Uploads wait for the purge and removal checks. Test not looked up."
+  },
+  {
+   "module": "LC2-05",
+   "depth": "partial",
+   "note": "An upload whose message is gone ends. Test not looked up."
+  },
+  {
+   "module": "LC2-06",
+   "depth": "partial",
+   "note": "Settled uploads are released. Test not looked up."
+  },
+  {
+   "module": "LC2-09",
+   "depth": "partial",
+   "note": "Only commands that need a remote slot are refused when the list is full. Test not looked up."
+  },
+  {
+   "module": "LC3-02",
+   "depth": "partial",
+   "note": "A repeated send with files returns the stored receipt. Tests for it were seen by name."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "partial",
+   "note": "Detach is refused while something is being sent. Test not looked up."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "partial",
+   "note": "The named test exists; the function in bindings.rs was not read."
+  },
+  {
+   "module": "LC3-06",
+   "depth": "partial",
+   "note": "Quarantined operations count as used. Test not looked up."
+  },
+  {
+   "module": "LC4-03",
+   "depth": "partial",
+   "note": "A refused lookup gives Retry for a message without consent, read in queue_pass. Named test exists."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "partial",
+   "note": "Wakes are cancelled after a detach succeeded. Test not looked up."
+  },
+  {
+   "module": "LC5-01",
+   "depth": "partial",
+   "note": "Local sends with files record the delivery and wake. They share the fault in LC13-01."
+  },
+  {
+   "module": "LC5-02",
+   "depth": "partial",
+   "note": "The record is taken back when the worker takes no job, and only when it was new."
+  },
+  {
+   "module": "LC5-03",
+   "depth": "partial",
+   "note": "remote_profile and worker_profile refuse a signed-out profile. Named test exists."
+  },
+  {
+   "module": "LC5-04",
+   "depth": "partial",
+   "note": "An export cancels wakes only after the stop. Test not looked up."
+  },
+  {
+   "module": "LC6-01",
+   "depth": "partial",
+   "note": "The channel is freed before the answer is applied, and failed passes are planned again. Named test exists."
+  },
+  {
+   "module": "LC6-02",
+   "depth": "partial",
+   "note": "An action the server does not know is settled here. Named test exists."
+  },
+  {
+   "module": "LC7-01",
+   "depth": "partial",
+   "note": "Work waits for a busy journal. Test not looked up."
+  },
+  {
+   "module": "LC7-04",
+   "depth": "partial",
+   "note": "The operation ID stays on resubmit. Test not looked up."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "partial",
+   "note": "A wait ends when its client is gone. Test not looked up."
+  },
+  {
+   "module": "LC8-02",
+   "depth": "partial",
+   "note": "A failed hold is tried again. Test not looked up."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "partial",
+   "note": "A read error resumes after a pause. Test not looked up."
+  },
+  {
+   "module": "LC9-01",
+   "depth": "partial",
+   "note": "Unsettled downloads are written again each second. Test not looked up."
+  },
+  {
+   "module": "LC9-02",
+   "depth": "partial",
+   "note": "Held and quarantined sends are named in receipt and on repetition. Test not looked up."
+  },
+  {
+   "module": "LC9-03",
+   "depth": "partial",
+   "note": "A resting channel is checked before its name is refused. Test not looked up."
+  },
+  {
+   "module": "LC10-02",
+   "depth": "partial",
+   "note": "A locked store gives its own error in remote_profile, worker_profile and profile_access. Test not looked up."
+  },
+  {
+   "module": "LC10-03",
+   "depth": "partial",
+   "note": "A failed read of the queue entry stops the step. Test not looked up."
+  },
+  {
+   "module": "LC11-01",
+   "depth": "partial",
+   "note": "The spool IDs are let go right after the send is stored. Test not looked up."
+  },
+  {
+   "module": "LC11-02",
+   "depth": "partial",
+   "note": "Failed reads plan another pass. The named test was read in part and can fail."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "partial",
+   "note": "Refusals are kept per channel and agent in queue_pass, and membership is asked separately. Named tests exist."
+  },
+  {
+   "module": "LC12-01",
+   "depth": "partial",
+   "note": "An expired doubtful message is only looked up, never sent, and then marked queue_expired. The named test was read and can fail; the start of the service is untested, as recorded."
+  },
+  {
+   "module": "LC12-02",
+   "depth": "partial",
+   "note": "Only a missing target counts as a passed check; a failed read is tried again. The named test was read and can fail."
+  },
+  {
+   "module": "ARCH12-001",
+   "depth": "partial",
+   "note": "follow_up_sync plans another try when the job was not taken. The named test was read; it covers the failed read, not a job that was not taken."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "skimmed",
+   "note": "Only seen that the named test exists; the error table was not read."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "skimmed",
+   "note": "Only seen that the named tests exist; the code in sync.rs was not read."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "The service refuses a relative folder in detach and in canonical_target of the old-program export. Test not looked up."
+  }
+ ],
+ "checks_run": [
+  "Reading of the two files and searches in the reviewed directory",
+  "Search for 17 named regression tests of earlier fixes: all are present",
+  "The report was parsed as JSON"
+ ],
+ "limitations": [
+  "Nothing was built or run, so all three reproductions come from reading the code.",
+  "For many earlier fixes the code was checked but not whether their regression test exists or can fail, as the notes say.",
+  "The remaining earlier findings of the local core without an entry in coverage were not verified in this pass.",
+  "The combined diff was not read; the current code was reviewed instead."
+ ],
+ "release_blockers": []
+}

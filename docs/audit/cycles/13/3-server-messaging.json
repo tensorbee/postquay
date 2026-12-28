@@ -1,0 +1,268 @@
+{
+ "summary": "The four fixes of this area that awaited review (3SM9-01, 3SM11-01, 3SM12-01, 3SM12-02) hold in the code, and their tests can fail as read. The fresh review of publishing, replay, paging, live events, claims, roles, transfers, uploads, the writer and shutdown found one small defect: the coordination view is not read in one transaction. All of this is from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "3SM13-01",
+   "title": "The coordination view is read in several snapshots, so it can contradict itself and count less than nothing",
+   "category": "concurrency",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "location": "src/server/routes/coordination.rs `read`; src/server/coordination.rs:1693-2025 `coordination_view_with`, line 1962",
+   "evidence": "`read` borrows a pooled reader and calls `coordination_view_with(&connection, ...)`. Neither begins a transaction, and `Readers::get` hands out a plain connection, so each of the many SELECTs has its own WAL snapshot. The multi-statement reads in sync.rs (213, 387) and uploads.rs (983) do use `unchecked_transaction`. The other omitted counts are clamped with `.max(0)`; line 1962 is `unsettled_effects - uncertain_effects.len() as i64` without a clamp.",
+   "reproduction": "By reading, not run. (1) A channel has one uncertain effect; the view lists it. (2) Before the later `SELECT count(*)`, the writer commits an administrator's resolve. (3) The answer has one entry in `uncertain_effects` and `omitted.uncertain_effects` = -1. Likewise a role grant committed between the read of `channel_coordinators` and that of `coordinator_leases` gives a vacant role, `can_request: true` and an active lease in one answer.",
+   "root_cause": "The view is made of separate statements without one read transaction.",
+   "impact": "Rare and short-lived. An agent or person can get one answer whose parts do not fit together, or a negative count. Every change checks revision and lease again in the writer, so nothing is stored wrongly, and the next read is right. No Rust client code outside src/server was found that reads `omitted`.",
+   "recommendation": "Begin one read transaction in `coordination_view_with` (or in the route), as `sync.rs` does, and run every statement on it.",
+   "tradeoffs": "The read transaction lasts as long as the view takes, which is bounded by its size limit. A clamp alone would hide the negative number but leave the parts inconsistent.",
+   "verification": "On a file database in WAL mode, resolve an effect through a second connection between the list and the count (for example from a progress or trace hook) and check that the count is 0 and the list and count agree.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every change runs in one immediate transaction with a receipt, so a repeated request gives the stored answer.",
+  "Live hints carry no content and may be lost; the ordered feed stays the authority.",
+  "Leases are fenced, and work with an unresolved outside action cannot change hands.",
+  "When the writer thread ends, the server ends with an error instead of only refusing."
+ ],
+ "coverage": [
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. Schema 018 has indexes led by blob_id, by (channel_id, lease_id) and by phase. a_batch_of_a_trim_reads_only_its_own_threads now has files and claims that exist and bounds the counted SQLite steps; by reading, a scan of all uploads per file would exceed the bound."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. Server record_effect and local effect_record_command both refuse another effect_ref under the same ID with invalid_effect_state. Both named tests assert that refusal."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. hand_over waits 4 x 30 s, checks access at each wait, then ends the task, which drops file and guard. The unit test can fail."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. sessions::newest_open serves the view, the live lease session, the open-session check and transitions.rs. The test checks the view and latest_live_session with a silent, later-started second session; the transitions call is covered by the shared function only."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. finish_writes flushes and syncs; its test is meaningful."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. every_index_belongs_to_the_schema_check drops each index in turn and requires the check to refuse, so it can fail."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Read in the current code: the cause is gone. settle keeps the upload lock until the writer answers; its test is meaningful."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Effects come first in the coordination view, and what did not fit is counted (see 3SM13-01 for the count under concurrency). The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Listed items are bounded. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. The roster reports truncated. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Cursors use saturating addition. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. item_to_close is used. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Whole results are rebuilt by whole_result. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. error.rs cuts StaleRevisionItems to 500 for every caller, commit_leave included. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. serve ends when the writer ends (Writer::ended) and exits with writer_down. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. is_open_to_others is used. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. reply_recipient is used. The regression test was not opened in this pass."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. reply_recipient and is_open_to_others are used. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. check_quota runs on a restarted upload. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. ReceiptScope narrows the lookup by channel and sender. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. attribution_as records the acting agent. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Claim and effect checks cover the thread. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Requests that change nothing leave a receipt. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. close_open_proposals is called by both lifecycle paths and consumes previews. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. require_can_answer is applied. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Marking uses event IDs. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. Attachment errors are passed on. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. stage_is_over is checked under the lock. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "partial",
+   "note": "Read in the current code: the cause is gone. remove_unrecorded_blobs is present. The regression test was not opened in this pass."
+  },
+  {
+   "module": "PQ-028, PQ-048, PQ-049, PQ-056, 3SM5-02, 3SM5-03, 3SM6-01, 3SM7-01, 3SM7-04, 3SM8-03",
+   "depth": "skimmed",
+   "note": "Listed as independently verified. The code they concern was read afresh without finding a defect, but they were not each traced against their old description."
+  },
+  {
+   "module": "src/server/messages.rs, sync.rs, stream.rs, sessions.rs, agents.rs, roster.rs, duties.rs, claims.rs, coordination.rs, uploads.rs",
+   "depth": "full",
+   "note": "All production code. Test modules only where a test is named above."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "partial",
+   "note": "Production code from the input validation on. Type definitions only searched."
+  },
+  {
+   "module": "src/server/routes/uploads.rs, routes/messages.rs",
+   "depth": "full",
+   "note": ""
+  },
+  {
+   "module": "src/server/routes/coordination.rs, routes/sessions.rs",
+   "depth": "partial",
+   "note": "The read, request and release handlers; session create, heartbeat and end."
+  },
+  {
+   "module": "src/server/routes/transitions.rs, routes/claims.rs, routes/channels.rs",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "partial",
+   "note": "Writer, queue, readers and most operations; the remaining try_ wrappers by pattern."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "State, start, sweep loop, shutdown and deletion replay."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "partial",
+   "note": "All production code; of its tests one."
+  },
+  {
+   "module": "src/server/schema",
+   "depth": "partial",
+   "note": "001, 009 and 014 in part, 005 to 008 and 018 whole, the index names of all. 010 to 013 and 015 to 017 not read."
+  },
+  {
+   "module": "src/server/work.rs, shutdown.rs, events.rs, src/threads.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "Production code."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Join, member checks, can_take_work and agent lookups."
+  },
+  {
+   "module": "src/server/retention.rs, web/sessions.rs, src/service.rs, src/claims.rs",
+   "depth": "partial",
+   "note": "Only what the fixes above touch."
+  },
+  {
+   "module": "src/server/purge.rs, lifecycle.rs, http.rs",
+   "depth": "not_read",
+   "note": "Only searched."
+  },
+  {
+   "module": "review-context/changes.diff, baseline.md, coverage.md",
+   "depth": "not_read",
+   "note": "The diff was only searched."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source",
+  "Traced the four pending fixes to their code and read their regression tests",
+  "Checked that this report parses as JSON and has the required keys"
+ ],
+ "limitations": [
+  "No build, test, server or measurement was run, as the brief requires. Statements about tests come from reading them.",
+  "Most tests of earlier, already verified fixes were not opened; the coverage entries say so.",
+  "The time for reconcile_required_for_work (a text search over the transfers of a channel for each moved item shown) was not measured; it is not reported as a finding.",
+  "The names of other report files in the output folder were seen in one directory listing; none was opened."
+ ],
+ "release_blockers": []
+}

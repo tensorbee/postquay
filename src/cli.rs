@@ -3070,7 +3070,10 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             role,
             channel,
             map,
-        } => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+        } => match absolute_path(&share) {
+            Ok(share) => service_result(service::legacy_attach(&share, &role, &channel, &map)),
+            Err(error) => failure(error),
+        },
         LegacyCommand::Detach { channel } => service_result(service::legacy_detach(&channel)),
         LegacyCommand::Status { channel } => {
             service_result(service::legacy_status(channel.as_deref()))
@@ -3080,7 +3083,10 @@ fn legacy_command(command: LegacyCommand) -> ExitCode {
             channel,
             map,
             dry_run,
-        } => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+        } => match absolute_path(&share) {
+            Ok(share) => service_result(service::legacy_import(&share, &channel, &map, dry_run)),
+            Err(error) => failure(error),
+        },
         LegacyCommand::Cutover {
             action,
             channel,
@@ -4228,7 +4234,7 @@ fn self_snapshot(options: SelfSnapshotOptions) -> ExitCode {
 }
 
 fn self_update_command(
-    options: self_update::UpdateOptions,
+    mut options: self_update::UpdateOptions,
     check: bool,
     yes: bool,
     json: bool,
@@ -4316,6 +4322,8 @@ fn self_update_command(
                 if typed_confirmation("Type UPDATE to confirm: ", "UPDATE").is_none() {
                     return failure(ErrorBody::confirmation_required());
                 }
+                // A newer one may have come out while the question stood there.
+                options.version = Some(report.available_version);
             }
             Err(error) => return failure(error),
         }
@@ -4849,19 +4857,29 @@ fn channel_reattach(
     agent: Option<&str>,
     yes: bool,
 ) -> ExitCode {
-    eprintln!("Reattach {channel} on profile {profile}; the channel stays stopped.");
+    let root = match root {
+        Some(root) => absolute_path(root),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|folder| folder.to_str().map(str::to_owned))
+            .ok_or_else(invalid_path),
+    };
+    let root = match root {
+        Ok(root) => root,
+        Err(error) => return failure(error),
+    };
+    eprintln!(
+        "Reattach {channel} on profile {profile} to the folder {root}; the channel stays stopped."
+    );
     if !yes && typed_confirmation("Type REATTACH to confirm: ", "REATTACH").is_none() {
         return failure(ClientError::ConfirmationRequired.to_error_body());
     }
-    match root.map(absolute_path).transpose() {
-        Ok(root) => service_result(service::channel_reattach(
-            profile,
-            channel,
-            root.as_deref(),
-            agent,
-        )),
-        Err(error) => failure(error),
-    }
+    service_result(service::channel_reattach(
+        profile,
+        channel,
+        Some(&root),
+        agent,
+    ))
 }
 
 /// Read one typed confirmation from a terminal. A non-terminal run refuses; the
@@ -5807,7 +5825,8 @@ All commands:
   postquay channel reattach --profile NAME --channel NAME [--root PATH]
                 [--agent NAME] [--yes]
                                 Re-bind a detached channel to its existing
-                                remote agent without a server call; the channel
+                                remote agent without a server call, in this
+                                folder unless --root names another; the channel
                                 stays stopped until channel start. On a terminal
                                 type REATTACH to confirm; a non-terminal run
                                 needs --yes.

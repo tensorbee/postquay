@@ -31,7 +31,8 @@ const MESSAGES: Record<string, string> = {
 }
 
 /** What a page says instead of acting for somebody it does not show. */
-const CHANGED = 'The sign-in changed in another tab. Check who you are signed in as, then try again.'
+const CHANGED =
+  'The sign-in changed in another tab. Check who you are signed in as, then try again.'
 
 const OFFLINE = 'The server did not answer. Check your connection.'
 
@@ -96,6 +97,8 @@ export function isWithdrawn(error: unknown): boolean {
 export function useData<T>(path: string) {
   const [data, setData] = useState<T>()
   const [error, setError] = useState<string>()
+  /** The server said no, rather than nothing. */
+  const [refused, setRefused] = useState(false)
   const current = useRef(path)
   current.current = path
   const reload = useCallback(async () => {
@@ -108,6 +111,7 @@ export function useData<T>(path: string) {
     } catch (cause) {
       if (current.current !== path) return
       setError(messageOf(cause))
+      setRefused(isWithdrawn(cause))
       if (isWithdrawn(cause)) setData(undefined)
     }
   }, [path])
@@ -115,7 +119,7 @@ export function useData<T>(path: string) {
     setData(undefined)
     void reload()
   }, [reload])
-  return { data, error, reload }
+  return { data, error, refused, reload }
 }
 
 /** Run one action at a time and keep its error for the form that started it. */

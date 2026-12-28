@@ -1709,6 +1709,14 @@ fn parse_manifest_bytes(bytes: &[u8]) -> Result<release::Manifest, ErrorBody> {
     release::parse_manifest(bytes)
 }
 
+/// A mirror may hold another signed release under the name of this one.
+fn is_asked_for(options: &UpdateOptions, manifest: &release::Manifest) -> Result<(), ErrorBody> {
+    match &options.version {
+        Some(version) if *version != manifest.version => Err(ErrorBody::version_unavailable()),
+        _ => Ok(()),
+    }
+}
+
 /// Fetch the optional signed rotation beside a release directory. A missing
 /// rotation is `None`; a rotation without its signature is a download failure.
 fn fetch_rotation(base: &str, dir: &str) -> Result<RotationFiles, ErrorBody> {
@@ -1733,6 +1741,7 @@ pub fn update_check(options: &UpdateOptions) -> Result<CheckReport, ErrorBody> {
     let base = base_url(&record)?;
     let (manifest_bytes, signature_bytes, dir) = fetch_metadata(&base, options.version.as_deref())?;
     let manifest = parse_manifest_bytes(&manifest_bytes)?;
+    is_asked_for(options, &manifest)?;
     let trust = root.join("trust/keys.json");
     let rotation = fetch_rotation(&base, &dir)?;
     release::verify_metadata_bytes_with_rotation(
@@ -1797,6 +1806,7 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport, ErrorBody> {
     {
         return Err(ErrorBody::release_replay());
     }
+    is_asked_for(options, &manifest)?;
     let trust = root.join("trust/keys.json");
     let rotation = fetch_rotation(&base, &dir)?;
     release::verify_metadata_bytes_with_rotation(

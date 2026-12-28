@@ -3348,7 +3348,9 @@ fn publish(
             return Err(operation_conflict());
         }
         transaction.commit().map_err(|_| journal_error())?;
-        return receipt_for_operation(connection, context, &message.operation_id);
+        let mut receipt = receipt_for_operation(connection, context, &message.operation_id)?;
+        receipt["replayed"] = json!(true);
+        return Ok(receipt);
     }
 
     // Commands such as resubmit and discard name a send by this ID alone, and so

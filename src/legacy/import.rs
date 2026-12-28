@@ -1192,7 +1192,8 @@ fn attachment_counts(
 /// Canonicalise the share root for reading only. A missing share is retryable;
 /// a symlink, reparse point or `..` path is a usage refusal.
 fn canonical_share(share: &Path) -> Result<PathBuf, ErrorBody> {
-    if share.as_os_str().is_empty() {
+    // The service runs in a folder of its own, not where the command was typed.
+    if !share.is_absolute() {
         return Err(ErrorBody::invalid_request());
     }
     if share

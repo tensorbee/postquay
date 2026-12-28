@@ -470,6 +470,44 @@ fn files_sent_to_another_computer_arrive() {
     }
 }
 
+/// Leaving a channel is not for ever, and the folder is set up as before.
+#[test]
+fn a_person_who_left_a_channel_can_join_it_again() {
+    if !inside_disposable_keyring("a_person_who_left_a_channel_can_join_it_again") {
+        return;
+    }
+    unlock_keyring();
+    let (_server, origin) = start_server();
+    let [sam, maya] = ["sam", "maya"].map(|name| {
+        let computer = Computer::new();
+        text(&computer.run(&["connect", &invite_link(&origin, name), "--yes"]));
+        computer
+    });
+    text(&sam.run(&["here", "--channel", "checkout", "--agent", "web", "--yes"]));
+    let set_up = ["here", "--channel", "checkout", "--agent", "api", "--yes"];
+    text(&maya.run(&set_up));
+    let profile = profiles(&maya)[0]["name"]
+        .as_str()
+        .expect("profile")
+        .to_owned();
+    let leave = ["channel", "account-leave", "--profile", &profile];
+    text(&maya.run(&[&leave[..], &["--channel", "checkout", "--yes"]].concat()));
+
+    // The name of the agent that left stays taken, so this is another agent.
+    let ready = text(&maya.run(&set_up));
+    assert!(ready.contains("Ready: agent api-"), "{ready}");
+    let context = maya.agent(&["context"], "");
+    let sent = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "to": "web",
+        "kind": "question",
+        "subject": "back",
+        "body": "synthetic",
+    });
+    let sent = maya.agent(&["send", "--stdin"], &sent.to_string());
+    assert!(sent["message_id"].is_string(), "{context} {sent}");
+}
+
 /// Two organisations share one server. A key does not say which one it is for,
 /// and connecting to one must not stand in the way of the other.
 #[test]

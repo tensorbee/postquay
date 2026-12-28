@@ -614,7 +614,9 @@ pub enum OperatorAction {
     /// Run `self update --check` after an explicit operator request (F-062).
     UpdateCheck,
     /// Install the checked release after the typed UPDATE phrase (F-062).
-    UpdateApply,
+    UpdateApply {
+        version: String,
+    },
     /// Preview the previous release before the typed ROLLBACK phrase (F-062).
     RollbackPreview,
     /// Restore the previous verified release after the typed phrase (F-062).
@@ -628,7 +630,7 @@ pub enum OperatorAction {
 
 impl OperatorAction {
     fn exchanges_the_program(&self) -> bool {
-        matches!(self, Self::UpdateApply | Self::RollbackApply)
+        matches!(self, Self::UpdateApply { .. } | Self::RollbackApply)
     }
 
     fn changes_something(&self) -> bool {
@@ -3265,7 +3267,9 @@ impl LiveState {
     /// so they need only a visible question and no action that has not settled.
     fn block_for(&self, action: &OperatorAction) -> Option<&'static str> {
         match action {
-            OperatorAction::UpdateApply | OperatorAction::RollbackApply => self.update_block(),
+            OperatorAction::UpdateApply { .. } | OperatorAction::RollbackApply => {
+                self.update_block()
+            }
             action if action.is_mutation() => self.mutation_block(),
             _ => None,
         }
@@ -4198,7 +4202,7 @@ impl LiveState {
                     self.update_error = Some(outcome.message.clone());
                 }
             }
-            OperatorAction::UpdateApply => {
+            OperatorAction::UpdateApply { .. } => {
                 self.update_loading = false;
                 if outcome.ok {
                     self.update_check = None;
@@ -4339,7 +4343,7 @@ impl LiveState {
             }
             OperatorAction::UpdateStatus
             | OperatorAction::UpdateCheck
-            | OperatorAction::UpdateApply
+            | OperatorAction::UpdateApply { .. }
             | OperatorAction::RollbackPreview
             | OperatorAction::RollbackApply => self.update_loading = false,
             OperatorAction::JoinPreview { .. } | OperatorAction::Join { .. } => {
@@ -4981,6 +4985,7 @@ impl LiveState {
                 .get(self.selection)
                 .map(|proposal| proposal.proposal_id.clone()),
             LiveView::Departure => self.selected_successor(),
+            LiveView::Coordinator => self.marked_member(),
             _ => None,
         }
     }
@@ -5000,8 +5005,20 @@ impl LiveState {
                 .iter()
                 .position(|member| member.agent_id == id)
                 .map_or(0, |index| index + 1),
+            LiveView::Coordinator => self
+                .coord
+                .iter()
+                .flat_map(|coord| &coord.eligible)
+                .position(|member| member.agent_id == id)
+                .unwrap_or(0),
             _ => 0,
         }
+    }
+
+    /// The marked line of the coordinator view. It may be the own agent.
+    fn marked_member(&self) -> Option<String> {
+        let member = self.coord.as_ref()?.eligible.get(self.selection)?;
+        Some(member.agent_id.clone())
     }
 
     fn selected_successor(&self) -> Option<String> {
@@ -5456,10 +5473,7 @@ impl LiveState {
             self.set_action_notice("Only a channel admin can grant a vacant role.", true, false);
             return KeyAction::Continue;
         }
-        let target = self
-            .selected_successor()
-            .or_else(|| coord.eligible.first().map(|member| member.agent_id.clone()))
-            .unwrap_or_default();
+        let target = self.marked_member().unwrap_or_default();
         self.coord_form = Some(CoordForm {
             kind: CoordFormKind::Grant,
             fields: vec![CoordField {
@@ -6245,9 +6259,10 @@ impl LiveState {
                     self.coord_form = Some(form);
                     return KeyAction::Continue;
                 }
+                let version = check.available_version.clone();
                 self.coord_form = None;
                 self.update_loading = true;
-                KeyAction::Submit(OperatorAction::UpdateApply)
+                KeyAction::Submit(OperatorAction::UpdateApply { version })
             }
             CoordFormKind::RollbackConfirm => {
                 if self.view != LiveView::Updates {
@@ -6769,9 +6784,13 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
             crate::self_update::update_check(&crate::self_update::UpdateOptions::default())
                 .map(|report| report.to_json()),
         ),
-        OperatorAction::UpdateApply => update_result(
-            crate::self_update::update(&crate::self_update::UpdateOptions::default())
-                .map(|report| report.to_json()),
+        // The release the person agreed to, also when a newer one came out since.
+        OperatorAction::UpdateApply { version } => update_result(
+            crate::self_update::update(&crate::self_update::UpdateOptions {
+                version: Some(version.clone()),
+                allow_downgrade: false,
+            })
+            .map(|report| report.to_json()),
         ),
         OperatorAction::RollbackPreview => {
             update_result(crate::self_update::rollback_preview().map(|report| report.to_json()))
@@ -7057,7 +7076,7 @@ fn success_message(action: &OperatorAction, data: Option<&Value>) -> String {
             let version = data_str(data, "available_version");
             format!("Checked release {version} · type UPDATE to install.")
         }
-        OperatorAction::UpdateApply => {
+        OperatorAction::UpdateApply { .. } => {
             let outcome = data_str(data, "outcome");
             if outcome == "current" {
                 "This release is current; no changes.".to_owned()
@@ -7209,6 +7228,12 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
+
+    fn install() -> OperatorAction {
+        OperatorAction::UpdateApply {
+            version: "0.1.1".to_owned(),
+        }
+    }
 
     fn snapshot(channels: Vec<ChannelView>) -> Snapshot {
         let channel_count = channels.len();
@@ -8337,7 +8362,7 @@ mod tests {
         state.reconcile_required = true;
         for action in gated
             .iter()
-            .chain([&OperatorAction::UpdateApply, &OperatorAction::RollbackApply])
+            .chain([&install(), &OperatorAction::RollbackApply])
         {
             assert!(state.block_for(action).is_some(), "uncertain: {action:?}");
         }
@@ -8496,7 +8521,7 @@ mod tests {
         assert!(state.coord_form.is_some());
         // Nobody can read the question in a window that is too small.
         state.too_small = true;
-        for action in [OperatorAction::UpdateApply, OperatorAction::RollbackApply] {
+        for action in [install(), OperatorAction::RollbackApply] {
             assert!(state.block_for(&action).is_some());
         }
         state.coord_form.as_mut().expect("form").fields[0].value = "UPDATE".into();
@@ -8608,14 +8633,14 @@ mod tests {
     #[test]
     fn nobody_leaves_in_the_middle_of_an_update() {
         let mut state = LiveState::default();
-        state.action_started(&OperatorAction::UpdateApply);
+        state.action_started(&install());
         for view in [LiveView::Updates, LiveView::Channels] {
             state.view = view;
             assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Continue);
             let notice = state.action_notice.clone().expect("reason");
             assert!(notice.contains("still running"), "{notice}");
         }
-        state.action_ended(&OperatorAction::UpdateApply);
+        state.action_ended(&install());
         assert_eq!(state.handle_key(KeyCode::Char('q')), KeyAction::Quit);
     }
 
@@ -9700,7 +9725,7 @@ mod tests {
         state.handle_key(KeyCode::Esc);
         state.handle_key(KeyCode::Char('j'));
         state.apply_action(&join, done("c3", Value::Null));
-        state.apply_action(&OperatorAction::UpdateApply, done("c3", Value::Null));
+        state.apply_action(&install(), done("c3", Value::Null));
         assert_eq!(state.view, LiveView::Join);
         assert!(state.coord_form.is_some());
     }
@@ -10744,6 +10769,36 @@ mod tests {
         }
     }
 
+    /// The own agent is in the list too, and the list is read again all the time.
+    #[test]
+    fn the_role_is_offered_to_the_marked_agent_and_no_other() {
+        let mut state = LiveState::default();
+        state.apply(snapshot(vec![remote_channel(false)]));
+        state.view = LiveView::Coordinator;
+        let mut coord = CoordinationView::from_value(&coordination_value()).expect("view");
+        coord.can_grant = true;
+        let member = |id: &str, name: &str| EligibleView {
+            agent_id: id.to_owned(),
+            agent_name: name.to_owned(),
+            session_status: "active".to_owned(),
+        };
+        let mine = "00000000-0000-4000-8000-0000000000a2";
+        coord.self_agent_id = Some(mine.to_owned());
+        coord.eligible = vec![
+            member("00000000-0000-4000-8000-0000000000a1", "api"),
+            member(mine, "web"),
+        ];
+        state.coord = Some(coord);
+        state.selection = 1;
+        let marked = state.marked_id();
+        assert_eq!(state.position_of(marked.as_deref()), 1);
+        state.open_grant_form();
+        let form = state.coord_form.as_ref().expect("form");
+        assert_eq!(form.fields[0].value, mine);
+        let screen = text(&render_with(&state, 100, 30, ui::RenderOptions::plain()));
+        assert!(screen.contains("@web"), "{screen}");
+    }
+
     #[test]
     fn a_server_named_confirmation_stays_pinned_to_the_local_id() {
         let mut channel = remote_channel(false);
@@ -10909,7 +10964,8 @@ mod tests {
         form.fields[0].value = "UPDATE".into();
         let action = state.submit_coord_form(form);
         assert!(
-            matches!(action, KeyAction::Submit(OperatorAction::UpdateApply)),
+            matches!(action, KeyAction::Submit(OperatorAction::UpdateApply { version })
+                if version == "0.1.1"),
             "the typed phrase submits exactly one update"
         );
         assert!(state.coord_form.is_none());

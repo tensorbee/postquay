@@ -4930,10 +4930,11 @@ fn queue_pass(
                             seq,
                             replayed,
                         }),
+                        // The server took it, whatever its answer says.
                         Err(failure) => {
-                            passing = true;
+                            again = Some(QUEUE_BACKOFF);
                             merge_status(&mut status, &failure);
-                            outcomes.push(QueueOutcome::Retry { operation_id });
+                            outcomes.push(QueueOutcome::Uncertain { operation_id });
                         }
                     },
                     // Not written, and the server has too much to do already.
@@ -7419,6 +7420,26 @@ mod tests {
             &replay_request("00000000-0000-4000-8000-0000000000f1"),
         );
         assert_eq!(sent, Err(WorkerFailure::Uncertain));
+        // The same from the queue.
+        let remote = ScriptedRemote {
+            session: scripted_session(),
+            fetch: Some(lookup_missing),
+            ..remote
+        };
+        let operation = "00000000-0000-4000-8000-0000000000f2";
+        let entry = queue_entry(operation, true, Some(replay_request(operation)));
+        let (outcomes, _) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &store,
+            &remote,
+            &[entry],
+        );
+        assert!(
+            matches!(&outcomes[..], [QueueOutcome::Uncertain { .. }]),
+            "{outcomes:?}"
+        );
     }
 
     #[test]

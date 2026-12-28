@@ -170,15 +170,14 @@ export function Join({
   onSignedIn: () => Promise<void>
 }) {
   const [invite, setInvite] = useState<Invite>()
-  const [problem, setProblem] = useState<string>()
+  const [problem, setProblem] = useState<unknown>()
+  const [tries, setTries] = useState(0)
   const { busy, error, run } = useAction()
   const elsewhere = isElsewhere(state)
   useEffect(() => {
     if (elsewhere) return
-    api<Invite>('POST', '/invite', { invite: code }).then(setInvite, (cause) =>
-      setProblem(messageOf(cause)),
-    )
-  }, [code, elsewhere])
+    api<Invite>('POST', '/invite', { invite: code }).then(setInvite, setProblem)
+  }, [code, elsewhere, tries])
   if (elsewhere) {
     return (
       <Welcome title="This link opens at another address">
@@ -187,9 +186,22 @@ export function Join({
     )
   }
   if (problem) {
+    const refused =
+      problem instanceof ApiError && /^(invite_|not_found|invalid_payload)/.test(problem.code)
     return (
-      <Welcome title="This link does not work">
-        <Problem>{problem}</Problem>
+      <Welcome title={refused ? 'This link does not work' : 'This link could not be checked'}>
+        <Problem>{messageOf(problem)}</Problem>
+        {refused ? null : (
+          <Button
+            className="justify-self-start"
+            onClick={() => {
+              setProblem(undefined)
+              setTries(tries + 1)
+            }}
+          >
+            Try again
+          </Button>
+        )}
       </Welcome>
     )
   }

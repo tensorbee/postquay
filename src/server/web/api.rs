@@ -357,6 +357,25 @@ fn creation_options(site: &Site, start: &sessions::RegistrationStart) -> Value {
     })
 }
 
+/// The invite behind this code, if it can still be used in a browser. A reader
+/// answers, so a link that is over never holds up the writes of others.
+async fn open_invite(
+    state: &AppState,
+    guard: &Guard,
+    code: &Zeroizing<String>,
+) -> Result<people::InviteView, AuthError> {
+    let now = state.clock().now();
+    let wanted = code.clone();
+    let invite = runtime(state)?
+        .read(move |connection| people::view_invite(connection, &wanted, now))
+        .await
+        .inspect_err(|error| guard.note(state, error))?;
+    if !invite.adds_passkey {
+        return Err(AuthError::InviteConsumed);
+    }
+    Ok(invite)
+}
+
 async fn join_start(
     State(state): State<AppState>,
     extensions: Extensions,
@@ -365,6 +384,12 @@ async fn join_start(
 ) -> Reply {
     let guard = Guard::check(&state, &extensions, &headers)?;
     let code = Zeroizing::new(body.ok_or(AuthError::InvalidPayload)?.0.code);
+    open_invite(&state, &guard, &code).await?;
+    // Every start is a write, so one sender gets only so many of them.
+    if state.sign_in_starts().is_blocked(&guard.source) {
+        return Err(AuthError::TooManyAttempts);
+    }
+    state.sign_in_starts().failed(guard.source);
     let site = site(&state).await?;
     let runtime = runtime(&state)?;
     let started = runtime
@@ -401,6 +426,7 @@ async fn join_finish(
     let guard = Guard::check(&state, &extensions, &headers)?;
     let Json(body) = body.ok_or(AuthError::InvalidPayload)?;
     let code = Zeroizing::new(body.code.ok_or(AuthError::InvalidPayload)?);
+    open_invite(&state, &guard, &code).await?;
     let passkey = passkeys::register(&body.passkey, &site(&state).await?)?;
     begin_session(&state, guard, move |connection, now| {
         sessions::finish_registration(
@@ -488,15 +514,7 @@ async fn join_password(
 ) -> Reply {
     let guard = Guard::check(&state, &extensions, &headers)?;
     let Json(JoinPassword { code, password }) = body.ok_or(AuthError::InvalidPayload)?;
-    let now = state.clock().now();
-    let wanted = code.clone();
-    let invite = runtime(&state)?
-        .read(move |connection| people::view_invite(connection, &wanted, now))
-        .await
-        .inspect_err(|error| guard.note(&state, error))?;
-    if !invite.adds_passkey {
-        return Err(AuthError::InviteConsumed);
-    }
+    let invite = open_invite(&state, &guard, &code).await?;
     passwords::check_new(&password, &[&invite.handle, &invite.name, &invite.org_name])?;
     let hash = state.passwords().hash(password).await?;
     let reply = begin_session(&state, guard, move |connection, now| {

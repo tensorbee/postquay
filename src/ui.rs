@@ -2244,6 +2244,20 @@ fn draw_coord_form(
                 .fg(TEXT),
             ));
         }
+        crate::tui::CoordFormKind::Grant => {
+            // The field holds an ID, which tells nobody who that is.
+            let id = form.fields[0].value.trim();
+            let name = state
+                .coord
+                .iter()
+                .flat_map(|coord| &coord.eligible)
+                .find(|member| member.agent_id == id)
+                .map_or_else(
+                    || "nobody in the list".to_owned(),
+                    |member| format!("@{}", fit(&member.agent_name, 32)),
+                );
+            lines.push(form_fact("To", name));
+        }
         crate::tui::CoordFormKind::HistoryPolicy { .. } => {
             if let Some(phrase) = form.history_policy_phrase() {
                 lines.push(Line::from(vec!["Phrase  ".fg(MUTED), phrase.fg(MINT)]));

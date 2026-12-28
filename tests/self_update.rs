@@ -598,6 +598,13 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
     let directory = temp_home();
     let (old_key, old_public) = keypair(&directory);
     let (new_key, new_public) = keypair(&directory);
+    let listed = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(&new_public)
+        .output()
+        .expect("run ssh-keygen -l");
+    let listed = String::from_utf8(listed.stdout).expect("text");
+    let new_id = listed.split_whitespace().nth(1).expect("key ID").to_owned();
     let binary = release_binary(&directory);
     let mirror = directory.join("mirror");
     build_release(
@@ -620,22 +627,22 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
         2,
         &binary,
         &new_key,
-        "new-key",
+        &new_id,
         "2099-01-01T00:00:00Z",
     );
-    let rotation = json!({
-        "format_version": 1,
-        "rotation_seq": 1,
-        "add_keys": [{
-            "key_id": "new-key",
-            "algorithm": "ssh-ed25519",
-            "public_key": fs::read_to_string(&new_public).expect("public key").trim(),
-            "not_before": null,
-            "not_after": null
-        }],
-        "revoke_keys": ["test-key"]
-    });
-    sign_rotation(&mirror, &rotation, &old_key);
+    let rotated = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release.py"))
+        .args(["rotate", "--rotation-seq", "1", "--revoke", "test-key"])
+        .arg("--signing-key")
+        .arg(&old_key)
+        .arg("--add-key")
+        .arg(&new_public)
+        .arg("--out")
+        .arg(&mirror)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run release.py rotate");
+    assert!(rotated.status.success(), "{rotated:?}");
 
     let update = run_installed(&directory, &["self", "update", "--yes", "--json"]);
     assert_eq!(update.status.code(), Some(0), "{update:?}");
@@ -657,7 +664,7 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
             .as_array()
             .expect("keys")
             .iter()
-            .any(|key| key["key_id"].as_str() == Some("new-key")),
+            .any(|key| key["key_id"].as_str() == Some(new_id.as_str())),
         "{trust}"
     );
     let state = read_json(&root.join("updates/state.json"));
@@ -685,7 +692,7 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
         3,
         &binary,
         &new_key,
-        "new-key",
+        &new_id,
         "2099-01-01T00:00:00Z",
     );
     let update = run_installed(&directory, &["self", "update", "--yes", "--json"]);
@@ -705,6 +712,22 @@ fn a_signed_rotation_is_persisted_and_used_for_the_next_release() {
         fs::read_link(root.join("current")).expect("current link"),
         PathBuf::from("releases/0.1.2")
     );
+}
+
+/// The mirror holds a signed release under the number of another one.
+#[test]
+fn an_update_takes_only_the_version_that_was_named() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    build_release(&mirror, "0.1.2", 3, &binary, &key, expires);
+    let releases = mirror.join(target()).join("releases");
+    fs::rename(releases.join("0.1.2"), releases.join("0.1.5")).expect("move");
+    let named = ["self", "update", "--version", "0.1.5", "--yes", "--json"];
+    let refused = run_installed(&directory, &named);
+    assert_eq!(envelope(&refused)["error"]["code"], "version_unavailable");
+    let current = fs::read_link(install_root(&directory).join("current")).expect("current");
+    assert_eq!(current, PathBuf::from("releases/0.1.0"));
 }
 
 #[test]

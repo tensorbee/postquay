@@ -571,6 +571,19 @@ pub(crate) fn end_other_join_links(
     Ok(())
 }
 
+/// An invite that can still connect a computer.
+pub fn connecting_invite(
+    connection: &Connection,
+    code: &str,
+    now: SystemTime,
+) -> Result<InviteView, AuthError> {
+    let invite = view_invite(connection, code, now)?;
+    if !invite.connects {
+        return Err(AuthError::InviteConsumed);
+    }
+    Ok(invite)
+}
+
 /// Connect one computer with an invite and issue its rotating credential.
 pub fn redeem_invite(
     connection: &mut Connection,
@@ -581,10 +594,7 @@ pub fn redeem_invite(
 ) -> Result<IssuedCredentials, AuthError> {
     let now_text = rfc3339_utc(now);
     let transaction = begin(connection)?;
-    let invite = view_invite(&transaction, code, now)?;
-    if !invite.connects {
-        return Err(AuthError::InviteConsumed);
-    }
+    let invite = connecting_invite(&transaction, code, now)?;
     internal(transaction.execute(
         "UPDATE invites SET connected_at = ?1 WHERE invite_id = ?2",
         params![now_text, invite.invite_id],
@@ -742,15 +752,18 @@ pub fn handle(connection: &Connection, account_id: &str) -> Result<String, AuthE
     ))
 }
 
-/// Trade a script key for short-lived tokens. They never outlive the key.
-pub fn exchange_key(
-    connection: &mut Connection,
-    key: &str,
-    lifetimes: Lifetimes,
-    now: SystemTime,
-) -> Result<IssuedCredentials, AuthError> {
-    let now_text = rfc3339_utc(now);
-    let transaction = begin(connection)?;
+/// A script key that still works, and who it works for.
+pub struct OpenKey {
+    key_id: String,
+    account_id: String,
+    device_id: String,
+    label: String,
+    expires_at: String,
+    org: OrgContext,
+}
+
+/// The script key with this secret, or why it does not work.
+pub fn open_key(connection: &Connection, key: &str, now: SystemTime) -> Result<OpenKey, AuthError> {
     type Row = (
         String,
         String,
@@ -761,7 +774,7 @@ pub fn exchange_key(
         Option<String>,
     );
     let row: Option<Row> = internal(
-        transaction
+        connection
             .query_row(
                 "SELECT k.key_id, k.org_id, k.account_id, k.device_id, k.label, k.expires_at,
                         COALESCE(k.revoked_at, d.revoked_at, g.revoked_at)
@@ -791,10 +804,37 @@ pub fn exchange_key(
     if revoked_at.is_some() {
         return Err(AuthError::DeviceRevoked);
     }
-    if expires_at <= now_text {
+    if expires_at <= rfc3339_utc(now) {
         return Err(AuthError::TokenExpired);
     }
-    let org = org_context(&transaction, &org_id, &account_id)?;
+    let org = org_context(connection, &org_id, &account_id)?;
+    Ok(OpenKey {
+        key_id,
+        account_id,
+        device_id,
+        label,
+        expires_at,
+        org,
+    })
+}
+
+/// Trade a script key for short-lived tokens. They never outlive the key.
+pub fn exchange_key(
+    connection: &mut Connection,
+    key: &str,
+    lifetimes: Lifetimes,
+    now: SystemTime,
+) -> Result<IssuedCredentials, AuthError> {
+    let now_text = rfc3339_utc(now);
+    let transaction = begin(connection)?;
+    let OpenKey {
+        key_id,
+        account_id,
+        device_id,
+        label,
+        expires_at,
+        org,
+    } = open_key(&transaction, key, now)?;
     internal(transaction.execute(
         "UPDATE script_keys SET last_used_at = ?1 WHERE key_id = ?2",
         params![now_text, key_id],

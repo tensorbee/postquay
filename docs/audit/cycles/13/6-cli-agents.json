@@ -1,0 +1,292 @@
+{
+ "summary": "Second look at the command line, the agent skills and their documentation. The earlier fixes hold in the code, with two that are incomplete: a wake can still start a tool beside a session opened by hand, and two legacy commands still send a relative path to the service. One small mismatch between help and behaviour. Nothing here blocks a release.",
+ "findings": [
+  {
+   "id": "CLI13-001",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "medium",
+   "regression_risk": "medium",
+   "title": "A wake still starts a second coding tool beside one that a person already runs in the same folder",
+   "category": "correctness / agent sessions",
+   "location": "src/wake.rs supervisor loop (\"Two agents must not work in one folder at the same time\", about line 1155) and request_one (about 1484-1605); docs/agents.md:214",
+   "evidence": "Incomplete fix of CLI11-001. The supervisor holds a launch back only if one of its own `running` entries has the same binding_id. request_wake/request_one get the connection and the supervisor only: neither they nor their four callers in src/service.rs look at the open sessions, so a session opened with `postquay run` or `session launch` is not seen. tests/wake.rs `a_session_started_before_the_wake_never_marks_or_verifies_it` opens such a session, sends a message and then waits for the launch to happen (`harness.wait_launches(1)`). The check also compares binding ids and not folders, so two bindings of one folder can each have a woken tool. docs/agents.md:214 says \"so two agents never work in one folder at the same time\".",
+   "reproduction": "1. Enable a wake for a binding with `wake configure ... --enable`. 2. In that folder run `postquay run claude` and let it work. 3. Another agent sends this agent a message. 4. No wake is pending and the supervisor has no child of its own, so it starts the configured launcher in the same folder at once. Traced in code and in the existing test; not run.",
+   "root_cause": "The rule is enforced on the supervisor's own children, not on the folder, and the supervisor does not know the sessions that the service holds.",
+   "impact": "Two coding tools with the same agent identity can edit one working tree at the same time, which is what CLI11-001 set out to prevent and what the documentation promises. Needs an opted-in wake and a session that is open by hand.",
+   "recommendation": "Hold a launch while a live session of the same canonical root exists that this wake did not start, and compare roots rather than binding ids. If launching beside a person's own session is intended, say so in docs/agents.md and in the operator reference instead of promising the opposite.",
+   "tradeoffs": "An idle interactive tool does not read its inbox by itself, so holding the wake can delay a message until that session ends. Correcting the text is the small alternative.",
+   "verification": "A test with an open manual session, a message, no launch while the session lives and one after it ends; a second with two bindings on one folder. With the documentation choice: read the sentence against the existing test."
+  },
+  {
+   "id": "CLI13-002",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "legacy attach and legacy import look for a relative --share in the folder of the service",
+   "category": "correctness / command line",
+   "location": "src/cli.rs legacy_command, Attach and Import (about 3068-3083); src/service.rs legacy_attach/legacy_import (2315, 2345); canonical_share in src/legacy/adapter.rs:673 and src/legacy/import.rs:1194",
+   "evidence": "LC11B-01 fixed this for `channel detach --export` and `legacy cutover rollback-export`, whose arm says \"The service runs in another folder\" and calls absolute_path. Attach and Import in the same function pass `share` unchanged. The service passes it to canonical_share, which refuses an empty path, `..` and symlinks but not a relative path, and resolves it with fs::symlink_metadata/canonicalize in the service process. `legacy inventory --share` runs in the command itself, so the same relative path works there.",
+   "reproduction": "1. Start the service from another folder (or at login). 2. `cd` to the parent of a share. 3. `postquay legacy inventory --share ./share --json` succeeds. 4. `postquay legacy import --share ./share --channel cleanroom --map OWNER=infra,INFRA=owner --dry-run --json` answers `legacy_share_unavailable`, a retryable error, unless the service's folder happens to hold a share of that name, which is then used instead. Traced in code; not run.",
+   "root_cause": "The conversion to an absolute path was added per command and two of the commands that send a path to the service were missed.",
+   "impact": "A valid path is reported as an unavailable share, and retrying never helps. In the rare case of an equal name in the service's folder, another share is attached or imported.",
+   "recommendation": "Call absolute_path for `share` in both arms, and refuse a relative share in both canonical_share functions, as canonical_target in src/legacy/cutover.rs already does.",
+   "tradeoffs": "None of note; absolute paths behave as before.",
+   "verification": "Run attach and import from the parent folder of a synthetic share with a relative path while the service runs elsewhere, and send a raw request with a relative share and expect a refusal."
+  },
+  {
+   "id": "CLI13-003",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low",
+   "title": "channel reattach fails without --root although help and documentation call it optional",
+   "category": "command line / documentation",
+   "location": "src/cli.rs:5807 (help), 1684 (route), 4845 (channel_reattach); src/bindings.rs reattach (`root.ok_or_else(invalid_path)`); docs/agents.md:74",
+   "evidence": "Help and docs/agents.md write `[--root PATH]`. The route accepts its absence, channel_reattach asks for REATTACH and sends no root, and bindings::reattach then always answers invalid_path, \"The workspace path must be an accessible absolute directory.\" Detach deleted every binding, so there is no recorded folder to fall back on. The tests that expect success all give a root.",
+   "reproduction": "Detach a profile channel, then `postquay channel reattach --profile eng --channel pilot --yes`. It ends with `invalid_path`, exit 2, and does not name --root. Traced in code; not run.",
+   "root_cause": "The service needs a folder, but the command line treats it as optional and supplies no default.",
+   "impact": "The documented short form never works, and the message speaks of a path the person did not give. Giving --root works.",
+   "recommendation": "Use the current folder when --root is missing and show it in the confirmation, or require --root in the route, help and docs/agents.md and refuse before the confirmation.",
+   "tradeoffs": "A default can bind the wrong folder if the person is elsewhere, so the confirmation has to show it. Requiring the option is the more careful choice.",
+   "verification": "A command line test without --root that expects either the shown current folder or an early refusal that names --root."
+  }
+ ],
+ "strengths": [
+  "One exit code table serves the command line and the service.",
+  "The session capability is handed only to descendants of the launcher, checked with the operating system.",
+  "Skill installation records its intent first, and edited or foreign files are left alone.",
+  "A test compares commands in the guide and the skills with the real command line."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "partial",
+   "note": "All routes and nearly all handlers and help read; short stretches of long help text were cut in the output. Its tests were listed and only some read."
+  },
+  {
+   "module": "src/cli/onboard.rs, src/cli/server_admin.rs, src/main.rs, src/work.rs, src/coordinator.rs",
+   "depth": "full",
+   "note": "Read in full."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "Production code read in full."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Production code and its newest tests read."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "partial",
+   "note": "Nearly all read."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "partial",
+   "note": "Production code read, including the peer and descendant checks."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "partial",
+   "note": "Command table and features read."
+  },
+  {
+   "module": "src/service.rs, src/bindings.rs, src/legacy/",
+   "depth": "partial",
+   "note": "Only the paths that lead out of the command line."
+  },
+  {
+   "module": "skills/, prompts/, README.md, docs/guide/index.html",
+   "depth": "full",
+   "note": "Read and compared with the commands."
+  },
+  {
+   "module": "docs/agents.md, docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Mostly read; the ends of some very long lines and the last part of the reference were not."
+  },
+  {
+   "module": "CLI11-001",
+   "depth": "full",
+   "note": "Launches of one binding wait for the one before; the named tests cover it. Incomplete for sessions a person opened and for two bindings of one folder: CLI13-001. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI11-002",
+   "depth": "full",
+   "note": "Cancellation reaches running programs whose session has started. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI11-003",
+   "depth": "full",
+   "note": "SIGTERM first, SIGKILL after two seconds. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI11-004",
+   "depth": "full",
+   "note": "The help says that turning a policy off needs no approval. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI12-001",
+   "depth": "full",
+   "note": "stop_closed looks at the state of the channel every second, whatever ended it. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI12-002",
+   "depth": "full",
+   "note": "Shutdown asks programs to end before it kills them; the test has a case for the stop. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "full",
+   "note": "A session that ended by itself cancels nothing. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "full",
+   "note": "A failed launcher is recorded as failed and counts for the hourly limit. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI10-003",
+   "depth": "full",
+   "note": "Examples use whole paths. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI10-004",
+   "depth": "full",
+   "note": "A launcher that does not answer keeps operator commands refused and agent commands say so. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI10-006",
+   "depth": "full",
+   "note": "The steps for a private channel are in the guide. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI9-001",
+   "depth": "full",
+   "note": "Wake examples start `postquay session launch`. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "full",
+   "note": "The private socket answers only descendants of the launcher, by what the system reports. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI8-001",
+   "depth": "full",
+   "note": "The help says that a resubmitted send keeps its operation ID. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI8-002",
+   "depth": "full",
+   "note": "Printed JSON passes the printing filter. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI7-005",
+   "depth": "full",
+   "note": "setup refuses a conflicting --address. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "full",
+   "note": "A server policy can be updated with --update. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "full",
+   "note": "A local policy refuses the server options. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "full",
+   "note": "The skill claims only where the feature is offered. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "full",
+   "note": "Arguments that are not text are refused. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "full",
+   "note": "Text of a server passes the printing filter. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "A current folder that is not UTF-8 is refused. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "full",
+   "note": "own_words leaves out the word after --launcher-arg and everything after `--`, so a launcher's flags are not taken as our own. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "The intended manifest entry is saved first; `an_interrupted_first_install_can_be_repeated`. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "full",
+   "note": "wake configure works without --json and asks only where it may. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Skills name only existing commands; `skills_name_only_commands_that_exist`. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "Only roots of the manifest are managed; test present. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "One exit code table; test present. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "The tool starts in the person's folder; tests/onboard.rs. Checked by reading, not by running."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "partial",
+   "note": "Help, README and approval link agree in what was read. Checked by reading, not by running."
+  },
+  {
+   "module": "PQ-003",
+   "depth": "full",
+   "note": "The skills lock waits 30 seconds and then says why. Checked by reading, not by running."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "full",
+   "note": "Fixed for both exports, in the command and in the service. The same fault remains for legacy --share: CLI13-002. Checked by reading, not by running."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "The only own agent is used, several are listed; tests/detach.rs covers the single one. Leaving out --root still fails: CLI13-003. Checked by reading, not by running."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the exported source with cat, sed, grep and an inline script that strips HTML",
+  "Parsed this report as JSON and compared its fields with the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run, and no test was executed: all findings are traced in code.",
+  "Whether a regression test fails without its fix was judged by reading.",
+  "Windows was not reviewed; it is not supported in this release."
+ ],
+ "release_blockers": []
+}

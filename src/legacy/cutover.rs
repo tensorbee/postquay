@@ -39,6 +39,7 @@ pub const REASON_UNREPRESENTABLE_EVENT: &str = "unrepresentable_event";
 pub const REASON_ID_COLLISION: &str = "id_collision";
 pub const REASON_MISSING_PARENT: &str = "missing_parent";
 pub const REASON_OUTSIDE_THREAD: &str = "outside_thread";
+pub const REASON_RESERVED_FILE_NAME: &str = "reserved_file_name";
 
 pub const REASON_DETACHED_BEFORE_FREEZE: &str = "detached_before_freeze";
 pub const REASON_DETACHED_AFTER_ACTIVATION: &str = "detached_after_activation";
@@ -1745,8 +1746,21 @@ pub fn build_export(
             });
             continue;
         };
+        let files = attachments.get(&message_id).cloned().unwrap_or_default();
+        // Such a file would take the place of one the older client reads.
+        if files
+            .iter()
+            .any(|file| super::adapter::is_protocol_file(&file.name))
+        {
+            quarantined.push(QuarantineItem {
+                item_id: message_id,
+                item_kind: "message",
+                reason: REASON_RESERVED_FILE_NAME,
+            });
+            continue;
+        }
         let mut attachments_out = Vec::new();
-        for attachment in attachments.get(&message_id).cloned().unwrap_or_default() {
+        for attachment in files {
             attachments_out.push(ExportAttachment {
                 name: attachment.name,
                 size_bytes: attachment.size_bytes,
@@ -1904,6 +1918,7 @@ fn static_reason(reason: &str) -> Option<&'static str> {
         REASON_ID_COLLISION => Some(REASON_ID_COLLISION),
         REASON_MISSING_PARENT => Some(REASON_MISSING_PARENT),
         REASON_OUTSIDE_THREAD => Some(REASON_OUTSIDE_THREAD),
+        REASON_RESERVED_FILE_NAME => Some(REASON_RESERVED_FILE_NAME),
         _ => None,
     }
 }
@@ -2627,13 +2642,22 @@ mod tests {
                      ('o', 'owner', 'c'), ('i', 'infra', 'c'), ('x', 'someone', 'c');",
             )
             .expect("schema");
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 VALUES (?1, 'Manifest.JSON', 1, '', 'x', 'c', 1)",
+                [id(5)],
+            )
+            .expect("attachment");
         // The first asks somebody the share does not know, so it stays here. The
+        // fifth has a file that would take the place of the older client's own. The
         // clock of the one who wrote the fourth is behind the third's.
         for (number, parent, from, to, minute) in [
             (1, None, "owner", "x", 1),
             (2, Some(1), "infra", "o", 2),
             (3, None, "owner", "i", 9),
             (4, Some(3), "infra", "o", 3),
+            (5, None, "owner", "i", 8),
         ] {
             connection
                 .execute(
@@ -2692,7 +2716,8 @@ mod tests {
             held,
             [
                 (id(1), REASON_UNMAPPED_SENDER),
-                (id(2), REASON_MISSING_PARENT)
+                (id(2), REASON_MISSING_PARENT),
+                (id(5), REASON_RESERVED_FILE_NAME)
             ]
         );
     }

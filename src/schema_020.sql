@@ -13,6 +13,9 @@
 -- Every send first checks that its operation ID is new on this computer. Without
 -- `outbox_by_operation` that check read every earlier send.
 --
+-- A message can be left out of a rollback export because of the name of one of
+-- its files. `legacy_quarantine` is made again to accept that reason.
+--
 -- A failed migration leaves schema 19 intact.
 
 CREATE INDEX events_by_message
@@ -66,3 +69,21 @@ CREATE INDEX outbox_by_operation ON outbox(operation_id);
 -- on its way. Such a one is not given up before the server was asked.
 ALTER TABLE outbox ADD COLUMN may_have_arrived INTEGER NOT NULL DEFAULT 0
     CHECK(may_have_arrived IN (0, 1));
+
+CREATE TABLE legacy_quarantine_new (
+    cutover_id TEXT NOT NULL REFERENCES legacy_cutovers(cutover_id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL CHECK(length(item_id) = 36),
+    item_kind TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('unmapped_sender','unrepresentable_kind','unrepresentable_event','id_collision','missing_parent','outside_thread','reserved_file_name')),
+    detail_json TEXT CHECK(detail_json IS NULL OR length(detail_json) BETWEEN 2 AND 4096),
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (cutover_id, item_id, reason)
+) STRICT;
+
+INSERT INTO legacy_quarantine_new
+    SELECT cutover_id, item_id, item_kind, reason, detail_json, recorded_at
+    FROM legacy_quarantine;
+
+DROP TABLE legacy_quarantine;
+
+ALTER TABLE legacy_quarantine_new RENAME TO legacy_quarantine;

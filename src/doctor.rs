@@ -259,8 +259,12 @@ pub fn write_bundle(path: &Path, envelope: &Value) -> Result<(), DoctorError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(DoctorError::InvalidPath),
     }
-    let parent = path.parent().ok_or(DoctorError::InvalidPath)?;
-    if parent.as_os_str().is_empty() || !parent.is_dir() {
+    // A bare file name means the current folder.
+    let parent = match path.parent().ok_or(DoctorError::InvalidPath)? {
+        parent if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent,
+    };
+    if !parent.is_dir() {
         return Err(DoctorError::InvalidPath);
     }
     let mut options = std::fs::OpenOptions::new();
@@ -1481,6 +1485,10 @@ mod tests {
                 Err(DoctorError::InvalidPath)
             ));
         }
+        // A bare name is a file in the current folder.
+        let bare = format!("postquay-doctor-{}.json", uuid::Uuid::new_v4());
+        write_bundle(Path::new(&bare), &json!({})).unwrap();
+        std::fs::remove_file(&bare).unwrap();
         let fresh = directory.path().join("fresh.json");
         write_bundle(&fresh, &json!({"ok": true})).unwrap();
         #[cfg(unix)]

@@ -9,7 +9,7 @@ import { Channels } from './channels'
 import { Computers } from './computers'
 import { People } from './people'
 import { Settings } from './settings'
-import { Setup } from './welcome'
+import { Join, Setup } from './welcome'
 
 /** What the server answers, by method and path without the query. */
 let answers: Record<string, () => unknown>
@@ -119,6 +119,50 @@ test('a password dialog opens without the problem of the last time', async () =>
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   press('Change password')
   expect(screen.queryByText(/password is not right/)).toBeNull()
+})
+
+test('the keyboard returns to where it was when a dialog closes', async () => {
+  answers['GET /passkeys'] = () => ({ passkeys: [] })
+  answers['GET /activity'] = () => ({ activity: [] })
+  render(<Settings me={me} state={state} onChanged={async () => {}} />)
+  const button = screen.getByRole('button', { name: 'Change password' })
+  const openAndClose = async () => {
+    fireEvent.click(button)
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  }
+  button.focus()
+  await openAndClose()
+  await waitFor(() => expect(document.activeElement).toBe(button))
+  // Whatever opened it may be gone by then.
+  button.blur()
+  const gone = document.body.appendChild(document.createElement('button'))
+  gone.focus()
+  fireEvent.click(button)
+  await screen.findByRole('dialog')
+  gone.remove()
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(document.activeElement?.tagName).toBe('H1'))
+})
+
+test('a server that did not answer is not taken for a refusal', async () => {
+  let broken = true
+  answers['POST /invite'] = () =>
+    broken ? new Refusal(500, 'internal_error') : new Refusal(404, 'invite_not_found')
+  render(<Join code="synthetic" state={{ ...state, me: null }} onSignedIn={async () => {}} />)
+  await screen.findByRole('heading', { name: 'This link could not be checked' })
+  broken = false
+  press('Try again')
+  await screen.findByRole('heading', { name: 'This link does not work' })
+  cleanup()
+  answers['GET /approvals/p1'] = () => new Refusal(500, 'internal_error')
+  render(<Approve id="p1" me={me} state={state} />)
+  await screen.findByRole('heading', { name: 'This request could not be loaded' })
+  answers['GET /approvals/p1'] = () => new Refusal(404, 'not_found')
+  press('Try again')
+  await screen.findByRole('heading', { name: 'Nothing to approve' })
 })
 
 test('a channel that failed to load starts with its newest messages', async () => {

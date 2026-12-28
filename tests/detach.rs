@@ -942,16 +942,21 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
     open(&home)
         .execute("UPDATE channels SET remote_agent_name = NULL", [])
         .expect("joined");
-    let reattached = raw_request(
-        &home,
-        "channel_reattach",
-        json!({
-            "channel": "pilot",
-            "profile": "ops",
-            "root": workspace.to_str().expect("workspace"),
-        }),
-    );
+    // One that was made here may have an agent with another name by now.
+    open(&home)
+        .execute("UPDATE channels SET remote_agent_name = 'former'", [])
+        .expect("renamed since");
+    // With no folder named, it is the one where the command is typed.
+    let reattach = ["channel", "reattach", "--profile", "ops"];
+    let output = command(&home)
+        .args([&reattach[..], &["--channel", "pilot", "--yes", "--json"]].concat())
+        .current_dir(&workspace)
+        .output()
+        .expect("run postquay");
+    let reattached: Value = serde_json::from_slice(&output.stdout).expect("an envelope");
     assert_eq!(reattached["ok"].as_bool(), Some(true), "{reattached}");
+    let folder = fs::canonicalize(&workspace).expect("workspace");
+    assert_eq!(reattached["data"]["root"].as_str(), folder.to_str());
     assert_eq!(reattached["data"]["reattached"].as_bool(), Some(true));
     assert_eq!(count(&home, "bindings", CHANNEL_ID), 1);
     let (desired, observed, detached_at, _) = channel_state(&home, CHANNEL_ID);

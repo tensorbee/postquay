@@ -82,6 +82,8 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      # Only what reaches a browser. The build tools never leave this machine.
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm test
       - run: npm run build
       # The server embeds the committed build, so it must match the source.

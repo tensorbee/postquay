@@ -1,0 +1,239 @@
+{
+ "summary": "The storage, binding, spool, file and IPC half of the local core is in good order. The earlier fixes in this half hold, except that LC12B-002 covers only joined channels. Two new findings, one P3 and one P4; no message can be lost through either.",
+ "findings": [
+  {
+   "id": "LC13B-01",
+   "title": "A local cleanup that fails part way forgets the attachment files it had already released",
+   "category": "reliability and recovery",
+   "location": "src/retention.rs:1463-1628 (apply_local_rows); callers src/service.rs:12053-12079 (history_apply_command) and 12531-12562 (run_local_policy_due_at)",
+   "evidence": "apply_local_rows commits one transaction per thread and collects the cache paths of all of them in the local variable `files`. It only moves them to `LocalTrimRows.cache_files` after the last thread. Every database error inside the loop returns with `?`, so the paths of the threads that are already committed are dropped with it. Both callers call `files.remove` only in the Ok branch; in the Err branch they record the trim as failed with `counts_json`, which holds the numbers of the preview, not those of the work that was committed. The same loss happens in both callers when the write of `rows_done` after the loop fails, because `?` returns before the files are handed on.",
+   "reproduction": "1. A remote channel has several old resolved threads with downloaded attachments. 2. The disk is nearly full, which is a usual reason for this command. 3. `history apply` commits the first threads and then a transaction fails with SQLITE_FULL. 4. The rows of the first threads are empty and their attachment rows deleted, but no file was removed. 5. A new preview does not count those files any more, because their rows are gone, so no history command can free them. They go only when the service next starts (attachments::orphan_cache_files, called once in run_daemon). In attachments-only mode the same happens with `cache_path = NULL`.",
+   "root_cause": "The result of the committed part is returned only on complete success.",
+   "impact": "The space that the person wanted to free stays used until the service is restarted, and nothing says so. The content of attachments whose messages were reported as evicted stays on the disk meanwhile. The trim record and the report of a scheduled run state the numbers of the preview although another part was done. No message is lost: the content is still on the server, or on the old share.",
+   "recommendation": "Return the report of the committed threads together with the error, or let the caller hand on the files of each thread as soon as its transaction has committed. Remove the files before the `rows_done` record can return early, and store the committed counts in the failed trim.",
+   "tradeoffs": "The return type changes a little. Handing files on per thread needs the check against paths that are still used, which is already computed before the loop.",
+   "verification": "Test with two eligible threads, each with a cached file, and a trigger that aborts the UPDATE of the second. Expect the file of the first to be handed over for removal and the failed trim to count one thread.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "LC13B-02",
+   "title": "Attaching a channel again still fails without --agent when the agent that created it is no longer this person's (LC12B-002 incomplete)",
+   "category": "functional correctness",
+   "location": "src/bindings.rs:706-742 (reattach); src/bindings.rs:1411-1453 (pending_remote_channel)",
+   "evidence": "The fix of LC12B-002 asks `only_own_agent` only when `channels.remote_agent_name` is NULL. For a channel that was created on this computer the recorded name wins without a check that it is still an own agent. The following query requires `origin = 'remote_self'` for that name and answers `membership_revoked` when there is none. That name is written once, when the provisioning row is inserted, and no other code updates it, while follow_assignment, follow_departure and follow_owners in src/sync.rs set the origin of an agent that left or changed hands to `remote_peer`. pending_remote_channel also keeps the first name when a repeated create names another agent, although src/service.rs:11235 sends the new one to the server.",
+   "reproduction": "1. Create a remote channel here with agent `lead`. 2. The same person has a second agent `helper` in it. 3. `lead` is reassigned to another person, or leaves from another computer, and this computer syncs that. The person is still a member through `helper`, so the channel is not marked revoked. 4. `channel detach`, then `channel reattach --profile P --channel C --root DIR`. 5. The answer is `membership_revoked`, exit 5, although `helper` is the only own agent. With `--agent helper` it works.",
+   "root_cause": "A name recorded at creation is used as the current agent instead of the stored memberships.",
+   "impact": "The person is told that the membership is no longer active, which is wrong and suggests asking for a new invitation. Nothing is lost, and `--agent` works around it.",
+   "recommendation": "Use the recorded name only when a membership with that name and origin `remote_self` exists; otherwise call `only_own_agent`, which already handles none, one and several.",
+   "tradeoffs": "None of note: an agent that the person names explicitly is still checked as now.",
+   "verification": "Extend the reattach test in tests/detach.rs: keep `remote_agent_name` set, turn that membership into `remote_peer`, add one `remote_self` agent, and expect a reattach without `agent` to bind that one.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Every migration is one transaction with its version number, and an unknown, unversioned or incomplete journal is refused before anything is written.",
+  "Files are removed only after the rows that name them were committed, and the start of the service sweeps what a crash left in the spool and the cache.",
+  "Local cleanup decides by server time and keeps any thread whose time, copy elsewhere or pending reply is not certain.",
+  "Both sides of the local socket check the user of the other side, and service and client find the fallback folder in the same way."
+ ],
+ "coverage": [
+  {
+   "module": "src/retention.rs",
+   "depth": "full",
+   "note": "All non-test code; the tests by name, and those of the local adapter and the attached share in full."
+  },
+  {
+   "module": "src/journal.rs",
+   "depth": "full",
+   "note": "All non-test code and the SQL of schemas 1 to 20; the migration tests by name only."
+  },
+  {
+   "module": "src/bindings.rs",
+   "depth": "full",
+   "note": "All code and its tests."
+  },
+  {
+   "module": "src/spool.rs",
+   "depth": "full",
+   "note": "All non-test code; tests by name and assertion."
+  },
+  {
+   "module": "src/file_io.rs",
+   "depth": "full",
+   "note": "All non-test code; tests by name."
+  },
+  {
+   "module": "src/domain.rs",
+   "depth": "full",
+   "note": "All code and tests."
+  },
+  {
+   "module": "src/contract.rs",
+   "depth": "full",
+   "note": "All code and tests."
+  },
+  {
+   "module": "src/ipc/mod.rs",
+   "depth": "full",
+   "note": "All code."
+  },
+  {
+   "module": "src/ipc/unix.rs",
+   "depth": "full",
+   "note": "All non-test code; the tests for timeouts and the fallback folder in full, the others by name."
+  },
+  {
+   "module": "src/ipc/windows.rs",
+   "depth": "full",
+   "note": "All non-test code; Windows is not supported in this release, so only read for unsafe handling. Tests not read."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only to follow calls: start of the daemon, history preview, apply and policy, detach, remote create and its answer, reconcile, roster, attachment and checksum handling."
+  },
+  {
+   "module": "src/sync.rs, src/messages.rs, src/attachments.rs, src/legacy, src/workers.rs, src/server",
+   "depth": "partial",
+   "note": "Single functions that the area calls or that write the rows it reads."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "partial",
+   "note": "Fixed: facts.local_only_history keeps each thread with a message that is not on the share; the test has a pending, a published and an older message and would fail without the filter."
+  },
+  {
+   "module": "PQ-016",
+   "depth": "full",
+   "note": "Fixed: read_message looks again every 100 ms until the budget ends; the test uses a reader that gives up waiting."
+  },
+  {
+   "module": "PQ-021",
+   "depth": "partial",
+   "note": "Schema 20 and its triggers read; the validation names the new column, indexes and triggers. Speed not measured."
+  },
+  {
+   "module": "PQ-066",
+   "depth": "full",
+   "note": "Fixed: collect_parent reads `reply_to`, and the test stores that name."
+  },
+  {
+   "module": "LC-002",
+   "depth": "full",
+   "note": "Fixed: the walk over the cache folders runs only with cache_cleared. Still no test that a cached file survives a detach without --remove-cache, as findings.md says."
+  },
+  {
+   "module": "LC-007",
+   "depth": "full",
+   "note": "Fixed: origin and binding_count are bound in the order of the query; the test checks both. Same for SYNC-012."
+  },
+  {
+   "module": "LC-008",
+   "depth": "partial",
+   "note": "Fixed: the count uses local_channel_id, set from the resolved local channel."
+  },
+  {
+   "module": "LC-009",
+   "depth": "full",
+   "note": "Fixed: quarantined rows are counted, exported and discarded; the test covers export and discard."
+  },
+  {
+   "module": "LC-011",
+   "depth": "full",
+   "note": "Fixed: service and client try the same two folders in the same order; the test takes the first name and compares both sides."
+  },
+  {
+   "module": "CONC-01",
+   "depth": "full",
+   "note": "Fixed for accepted connections: the budget covers the whole request; the test drips bytes."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "unreferenced_staged now looks at sync_quarantine.staged_files."
+  },
+  {
+   "module": "LC2-07",
+   "depth": "full",
+   "note": "Fixed: set_resolved_state keeps the state of the server; the test goes through four states."
+  },
+  {
+   "module": "LC3-04",
+   "depth": "partial",
+   "note": "Fixed: the detach handler refuses with being_sent before anything changes; the test covers both choices."
+  },
+  {
+   "module": "LC3-05",
+   "depth": "full",
+   "note": "Fixed: the answer is the value RETURNING gives."
+  },
+  {
+   "module": "LC4-04",
+   "depth": "partial",
+   "note": "Fixed: the launchers are cancelled after bindings::detach succeeded."
+  },
+  {
+   "module": "LC7-03",
+   "depth": "full",
+   "note": "Fixed: free_the_name renames the older remote row in the same transaction; the test covers it."
+  },
+  {
+   "module": "LC7-05",
+   "depth": "full",
+   "note": "is_gone sends nothing and reads the error; it does not consume data."
+  },
+  {
+   "module": "LC8-03",
+   "depth": "full",
+   "note": "Fixed: only a missing or short copy is Changed, everything else is Io; tested for both."
+  },
+  {
+   "module": "LC10-04",
+   "depth": "full",
+   "note": "Fixed: each exported file and its folder are flushed before the rows are deleted."
+  },
+  {
+   "module": "LC11-03",
+   "depth": "full",
+   "note": "Fixed: the parents of newly made folders are flushed as well."
+  },
+  {
+   "module": "LC11B-01",
+   "depth": "partial",
+   "note": "Fixed: the service refuses a relative folder; tests/detach.rs sends one."
+  },
+  {
+   "module": "LC11B-02",
+   "depth": "full",
+   "note": "Fixed: at the start every pending row is removed with its files, before a request is served."
+  },
+  {
+   "module": "LC12B-001",
+   "depth": "full",
+   "note": "Fixed: the test reads the codes from src/server/error.rs and compares retryable with exit code 4."
+  },
+  {
+   "module": "LC12B-002",
+   "depth": "full",
+   "note": "Fixed for joined channels, incomplete for channels created here: see LC13B-02."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching of the checkout with shell tools only; the report was checked as JSON against the required fields."
+ ],
+ "limitations": [
+  "Nothing was built or run, so both findings are proven from the code and not by a test.",
+  "Names of other reports in the output folder were seen in a listing; none was opened.",
+  "src/service.rs and src/messages.rs were read only where a call led there.",
+  "Against the brief, one empty scratch file, /tmp/.x, was created and removed at once while the report was written. It held nothing."
+ ],
+ "release_blockers": []
+}

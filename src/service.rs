@@ -552,9 +552,14 @@ fn run_daemon(
         &wake_supervisor,
         &legacy_runtime,
     );
+    // Take no more calls before the threads are awaited. Who called since the loop
+    // ended gets an answer too.
+    accept.stop(&state);
+    for (request_id, connection, error) in calls_not_begun(&connection_rx) {
+        answer(connection, failure(request_id, error));
+    }
     drop(legacy_runtime);
     drop(wake_supervisor);
-    accept.stop(&state);
     ANSWERING.finish(LAST_ANSWERS);
     workers.stop_all();
     result
@@ -1250,19 +1255,8 @@ fn daemon_loop(
             upload.stop_unanswered(journal);
         }
     }
-    // Read already, but not begun.
-    for call in connection_rx.try_iter() {
-        let error = ErrorBody::new(
-            "service_unavailable",
-            true,
-            "The service was stopped before it began this. Nothing was changed.",
-        );
-        let request_id = call
-            .request
-            .ok()
-            .and_then(|request| request["request_id"].as_str().map(str::to_owned))
-            .unwrap_or_else(domain::request_id);
-        answers.push((request_id, Some(call.connection), error));
+    for (request_id, connection, error) in calls_not_begun(connection_rx) {
+        answers.push((request_id, Some(connection), error));
     }
     waiting.extend(
         pending_attachments
@@ -1306,6 +1300,25 @@ fn daemon_loop(
         answer(connection, failure(request_id, error));
     }
     accept_failure.map_or(Ok(()), |error| Err(error.into()))
+}
+
+/// Calls that were read when the service ended, with what each of them is told.
+fn calls_not_begun(
+    calls: &Receiver<Call>,
+) -> impl Iterator<Item = (String, Connection, ErrorBody)> + '_ {
+    calls.try_iter().map(|call| {
+        let error = ErrorBody::new(
+            "service_unavailable",
+            true,
+            "The service was stopped before it began this. Nothing was changed.",
+        );
+        let request_id = call
+            .request
+            .ok()
+            .and_then(|request| request["request_id"].as_str().map(str::to_owned))
+            .unwrap_or_else(domain::request_id);
+        (request_id, call.connection, error)
+    })
 }
 
 /// A job of the service itself ends without an answer. Whatever it blocked is
@@ -3256,6 +3269,8 @@ enum DeferredKind {
         row: ProfileRow,
         channel_id: String,
         channel: String,
+        /// The channel is here already: its person left and joins again.
+        again: bool,
     },
     JoinPreview,
     Join {
@@ -5658,6 +5673,11 @@ fn checksum(sync_runtime: &SyncRuntime, path: &Path) -> Option<(u64, String)> {
     sync_runtime.checksums.get(path).cloned().flatten()
 }
 
+/// An operation ID as it is stored. A person may type it in capital letters.
+fn standard_id(typed: &str) -> String {
+    Uuid::parse_str(typed).map_or_else(|_| typed.to_owned(), |id| id.to_string())
+}
+
 /// Check the explicit evidence list of a resolution against this client's own
 /// journal (S5-R5). Every reference must be a committed attachment of a message
 /// in the same channel and thread; a remote attachment must already be
@@ -5677,6 +5697,14 @@ fn check_resolution_evidence(
     };
     if evidence.is_empty() {
         return Ok((Vec::new(), None));
+    }
+    // A repeated resolution was checked when it was stored. It gets its receipt
+    // even when the evidence is gone by now.
+    if let Some(operation_id) = fields.get("operation_id").and_then(Value::as_str)
+        && messages::outbox_state(journal.connection(), context, &standard_id(operation_id))?
+            .is_some()
+    {
+        return Ok((evidence, None));
     }
     let parent_id = fields
         .get("parent_id")
@@ -6713,7 +6741,7 @@ fn dispatch_async(
         "queue_discard" => {
             let result = (|| {
                 reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
-                let operation_id = field(value, "operation_id")?;
+                let operation_id = &standard_id(field(value, "operation_id")?);
                 if sync_runtime.being_sent.contains(operation_id) {
                     return Err(being_sent());
                 }
@@ -7131,15 +7159,16 @@ fn dispatch_async(
                 else {
                     return Err(ErrorBody::legacy_conflict("not_attached"));
                 };
+                // While its writer may still run, nothing says that it is gone.
+                if let Some(runtime) = legacy {
+                    runtime.stop_channel(&resolved.channel_id)?;
+                }
                 // F-056: detaching abandons a non-terminal cutover without an
                 // export and stops the writer; the share is never modified.
                 let _ = crate::legacy::cutover::close_on_detach(
                     journal.connection(),
                     &resolved.channel_id,
                 );
-                if let Some(runtime) = legacy {
-                    let _ = runtime.stop_channel(&resolved.channel_id);
-                }
                 journal
                     .connection()
                     .execute(
@@ -7370,7 +7399,7 @@ fn dispatch_async(
                 // Stop this device's writer before the watermark is read. The
                 // peer role is untouched (S10-R3).
                 if let Some(runtime) = legacy {
-                    let _ = runtime.stop_channel(&resolved.channel_id);
+                    runtime.stop_channel(&resolved.channel_id)?;
                 }
                 let _ = crate::wake::cancel_channel(
                     journal.connection(),
@@ -7893,7 +7922,7 @@ fn dispatch_async(
                     && att.state != crate::legacy::adapter::STATE_RETIRED
                 {
                     if let Some(runtime) = legacy {
-                        let _ = runtime.stop_channel(&resolved.channel_id);
+                        runtime.stop_channel(&resolved.channel_id)?;
                     }
                     let _ = journal.connection().execute(
                         "UPDATE legacy_attachments
@@ -8979,14 +9008,14 @@ fn dispatch_async(
                         "operation_id",
                     ],
                 )?;
-                let operation_id = field(value, "operation_id")?;
+                let operation_id = standard_id(field(value, "operation_id")?);
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "receipt")?;
                 let profile_id =
                     bindings::channel_profile(journal.connection(), &context.channel_id)?
                         .map(|(profile_id, _)| profile_id);
-                let state = messages::outbox_state(journal.connection(), &context, operation_id)?;
-                Ok((context, grant, operation_id.to_owned(), profile_id, state))
+                let state = messages::outbox_state(journal.connection(), &context, &operation_id)?;
+                Ok((context, grant, operation_id, profile_id, state))
             })();
             match result {
                 Err(error) => {
@@ -10307,8 +10336,12 @@ impl PendingCutover {
                     }
                     // The target is acceptable; now stop the channel so the
                     // exported set cannot grow while the bundle is built.
-                    if let Some(runtime) = legacy {
-                        let _ = runtime.stop_channel(&self.channel_id);
+                    if let Some(Err(error)) =
+                        legacy.map(|runtime| runtime.stop_channel(&self.channel_id))
+                    {
+                        self.outcome = Some(failure(self.request_id.clone(), error));
+                        self.phase = CutoverPhase::Done;
+                        return true;
                     }
                     let stopped = bindings::set_channel_state(
                         journal.connection(),
@@ -10667,6 +10700,10 @@ fn wake_after_delivery(
     let Some(data) = envelope.data.as_ref() else {
         return;
     };
+    // A repeated request stored nothing new, and its message had its turn.
+    if data.get("replayed").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
     let Some(message_id) = data.get("message_id").and_then(Value::as_str) else {
         return;
     };
@@ -11158,6 +11195,35 @@ fn dispatch_with(
     }
 }
 
+fn create_channel_request(
+    workers: &mut WorkerRegistry,
+    request_id: &str,
+    row: ProfileRow,
+    channel_id: String,
+    channel: &str,
+    body: Value,
+    again: bool,
+) -> Result<DeferredRemote, ErrorBody> {
+    let receiver = workers
+        .submit(&row.profile_id, WorkerRequest::CreateChannel { body })
+        .ok_or_else(ErrorBody::profile_offline)?;
+    let profile_id = row.profile_id.clone();
+    Ok(DeferredRemote {
+        request_id: request_id.to_owned(),
+        kind: DeferredKind::Create {
+            row,
+            channel_id,
+            channel: channel.to_owned(),
+            again,
+        },
+        replies: vec![PendingReply {
+            profile_id,
+            receiver,
+            report: None,
+        }],
+    })
+}
+
 fn channel_create_remote_command(
     value: &Value,
     request_id: &str,
@@ -11200,6 +11266,21 @@ fn channel_create_remote_command(
         let row = profile_access(journal, profiles, workers, profile)?;
         let visibility = if team_open { "team_open" } else { "private" };
         let operation_id = Uuid::new_v4().to_string();
+        // A channel that this person left keeps its row and history here. Only
+        // the server can say whether they may come back, so it is asked.
+        if join_existing
+            && let Some(left) =
+                bindings::left_remote_channel(journal.connection(), &row.profile_id, channel)?
+        {
+            let body = json!({
+                "name": channel,
+                "visibility": visibility,
+                "agent": agent,
+                "operation_id": operation_id,
+                "join_existing": true,
+            });
+            return create_channel_request(workers, request_id, row, left, channel, body, true);
+        }
         // A channel that does not run is asked about only when it is started. Its
         // name is free once it was deleted, so this computer has to find out.
         if let Some(resting) =
@@ -11241,23 +11322,7 @@ fn channel_create_remote_command(
         if join_existing {
             body["join_existing"] = json!(true);
         }
-        let receiver = workers
-            .submit(&row.profile_id, WorkerRequest::CreateChannel { body })
-            .ok_or_else(ErrorBody::profile_offline)?;
-        let profile_id = row.profile_id.clone();
-        Ok(DeferredRemote {
-            request_id: request_id.to_owned(),
-            kind: DeferredKind::Create {
-                row,
-                channel_id,
-                channel: channel.to_owned(),
-            },
-            replies: vec![PendingReply {
-                profile_id,
-                receiver,
-                report: None,
-            }],
-        })
+        create_channel_request(workers, request_id, row, channel_id, channel, body, false)
     })();
     match result {
         Ok(deferred) => DispatchResult::Deferred(Box::new(deferred)),
@@ -12069,31 +12134,10 @@ fn history_apply_command(
                 return Err(error);
             }
         };
-        let done_counts = json!({
-            "threads": rows.threads,
-            "messages": rows.messages,
-            "attachments": rows.attachments,
-            "files": rows.cache_files.len(),
-            "bytes": rows.bytes,
-        });
-        let done_json = done_counts.to_string();
-        retention::set_local_trim_state(
-            journal.connection(),
-            &trim_id,
-            "rows_done",
-            &done_json,
-            None,
-        )?;
-        for path in &rows.cache_files {
-            files.remove(path);
+        let done_counts = finish_local_trim(journal, files, &trim_id, &rows)?;
+        if let Some(error) = rows.stopped {
+            return Err(error);
         }
-        retention::set_local_trim_state(
-            journal.connection(),
-            &trim_id,
-            "completed",
-            &done_json,
-            None,
-        )?;
 
         let mut body = base;
         if let Some(object) = body.as_object_mut() {
@@ -12125,6 +12169,49 @@ fn history_apply_command(
         Ok(result) => result,
         Err(error) => DispatchResult::Reply(failure(request_id.to_owned(), error), false),
     }
+}
+
+/// Remove the files of a local trim and record how it ended. A trim that stopped
+/// part of the way counts what it did remove.
+fn finish_local_trim(
+    journal: &Journal,
+    files: &FilePool,
+    trim_id: &str,
+    rows: &crate::retention::LocalTrimRows,
+) -> Result<Value, ErrorBody> {
+    let counts = json!({
+        "threads": rows.threads,
+        "messages": rows.messages,
+        "attachments": rows.attachments,
+        "files": rows.cache_files.len(),
+        "bytes": rows.bytes,
+    });
+    let record = |state: &str, class: Option<&str>| {
+        let connection = journal.connection();
+        crate::retention::set_local_trim_state(
+            connection,
+            trim_id,
+            state,
+            &counts.to_string(),
+            class,
+        )
+    };
+    let recorded = match &rows.stopped {
+        None => record("rows_done", None),
+        Some(_) => Ok(()),
+    };
+    // No row names these files any more, so nothing would find them later.
+    for path in &rows.cache_files {
+        files.remove(path);
+    }
+    recorded?;
+    match &rows.stopped {
+        None => record("completed", None)?,
+        Some(error) => {
+            let _ = record("failed", Some(error.code));
+        }
+    }
+    Ok(counts)
 }
 
 fn history_stale_preview(reason: &str) -> ErrorBody {
@@ -12562,31 +12649,20 @@ fn run_local_policy_due_at(
                 continue;
             }
         };
-        let done_counts = json!({
-            "threads": rows.threads,
-            "messages": rows.messages,
-            "attachments": rows.attachments,
-            "files": rows.cache_files.len(),
-            "bytes": rows.bytes,
-        });
-        let done_json = done_counts.to_string();
-        crate::retention::set_local_trim_state(
-            journal.connection(),
-            &trim_id,
-            "rows_done",
-            &done_json,
-            None,
-        )?;
-        for path in &rows.cache_files {
-            files.remove(path);
+        let done_counts = finish_local_trim(journal, files, &trim_id, &rows)?;
+        if let Some(error) = rows.stopped {
+            let mut report = done_counts;
+            report["outcome"] = json!("failed");
+            report["error_class"] = json!(error.code);
+            crate::retention::local_policy_pause(
+                journal.connection(),
+                &channel_id,
+                "local_failure",
+                &report,
+                &now_text,
+            )?;
+            continue;
         }
-        crate::retention::set_local_trim_state(
-            journal.connection(),
-            &trim_id,
-            "completed",
-            &done_json,
-            None,
-        )?;
         crate::retention::local_policy_record_run(
             journal.connection(),
             &channel_id,
@@ -13405,7 +13481,7 @@ fn queue_resubmit_command(
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "operation_id"])?;
-        let operation_id = field(value, "operation_id")?;
+        let operation_id = &*standard_id(field(value, "operation_id")?);
         // Expiry and barriers are evaluated before the receipt lookup; a row
         // that can no longer be sent is never replayed late.
         let _ = messages::expire_queued(journal.connection());
@@ -15841,6 +15917,7 @@ fn resolve_deferred(
             row,
             channel_id,
             channel,
+            again,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -15856,16 +15933,30 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::Created(created) => {
-                    match bindings::complete_remote_channel(
-                        journal.connection_mut(),
-                        &channel_id,
-                        &created.channel_id,
-                        &created.agent_id,
-                        &created.agent_name,
-                        created.generation,
-                        created.visible_from_seq,
-                    ) {
-                        Ok(()) => success(
+                    let settled = if again {
+                        bindings::adopt_remote_channel(
+                            journal.connection_mut(),
+                            &row.profile_id,
+                            &created.channel_id,
+                            &channel,
+                            created.generation,
+                            created.visible_from_seq,
+                            &[(created.agent_id.clone(), created.agent_name.clone())],
+                        )
+                    } else {
+                        bindings::complete_remote_channel(
+                            journal.connection_mut(),
+                            &channel_id,
+                            &created.channel_id,
+                            &created.agent_id,
+                            &created.agent_name,
+                            created.generation,
+                            created.visible_from_seq,
+                        )
+                        .map(|()| channel_id)
+                    };
+                    match settled {
+                        Ok(channel_id) => success(
                             request_id,
                             json!({
                                 "channel_id": channel_id,
@@ -16548,9 +16639,14 @@ fn resolve_deferred(
                         return failure(request_id, error);
                     }
                 }
-                // A failed or panicked pass changed nothing; the rows keep
-                // their state for the next one.
-                WorkerOutcome::Failed(_) | WorkerOutcome::Panicked => {
+                // The rows keep their state for the next pass. One that broke
+                // off may have sent some of them before.
+                outcome @ (WorkerOutcome::Failed(_) | WorkerOutcome::Panicked) => {
+                    if matches!(outcome, WorkerOutcome::Panicked) {
+                        for operation_id in &operation_ids {
+                            let _ = messages::doubt_operation(journal.connection(), operation_id);
+                        }
+                    }
                     let again = Some(crate::workers::QUEUE_BACKOFF);
                     note_queue_pass(sync_runtime, &profile_id, &[], again);
                 }
@@ -22684,11 +22780,19 @@ mod tests {
             "command": "queue_discard",
             "operation_id": operation_id,
         });
-        harness.sync_runtime.being_sent.insert(operation_id);
+        harness.sync_runtime.being_sent.insert(operation_id.clone());
         let refused = harness.dispatch(&discard).error.expect("refused");
+        assert_eq!(refused.code, "being_sent");
+        // `uuidgen` on a Mac prints capital letters.
+        let mut capitals = discard.clone();
+        capitals["operation_id"] = json!(operation_id.to_uppercase());
+        let refused = harness.dispatch(&capitals).error.expect("refused");
         assert_eq!(refused.code, "being_sent");
         assert_eq!(refused.exit_code(), 4);
         assert!(refused.retryable);
+        capitals["command"] = json!("queue_resubmit");
+        let refused = harness.dispatch(&capitals).error.expect("no sign-in here");
+        assert_ne!(refused.code, "unknown_receipt", "the message is found");
         assert_eq!(harness.count("outbox"), 1);
         harness.sync_runtime.being_sent.clear();
         assert!(harness.dispatch(&discard).error.is_none());
@@ -29644,6 +29748,40 @@ mod tests {
 
     /// A pass that brought nothing is followed by another one.
     #[test]
+    fn a_pass_that_broke_off_may_have_sent_its_messages() {
+        for (panicked, doubted) in [(false, 0), (true, 1)] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let operation_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+            harness.journal = journal;
+            let outcome = if panicked {
+                WorkerOutcome::Panicked
+            } else {
+                WorkerOutcome::Failed(WorkerFailure::Unavailable)
+            };
+            harness.finish(
+                DeferredKind::QueueReconcile {
+                    profile_id: profile_id.clone(),
+                    operation_ids: vec![operation_id],
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome,
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            let connection = harness.journal.connection();
+            let sql = "SELECT may_have_arrived FROM outbox";
+            let marked: i64 = connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("mark");
+            assert_eq!(marked, doubted);
+        }
+    }
+
+    #[test]
     fn a_failed_pass_over_the_queue_is_made_again() {
         let mut harness = Harness::new();
         harness.finish(
@@ -29900,6 +30038,75 @@ mod tests {
                 .map(|error| error.code),
             Some("attachment_not_found")
         );
+    }
+
+    /// Whoever lost the answer asks again. That is no second message.
+    #[test]
+    fn a_repeated_send_is_no_new_delivery() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, _) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Evidence.txt", b"evidence bytes");
+        for attachments in [&[][..], &["Evidence.txt"][..]] {
+            let operation_id = Uuid::new_v4().to_string();
+            let sent = harness.send(&capability, &operation_id, attachments);
+            let first = sent.data.expect("sent");
+            assert!(first.get("replayed").is_none(), "{first}");
+            let again = harness.send(&capability, &operation_id, attachments);
+            let mut again = again.data.expect("its receipt");
+            assert_eq!(again["replayed"], json!(true));
+            again.as_object_mut().expect("object").remove("replayed");
+            assert_eq!(again, first);
+        }
+        assert_eq!(harness.count("messages"), 2);
+        let told = harness.count("wake_records");
+        assert!(told > 0);
+        let connection = harness.journal.connection();
+        connection
+            .execute("DELETE FROM wake_records", [])
+            .expect("clear");
+        let operation_id = Uuid::new_v4().to_string();
+        harness.send(&capability, &operation_id, &[]);
+        assert_eq!(harness.count("wake_records"), told);
+        let connection = harness.journal.connection();
+        connection
+            .execute("DELETE FROM wake_records", [])
+            .expect("clear");
+        harness.send(&capability, &operation_id, &[]);
+        assert_eq!(harness.count("wake_records"), 0);
+    }
+
+    #[test]
+    fn a_repeated_resolution_is_answered_without_its_evidence() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let (capability, recipient) = harness.local_capabilities(workspace.path());
+        write_file(workspace.path(), "Evidence.txt", b"evidence bytes");
+        let id = |envelope: Envelope| {
+            let data = envelope.data.expect("stored");
+            data["message_id"].as_str().expect("id").to_owned()
+        };
+        let operation = || Uuid::new_v4().to_string();
+        let root = id(harness.send(&capability, &operation(), &["Evidence.txt"]));
+        let answer = id(harness.reply(&recipient, &operation(), &root, &[]));
+        let mut resolve = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": operation(),
+            "command": "resolve",
+            "session": capability,
+            "operation_id": operation(),
+            "parent_id": answer,
+            "body": "done",
+            "evidence": [{"message_id": root, "file_id": 1}],
+        });
+        let resolved = id(harness.dispatch(&resolve));
+        let spool_id = harness.spool_rows()[0].0.clone();
+        std::fs::write(harness.spool_dir.file_path(&spool_id), b"changed").expect("change");
+        assert_eq!(id(harness.dispatch(&resolve)), resolved);
+        // Another resolution is still checked.
+        resolve["operation_id"] = json!(operation());
+        let refused = harness.dispatch(&resolve).error.expect("refused");
+        assert_eq!(refused.code, "evidence_unverified");
     }
 
     #[test]

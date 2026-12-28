@@ -150,7 +150,11 @@ pub async fn read(
     let result = tokio::task::spawn_blocking(move || {
         let connection = readers.get().map_err(|_| AuthError::Internal)?;
         let event_id = query.get("event_id").map(String::as_str);
-        coordination::coordination_view_with(&connection, &context, &channel_id, event_id, now)
+        // The answer has many parts, and all of them belong to one moment.
+        let moment = connection
+            .unchecked_transaction()
+            .map_err(|_| AuthError::Internal)?;
+        coordination::coordination_view_with(&moment, &context, &channel_id, event_id, now)
     })
     .await;
     match result {

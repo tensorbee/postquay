@@ -149,7 +149,10 @@ def _build_binary(target: str, epoch: int) -> pathlib.Path:
 
 
 def _signing_key_id(signing_key: pathlib.Path) -> str:
-    public_key = pathlib.Path(str(signing_key) + ".pub")
+    return _public_key_id(pathlib.Path(str(signing_key) + ".pub")) or "operator"
+
+
+def _public_key_id(public_key: pathlib.Path) -> str | None:
     if public_key.is_file():
         result = subprocess.run(
             ["ssh-keygen", "-lf", str(public_key)],
@@ -161,7 +164,7 @@ def _signing_key_id(signing_key: pathlib.Path) -> str:
         fields = result.stdout.strip().split()
         if len(fields) >= 2 and fields[1].startswith("SHA256:"):
             return fields[1]
-    return "operator"
+    return None
 
 
 def _sign(signing_key: pathlib.Path, manifest_path: pathlib.Path) -> bytes:
@@ -380,6 +383,63 @@ def keygen(out: pathlib.Path | str) -> dict:
     return {"private_key": str(path), "public_key": str(path) + ".pub"}
 
 
+def rotate(
+    signing_key: pathlib.Path | str,
+    out: pathlib.Path | str,
+    rotation_seq: int,
+    add_key: pathlib.Path | str | None = None,
+    revoke: list[str] | None = None,
+) -> dict:
+    """Write a signed key rotation next to the stable release of every target.
+
+    `signing_key` is a key that existing installs already trust. The new public
+    key gets the same key ID that `build` gives to releases signed with it.
+    """
+    signing_key = pathlib.Path(signing_key)
+    if rotation_seq < 1:
+        raise SystemExit("the rotation number starts at 1")
+    revoke = list(revoke or [])
+    add_keys = []
+    if add_key is not None:
+        add_key = pathlib.Path(add_key).expanduser()
+        words = add_key.read_text(encoding="utf-8").split()
+        if len(words) < 2 or words[0] != "ssh-ed25519":
+            raise SystemExit(f"{add_key} is not an Ed25519 public key")
+        key_id = _public_key_id(add_key)
+        if not key_id:
+            raise SystemExit(f"{add_key} cannot be read by ssh-keygen")
+        add_keys.append(
+            {
+                "key_id": key_id,
+                "algorithm": "ssh-ed25519",
+                "public_key": " ".join(words[:2]),
+            }
+        )
+    if not add_keys and not revoke:
+        raise SystemExit("name a key to add with --add-key or one to stop with --revoke")
+    for key_id in revoke:
+        _validate_key_id(key_id)
+    if any(entry["key_id"] in revoke for entry in add_keys):
+        raise SystemExit("the same key cannot be added and stopped")
+    content = canonical_json(
+        {
+            "format_version": 1,
+            "rotation_seq": rotation_seq,
+            "add_keys": add_keys,
+            "revoke_keys": revoke,
+        }
+    )
+    files = []
+    for target in sorted(SUPPORTED_TARGETS):
+        folder = pathlib.Path(out) / target / DEFAULT_CHANNEL
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "rotation.json"
+        path.write_bytes(content)
+        _sign(signing_key, path)
+        files.append(str(path))
+    return {"rotation": files, "added": add_keys, "revoked": revoke}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -403,6 +463,15 @@ def main(argv: list[str] | None = None) -> int:
     key = commands.add_parser("keygen", help="write a disposable operator keypair")
     key.add_argument("--out", required=True)
 
+    rotation = commands.add_parser(
+        "rotate", help="tell existing installs about a new signing key"
+    )
+    rotation.add_argument("--signing-key", required=True)
+    rotation.add_argument("--add-key")
+    rotation.add_argument("--revoke", action="append", default=[])
+    rotation.add_argument("--rotation-seq", type=int, required=True)
+    rotation.add_argument("--out", required=True)
+
     installer = commands.add_parser(
         "installer", help="write install.sh with a pinned address and public key"
     )
@@ -414,6 +483,14 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     if arguments.command == "keygen":
         result = keygen(arguments.out)
+    elif arguments.command == "rotate":
+        result = rotate(
+            arguments.signing_key,
+            arguments.out,
+            arguments.rotation_seq,
+            add_key=arguments.add_key,
+            revoke=arguments.revoke,
+        )
     elif arguments.command == "installer":
         result = render_installer(
             arguments.base_url, arguments.public_key, arguments.key_id, arguments.out

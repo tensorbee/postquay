@@ -53,7 +53,10 @@
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
-		Cache-Control "no-store"
+		# The server says itself how long an answer may be kept: nothing private
+		# is, and a browser asks again before it uses its copy of the app. This
+		# is only for an answer without such a line.
+		?Cache-Control "no-store"
 		-Server
 	}
 

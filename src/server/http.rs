@@ -837,10 +837,32 @@ async fn exchange(
     // The parsed body owns zeroizing copies; release the raw JSON early.
     drop(value);
 
+    // Asked again and again, a secret that is over must not hold up the writes of
+    // others. The writer checks it once more.
+    let body = std::sync::Arc::new(body);
+    let asked = body.clone();
+    let now = state.clock().now();
+    let open = runtime
+        .read(move |connection| match &*asked {
+            Exchange::Invite(code, _) => {
+                people::connecting_invite(connection, code, now).map(|_| ())
+            }
+            Exchange::Key(key) => people::open_key(connection, key, now).map(|_| ()),
+        })
+        .await;
+    if let Err(error) = open
+        && error != AuthError::Internal
+    {
+        if matches!(error, AuthError::InviteNotFound | AuthError::InvalidToken) {
+            state.limiter().failed(source);
+        }
+        return error.into_response();
+    }
+
     let lifetimes = runtime.lifetimes();
     let result = runtime
         .writer
-        .run(move |connection, now| match &body {
+        .run(move |connection, now| match &*body {
             Exchange::Invite(code, device) => {
                 people::redeem_invite(connection, code, device, lifetimes, now)
             }

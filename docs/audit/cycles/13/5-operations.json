@@ -1,0 +1,392 @@
+{
+ "summary": "The area is in good shape. The fixes of the earlier cycles that I checked hold, and I found no fault that loses messages, breaks an update or weakens the checks of a release. Six smaller points still need a change: three P3 (a blocked way back to the old program, no way to replace the signing key, an outdated deployment guide that brings back a fixed leak) and three P4. All are from reading; nothing was run.",
+ "findings": [
+  {
+   "id": "C13-OPS-001",
+   "title": "One attachment called manifest.json, body.txt or message.json blocks the way back to the old program",
+   "category": "reliability / recovery",
+   "location": "src/legacy/cutover.rs:2145-2222 (write_message), 2287-2322 (verify_staging), 1748-1756 (build_export); compare src/legacy/adapter.rs:1230-1238; src/legacy/protocol.rs parse_manifest",
+   "evidence": "The live adapter refuses such names (`attachment_name_collision`, build_publication). The rollback export has no such check: write_message writes message.json and body.txt, then copy_verified renames each attachment to `dir/<its name>`, so an attachment `body.txt` replaces the body, and manifest.json is written last over an attachment of that name. The manifest then lists the name twice (or lists a file it replaced), and verify_staging refuses it: parse_manifest rejects names that are equal after folding, and an attachment `manifest.json` is listed but skipped among the files present, which is `missing_file`. write_bundle returns `legacy_export_failed` with reason `write_failed`. attachments::portable_name accepts all three names, so an ordinary send can have them.",
+   "reproduction": "1. Attach a share, run the cutover to `active`. The channel is now a plain local channel. 2. Send a message with an attachment called `manifest.json` (common in web projects). enqueue_publication returns early for a retired attachment, so nothing refuses it. 3. Run `postquay legacy cutover rollback-export --channel NAME --out DIR --json`. It stops the channel and fails with `write_failed`; every later try with a fresh folder fails the same way. The same happens without step 1 being complete when the adapter had already marked such a message `failed`: build_export takes every message that is not on the share.",
+   "root_cause": "The rule about the three reserved file names is in the adapter's writer only; the second writer of the same layout does not have it.",
+   "impact": "The documented way back cannot be completed for that channel, the channel is left stopped, and the error neither names the message nor the cause. No message is lost from the journal. `legacy detach` ends the cutover but gives no bundle.",
+   "recommendation": "In build_export, put a message with such an attachment name into the quarantine list with a reason of its own (add it to static_reason and check the reason constraint of the table), as other messages that v1 cannot hold. Share the list of reserved names with the adapter, compared without case.",
+   "tradeoffs": "The message is then only reported in quarantine.json. Replies to it follow the existing `missing_parent` rule.",
+   "verification": "Traced in the source, not run. Add a test in tests/legacy_cutover.rs: a message with a present attachment `Manifest.json` after activation; the export succeeds and quarantines it. The existing export tests use only `missing.bin`.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C13-OPS-002",
+   "title": "There is no tool or instruction for replacing the release signing key",
+   "category": "supply chain / operations",
+   "location": "docs/publishing.md:15-31; scripts/release.py:383-443 (only build, keygen, installer); .github/workflows/release.yml:114-140,177-180; src/self_update.rs:1712-1728",
+   "evidence": "The client fetches and applies `<target>/stable/rotation.json` with its signature, and the publish job takes care to keep such files. Nothing creates them: scripts/release.py has no command for it, release.yml never places one, and docs/publishing.md does not mention the subject. docs/installation.md describes the document format in one sentence. The only code that makes one is test code (tests/release.rs `rotation`, tests/self_update.rs `sign_rotation`). RELEASE_DECISION.md names a signed rotation as a condition without saying how.",
+   "reproduction": "Suppose the key leaks. The operator replaces the secret POSTQUAY_RELEASE_KEY and pushes a tag, the only step the guide offers. Every existing install refuses the new release because the key is unknown, and still trusts the leaked key, because nothing revoked it.",
+   "root_cause": "The verifying side was built and tested; the publishing side was left out.",
+   "impact": "At the moment it is needed most, the operator must work out the format, the signature namespace, the key names and four target folders by hand on the live branch. Until then existing installs trust the leaked key and get no updates.",
+   "recommendation": "Add `release.py rotate --signing-key OLD --add-key NEW.pub [--revoke ID] --rotation-seq N --out site`, which writes and signs the file for all targets, and a short section `Replace the signing key` in docs/publishing.md. Say there that the old key must sign it, and that a later rotation replaces the file, so a computer that missed the first one needs a fresh install with `--trust-key` and `--replace-trust`.",
+   "tradeoffs": "A few lines of Python and one page of text. The signing stays a manual step with the old key.",
+   "verification": "Searched scripts/, .github/, docs/ and packaging/ for `rotation`. Test: feed the output of the new command to `self verify --rotation` and to the existing update test in place of its hand-made document.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C13-OPS-003",
+   "title": "The deployment guide that system.md links to shows an older, less private Caddy file and setup options that no longer exist",
+   "category": "documentation / privacy",
+   "location": "docs/digitalocean.md:3 (status), 38 (options), 42-84 (Caddy example); linked from docs/system.md:59 and docs/implementation-notes.md:563; compare deploy/Caddyfile.template and deploy/provision.sh:53-95",
+   "evidence": "The guide says `Example Caddy site from deploy/Caddyfile.template`, but its example has no `log default` filter and deletes only the Authorization and Cookie headers. The real template deletes the address and all headers in both logs; the default log was added for C7-OPS-007 because the address of a join link is its one-time code. The same page says provision.sh requires --issuer, --client-id, --org-id, --org-name and --bootstrap-subject; the script ends with `unknown option` for each. It also gives TimeoutStopSec=30 (now 45) and says that the server commands are not implemented yet.",
+   "reproduction": "1. Follow the link in docs/system.md. 2. Copy the Caddy example and replace the names, as the text says. 3. Stop the server and open a join link. Caddy writes the failed request with its address to its default log. Or run provision.sh with the listed options: it stops at --issuer.",
+   "root_cause": "The fixes for the template and the script were made in deploy/ and not in the page that repeats their contents.",
+   "impact": "An operator who uses the linked page brings back the leak of join codes that was fixed in the template. The code still works at that moment, because the server was down and did not use it up. Others lose time with options that do not exist.",
+   "recommendation": "Remove the copied Caddy file and the list of options from docs/digitalocean.md and link to deploy/README.md and the template. Correct the status line at the top, or mark the page as the original design.",
+   "tradeoffs": "None; one source instead of two.",
+   "verification": "Compared the page with deploy/Caddyfile.template and deploy/provision.sh line by line. tests/deploy.rs checks only the template.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C13-OPS-004",
+   "title": "Behind the supplied Caddy file the browser downloads the whole web app at every visit",
+   "category": "performance",
+   "location": "deploy/Caddyfile.template (header block, `Cache-Control \"no-store\"`); src/server/web/mod.rs:181-204 (asset)",
+   "evidence": "The server gives its app files `Cache-Control: no-cache` and an ETag and answers If-None-Match with 304. The Caddy template then sets `Cache-Control \"no-store\"` on every answer. The block also deletes `Server`, which makes Caddy apply the whole block to the finished answer, so the value of the server is replaced. A browser may not keep a `no-store` answer, so it never sends If-None-Match. app.js, the font and app.css are about 474 KB together, and the template has no `encode`.",
+   "reproduction": "Deploy with provision.sh, open the web app twice and look at the network list: app.js (412 KB) and the font are transferred again in full each time. Without the proxy the second visit gives 304.",
+   "root_cause": "The proxy rule is older than the caching rules of the server and covers every path.",
+   "impact": "Slow page starts on mobile connections, and the 304 code never runs in the documented deployment. Nothing is wrong or unsafe.",
+   "recommendation": "Set the header only when the server did not: `?Cache-Control \"no-store\"`. Consider `encode zstd gzip` for the paths of the app files only.",
+   "tradeoffs": "Private answers then rely on the header that the server sets itself; `no_cache_keeps_what_the_web_app_was_told` covers the web app, and answers without a header still get `no-store` from Caddy. Update the string in tests/deploy.rs.",
+   "verification": "Read in the source; Caddy was not run. Check with `curl -I https://HOST/app.js` before and after the change.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C13-OPS-005",
+   "title": "`postquay doctor --bundle report.json` is refused although the current folder exists",
+   "category": "usability",
+   "location": "src/doctor.rs:262-265 (write_bundle); src/cli.rs:4136-4147",
+   "evidence": "Path::parent of a bare file name is the empty path. write_bundle treats that as a missing folder and returns `invalid_path`. The path comes unchanged from the command line. The error says that --bundle must name a new file in an existing directory, which is the case. C10-OPS-003 was the same mistake in sync_dir.",
+   "reproduction": "Run `postquay doctor --bundle report.json` in any writable folder: exit 2, `invalid_path`. `--bundle ./report.json` works.",
+   "root_cause": "An empty parent means the current folder; it is handled as an error.",
+   "impact": "The most natural form of the command for a support report fails with a misleading message.",
+   "recommendation": "Use `.` when the parent is empty.",
+   "tradeoffs": "None.",
+   "verification": "Traced from the argument parser to write_bundle, not run. Test: run the command with a bare name and a temporary working folder.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C13-OPS-006",
+   "title": "CI looks for known vulnerabilities in the Rust packages but not in those of the web app",
+   "category": "supply chain",
+   "location": ".github/workflows/preview.yml (jobs `web` and `dependencies`); web/package-lock.json",
+   "evidence": "The dependencies job runs `cargo-deny check licenses advisories`, which reads Cargo.lock only. The web job runs npm ci, the tests and the build. No workflow, script or configuration runs npm audit or a similar check, and there is no Dependabot file. The built app, with React and Radix in it, is embedded in the server program and runs where people sign in.",
+   "reproduction": "Publish an advisory for a package in web/package-lock.json: every job, and the release that depends on them, stays green.",
+   "root_cause": "The check was added for one of the two package managers.",
+   "impact": "A known hole in the browser code is found only when somebody runs the check by hand, as the review cycles did.",
+   "recommendation": "Add `npm audit --omit=dev --audit-level=high` to the web job.",
+   "tradeoffs": "A new advisory can turn an unrelated change red, as cargo-deny already does.",
+   "verification": "Read both workflows and searched .github, scripts and docs. The audit itself was not run here, so this says nothing about whether a package is affected today.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "The updater decides from recorded phases and a fingerprint of the journal, and keeps the new release when it is not sure.",
+  "The installer checks signature, target, expiry, size and checksum before it extracts anything, and refuses conflicts before the first write.",
+  "Provisioning checks the candidate as the service user before it replaces anything in use.",
+  "Workflow actions, build images, rustup and cargo-deny are pinned by digest or checksum; the signing key is only in the tag environment.",
+  "The cutover moves by compare-and-set and counts a message as present only with matching evidence."
+ ],
+ "coverage": [
+  {
+   "module": "C12-OPS-001",
+   "depth": "full",
+   "note": "Preview and rollback share has_newer_writes, which counts an unknown fingerprint as newer when the previous release cannot read the schema. `going_back_over_an_unknown_journal_is_refused` can fail. Holds."
+  },
+  {
+   "module": "C12-OPS-002",
+   "depth": "full",
+   "note": "shutdown drops the event receiver before joining, so a send on a full channel ends with an error, and process_publishes returns on it; the other sends ignore the error and the loop reaches Shutdown. The test hangs without the drop, but uses a stand-in thread, not the real loop. Holds."
+  },
+  {
+   "module": "C12-OPS-003",
+   "depth": "full",
+   "note": "The record is rewritten before programs are removed; current, previous and changed programs stay. The call after an update has no test, as disclosed. Holds."
+  },
+  {
+   "module": "C11-OPS-001",
+   "depth": "full",
+   "note": "A resumed update compares the fingerprint before the old journal is put back. In an update that was not interrupted the service is paused and refuses sends, so nothing is lost there. Holds."
+  },
+  {
+   "module": "C11-OPS-002",
+   "depth": "full",
+   "note": "enqueue_publication and has_pending_publication pass over a retired attachment; the way back queues the messages since the activation. The test covers both directions. Holds."
+  },
+  {
+   "module": "C11-OPS-003",
+   "depth": "full",
+   "note": "remove_old_copies keeps the one copy a rollback may need and copies not made for updates. Holds."
+  },
+  {
+   "module": "C11-OPS-004",
+   "depth": "full",
+   "note": "keep_previous compares before it copies, for program, settings and Caddy file. Holds."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "full",
+   "note": "An update stays open while the old service still runs. Holds in the code read."
+  },
+  {
+   "module": "C10-OPS-002",
+   "depth": "full",
+   "note": "The restore runs as root and is followed by chown in both runbooks. Holds."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "sync_dir maps an empty parent to `.`. Holds there; the same mistake is still in doctor (C13-OPS-005)."
+  },
+  {
+   "module": "C9-OPS-001, C9-OPS-004, C9-OPS-006",
+   "depth": "partial",
+   "note": "The corresponding code in self_update, supervisor and backup is present and looked right."
+  },
+  {
+   "module": "C9-OPS-002, C9-OPS-003",
+   "depth": "full",
+   "note": "Runbook text and `caddy validate` as the user caddy are present."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "full",
+   "note": "After a collision publish_one compares the two manifests and treats an equal one as published. message.json is built from stored values only, so it is the same after a restart. Holds."
+  },
+  {
+   "module": "C8-OPS-001, C8-OPS-004",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "C8-OPS-002, C8-OPS-003",
+   "depth": "full",
+   "note": "The `.unfinished-install` mark is written before the first file, honoured by check_install_state and removed last. Holds."
+  },
+  {
+   "module": "C7-OPS-001, C7-OPS-003, C7-OPS-005",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "full",
+   "note": "The PATH block starts on a new line when the file has no final line end. Holds."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "full",
+   "note": "Script output, README and the nftables file agree on how to keep the rules. Holds."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "full",
+   "note": "The template filters the default log. The copy in docs/digitalocean.md does not, see C13-OPS-003."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "full",
+   "note": "cannot_resume ends an update when another release is active or staged files are gone. Holds."
+  },
+  {
+   "module": "C6-OPS-001, C6-OPS-002, C6-OPS-005, C6-OPS-008, C6-OPS-009",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "full",
+   "note": "safe.directory is set before git runs in the containers. Holds."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "full",
+   "note": "TimeoutStopSec=45 against 30 seconds in the settings. Holds in deploy/; docs/digitalocean.md still says 30."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "full",
+   "note": "Restore steps are in both runbooks. Holds."
+  },
+  {
+   "module": "C5-OPS-001 to C5-OPS-007",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "full",
+   "note": "The candidate is checked beside the program in use and moved only after every check. Holds."
+  },
+  {
+   "module": "C5-OPS-009, OPS4-05",
+   "depth": "full",
+   "note": "Pages build is requested, the publish job can be repeated with the same files, rotation files stay. Holds; not run."
+  },
+  {
+   "module": "C5-OPS-010, OPS-09",
+   "depth": "full",
+   "note": "The pilot check reads the log of the running unit only and matches the exact number 18. Holds."
+  },
+  {
+   "module": "OPS4-01, OPS4-03, OPS4-04",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "OPS4-02",
+   "depth": "full",
+   "note": "build_export leaves out a message only when the evidence matches what is on the share; the state machine test includes a message that arrived live. Holds."
+  },
+  {
+   "module": "OPS3-01, OPS3-02, OPS3-04",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "Erasing data asks for --yes first and waits for the service lock. Holds."
+  },
+  {
+   "module": "PQ-014",
+   "depth": "full",
+   "note": "messages_on_share limits the cleanup to messages read from, imported from or published to the share; read in the adapter, the caller in retention.rs only at the call."
+  },
+  {
+   "module": "PQ-030, PQ-032, PQ-072, PQ-073, PQ-078, PQ-081",
+   "depth": "partial",
+   "note": "Present in the code read; looked right."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "full",
+   "note": "Everything outside the tests, and part of the tests"
+  },
+  {
+   "module": "src/supervisor.rs, src/doctor.rs, src/server/check.rs, src/release.rs, src/backup.rs",
+   "depth": "full",
+   "note": "Everything outside the tests"
+  },
+  {
+   "module": "src/legacy/ (adapter, cutover, import, inventory, protocol, share, writer)",
+   "depth": "full",
+   "note": "Everything outside the tests"
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Legacy attach, detach, start, events, copy and cutover steps; handling of a paused service. Import steps not read"
+  },
+  {
+   "module": "src/server/uploads.rs, purge.rs, retention.rs, claims.rs, mod.rs",
+   "depth": "partial",
+   "note": "Only where they meet backups, leases and start-up"
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "partial",
+   "note": "Headers, app files and the join script"
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read for order of writes, consent, trust store and removal"
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files, with tests/deploy.rs in large part"
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py",
+   "depth": "partial",
+   "note": "verify.py in full; release.py except parts of the command line"
+  },
+  {
+   "module": "scripts/host_pilot.py",
+   "depth": "skimmed",
+   "note": "First 80 lines"
+  },
+  {
+   "module": "scripts/sprint_workflow.py, scripts/sync_agent_skills.py, script tests",
+   "depth": "not_read",
+   "note": "Only searched for calls to other programs"
+  },
+  {
+   "module": ".github/workflows/",
+   "depth": "full",
+   "note": "Both files; never run"
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read"
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "All Rust packages come from crates.io; no npm address outside the npm registry. 249 npm entries, 243 with a checksum; the other six were not looked at. No advisory lookup"
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "partial",
+   "note": "publishing.md and RELEASE_DECISION.md in full, RELEASE_CANDIDATE.md in large part"
+  },
+  {
+   "module": "docs/digitalocean.md, docs/installation.md, docs/legacy-protocol.md",
+   "depth": "partial",
+   "note": "The parts on this area"
+  },
+  {
+   "module": "tests of the area (installer, release, self_update, backup, doctor, legacy)",
+   "depth": "skimmed",
+   "note": "Names of tests, and the bodies of those cited"
+  }
+ ],
+ "checks_run": [
+  "Read and searched the source with cat, sed, grep and awk",
+  "Compared docs/digitalocean.md with deploy/",
+  "Listed sources in Cargo.lock and web/package-lock.json",
+  "Parsed this report and checked its fields against the schema"
+ ],
+ "limitations": [
+  "Nothing was built or run: no product, tests, Caddy, systemd, nftables, workflows, cargo or npm. All findings come from tracing the code.",
+  "CI has not run on this branch according to the evidence file, so the release workflow is judged by reading only.",
+  "How Caddy applies the header block (C13-OPS-004) is from knowledge of Caddy, not from a run.",
+  "No lookup of vulnerabilities; no network was used.",
+  "Test results in review-context are those of the implementer and were not repeated.",
+  "For earlier ids marked partial I saw the corresponding code but did not trace each original failure again."
+ ],
+ "release_blockers": []
+}

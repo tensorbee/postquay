@@ -303,8 +303,9 @@ sender maps to a role, its parent is exported or absent and its ID does not
 collide with a share message. Everything else is quarantined with
 `unmapped_sender`, `unrepresentable_kind`, `unrepresentable_event`
 (`work_transferred`, `coordinator_changed`, claims, handovers, membership and
-every other non-`message_published` event), `id_collision`, `missing_parent` or
-`outside_thread`. The unresolved replies the operator accepted at activation are
+every other non-`message_published` event), `id_collision`, `missing_parent`,
+`outside_thread` or `reserved_file_name` (an attachment is called
+`manifest.json`, `message.json` or `body.txt`). The unresolved replies the operator accepted at activation are
 already stored as `missing_parent` quarantine rows and are carried in the bundle
 (S10-R9). Quarantine rows and `quarantine.json` carry IDs, kinds and reasons
 only; they never carry a body, subject, name or path.

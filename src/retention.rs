@@ -984,6 +984,8 @@ pub struct LocalTrimRows {
     pub attachments: i64,
     pub bytes: u64,
     pub cache_files: Vec<std::path::PathBuf>,
+    /// Why the trim ended before its last thread. What it counts was removed.
+    pub stopped: Option<ErrorBody>,
 }
 
 /// Start one local trim in `pending` with the preview's cutoff and high-water
@@ -1456,8 +1458,9 @@ pub fn set_local_trim_state(
     Ok(())
 }
 
-/// Evict one eligible thread's content or reset its verified attachments in one
-/// short transaction. The caller schedules the returned files after the commit.
+/// Evict each eligible thread's content or reset its verified attachments, every
+/// thread in a short transaction of its own. A thread that fails ends the trim,
+/// and the ones before it stay trimmed: `stopped` says so. The caller schedules the returned files after the commit.
 /// A cache path still referenced by a retained message is never returned for
 /// deletion. The placeholder rows keep IDs, kind, timestamps and thread links.
 pub fn apply_local_rows(
@@ -1494,137 +1497,177 @@ pub fn apply_local_rows(
     let mut report = LocalTrimRows::default();
     let mut files: BTreeMap<String, u64> = BTreeMap::new();
     for thread_id in eligible_threads {
-        let transaction = connection.transaction().map_err(|_| journal_error())?;
-        if attachments_only {
-            let mut thread_attachments = 0i64;
-            {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT ma.message_id, ma.attachment_index, ma.cache_path, ma.size_bytes
-                         FROM message_attachments ma
-                         JOIN messages m ON m.channel_id = ma.channel_id
-                                       AND m.message_id = ma.message_id
-                         WHERE ma.channel_id = ?1 AND m.thread_id = ?2
-                           AND m.evicted_at IS NULL
-                           AND ma.origin = 'remote' AND ma.verification_state = 'verified'
-                           AND ma.cache_path IS NOT NULL AND ma.spool_id IS NULL",
-                    )
-                    .map_err(|_| journal_error())?;
-                let rows = statement
-                    .query_map(params![channel_id, thread_id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(|_| journal_error())?;
-                for row in rows {
-                    let (message_id, index, path, size) = row.map_err(|_| journal_error())?;
-                    let changed = transaction
-                        .execute(
-                            "UPDATE message_attachments
-                             SET verification_state = 'remote', cache_path = NULL,
-                                 verified_at = NULL, error = NULL, download_offset = 0
-                             WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
-                               AND origin = 'remote' AND verification_state = 'verified'
-                               AND cache_path IS NOT NULL",
-                            params![channel_id, message_id, index],
-                        )
-                        .map_err(|_| journal_error())?;
-                    if changed > 0 {
-                        thread_attachments += 1;
-                        if !retained_paths.contains(&path) {
-                            files.insert(path, size.max(0) as u64);
-                        }
-                    }
-                }
+        match trim_thread(connection, channel_id, thread_id, attachments_only) {
+            Ok((done, paths)) => {
+                report.threads += done.threads;
+                report.messages += done.messages;
+                report.attachments += done.attachments;
+                files.extend(
+                    paths
+                        .into_iter()
+                        .filter(|(path, _)| !retained_paths.contains(path)),
+                );
             }
-            transaction.commit().map_err(|_| journal_error())?;
-            if thread_attachments > 0 {
-                report.threads += 1;
-                report.attachments += thread_attachments;
-            }
-            continue;
-        }
-
-        let message_ids: Vec<String> = {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT message_id FROM messages
-                     WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
-                )
-                .map_err(|_| journal_error())?;
-            let rows = statement
-                .query_map(params![channel_id, thread_id], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|_| journal_error())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|_| journal_error())?
-        };
-        if message_ids.is_empty() {
-            transaction.commit().map_err(|_| journal_error())?;
-            continue;
-        }
-        let mut thread_attachments = 0i64;
-        {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT ma.cache_path, ma.size_bytes
-                     FROM message_attachments ma
-                     JOIN messages m ON m.channel_id = ma.channel_id
-                                   AND m.message_id = ma.message_id
-                     WHERE ma.channel_id = ?1 AND m.thread_id = ?2
-                       AND m.evicted_at IS NULL",
-                )
-                .map_err(|_| journal_error())?;
-            let rows = statement
-                .query_map(params![channel_id, thread_id], |row| {
-                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(|_| journal_error())?;
-            for row in rows {
-                let (path, size) = row.map_err(|_| journal_error())?;
-                thread_attachments += 1;
-                if let Some(path) = path
-                    && !retained_paths.contains(&path)
-                {
-                    files.insert(path, size.max(0) as u64);
-                }
+            Err(error) => {
+                report.stopped = Some(error);
+                break;
             }
         }
-        transaction
-            .execute(
-                "DELETE FROM message_attachments
-                 WHERE channel_id = ?1 AND message_id IN (
-                     SELECT message_id FROM messages
-                     WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
-                 )",
-                params![channel_id, thread_id],
-            )
-            .map_err(|_| journal_error())?;
-        transaction
-            .execute(
-                "UPDATE messages
-                 SET subject = '', body = '', manifest_digest = NULL,
-                     evicted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     eviction_reason = 'local_trim'
-                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
-                params![channel_id, thread_id],
-            )
-            .map_err(|_| journal_error())?;
-        transaction.commit().map_err(|_| journal_error())?;
-        report.threads += 1;
-        report.messages += message_ids.len() as i64;
-        report.attachments += thread_attachments;
     }
     for (path, size) in files {
+        // A thread that was not reached may still show the same file.
+        if report.stopped.is_some() && cached_somewhere(connection, channel_id, &path) {
+            continue;
+        }
         report.bytes += size;
         report.cache_files.push(std::path::PathBuf::from(path));
     }
     Ok(report)
+}
+
+/// Whether a kept row names this cache file. Without an answer it does.
+fn cached_somewhere(connection: &Connection, channel_id: &str, path: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_attachments
+                           WHERE channel_id = ?1 AND cache_path = ?2)",
+            params![channel_id, path],
+            |row| row.get(0),
+        )
+        .unwrap_or(true)
+}
+
+/// Trim one thread, all of it or nothing. The files it named are returned.
+fn trim_thread(
+    connection: &mut Connection,
+    channel_id: &str,
+    thread_id: &str,
+    attachments_only: bool,
+) -> Result<(LocalTrimRows, BTreeMap<String, u64>), ErrorBody> {
+    let mut done = LocalTrimRows::default();
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    if attachments_only {
+        let mut thread_attachments = 0i64;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT ma.message_id, ma.attachment_index, ma.cache_path, ma.size_bytes
+                     FROM message_attachments ma
+                     JOIN messages m ON m.channel_id = ma.channel_id
+                                   AND m.message_id = ma.message_id
+                     WHERE ma.channel_id = ?1 AND m.thread_id = ?2
+                       AND m.evicted_at IS NULL
+                       AND ma.origin = 'remote' AND ma.verification_state = 'verified'
+                       AND ma.cache_path IS NOT NULL AND ma.spool_id IS NULL",
+                )
+                .map_err(|_| journal_error())?;
+            let rows = statement
+                .query_map(params![channel_id, thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|_| journal_error())?;
+            for row in rows {
+                let (message_id, index, path, size) = row.map_err(|_| journal_error())?;
+                let changed = transaction
+                    .execute(
+                        "UPDATE message_attachments
+                         SET verification_state = 'remote', cache_path = NULL,
+                             verified_at = NULL, error = NULL, download_offset = 0
+                         WHERE channel_id = ?1 AND message_id = ?2 AND attachment_index = ?3
+                           AND origin = 'remote' AND verification_state = 'verified'
+                           AND cache_path IS NOT NULL",
+                        params![channel_id, message_id, index],
+                    )
+                    .map_err(|_| journal_error())?;
+                if changed > 0 {
+                    thread_attachments += 1;
+                    files.insert(path, size.max(0) as u64);
+                }
+            }
+        }
+        transaction.commit().map_err(|_| journal_error())?;
+        if thread_attachments > 0 {
+            done.threads += 1;
+            done.attachments += thread_attachments;
+        }
+        return Ok((done, files));
+    }
+
+    let message_ids: Vec<String> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id, thread_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| journal_error())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| journal_error())?
+    };
+    if message_ids.is_empty() {
+        transaction.commit().map_err(|_| journal_error())?;
+        return Ok((done, files));
+    }
+    let mut thread_attachments = 0i64;
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT ma.cache_path, ma.size_bytes
+                 FROM message_attachments ma
+                 JOIN messages m ON m.channel_id = ma.channel_id
+                               AND m.message_id = ma.message_id
+                 WHERE ma.channel_id = ?1 AND m.thread_id = ?2
+                   AND m.evicted_at IS NULL",
+            )
+            .map_err(|_| journal_error())?;
+        let rows = statement
+            .query_map(params![channel_id, thread_id], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|_| journal_error())?;
+        for row in rows {
+            let (path, size) = row.map_err(|_| journal_error())?;
+            thread_attachments += 1;
+            if let Some(path) = path {
+                files.insert(path, size.max(0) as u64);
+            }
+        }
+    }
+    transaction
+        .execute(
+            "DELETE FROM message_attachments
+             WHERE channel_id = ?1 AND message_id IN (
+                 SELECT message_id FROM messages
+                 WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL
+             )",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction
+        .execute(
+            "UPDATE messages
+             SET subject = '', body = '', manifest_digest = NULL,
+                 evicted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 eviction_reason = 'local_trim'
+             WHERE channel_id = ?1 AND thread_id = ?2 AND evicted_at IS NULL",
+            params![channel_id, thread_id],
+        )
+        .map_err(|_| journal_error())?;
+    transaction.commit().map_err(|_| journal_error())?;
+    done.threads += 1;
+    done.messages += message_ids.len() as i64;
+    done.attachments += thread_attachments;
+    Ok((done, files))
 }
 
 /// Remaining cached attachment bytes for one channel. It reads the rows, never
@@ -2423,6 +2466,59 @@ mod tests {
             local_preview(connection, &channel_id, "2031-01-01T00:00:00Z", false).expect("preview");
         assert!(result.empty);
         assert_eq!(reason(&result, "recent_activity"), 1);
+    }
+
+    /// The journal refuses the second of three threads. The first is gone, and so
+    /// is its file; nothing else is.
+    #[test]
+    fn a_trim_that_stops_tells_what_it_removed() {
+        let (mut journal, channel_id, agent_id) = remote_journal();
+        let threads: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (index, thread) in threads.iter().enumerate() {
+            let connection = journal.connection();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, sender_agent_id, kind,
+                      requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, ?3, 'status', 0, '', 'synthetic', '2025-01-01T00:00:00Z')",
+                    params![channel_id, thread, agent_id],
+                )
+                .expect("message");
+            // The first and the third share one file besides their own.
+            for (file, path) in [
+                (1, format!("/synthetic/{index}")),
+                (2, "/synthetic/both".into()),
+            ] {
+                connection
+                    .execute(
+                        "INSERT INTO message_attachments
+                         (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                          sha256, blob_id, cache_path, verification_state, created_at)
+                         VALUES (?1, ?2, ?3, 'remote', 'a.bin', 100, ?4, 'blob', ?5,
+                                 'verified', '2025-01-01T00:00:00Z')",
+                        params![channel_id, thread, file, "a".repeat(64), path],
+                    )
+                    .expect("attachment");
+            }
+        }
+        journal
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER refused BEFORE UPDATE ON main.messages
+                 WHEN NEW.thread_id = '{}' BEGIN SELECT RAISE(ABORT, 'full'); END;",
+                threads[1]
+            ))
+            .expect("trigger");
+        let mut trim =
+            || apply_local_rows(journal.connection_mut(), &channel_id, &threads, false).unwrap();
+        let rows = trim();
+        assert!(rows.stopped.is_some());
+        assert_eq!((rows.threads, rows.messages, rows.attachments), (1, 1, 2));
+        assert_eq!(rows.cache_files, [std::path::PathBuf::from("/synthetic/0")]);
+        assert_eq!(rows.bytes, 100);
+        let rows = trim();
+        assert_eq!((rows.threads, rows.cache_files.len()), (0, 0));
     }
 
     /// Attaching an old share does not copy what was already here to it.

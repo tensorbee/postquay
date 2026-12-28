@@ -711,12 +711,15 @@ pub fn reattach(
             |row| row.get(0),
         )
         .map_err(|_| journal_error())?;
-    let agent_name = match agent {
-        Some(agent) => agent.to_owned(),
-        None => match remote_agent_name {
-            Some(name) => name,
-            None => only_own_agent(connection, &resolved.channel_id)?,
-        },
+    // The name the channel was set up with, while it is still this person's. The
+    // agent may have been renamed since, or another one may be theirs now.
+    let remote_agent_name = match remote_agent_name {
+        Some(name) if is_own_agent(connection, &resolved.channel_id, &name)? => Some(name),
+        _ => None,
+    };
+    let agent_name = match agent.map(str::to_owned).or(remote_agent_name) {
+        Some(name) => name,
+        None => only_own_agent(connection, &resolved.channel_id)?,
     };
     if !valid_name(&agent_name) {
         return Err(invalid_name());
@@ -1397,6 +1400,27 @@ pub fn resting_remote_channel(
             "SELECT channel_id FROM channels
              WHERE profile_id = ?1 AND name = ?2 AND remote_channel_id IS NOT NULL
                AND (desired_state <> 'running' OR observed_state = 'archived')",
+            params![profile_id, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())
+}
+
+/// The remote channel that has this name here and that this person has left, or
+/// was removed from. They may join it again.
+pub fn left_remote_channel(
+    connection: &Connection,
+    profile_id: &str,
+    name: &str,
+) -> Result<Option<String>, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT channel_id FROM channels
+             WHERE profile_id = ?1 AND name = ?2 AND remote_channel_id IS NOT NULL
+               AND observed_state <> 'purged'
+               AND (observed_state = 'membership_revoked'
+                    OR last_error = 'membership_revoked')",
             params![profile_id, name],
             |row| row.get(0),
         )
@@ -2097,6 +2121,18 @@ fn only_own_agent(connection: &Connection, channel_id: &str) -> Result<String, E
         )
         .with_details(serde_json::json!({ "agents": names }))),
     }
+}
+
+fn is_own_agent(connection: &Connection, channel_id: &str, name: &str) -> Result<bool, ErrorBody> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+                           WHERE channel_id = ?1 AND display_name = ?2
+                             AND origin = 'remote_self')",
+            params![channel_id, name],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())
 }
 
 fn membership_revoked() -> ErrorBody {

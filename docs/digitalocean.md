@@ -1,6 +1,6 @@
 # DigitalOcean deployment design
 
-**Target for the first self-hosted pilot.** No infrastructure has been created. The current Rust binary implements the offline terminal preview. The server, service commands and endpoints below are implementation contracts.
+**How the server runs on one host.** The server, its commands and the endpoints below are built and tested. No host has been set up by this project. To set one up, follow [deploy/README.md](../deploy/README.md); this page explains the design.
 
 ## One host, one owner of the data
 
@@ -35,54 +35,11 @@ The F-018 implementation slice was `postquay serve --config /etc/postquay/server
 - Run the server with `postquay serve --config /etc/postquay/server.toml`. The `[server]` table accepts `listen` (default `127.0.0.1:8787`), an absolute required `data_dir`, `allow_non_loopback` (default `false`), `shutdown_timeout_seconds` (default `10`) and `log_level` (default `info`). The optional `[auth]` table accepts `access_token_ttl_seconds` (default `900`) and `refresh_token_ttl_seconds` (default `7776000`). The top level accepts an optional `public_origin` (https, loopback http for development) used in invitation links and a `[[organisations]]` array of operator-pinned organisations: each entry has a UUID `id`, a `name` and an `admin`. A bad UUID, duplicate ID, blank name or insecure `public_origin` is refused as `invalid_config` before binding or migrating. Unknown keys are refused and no secret may be given on the command line or inline; a non-loopback listener requires the explicit opt-in. The server takes an exclusive data-directory lock first, binds, applies migrations, runs bootstrap and starts the writer before printing one JSON readiness line (`schema_version: 7`) on stdout; a second instance on the same data directory exits 1 with `data_dir_locked` before binding or opening the database. Bootstrap creates each configured organisation if absent and, only when it has no active human administrator, restores the pinned `(issuer, subject)` account as an active human admin in one transaction; it never demotes an existing admin, is idempotent across restarts and is the recovery path when every human admin is disabled or removed. A startup failure, including a bootstrap failure, prints the versioned error envelope, no readiness line and exits non-zero (2 for configuration or usage, 1 for startup or runtime). Back up `server.sqlite3` before applying a migration; migration 003 drops every org-less F-019 credential, so every client signs in once again. SIGTERM or Ctrl-C drains, checkpoints the WAL and exits 0. Logs contain only method, route template, status and latency; never tokens, ID tokens, codes, verifiers, state, nonce, request bodies, headers or query strings, and bootstrap logs only the organisation ID.
 - Track TLS renewal, memory, disk headroom, failed logins, queue age, SQLite write latency, WAL growth, open transfers, backup age and most recent restore test. Backup age is the timestamp in the newest completed `manifest.json` under the backup output directory; the most recent restore test is the operator's recorded `recovery_ms`, restored schema/build and data gap from the drill in step 5. Both are operator-runbook facts, not server metrics: the server has no backup endpoint and stores no backup state. Give on-call staff clear alarms for stale backups and a held purge.
 
-**Deployment package (F-031).** `deploy/` is the reproducible package for one Linux Droplet: `Caddyfile.template`, `postquay.service`, `server.toml.template`, `provision.sh`, `pilot-check.sh`, `firewall.nft`, `rollback.md` and `README.md`. The systemd unit runs as the unprivileged `postquay` user with `UMask=0077`, `StateDirectory=postquay` and `StateDirectoryMode=0700` (so `/var/lib/postquay` is 0700), `ReadWritePaths=/var/lib/postquay`, `ProtectSystem=strict` (so `/etc/postquay` is read-only to the service), `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=30` and `KillSignal=SIGTERM`. It never runs as root and never writes outside the state directory. The Caddy site sets automatic TLS for the operator-owned name, `reverse_proxy 127.0.0.1:8787` with `flush_interval -1` and `transport http { dial_timeout 5s; read_timeout 0; write_timeout 0 }` (no proxy buffering or timeout on a 150 MiB transfer; WebSocket upgrades use the defaults), HSTS and `X-Content-Type-Options`, `Cache-Control "no-store"`, and JSON access logs to a file with the request URI and request headers deleted, so no body, query string, token or file name is logged. The template sets no request-body cap below 1 MiB; the server enforces the 1 MiB chunk and 128 KiB JSON limits itself. `firewall.nft` is an `inet postquay` default-drop policy: established/related and loopback accepted, ICMP/ICMPv6 accepted, TCP 443 public, optional TCP 80 for ACME, SSH only from the operator CIDR, and 8787 loopback-only. The DigitalOcean Cloud Firewall is applied separately in the console. `provision.sh` requires `--domain`, `--acme-email`, `--issuer`, `--client-id`, `--org-id`, `--org-name`, `--bootstrap-subject`, `--admin-cidr`, `--binary` and `--yes`, creates the user and directories, installs the operator-provided binary and rendered files, validates the Caddyfile, runs `--check-config` as the service user and only then enables the unit and Caddy; it never fetches anything, never embeds a secret and never calls the DigitalOcean API. `deploy/rollback.md` keeps the data directory, restores the previous binary and configuration, restores the pre-migration database backup if the schema changed, starts the unit, runs `--check-config`, verifies `/livez` and a synthetic sign-in, and never downgrades the schema in place.
+**Deployment package (F-031).** `deploy/` is the reproducible package for one Linux Droplet: `Caddyfile.template`, `postquay.service`, `server.toml.template`, `provision.sh`, `pilot-check.sh`, `firewall.nft`, `rollback.md` and `README.md`. The systemd unit runs as the unprivileged `postquay` user with `UMask=0077`, `StateDirectory=postquay` and `StateDirectoryMode=0700` (so `/var/lib/postquay` is 0700), `ReadWritePaths=/var/lib/postquay`, `ProtectSystem=strict` (so `/etc/postquay` is read-only to the service), `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=45` and `KillSignal=SIGTERM`. It never runs as root and never writes outside the state directory. The Caddy site sets automatic TLS for the operator-owned name, `reverse_proxy 127.0.0.1:8787` with `flush_interval -1` and `transport http { dial_timeout 5s; read_timeout 0; write_timeout 0 }` (no proxy buffering or timeout on a 150 MiB transfer; WebSocket upgrades use the defaults), HSTS and `X-Content-Type-Options`, `Cache-Control: no-store` on every answer that does not say otherwise, and JSON access logs to a file with the request URI and request headers deleted, so no body, query string, token or file name is logged. The template sets no request-body cap below 1 MiB; the server enforces the 1 MiB chunk and 128 KiB JSON limits itself. `firewall.nft` is an `inet postquay` default-drop policy: established/related and loopback accepted, ICMP/ICMPv6 accepted, TCP 443 public, optional TCP 80 for ACME, SSH only from the operator CIDR, and 8787 loopback-only. The DigitalOcean Cloud Firewall is applied separately in the console. `provision.sh` ([its options](../deploy/README.md)) creates the user and directories, installs the operator-provided binary and rendered files, validates the Caddyfile, runs `--check-config` as the service user and only then enables the unit and Caddy; it never fetches anything, never embeds a secret and never calls the DigitalOcean API. `deploy/rollback.md` keeps the data directory, restores the previous binary and configuration, restores the pre-migration database backup if the schema changed, starts the unit, runs `--check-config`, verifies `/livez` and a synthetic sign-in, and never downgrades the schema in place.
 
 `postquay serve --config PATH --check-config` is the read-only diagnostic. It parses the configuration with the same parser and performs only read-only checks: the data directory exists, is owned by the current user and is owner-only (0700), with no creation or permission change; `server.sqlite3` is a regular non-symlink file whose `application_id`/`user_version` are read from the 100-byte SQLite header and are not newer than the binary; `server.lock` existence and mode are reported informationally without acquiring it; `files/`, `stage/` and `maintenance/` are owner-only if present; and free disk space is reported against the pilot thresholds (alert 70%, refuse bulk 85%). It prints one JSON object `{"ok":bool,"checks":[{"name","ok","code"?,"detail"}]}`, exits 0 when every check passes, 1 on a runtime/data check failure and 2 on a configuration or usage failure, using the same failure codes as `serve`. It never binds, migrates, bootstraps, creates the lock, creates the data directory or writes a readiness line. Stop the service before relying on the reported schema version if the WAL has uncheckpointed migrations; the header is the last checkpointed version.
 
-Example Caddy site from `deploy/Caddyfile.template`. Replace the reserved example names with the real host and ACME email; never commit a real value.
-
-```caddyfile
-{
-    admin 127.0.0.1:2019
-    email {$POSTQUAY_ACME_EMAIL}
-}
-
-{$POSTQUAY_DOMAIN} {
-    reverse_proxy 127.0.0.1:8787 {
-        flush_interval -1
-        transport http {
-            dial_timeout 5s
-            read_timeout 0
-            write_timeout 0
-        }
-        # WebSocket upgrades (GET /v1/events) use the defaults.
-        # One PATCH chunk is at most 1 MiB; the server enforces the limit.
-        # On Caddy 2.10+ an outer request_body cap must be at least 1MiB:
-        # request_body {
-        #     max_size 1MiB
-        # }
-    }
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
-        Cache-Control "no-store"
-        -Server
-    }
-    log {
-        output file /var/log/caddy/postquay-access.log {
-            mode 0600
-            roll_size 100MiB
-            roll_keep 5
-        }
-        format filter {
-            wrap json
-            request>uri delete
-            request>headers>Authorization delete
-            request>headers>Cookie delete
-        }
-    }
-}
-```
+The Caddy site is [deploy/Caddyfile.template](../deploy/Caddyfile.template). `provision.sh` fills in the host and the ACME email; never commit a real value.
 
 The 1 MiB cap belongs to `PATCH /v1/uploads/{upload_id}` alone; the 128 KiB JSON request cap and 64 KiB JSON response cap remain unchanged on every JSON route. A chunk over 1 MiB is 413 `request_too_large` before any stage write.
 

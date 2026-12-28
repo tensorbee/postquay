@@ -1,5 +1,12 @@
 import { Dialog as Radix } from 'radix-ui'
-import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
+
+/** Where the keyboard was. An entry of a menu goes away with it, its button stays. */
+function placeNow(): Element | null {
+  const place = document.activeElement
+  const menu = place?.closest('[role=menu]')
+  return menu ? document.getElementById(menu.getAttribute('aria-labelledby') ?? '') : place
+}
 
 export function Dialog({
   open,
@@ -14,11 +21,26 @@ export function Dialog({
   description?: ReactNode
   children: ReactNode
 }) {
+  const before = useRef<Element | null>(null)
+  useLayoutEffect(() => {
+    if (open) before.current = placeNow()
+  }, [open])
+  /** Radix returns only to a button of its own. The page heading is for one that is gone. */
+  const goBack = (event: Event) => {
+    event.preventDefault()
+    if (before.current instanceof HTMLElement) before.current.focus()
+    if (document.activeElement !== before.current) {
+      const heading = document.querySelector('h1')
+      heading?.setAttribute('tabindex', '-1')
+      heading?.focus()
+    }
+  }
   return (
     <Radix.Root open={open} onOpenChange={(next) => next || onClose()}>
       <Radix.Portal>
         <Radix.Overlay className="fixed inset-0 bg-ink/60" />
         <Radix.Content
+          onCloseAutoFocus={goBack}
           // Radix links the description by itself; without one, say so.
           {...(description ? {} : { 'aria-describedby': undefined })}
           className="fixed top-1/2 left-1/2 grid max-h-[90dvh] w-[min(30rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 gap-5 overflow-y-auto rounded-control bg-white p-6"

@@ -39,3 +39,29 @@ Run the **Release** workflow by hand from the Actions tab. It builds all four ta
 The workflow repeats the rehearsal, publishes, and then installs from the public address. It refuses a tag that does not match the version and a version that is already published. Older versions stay available through `--version`.
 
 Release signatures expire after 365 days. Publish at least once a year, or new installs will be refused with `release_expired`.
+
+## Replace the signing key
+
+Existing installs trust only the key they were installed with. They learn about a new one from a small file that the **old** key signs. Do this while you still have the old key.
+
+1. Create the new key, and keep a backup.
+
+   ```console
+   python3 scripts/release.py keygen --out ~/postquay-keys/release-2
+   ```
+
+2. In a checkout of the `gh-pages` branch, write the signed file for every target. Use 1 for the first replacement, 2 for the next one, and so on.
+
+   ```console
+   python3 scripts/release.py rotate --signing-key ~/postquay-keys/release \
+     --add-key ~/postquay-keys/release-2.pub --rotation-seq 1 --out /path/to/gh-pages
+   ```
+
+   To stop trusting the old key at the same time, add `--revoke` with its ID. `ssh-keygen -lf ~/postquay-keys/release.pub` prints the ID: it is the second word and starts with `SHA256:`.
+
+3. Commit and push that branch.
+4. Replace the secret `POSTQUAY_RELEASE_KEY` with the contents of the new key file, and publish the next version.
+
+`postquay self update` then takes the new key and the new version in one step. Later releases leave the file in place for computers that have not updated yet.
+
+There is one such file, and a second replacement overwrites the first. A computer that never updated in between does not know the key that signed it, and refuses the update with `release_unverified`. The same happens to every computer if the old key is lost. Give those people the new public key in a way they trust, and let them install again with `--trust-key FILE --replace-trust`.

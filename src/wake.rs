@@ -1075,6 +1075,7 @@ struct RunningChild {
     binding_id: String,
     channel_id: String,
     message_id: String,
+    cwd: PathBuf,
     started: Instant,
     max_runtime: Duration,
     /// The launcher ended and was reported, but it left programs behind. They
@@ -1153,10 +1154,11 @@ fn supervise(
             });
         }
         for (sequence, request) in std::mem::take(&mut pending) {
-            // Two agents must not work in one folder at the same time.
+            // Two agents must not work in one folder at the same time, whichever
+            // channels woke them.
             if running
                 .iter()
-                .any(|entry| entry.binding_id == request.binding_id)
+                .any(|entry| entry.binding_id == request.binding_id || entry.cwd == request.cwd)
             {
                 pending.push((sequence, request));
                 continue;
@@ -1175,6 +1177,7 @@ fn supervise(
                         binding_id: request.binding_id,
                         channel_id: request.channel_id,
                         message_id: request.message_id,
+                        cwd: request.cwd,
                         started: Instant::now(),
                         max_runtime: request.max_runtime,
                         ended: false,
@@ -1524,6 +1527,19 @@ fn request_one(
         return Ok(());
     }
     if !binding_enabled(connection, binding_id) {
+        return Ok(());
+    }
+    // One message starts an agent once.
+    let had_its_launch: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_records
+                           WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3
+                             AND wake_requested_at IS NOT NULL)",
+            params![channel_id, message_id, binding_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if had_its_launch {
         return Ok(());
     }
 
@@ -1951,6 +1967,45 @@ mod tests {
         assert_eq!(block["counts"]["session_started"].as_i64(), Some(1));
         assert_eq!(block["verified"].as_bool(), Some(true));
         assert_eq!(block["awaiting_session"].as_bool(), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_message_starts_an_agent_once() {
+        let folder = tempfile::tempdir().expect("folder");
+        let journal = journal();
+        let connection = journal.connection();
+        let root = folder.path().to_str().expect("path");
+        connection
+            .execute("UPDATE bindings SET canonical_root = ?1", [root])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO wake_settings
+                 (binding_id, channel_id, agent_id, enabled, host, launcher_program,
+                  launcher_args_json, coalesce_seconds, rate_limit_per_hour,
+                  max_runtime_seconds, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'codex', '/usr/bin/true', '[]', 10, 6, 60, ?4)",
+                params![BINDING, CHANNEL, AGENT, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        let mut supervisor = WakeSupervisor::start();
+        let mut started = 0;
+        for _ in 0..3 {
+            record_delivery(connection, CHANNEL, MESSAGE, Some(AGENT), true);
+            request_wake(connection, &supervisor, CHANNEL, MESSAGE, AGENT, false);
+            // The agent came and read its inbox.
+            record_session_started(connection, BINDING, epoch_millis() + 1000);
+            let deadline = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < deadline {
+                if let Some(WakeReport::Started { .. }) = supervisor.try_report() {
+                    started += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        supervisor.stop();
+        assert_eq!(started, 1);
     }
 
     #[test]
@@ -2616,6 +2671,52 @@ mod tests {
         assert!(!supervisor.waits(BINDING));
         supervisor.stop();
         assert!(!read().contains("third"));
+    }
+
+    /// One folder can belong to an agent in each of two channels.
+    #[cfg(unix)]
+    #[test]
+    fn two_bindings_of_one_folder_take_turns() {
+        let folder = tempfile::tempdir().expect("folder");
+        let elsewhere = tempfile::tempdir().expect("folder");
+        let log = folder.path().join("log");
+        let mut supervisor = WakeSupervisor::start();
+        let launch = |binding: &str, cwd: &Path, script: &str| LaunchRequest {
+            binding_id: binding.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                log.display().to_string(),
+            ],
+            cwd: cwd.to_path_buf(),
+            max_runtime: Duration::from_secs(30),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let started = |supervisor: &WakeSupervisor| loop {
+            assert!(Instant::now() < deadline, "not started");
+            match supervisor.try_report() {
+                Some(WakeReport::Started { binding_id, .. }) => return binding_id,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let first = "sleep 1; echo first >> \"$1\"";
+        assert!(supervisor.submit(launch("one", folder.path(), first)));
+        assert_eq!(started(&supervisor), "one");
+        assert!(supervisor.submit(launch("two", folder.path(), "echo second >> \"$1\"")));
+        assert!(supervisor.submit(launch("three", elsewhere.path(), "true")));
+        assert_eq!(started(&supervisor), "three", "another folder is free");
+        assert!(supervisor.waits("two"));
+        assert_eq!(started(&supervisor), "two");
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        while !read().contains("second") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(read(), "first\nsecond\n");
+        supervisor.stop();
     }
 
     /// `session launch` closes its session when it is asked to end.

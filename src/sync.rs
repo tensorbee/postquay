@@ -1340,6 +1340,7 @@ fn follow_owners(
 ) -> Result<(), ErrorBody> {
     for agent in owned {
         ensure_actor(connection, channel_id, &[], &agent.agent_id, &agent.name)?;
+        set_name(connection, channel_id, &agent.agent_id, &agent.name)?;
         connection
             .execute(
                 "UPDATE memberships SET origin = 'remote_self', visible_from_seq = ?3
@@ -1358,6 +1359,63 @@ fn follow_owners(
         )
         .map_err(|_| journal_error())?;
     Ok(())
+}
+
+/// Somebody gave an agent another name. Messages keep the name they were written
+/// under; only who can be addressed under which name changes.
+fn follow_rename(
+    connection: &Connection,
+    channel_id: &str,
+    payload: &str,
+) -> Result<(), ErrorBody> {
+    let payload = serde_json::from_str::<Value>(payload).unwrap_or_default();
+    match (payload["agent_id"].as_str(), payload["agent"].as_str()) {
+        (Some(agent_id), Some(name)) => set_name(connection, channel_id, agent_id, name),
+        _ => Ok(()),
+    }
+}
+
+/// Record the name an agent has on the server. A name has one agent there, so
+/// another agent that has it here was renamed or is gone: it gives way.
+fn set_name(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    if !crate::names::is_valid_short_name(name) {
+        return Ok(());
+    }
+    let holder: Option<String> = connection
+        .query_row(
+            "SELECT agent_id FROM memberships
+             WHERE channel_id = ?1 AND display_name = ?2 AND agent_id <> ?3
+               AND EXISTS(SELECT 1 FROM memberships
+                          WHERE channel_id = ?1 AND agent_id = ?3)",
+            params![channel_id, name, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| journal_error())?;
+    let rename = "UPDATE memberships SET display_name = ?3
+                  WHERE channel_id = ?1 AND agent_id = ?2 AND display_name <> ?3";
+    if let Some(holder) = holder {
+        let label = stand_in_name(name, &holder);
+        connection
+            .execute(rename, params![channel_id, holder, label])
+            .map_err(|_| journal_error())?;
+    }
+    connection
+        .execute(rename, params![channel_id, agent_id, name])
+        .map_err(|_| journal_error())?;
+    Ok(())
+}
+
+/// What an agent is called here while another one has its name.
+fn stand_in_name(name: &str, agent_id: &str) -> String {
+    let prefix: String = name.chars().take(23).collect();
+    let id: String = agent_id.chars().take(8).collect();
+    format!("{prefix}~{id}")
 }
 
 /// An agent left, perhaps from another computer. It no longer stands for this
@@ -1462,8 +1520,7 @@ fn ensure_actor(
         )
         .map_err(|_| journal_error())?;
     let label = if taken {
-        let prefix: String = name.chars().take(23).collect();
-        format!("{prefix}~{}", &agent_id[..8])
+        stand_in_name(name, agent_id)
     } else {
         name.to_owned()
     };
@@ -1689,6 +1746,7 @@ pub fn ingest_events_notifying(
                 follow_assignment(&transaction, channel_id, &own, &event.payload)?;
                 own = own_agents(&transaction, channel_id)?;
             }
+            "agent_renamed" => follow_rename(&transaction, channel_id, &event.payload)?,
             "member_left" => {
                 follow_departure(&transaction, channel_id, &event.payload)?;
                 own = own_agents(&transaction, channel_id)?;
@@ -3797,6 +3855,49 @@ mod tests {
                 .unwrap();
             assert_eq!(stored, origin, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_renamed_agent_is_known_by_its_new_name() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let [first, second] = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+        let joined = |agent: &str, name: &str| json!({"agent_id": agent, "agent": name, "account_id": "other", "visible_from_seq": 1});
+        let renamed = |agent: &str, from: &str, to: &str| json!({"agent_id": agent, "previous": from, "agent": to});
+        let events = [
+            ("member_joined", joined(&first, "scout")),
+            ("member_joined", joined(&second, "docs")),
+            ("agent_renamed", renamed(&first, "scout", "ranger")),
+            // The freed name goes to the other one.
+            ("agent_renamed", renamed(&second, "docs", "scout")),
+        ];
+        for (seq, (kind, payload)) in (1..).zip(events) {
+            let mut page = lifecycle_page(1, lifecycle_event(seq, kind, &payload.to_string()));
+            page.next_after_seq = seq;
+            page.head_seq = seq;
+            ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page).unwrap();
+        }
+        let name = |connection: &Connection, agent: &str| -> String {
+            let sql = "SELECT display_name FROM memberships WHERE agent_id = ?1";
+            connection
+                .query_row(sql, [agent], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(name(journal.connection(), &first), "ranger");
+        assert_eq!(name(journal.connection(), &second), "scout");
+
+        // A computer that missed the events hears it from the list of its agents.
+        let owned = [OwnAgent {
+            agent_id: second.clone(),
+            name: "ranger".to_owned(),
+            visible_from_seq: 1,
+        }];
+        follow_owners(journal.connection(), &channel_id, &owned).unwrap();
+        assert_eq!(name(journal.connection(), &second), "ranger");
+        assert_eq!(
+            name(journal.connection(), &first),
+            format!("ranger~{}", &first[..8])
+        );
     }
 
     /// The agent of somebody else becomes ours, and later goes back.

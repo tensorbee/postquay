@@ -12,8 +12,13 @@ export function Approve({ id, me, state }: { id: string; me: Me; state: ServerSt
   const { busy, error, run } = useAction()
   if (!approval.data) {
     return approval.error ? (
-      <Page title="Nothing to approve">
+      <Page title={approval.refused ? 'Nothing to approve' : 'This request could not be loaded'}>
         <Problem>{approval.error}</Problem>
+        {approval.refused ? null : (
+          <Button className="justify-self-start" onClick={() => void approval.reload()}>
+            Try again
+          </Button>
+        )}
       </Page>
     ) : null
   }
