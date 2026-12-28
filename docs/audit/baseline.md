@@ -190,4 +190,4 @@ Measured on `a2d78b5` while other work used the computer, so the runs differ wid
 | Eight senders at once | 1,432 a second | 1,422 a second | 1,415 a second |
 | Start a program with `postquay run` | 2.35 ms | 3.3 ms | 3.3 ms |
 
-After cycles 11 to 23 nothing was measured yet, for the same reason.
+After cycles 11 to 24 nothing was measured yet, for the same reason.
