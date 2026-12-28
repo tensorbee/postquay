@@ -20,7 +20,7 @@ Read this file first after an interruption. Findings are in [findings.md](findin
 | Cycle 11 passes | On `e3a00be` by Claude subagents, 9 of 9 finished (local core in two parts), in [cycles/11](cycles/11). 27 findings, one of them reported twice, none P0 or P1, all fixed |
 | Next | Cycle 12: a full review by Claude subagents of the commit after the fixes of cycle 11. Two clean rounds in a row on the same commit are needed |
 | Partial notes | The first cut-off passes left ten leads, all real: PQ-004, 005, 007 to 010 and 012 to 015 in [findings.md](findings.md). The passes cut off at 15:59 left L11 to L21: nine confirmed and fixed (PQ-062 to PQ-071), L13 partly explained, L14 is LC-002 |
-| Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059. All 57 pass again on the product code of `a2d78b5`, and so do the browser checks, which now also open a page with 180 channels and 61 agents. In cycle 7 one step was changed: a single Esc now leaves the join form |
+| Own walkthrough | [walk.py](workflows/walk.py) goes through 57 steps as three people and their agents. All pass; the screens and commands are in [workflows/cycle-1](workflows/cycle-1). It found PQ-057 to PQ-059. All 57 pass again on the product code of `c40953b`, and so do the browser checks, which now also open a page with 180 channels and 61 agents. In cycle 7 one step was changed: a single Esc now leaves the join form |
 | Between cycles | The new logo, and PQ-075 and PQ-076, two slowdowns that came from cycle 1 fixes and were found by measuring again |
 | Clean passes in a row | 0 of 2 |
 

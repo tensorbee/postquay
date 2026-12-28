@@ -177,3 +177,17 @@ Measured on `b79b482`: the median of four short runs of each version, taking tur
 | Send on this computer with a full history | 1.4 ms | 1.7 ms | 1.7 ms |
 | Eight senders at once | 1,481 a second | 1,631 a second | 1,635 a second |
 | Start a program with `postquay run` | 2.45 ms | 2.85 ms | 2.9 ms |
+
+## After review cycle 10
+
+Measured on `a2d78b5` while other work used the computer, so the runs differ widely (747 to 1,735 messages a second) and these medians are only an indication. They show no difference from cycle 7 beyond that.
+
+| What | Before (`6cfe5ac`) | After cycle 7 | `a2d78b5` |
+|---|---|---|---|
+| List an inbox | 246.5 ms | 5.9 ms | 6.65 ms |
+| Send on this computer | 1.35 ms | 2.0 ms | 1.85 ms |
+| Send on this computer with a full history | 1.3 ms | 1.9 ms | 1.95 ms |
+| Eight senders at once | 1,432 a second | 1,422 a second | 1,415 a second |
+| Start a program with `postquay run` | 2.35 ms | 3.3 ms | 3.3 ms |
+
+After cycle 11 nothing was measured yet, for the same reason.
