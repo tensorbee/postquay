@@ -1,0 +1,257 @@
+{
+ "summary": "The web app and the terminal interface are in good order. The fixes of the last cycle in this area hold, except that WT28-01 left the same fault in the interval field. Three findings: one P3 about keyboard focus and two P4. Nothing here blocks a release.",
+ "findings": [
+  {
+   "id": "WT29-01",
+   "title": "Choosing another channel with the keyboard drops the keyboard focus",
+   "category": "accessibility",
+   "location": "web/src/pages/channels.tsx:257-262 (ChannelView key={chosen}), 344-363 (channel links inside it)",
+   "evidence": "The list of channel links is drawn inside ChannelView, and ChannelView has key={chosen}. Another chosen channel therefore unmounts the whole view, with the link that has the focus, and mounts a new one. The only effect on mount that concerns the list (lines 313-318) sets scrollTop; nothing focuses the new current link or a heading. The focus code at 295-303 is about conversations only. pages.test.tsx always offers one channel, so no test changes channel.",
+   "reproduction": "With two or more channels, open / as a signed-in person. Tab to the link of the second channel and press Enter. The focused <a> is removed from the document and document.activeElement is body.",
+   "root_cause": "The navigation is part of the component that is thrown away for each channel.",
+   "impact": "Technical: focus is lost on every change of channel. User: somebody using a keyboard or screen reader loses the place in the list, which is long when there are many channels, and is not told that another channel is open (WCAG 2.2 SC 2.4.3). Security: none.",
+   "recommendation": "Draw the channel list outside the keyed part, so its links stay mounted. Or, when a view replaces another one because a channel link was used, focus the link with aria-current.",
+   "tradeoffs": "Moving the list out is the cleaner change, but the agents and the Live label share its row. Focusing on mount must not take the focus at the first load or when the list itself changes.",
+   "verification": "A page test with two channels: focus the second link, click it, wait for its messages, and expect document.activeElement to be the link of the second channel. It must fail on the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT29-02",
+   "title": "The join page sends a person to an administrator who cannot help",
+   "category": "usability",
+   "location": "web/src/pages/welcome.tsx:294-302; web/src/pages/people.tsx:127-134; src/server/people.rs:407-421, 918-931",
+   "evidence": "When a join link connected a computer more than 15 minutes ago, view_invite answers adds_passkey=false and the page says: 'If not, ask an administrator for a new link.' For such a person people.tsx offers neither entry: 'Make a new join link' needs neither a computer nor a sign-in, 'Reset sign-in' needs can_sign_in. The server refuses both as well, because may_make_link wants !has_joined for a join link and can_sign_in for a reset. docs/hld/17-keys-and-web-app.md says that this person gets a link from the server operator, and the operator reference (2.3) names postquay server reset for exactly this case.",
+   "reproduction": "An administrator adds Sam. Sam runs postquay connect LINK and opens the link in a browser 20 minutes later. The page gives the advice above. The administrator opens People, Change Sam: there is no entry for a link.",
+   "root_cause": "The text was not brought in line with the rule that an administrator may not make a link for somebody who has joined.",
+   "impact": "User: both people follow the instruction to a dead end, and nothing in the web app names the way out. Security: none; the refusal itself is right.",
+   "recommendation": "Say 'ask whoever runs the server for a reset link' on the join page, and name postquay server reset. An entry or a note for such a person on the People page would help the administrator too.",
+   "tradeoffs": "Text only. The administrator rule should stay as it is.",
+   "verification": "A page test of Join with purpose person, connects false and adds_passkey false that looks for the operator and the command.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "WT29-03",
+   "title": "The policy form still changes a schedule it cannot show (gap in WT28-01)",
+   "category": "functional correctness",
+   "location": "src/tui.rs:5396-5401 (open_history_policy_form), 6262-6272 and 6355-6365 (submit)",
+   "evidence": "WT28-01 keeps an exact age, but the interval beside it has the same fault: any interval that is not 86400, 604800 or 0 is prefilled as 'weekly', and the submit sends interval_seconds 604800. src/server/retention.rs accepts from 3600 seconds (POLICY_MIN_INTERVAL_SECONDS), tests/retention_policy.rs grants 3600, and the History view itself calls such a schedule 'custom' (src/ui.rs, view_history). The server would keep the interval if the field were left out (input.interval_seconds.unwrap_or(existing.interval_seconds)).",
+   "reproduction": "Grant a server policy with interval_seconds 3600 through POST /v1/admin/channels/{id}/retention/policy; the command line offers only daily and weekly. In postquay tui open Z, press S, then G, change only the age, type the phrase and press Enter. The change that is sent has interval_seconds 604800.",
+   "root_cause": "The form maps every unknown interval to a default instead of keeping it.",
+   "impact": "An hourly clean-up becomes a weekly one although nobody changed that field, so messages stay longer than the policy intended. The approval page does show the new interval, which limits the harm, and only policies made through the HTTP interface are affected.",
+   "recommendation": "Prefill an unknown interval as an exact value or as 'keep', and send no interval_seconds for an update when it was not changed. A new grant of a paused policy must send the old value, since a grant without one takes the default.",
+   "tradeoffs": "The field has to accept one more word or an exact length of time.",
+   "verification": "Extend a_local_policy_names_its_channel_by_id, or a server case beside it, with interval_seconds 3600 and expect that it is kept.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Changes in the web app are tied to the sign-in the page was loaded with, and the server checks origin, CSRF token and a strong session as well.",
+  "Message text is rendered as plain text by React under a strict content security policy.",
+  "The terminal matches every late answer to the view and target it was asked for, and blocks further changes while an outcome is uncertain.",
+  "Deletions during paging are detected through the retention revision and read again."
+ ],
+ "coverage": [
+  {
+   "module": "web/src/pages, web/src/components, web/src/main.tsx, web/src/app.css",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "web/src/lib",
+   "depth": "full",
+   "note": "All sources read completely; the test files by title only."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "src/server/web/mod.rs",
+   "depth": "full",
+   "note": "Read completely."
+  },
+  {
+   "module": "web/src/pages/pages.test.tsx",
+   "depth": "partial",
+   "note": "Titles of all tests, and the bodies of the fixtures and of three tests."
+  },
+  {
+   "module": "web/dist",
+   "depth": "skimmed",
+   "note": "Three texts of the source were found in app.js. Not rebuilt or compared."
+  },
+  {
+   "module": "src/server/web/sessions.rs",
+   "depth": "partial",
+   "note": "Lines 1 to 1010 read; not the rest of redeem_link, remove_passkey and the tests."
+  },
+  {
+   "module": "src/server/web/passwords.rs",
+   "depth": "not_read",
+   "note": "Only its callers were read."
+  },
+  {
+   "module": "src/server/web/passkeys.rs",
+   "depth": "not_read",
+   "note": "Only its callers were read."
+  },
+  {
+   "module": "src/ui.rs",
+   "depth": "partial",
+   "note": "The live view read completely; of the sandbox demo only draw; tests not read."
+  },
+  {
+   "module": "src/tui.rs",
+   "depth": "partial",
+   "note": "State, keys, forms, actions, workers and the main loop read (lines 3181 to 7349). The parsers of service answers before that were mostly not read; tests only where they belong to a checked fix."
+  },
+  {
+   "module": "docs/guide/index.html",
+   "depth": "partial",
+   "note": "Text from the end of the terminal section on, read against the code; not the first half or the pictures."
+  },
+  {
+   "module": "docs/guide/operator-reference.html",
+   "depth": "partial",
+   "note": "Sections 2.3 and 6 read; other sections only by search."
+  },
+  {
+   "module": "src/server/sync.rs, src/server/people.rs, src/server/retention.rs, src/retention.rs, src/service.rs, src/cli.rs",
+   "depth": "skimmed",
+   "note": "Only the paths reached from the web app and the policy form."
+  },
+  {
+   "module": "WT-01",
+   "depth": "full",
+   "note": "block_for covers every action of is_mutation, and pending actions go through submit_action too."
+  },
+  {
+   "module": "WT-02",
+   "depth": "partial",
+   "note": "state reports the address and address_is_set from public_origin(); the regression test exists, its body was not read."
+  },
+  {
+   "module": "WT-03",
+   "depth": "full",
+   "note": "Start, stop and bind carry the profile of the channel."
+  },
+  {
+   "module": "WT-04",
+   "depth": "full",
+   "note": "Departure reads the coordination first; the list starts with 'no successor' and selected_successor subtracts one."
+  },
+  {
+   "module": "WT-05",
+   "depth": "full",
+   "note": "Threads whose start is missing are read on their own, four at a time; hints only read what follows."
+  },
+  {
+   "module": "WT-06",
+   "depth": "partial",
+   "note": "The feed asks the database once per hidden channel and holds one place per account; the reader pool was not read."
+  },
+  {
+   "module": "WT-07",
+   "depth": "full",
+   "note": "The open roster handles all keys itself."
+  },
+  {
+   "module": "WT-08",
+   "depth": "full",
+   "note": "Two rows for each channel are kept in the window."
+  },
+  {
+   "module": "WT-09",
+   "depth": "full",
+   "note": "All windows take their height from the wrapped text."
+  },
+  {
+   "module": "WT-10",
+   "depth": "full",
+   "note": "A wrong setup code leads back to its field; dialogs clear the old error."
+  },
+  {
+   "module": "WT-11",
+   "depth": "full",
+   "note": "Live only after onopen; every state of Channels has an h1; aria-describedby is left out when there is no description."
+  },
+  {
+   "module": "WT-12",
+   "depth": "full",
+   "note": "Content-Disposition attachment and nosniff are set in src/server/routes/uploads.rs."
+  },
+  {
+   "module": "WT-13",
+   "depth": "full",
+   "note": "The footer and Enter do what they say."
+  },
+  {
+   "module": "WT26-04",
+   "depth": "full",
+   "note": "The words are in section 6.3 of the operator reference and in the help."
+  },
+  {
+   "module": "WT27-02",
+   "depth": "full",
+   "note": "Both POLICY phrases are in section 6.3; the help names the form with days."
+  },
+  {
+   "module": "WT28-01",
+   "depth": "full",
+   "note": "The age is shown and sent exactly, and the test would fail with a rounded one. The interval has the same fault: WT29-03."
+  },
+  {
+   "module": "WT28-02",
+   "depth": "full",
+   "note": "18 lines and a frame fit into 20 rows; the test looks for the last lines in all eleven views."
+  },
+  {
+   "module": "WT27-01",
+   "depth": "full",
+   "note": "A 2xx answer to a change that cannot be read gives the text that it may have been done."
+  },
+  {
+   "module": "WT25-01",
+   "depth": "full",
+   "note": "The server decides whether a request expired."
+  },
+  {
+   "module": "WT25-02",
+   "depth": "full",
+   "note": "The focus moves only when the pressed entry is hidden. The change of channel is a different case: WT29-01."
+  },
+  {
+   "module": "WT24-02",
+   "depth": "full",
+   "note": "The empty state tells apart loading, earlier messages and none."
+  },
+  {
+   "module": "WT23-01",
+   "depth": "full",
+   "note": "Both scroll positions are reset before drawing."
+  }
+ ],
+ "checks_run": [
+  "Reading and text search of the exported tree only. No tests, builds, browser or terminal runs were made."
+ ],
+ "limitations": [
+  "The brief forbids running the product, so nothing was seen in a browser, a screen reader or a terminal. The findings follow from the code.",
+  "Contrast, layout and the match of web/dist with its source rest on evidence.md.",
+  "The test results and the proofs that tests fail without their fixes are the implementer's; tests were read, not run.",
+  "Earlier findings not listed in coverage were not checked one by one."
+ ],
+ "release_blockers": []
+}

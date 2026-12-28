@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from '@/components/link'
 import { Button } from '@/components/ui/button'
 import { Page } from '@/components/layout'
@@ -219,6 +227,8 @@ export function Channels({ channelId }: { channelId?: string }) {
   const shown = channels?.find((channel) => channel.channel_id === first) ?? channels?.[0]
   if (shown && shown.channel_id !== first) setFirst(shown.channel_id)
   const chosen = channelId ?? shown?.channel_id
+  // The channel whose link was used. Its page draws the links again.
+  const followed = useRef<string>(undefined)
   useTitle(channels?.find((channel) => channel.channel_id === chosen)?.name ?? 'Channels')
   if (list.error && !channels) {
     return (
@@ -256,6 +266,7 @@ export function Channels({ channelId }: { channelId?: string }) {
   return (
     <ChannelView
       key={chosen}
+      followed={followed}
       channelId={chosen}
       channels={channels}
       onListChanged={() => void list.reload()}
@@ -269,10 +280,12 @@ const SHOWN_AGENTS = 6
 function ChannelView({
   channelId,
   channels,
+  followed,
   onListChanged,
 }: {
   channelId: string
   channels: Channel[]
+  followed: RefObject<string | undefined>
   onListChanged: () => void
 }) {
   const detail = useData<ChannelDetail>(`/channels/${channelId}`)
@@ -315,7 +328,10 @@ function ChannelView({
     if (open && list.current) {
       list.current.scrollTop = open.offsetTop - list.current.offsetTop
     }
-  }, [channelId])
+    // The keyboard stays on the link that was used.
+    if (followed.current === channelId) open?.focus({ preventScroll: true })
+    followed.current = undefined
+  }, [channelId, followed])
   // Losing the channel is seen here first. The list then takes the page away.
   const lost = Boolean(detail.error) && !detail.data
   const listChanged = useRef(onListChanged)
@@ -350,6 +366,7 @@ function ChannelView({
             <Link
               key={channel.channel_id}
               href={`/channels/${channel.channel_id}`}
+              onClick={() => (followed.current = channel.channel_id)}
               aria-current={channel.channel_id === channelId ? 'page' : undefined}
               className={cn(
                 'rounded-control px-3 py-1 font-semibold hover:bg-line',

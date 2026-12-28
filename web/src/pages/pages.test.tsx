@@ -176,6 +176,23 @@ test('a server that did not answer is not taken for a refusal', async () => {
   await screen.findByRole('heading', { name: 'Nothing to approve' })
 })
 
+test('a used join link names somebody who can help', async () => {
+  answers['POST /invite'] = () => ({
+    organisation: 'Synthetic',
+    name: 'Sam',
+    handle: 'sam',
+    purpose: 'person',
+    expires_at: '2026-01-08T00:00:00Z',
+    connects: false,
+    adds_passkey: false,
+  })
+  render(<Join code="synthetic" state={{ ...state, me: null }} onSignedIn={async () => {}} />)
+  // No administrator can make a link for a person who has a computer and no sign-in.
+  await screen.findByText(/whoever runs the server/)
+  expect(screen.getByText('postquay server reset')).toBeTruthy()
+  await isAccessible()
+})
+
 test('a channel that failed to load starts with its newest messages', async () => {
   const channel = {
     channel_id: 'c1',
@@ -246,6 +263,35 @@ const written = (seq: number, body: string) => ({
   created_at: '2026-01-01T00:00:00Z',
   attribution: { agent: 'web', username: 'alex', hostname: 'synthetic' },
   attachments: [],
+})
+
+test('the keyboard stays on the channel link that was used', async () => {
+  const other = { ...channel, channel_id: 'c2', name: 'search', display_name: 'search' }
+  answers['GET /channels'] = () => ({ channels: [channel, other] })
+  for (const one of [channel, other]) {
+    answers[`GET /channels/${one.channel_id}`] = () => ({ ...one, head_seq: 0, agents: [] })
+    answers[`GET /channels/${one.channel_id}/messages`] = () => ({
+      messages: [],
+      next_after_seq: 0,
+      visible_from_seq: 1,
+      head_seq: 0,
+      retention_revision: 0,
+      has_more: false,
+    })
+  }
+  const { rerender } = render(<Channels channelId="c1" />)
+  const link = await screen.findByRole('link', { name: 'search' })
+  expect(document.activeElement).toBe(document.body)
+  link.focus()
+  fireEvent.click(link)
+  rerender(<Channels channelId="c2" />)
+  const open = screen.getByRole('link', { name: 'search' })
+  expect(open.getAttribute('aria-current')).toBe('page')
+  expect(document.activeElement).toBe(open)
+  // Another way to a channel does not move it there.
+  open.blur()
+  rerender(<Channels channelId="c1" />)
+  expect(document.activeElement).toBe(document.body)
 })
 
 test('a message keeps the name its agent had when it wrote', async () => {

@@ -1,0 +1,738 @@
+{
+ "summary": "Two P4 findings. The fix of CLI28-002 misses one way in which a stopping service ends a connection, and the operator reference leaves out the service user for most server commands. No other defect was proven in the CLI, onboarding, skills, session or guide code. Everything was judged by reading; nothing was run.",
+ "findings": [
+  {
+   "id": "CLI29-001",
+   "title": "CLI28-002 is incomplete: a stopping service that closes the line without an answer still counts as running",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "category": "CLI and agents",
+   "location": "src/cli/onboard.rs:175-181 (service_answers); src/service.rs:3271-3290 (request_at_with); src/ipc/unix.rs:54 (read_message); src/service.rs:566-573 (end of run_daemon)",
+   "evidence": "The comment above service_answers says that a stopping service 'refuses everything for a moment, or closes the connection'. Only Unavailable and Io count as not running. On Unix a clean close is not an Io error: read_message returns Ok with an empty buffer on end of file, request_at_with then fails to parse it and returns ServiceError::Protocol(\"response is not valid JSON\"), and service_answers maps every other error to true. The service does close that way: run_daemon stops the accept loop and drains the calls once with calls_not_begun (try_iter). A connection accepted just before is read on a detached READING thread that nobody waits for. If it hands over its Call after that drain, the Call is dropped with the receiver, without an answer. The refusal with service_unavailable and a reset connection are handled correctly.",
+   "reproduction": "By reading, not run. 1. `postquay service stop`, and at once `postquay here` (or run, web, connect). 2. The snapshot request is accepted just before the accept loop ends and its reader thread passes it on after the last calls_not_begun. 3. The line closes with no bytes. 4. service_answers returns true, ensure_service returns without starting a service, and the next request (folder_binding in run_here) finds none. To show it without the race: let a stand-in listener at the service's endpoint accept, read the request and close.",
+   "root_cause": "An empty answer is reported as a protocol error, the same as a malformed one, and service_answers does not separate the two.",
+   "impact": "Rare: the window is the short time between the last drain and the end of the process. The command then ends with service_unavailable (exit 4) although it should have started the service. Repeating it works and nothing is lost.",
+   "recommendation": "In request_at_with treat an empty buffer as a closed connection (an Io error such as UnexpectedEof), which service_answers already takes for 'not running'. Alternatively let run_daemon wait for the READING threads before the last calls_not_begun.",
+   "tradeoffs": "The error text of other commands changes for an empty answer, from 'response is not valid JSON' to a closed connection; check that service_failure still gives a sensible code for it, because a change may have happened before the line closed.",
+   "verification": "A unit test with a listener that accepts, reads and closes without an answer: request_at_with must return the closed-connection error and service_answers must be false. It fails with the present code and does not depend on timing.",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "CLI29-002",
+   "title": "The operator reference shows the server commands without the service user, and as root they are refused",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "category": "Documentation",
+   "location": "docs/guide/operator-reference.html:216-244 (section 2.3); src/server/fs.rs:123-127; src/cli/server_admin.rs:165-173",
+   "evidence": "Section 2.3 follows the provisioning that is done as root. Its first command is `runuser -u postquay -- postquay server setup`. The form without a terminal, and invite, people, reset, remove, key create, key list, key revoke and approve, are shown as plain `postquay server ...`. Every one of them goes through open(), which calls prepare_data_dir, and that refuses a data directory whose owner is not the effective user. provision.sh gives /var/lib/postquay to the user postquay. deploy/README.md has the missing sentence: 'Every `postquay server` command runs as the `postquay` user in the same way.' The reference does not.",
+   "reproduction": "1. Provision a server with deploy/provision.sh as root. 2. In the same root shell run the second command of section 2.3, `postquay server setup --organisation Acme --name \"Sam Lee\" --address https://...`, or later `postquay server invite \"Maya Ortiz\"`. 3. By the code it is refused with 'The server data directory must be owned by the current user.' Traced by reading, not run.",
+   "root_cause": "Only the first example has the prefix, and no sentence says that it applies to the rest.",
+   "impact": "Copied commands fail on the documented deployment. The refusal is safe and changes nothing, but it does not name the user to run as.",
+   "recommendation": "Add the sentence of deploy/README.md after the first command of 2.3, or put `runuser -u postquay --` before each example.",
+   "tradeoffs": "None. A server that a person runs under their own account needs no prefix, so one sentence is better than changing the main guide.",
+   "verification": "Read section 2.3 again, and run its commands once as root on a provisioned test host.",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Operator commands are refused in an agent session at one place, before they are parsed.",
+  "One exit code table and one JSON envelope serve every command.",
+  "The session capability does not appear in arguments or environment, and the fallback socket checks that the caller is a descendant.",
+  "Skill installation checks everything first, holds a lock and touches only files that its manifest owns.",
+  "The commands in the documents are checked by a test against the real parser."
+ ],
+ "coverage": [
+  {
+   "module": "src/cli.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "src/cli/onboard.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "src/cli/server_admin.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "src/skills.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "src/session.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "src/main.rs",
+   "depth": "full",
+   "note": "Read in full, by eye."
+  },
+  {
+   "module": "skills/ (both SKILL.md and openai.yaml)",
+   "depth": "full",
+   "note": "Read in full and compared with the parsers and the code behind them."
+  },
+  {
+   "module": "prompts/README.md",
+   "depth": "full",
+   "note": "Read in full and compared with the parsers and the code behind them."
+  },
+  {
+   "module": "README.md",
+   "depth": "full",
+   "note": "Read in full and compared with the parsers and the code behind them."
+  },
+  {
+   "module": "docs/agents.md",
+   "depth": "full",
+   "note": "Read in full and compared with the parsers and the code behind them."
+  },
+  {
+   "module": "docs/guide/index.html and operator-reference.html",
+   "depth": "full",
+   "note": "Whole text without the tags. The look of the pages was not judged."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Start, stop, accept loop, end of the main loop, client request code, and the handlers for sessions, bind, folder_binding and login. The rest was not read."
+  },
+  {
+   "module": "src/ipc/unix.rs, src/ipc/mod.rs",
+   "depth": "partial",
+   "note": "Reading, connecting, listening and error mapping."
+  },
+  {
+   "module": "src/contract.rs, src/domain.rs",
+   "depth": "partial",
+   "note": "Production part of contract.rs; exit code table of domain.rs."
+  },
+  {
+   "module": "src/server (config, people, fs, coordination, transitions)",
+   "depth": "partial",
+   "note": "Only the functions that the CLI and the skills rely on."
+  },
+  {
+   "module": "tests/guide.rs",
+   "depth": "partial",
+   "note": "The command checker and its tests."
+  },
+  {
+   "module": "tests/cli.rs, skills.rs, onboard.rs, wake.rs",
+   "depth": "skimmed",
+   "note": "Test names and single passages."
+  },
+  {
+   "module": "review-context/findings.md",
+   "depth": "partial",
+   "note": "All CLI rows and cycle 28."
+  },
+  {
+   "module": "review-context/evidence.md",
+   "depth": "skimmed",
+   "note": "Read with long lines cut."
+  },
+  {
+   "module": "review-context/baseline.md, coverage.md, changes.diff",
+   "depth": "not_read",
+   "note": "Not opened."
+  },
+  {
+   "module": "CLI-001",
+   "depth": "full",
+   "note": "Fixed. route() refuses device and agent rename/assign in a session; an_agent_session_cannot_change_computers_or_owners."
+  },
+  {
+   "module": "CLI-003",
+   "depth": "full",
+   "note": "Fixed. The coordinator skill names request and release; see CLI28-001."
+  },
+  {
+   "module": "CLI-004",
+   "depth": "full",
+   "note": "Fixed. Roots come from managed_roots; tests exist."
+  },
+  {
+   "module": "CLI-005",
+   "depth": "full",
+   "note": "Fixed. With --json the answer is confirmation_required."
+  },
+  {
+   "module": "CLI-006",
+   "depth": "full",
+   "note": "Fixed. One exit code table."
+  },
+  {
+   "module": "CLI-007",
+   "depth": "full",
+   "note": "Fixed. run_agent passes the current folder on."
+  },
+  {
+   "module": "CLI-008",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI-009",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI-010",
+   "depth": "full",
+   "note": "Fixed. checked_profiles waits only for refused sign-ins."
+  },
+  {
+   "module": "CLI-011",
+   "depth": "full",
+   "note": "Fixed. The masked prompt restores the terminal on drop."
+  },
+  {
+   "module": "CLI10-004",
+   "depth": "full",
+   "note": "Fixed. An unanswered launcher is reported apart from a refusal."
+  },
+  {
+   "module": "CLI14-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI15-003",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI16-001",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI17-001",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI17-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI17-004",
+   "depth": "full",
+   "note": "Fixed text, present in skills, help or docs."
+  },
+  {
+   "module": "CLI18-001",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI18-003",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI19-001",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI19-002",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI19-003",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI2-002",
+   "depth": "full",
+   "note": "Fixed. The organisation of the key decides the profile."
+  },
+  {
+   "module": "CLI2-004",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI2-005",
+   "depth": "full",
+   "note": "Fixed. Signals are passed to the program, which is run to its end."
+  },
+  {
+   "module": "CLI2-006",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI2-007",
+   "depth": "full",
+   "note": "Fixed. A line that is too long is refused."
+  },
+  {
+   "module": "CLI20-002",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI20-003",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI21-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI21-002",
+   "depth": "full",
+   "note": "Fixed. The branch is present in run_here and does what is recorded."
+  },
+  {
+   "module": "CLI22-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI23-002",
+   "depth": "full",
+   "note": "Fixed text, present in skills, help or docs."
+  },
+  {
+   "module": "CLI24-001",
+   "depth": "full",
+   "note": "Fixed text, present in skills, help or docs."
+  },
+  {
+   "module": "CLI25-001",
+   "depth": "full",
+   "note": "Fixed text, present in skills, help or docs."
+  },
+  {
+   "module": "CLI25-002",
+   "depth": "full",
+   "note": "Fixed text, present in skills, help or docs."
+  },
+  {
+   "module": "CLI27-001",
+   "depth": "full",
+   "note": "Fixed. stdin_required is there and tested."
+  },
+  {
+   "module": "CLI27-002",
+   "depth": "full",
+   "note": "Fixed. run without a program answers missing_command; tested."
+  },
+  {
+   "module": "CLI28-001",
+   "depth": "full",
+   "note": "Fixed. 'Take or give up the role alone' is in the skill and a test asserts it. load_coordinator in the server does answer coordinator_vacant, as the skill says."
+  },
+  {
+   "module": "CLI28-003",
+   "depth": "full",
+   "note": "Fixed. The test checks console and sh blocks and needed --json; a_command_that_does_not_exist_is_noticed shows that it can fail."
+  },
+  {
+   "module": "CLI3-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI3-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI3-003",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI4-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI4-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI4-003",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI5-001",
+   "depth": "full",
+   "note": "Fixed. current_folder refuses a folder that is not UTF-8."
+  },
+  {
+   "module": "CLI5-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI5-004",
+   "depth": "full",
+   "note": "Fixed. The intended manifest is written first."
+  },
+  {
+   "module": "CLI5-005",
+   "depth": "full",
+   "note": "Fixed. As CLI5-004."
+  },
+  {
+   "module": "CLI6-001",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI6-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI6-005",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI6-006",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI6-008",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI7-003",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI8-002",
+   "depth": "full",
+   "note": "The code matches the recorded fix; its test was seen in src/cli.rs or by name in tests/."
+  },
+  {
+   "module": "CLI9-002",
+   "depth": "full",
+   "note": "Fixed. Launcher socket with the descendant check."
+  },
+  {
+   "module": "CLI-002",
+   "depth": "partial",
+   "note": "Rows in bindings.rs name both fields and a test asserts them; the query itself was not traced."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "partial",
+   "note": "session_revoke skips the wake when the session only ended."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "partial",
+   "note": "The named test exists (a_launcher_that_ends_with_an_error_is_reported); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI11-001",
+   "depth": "partial",
+   "note": "The named test exists (a_launch_waits_for_the_one_before_it); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI11-002",
+   "depth": "partial",
+   "note": "The named test exists (an_agent_at_work_is_neither_doubled_nor_forgotten); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI11-003",
+   "depth": "partial",
+   "note": "The named test exists (a_launcher_is_asked_to_end_before_it_is_killed); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI12-001",
+   "depth": "partial",
+   "note": "The test named in findings.md was renamed; a_channel_or_folder_that_ended_in_any_way_stops_its_programs is there. Wake code not read."
+  },
+  {
+   "module": "CLI12-002",
+   "depth": "partial",
+   "note": "The named test exists (a_launcher_is_asked_to_end_before_it_is_killed); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI13-001",
+   "depth": "partial",
+   "note": "The named test exists (two_bindings_of_one_folder_take_turns); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI13-002",
+   "depth": "partial",
+   "note": "The named test exists (a_relative_share_is_refused); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI14-002",
+   "depth": "partial",
+   "note": "The named test exists (configure_validates_host_launcher_and_bounds); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI15-002",
+   "depth": "partial",
+   "note": "The named test exists (a_channel_or_folder_that_ended_in_any_way_stops_its_programs); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI16-002",
+   "depth": "partial",
+   "note": "The skill lists the fields for leaving and proposals."
+  },
+  {
+   "module": "CLI17-003",
+   "depth": "partial",
+   "note": "The skill says what applying a leave needs."
+  },
+  {
+   "module": "CLI18-002",
+   "depth": "partial",
+   "note": "The skill asks for the handover message first."
+  },
+  {
+   "module": "CLI2-001",
+   "depth": "partial",
+   "note": "The named test exists (an_install_waits_for_another_one_to_finish); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI20-001",
+   "depth": "partial",
+   "note": "The named test exists (a_member_of_a_shared_channel_reads_threads_it_takes_no_part_in); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI20-005",
+   "depth": "partial",
+   "note": "The prompt asks for a question."
+  },
+  {
+   "module": "CLI21-004",
+   "depth": "partial",
+   "note": "The skill names evidence for resolve."
+  },
+  {
+   "module": "CLI23-001",
+   "depth": "partial",
+   "note": "The named test exists (the_error_page_of_a_proxy_keeps_its_status); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI24-002",
+   "depth": "partial",
+   "note": "The guide now says that --allow-downgrade does not help against release_replay."
+  },
+  {
+   "module": "CLI26-001",
+   "depth": "partial",
+   "note": "Help and docs text looks right; not compared in every document named."
+  },
+  {
+   "module": "CLI26-002",
+   "depth": "partial",
+   "note": "As CLI26-001."
+  },
+  {
+   "module": "CLI28-002",
+   "depth": "partial",
+   "note": "Mostly fixed: a refusal, a missing endpoint and a reset count as not running, and the new service waits for the old. A close without an answer is still taken for a running service: CLI29-001."
+  },
+  {
+   "module": "CLI3-004",
+   "depth": "partial",
+   "note": "The named test exists (names_from_folders_and_organisations_are_always_valid); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI5-006",
+   "depth": "partial",
+   "note": "The named test exists (a_browser_that_did_not_open_is_noticed; wait_for_opener read); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI6-003",
+   "depth": "partial",
+   "note": "unknown_channel is in the exit code table; the group of exit code 3 was read earlier. Test not opened."
+  },
+  {
+   "module": "CLI7-001",
+   "depth": "partial",
+   "note": "The named test exists (only_a_web_page_is_opened); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI7-002",
+   "depth": "partial",
+   "note": "The named test exists (an_approval_address_is_built_here); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI7-005",
+   "depth": "partial",
+   "note": "The named test exists (setup_refuses_an_address_that_the_configuration_overrides); its body and the code behind it were not traced this cycle."
+  },
+  {
+   "module": "CLI9-001",
+   "depth": "partial",
+   "note": "The examples in the reference start postquay session launch."
+  },
+  {
+   "module": "CLI-012",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI2-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI2-008",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI2-009",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI3-005",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI5-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI5-007",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI5-008",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI6-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI6-007",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI6-009",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI7-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI8-001",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI9-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI10-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI10-005",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI10-006",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI11-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI13-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI18-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI19-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI19-005",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI20-004",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI21-003",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  },
+  {
+   "module": "CLI22-002",
+   "depth": "skimmed",
+   "note": "Not checked on its own. The CLI code and documents were read as a whole and nothing that contradicts the fix was noticed."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching only (cat, sed, grep, awk). No build, test, product run, network, git or docker.",
+  "This report was parsed and checked against the fields and values of schema.json."
+ ],
+ "limitations": [
+  "Nothing was executed, so neither finding was reproduced. CLI29-001 depends on timing.",
+  "Terminal, browser and real coding tools were judged from the code only.",
+  "service.rs, ipc, domain.rs and the server code were read in part.",
+  "25 earlier findings, mostly text corrections, were not checked on their own; the coverage list marks them as skimmed. For those marked partial often only the text or the existence of the test was confirmed.",
+  "changes.diff, baseline.md and coverage.md were not read.",
+  "The passing test runs in evidence.md are the implementer's statement and were not repeated."
+ ],
+ "release_blockers": []
+}

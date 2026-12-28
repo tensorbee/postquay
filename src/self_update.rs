@@ -131,6 +131,12 @@ pub fn managed_install_root() -> Option<PathBuf> {
     install_root_for_exe(&exe)
 }
 
+/// The program that a managed install starts. An uninstall removes it.
+pub fn managed_program() -> Option<PathBuf> {
+    let program = managed_install_root()?.join("current").join(BIN_NAME);
+    program.is_file().then_some(program)
+}
+
 /// The path a login item should start. A managed install keeps its releases side
 /// by side and moves the `current` link, so the item must follow that link and
 /// not the release that happened to create it.

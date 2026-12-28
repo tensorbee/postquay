@@ -376,6 +376,8 @@ pub struct LegacyRuntime {
     events: Option<Receiver<Event>>,
     /// Events that were read while the service waited for an answer.
     kept: RefCell<VecDeque<Event>>,
+    /// Channels whose waiting messages could not be read for the thread.
+    missed: RefCell<HashSet<String>>,
     /// How many commands wait for the thread. It then leaves a long job for later.
     waiting: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
@@ -397,6 +399,7 @@ impl LegacyRuntime {
             commands: command_tx,
             events: Some(event_rx),
             kept: RefCell::default(),
+            missed: RefCell::default(),
             waiting,
             handle: Some(handle),
         }
@@ -486,6 +489,36 @@ impl LegacyRuntime {
             channel_id: channel_id.to_owned(),
             jobs,
         });
+    }
+
+    pub fn missed(&self, channel_id: &str) {
+        self.missed.borrow_mut().insert(channel_id.to_owned());
+    }
+
+    pub fn take_missed(&self) -> HashSet<String> {
+        self.missed.take()
+    }
+
+    /// One that has read these events, and what it is asked to try again.
+    #[cfg(test)]
+    pub fn with_events(events: Vec<Event>) -> (Self, impl Fn() -> Vec<String>) {
+        let (commands, received) = mpsc::channel();
+        let runtime = Self {
+            commands,
+            events: None,
+            kept: RefCell::new(events.into()),
+            missed: RefCell::default(),
+            waiting: Arc::default(),
+            handle: None,
+        };
+        let retried = move || {
+            let ids = received.try_iter().filter_map(|command| match command {
+                Command::Retry { message_ids, .. } => Some(message_ids),
+                _ => None,
+            });
+            ids.flatten().collect()
+        };
+        (runtime, retried)
     }
 
     pub fn retry(&self, channel_id: &str, message_ids: Vec<String>) {
@@ -3200,6 +3233,7 @@ mod tests {
             commands,
             events: Some(receiver),
             kept: RefCell::default(),
+            missed: RefCell::default(),
             waiting: Arc::default(),
             handle: Some(handle),
         };
@@ -3241,6 +3275,7 @@ mod tests {
             commands: command_tx,
             events: Some(receiver),
             kept: RefCell::default(),
+            missed: RefCell::default(),
             waiting: Arc::default(),
             handle: Some(handle),
         };
@@ -3263,6 +3298,7 @@ mod tests {
             commands: command_tx,
             events: Some(receiver),
             kept: RefCell::default(),
+            missed: RefCell::default(),
             waiting: Arc::default(),
             handle: None,
         };

@@ -11,7 +11,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
-use support::agent::scratch;
+use support::agent::{scratch, session_run_stdin};
 
 use serde_json::Value;
 use std::fs;
@@ -326,7 +326,23 @@ mod acceptance {
             .expect("remote channel id")
             .to_owned();
         let workspace = private_tempdir();
-        bind(&state, workspace.path(), "pilot", "infra");
+        let binding = bind(&state, workspace.path(), "pilot", "infra");
+        ok(&state, &["channel", "start", "pilot"]);
+        let sent = session_run_stdin(
+            &state,
+            workspace.path(),
+            &binding,
+            &["agent", "send", "--stdin", "--json"],
+            serde_json::json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "kind": "status",
+                "subject": "synthetic status",
+                "body": "synthetic content",
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(envelope(&sent)["data"]["state"], "accepted", "{sent:?}");
 
         // Archive through the preview ticket and the exact phrase.
         let archive = lifecycle(&state, "archive");
@@ -527,7 +543,11 @@ mod acceptance {
         let value = envelope(&output);
         assert_eq!(value["error"]["code"].as_str(), Some("remote_unavailable"));
         let queued: i64 = open(&state)
-            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE state <> 'accepted'",
+                [],
+                |row| row.get(0),
+            )
             .expect("outbox count");
         assert_eq!(queued, 0, "an offline admin action queues nothing");
 

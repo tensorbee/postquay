@@ -874,25 +874,15 @@ fn state_machine_parity_rollback_and_read_only_share() {
     assert_eq!(publish_state(&node.home, &channel, LOCAL), "held");
     assert_share_unchanged(&share, &before, "import-delta");
 
-    // It waits for an import that still runs, and so does the activation.
-    let batches = |state: &str| {
-        journal(&node.home)
-            .execute(
-                "UPDATE legacy_import_batches SET state = ?2 WHERE rowid = (
-                     SELECT max(rowid) FROM legacy_import_batches WHERE channel_id = ?1)",
-                rusqlite::params![channel, state],
-            )
-            .expect("batch")
-    };
-    for step in ["parity", "activate"] {
-        assert_eq!(batches("running"), 1);
-        let (refused, _) = cutover(&node, step, "cutover");
-        assert_eq!(
-            refused["error"]["code"], "service_busy",
-            "{step}: {refused}"
-        );
-        assert_eq!(batches("complete"), 1);
-    }
+    // The service runs no import now, so one that says so could not write its end.
+    let changed = journal(&node.home)
+        .execute(
+            "UPDATE legacy_import_batches SET state = 'running' WHERE rowid = (
+                 SELECT max(rowid) FROM legacy_import_batches WHERE channel_id = ?1)",
+            [&channel],
+        )
+        .expect("batch");
+    assert_eq!(changed, 1);
 
     // parity compares content-free fields only and CASes to parity_ok.
     let before = snapshot(&share);
@@ -1766,17 +1756,18 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
         applied["error"]["details"]["reason"].as_str(),
         Some("pending_publication")
     );
-    let body: String = journal(&node.home)
-        .query_row(
-            "SELECT body FROM messages WHERE channel_id = ?1 AND message_id = ?2",
-            rusqlite::params![channel, TRIM_PENDING],
-            |row| row.get(0),
-        )
-        .expect("body");
-    assert!(
-        body.contains(BODY_MARKER),
-        "the pending body is not evicted"
-    );
+    // The preview would take three of these.
+    let kept = || -> i64 {
+        journal(&node.home)
+            .query_row(
+                "SELECT count(*) FROM messages
+                 WHERE channel_id = ?1 AND evicted_at IS NULL AND body <> ''",
+                [&channel],
+                |row| row.get(0),
+            )
+            .expect("messages")
+    };
+    assert_eq!(kept(), 4);
 
     // Freeze holds the publication; the same guard still refuses the trim, and a
     // cutover-frozen attachment refuses channel start.
@@ -1813,6 +1804,7 @@ fn a_pending_publication_refuses_a_local_trim_and_a_frozen_cutover_refuses_start
         applied["error"]["details"]["reason"].as_str(),
         Some("pending_publication")
     );
+    assert_eq!(kept(), 4);
     let (started, code) = run_json(&node, &["channel", "start", "guard"]);
     assert_eq!(code, Some(6), "{started}");
     assert_eq!(started["error"]["code"].as_str(), Some("legacy_conflict"));

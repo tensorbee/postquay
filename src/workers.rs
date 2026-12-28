@@ -520,6 +520,8 @@ pub struct QueueReconcileEntry {
     /// not say which message was delivered.
     pub agent_id: String,
     pub message_id: String,
+    /// The conversation. What is younger waits while this one is unsettled.
+    pub thread_id: String,
     /// The consent recorded on the row. A missing receipt fails a row without
     /// it instead of replaying (S4-R4).
     pub allow_queue: bool,
@@ -4869,10 +4871,18 @@ fn queue_pass(
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut status = WorkerStatus::Connected;
     let mut blocked = Blocked::default();
+    let mut waiting: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let channel_id = entry.channel_id.clone();
         let operation_id = entry.operation_id.clone();
+        if let Some(QueueOutcome::Retry { .. } | QueueOutcome::Uncertain { .. }) = outcomes.last() {
+            waiting.insert(&entries[index - 1].thread_id);
+        }
+        if waiting.contains(entry.thread_id.as_str()) {
+            outcomes.push(QueueOutcome::Retry { operation_id });
+            continue;
+        }
         if again.is_none() && !outcomes.is_empty() && started.elapsed() >= limit {
             again = Some(Duration::ZERO);
         }
@@ -7530,6 +7540,48 @@ mod tests {
         }
     }
 
+    /// The lookup of the first one fails for the moment, and that of the others
+    /// does not.
+    #[test]
+    fn a_queue_pass_sends_nothing_before_an_older_message_of_the_conversation() {
+        let mut entries = [1, 2, 3].map(|index| {
+            let operation = format!("00000000-0000-4000-8000-0000000000f{index}");
+            queue_entry(&operation, true, Some(replay_request(&operation)))
+        });
+        entries[1].thread_id = entries[0].thread_id.clone();
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        let remote = ScriptedRemote {
+            fetch: Some(|| match LOOKUPS.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(refused_response(500, "internal_error")),
+                _ => lookup_missing(),
+            }),
+            session: scripted_session(),
+            publish: Some(|_| Ok(refused_response(422, "invalid_payload"))),
+            ..ScriptedRemote::default()
+        };
+        let (mut cache, mut sessions) = cached_state();
+        let (outcomes, _, _) = queue_pass(
+            &mut cache,
+            &mut sessions,
+            &identity(),
+            &crate::client::credential::MemoryStore::new(),
+            &remote,
+            &entries,
+            QUEUE_PASS,
+        );
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [
+                    QueueOutcome::Retry { .. },
+                    QueueOutcome::Retry { .. },
+                    QueueOutcome::Failed { .. }
+                ]
+            ),
+            "{outcomes:?}"
+        );
+    }
+
     #[test]
     fn a_passing_failure_keeps_a_queued_message_for_the_next_pass() {
         let entries = [1, 2].map(|index| {
@@ -8004,6 +8056,7 @@ mod tests {
             channel_id: publish_request().channel_id,
             agent_id: publish_request().agent_id,
             message_id: publish_request().message_id,
+            thread_id: operation_id.to_owned(),
             operation_id: operation_id.to_owned(),
             allow_queue,
             replay,
@@ -8112,6 +8165,7 @@ mod tests {
                     channel_id: channel.clone(),
                     agent_id: publish_request().agent_id,
                     message_id: publish_request().message_id,
+                    thread_id: first.to_owned(),
                     operation_id: first.to_owned(),
                     allow_queue: true,
                     replay: Some(replay_request(first)),
@@ -8120,6 +8174,7 @@ mod tests {
                     channel_id: second_channel,
                     agent_id: publish_request().agent_id,
                     message_id: publish_request().message_id,
+                    thread_id: second.to_owned(),
                     operation_id: second.to_owned(),
                     allow_queue: true,
                     replay: Some(replay_request(second)),
@@ -8214,6 +8269,7 @@ mod tests {
                 channel_id: channel.clone(),
                 agent_id: publish_request().agent_id,
                 message_id: publish_request().message_id,
+                thread_id: first.to_owned(),
                 operation_id: first.to_owned(),
                 allow_queue: true,
                 replay: Some(replay_request(first)),
@@ -8222,6 +8278,7 @@ mod tests {
                 channel_id: channel.clone(),
                 agent_id: publish_request().agent_id,
                 message_id: publish_request().message_id,
+                thread_id: second.to_owned(),
                 operation_id: second.to_owned(),
                 allow_queue: true,
                 replay: Some(replay_request(second)),

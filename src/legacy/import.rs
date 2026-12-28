@@ -235,27 +235,19 @@ pub struct ChunkResult {
 
 /// Mark every interrupted batch `abandoned` at service start. One short write;
 /// a crash resumes on the next run by skipping the already-committed IDs.
-pub fn abandon_running_batches(connection: &Connection) -> Result<usize, ErrorBody> {
+/// All of them when the service starts, later those of one channel.
+pub fn abandon_running_batches(
+    connection: &Connection,
+    channel_id: Option<&str>,
+) -> Result<usize, ErrorBody> {
     connection
         .execute(
             "UPDATE legacy_import_batches
              SET state = 'abandoned',
                  finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  last_error = 'interrupted'
-             WHERE state = 'running'",
-            [],
-        )
-        .map_err(|_| journal_error())
-}
-
-/// True while another import is committing for this channel.
-pub fn running_batch(connection: &Connection, channel_id: &str) -> Result<bool, ErrorBody> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM legacy_import_batches
-             WHERE channel_id = ?1 AND state = 'running')",
-            params![channel_id],
-            |row| row.get(0),
+             WHERE state = 'running' AND (?1 IS NULL OR channel_id = ?1)",
+            [channel_id],
         )
         .map_err(|_| journal_error())
 }

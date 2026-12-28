@@ -1,0 +1,285 @@
+{
+ "summary": "No finding in this part. The fixes of cycle 28 that belong to it are in the code, and by reading, their tests would fail without them. The tests of the server, web app, sync, exit demonstrations, backup and drill mostly check exact codes together with the stored rows. Nothing was run.",
+ "findings": [],
+ "strengths": [
+  "Refusals are mostly checked by status, code and unchanged database rows.",
+  "Lost answers, kills and restarts run against the real program, with replay checks.",
+  "Tests use temporary folders, synthetic people and one-use invites; those that need a key store run in a disposable session.",
+  "Searches for leaked text mostly require that there is a log and that the text was really sent."
+ ],
+ "coverage": [
+  {
+   "module": "TESTA28-01",
+   "depth": "full",
+   "note": "a_nearly_full_disk_takes_no_new_upload calls reserve with 14% free (refused, no row) and 30% free (accepted, one row), so it fails without the refusal. The drill requires the text of the disk_headroom check to name 70% and 85%. That the route passes the measured value on was read in src/server/routes/uploads.rs; no test holds it, since that needs a full disk."
+  },
+  {
+   "module": "TESTA28-02",
+   "depth": "full",
+   "note": "the_simple_bounds_apply_to_creation_and_joining adds MAX_AGENTS_EVER retired agents while an active place is free, expects channel_full, removes them and expects the join to succeed. It can fail."
+  },
+  {
+   "module": "SC28-001",
+   "depth": "full",
+   "note": "Queue readings in src/messages.rs order by rowid. The test uses falling operation IDs and one creation time set back, so neither an order by ID nor one by time passes."
+  },
+  {
+   "module": "SC28-002",
+   "depth": "full",
+   "note": "The unit test covers the same and a newer generation, with and without a further page. tests/sync.rs expects stopped after the first page, starts the channel, kills the service, and then checks the same pinned head, generation and position, 13 messages, and that the channel stays running."
+  },
+  {
+   "module": "4SS28-001",
+   "depth": "full",
+   "note": "src/server/agents.rs leaves out devices with platform web; the test expects no_eligible_device with only a browser, then success with a computer."
+  },
+  {
+   "module": "4SS28-002",
+   "depth": "full",
+   "note": "The last header line and its last entry count, and only from a loopback peer. The test has two header lines and a remote peer."
+  },
+  {
+   "module": "4SS25-001",
+   "depth": "full",
+   "note": "tests/server_retention.rs inserts a web device with an active grant and expects only the two computers, so it can fail."
+  },
+  {
+   "module": "TESTB26-004",
+   "depth": "full",
+   "note": "The end of tests/exit_s08.rs searches the logs of both client services and of both servers, and requires each to be non-empty."
+  },
+  {
+   "module": "TESTA27-01",
+   "depth": "full",
+   "note": "a_stale_revision_is_refused_and_a_replay_returns_the_same_values tries request, grant, release and lease with an old revision and compares the number of leases."
+  },
+  {
+   "module": "TESTA27-02",
+   "depth": "full",
+   "note": "The restart check of tests/server_purge.rs compares time, reference and count."
+  },
+  {
+   "module": "TESTA26-01",
+   "depth": "full",
+   "note": "The account leave test claims the question first, so there is a claim to end."
+  },
+  {
+   "module": "TESTA26-02",
+   "depth": "full",
+   "note": "The secrets are used before the log is searched, and the log must be non-empty."
+  },
+  {
+   "module": "TESTA25-01",
+   "depth": "full",
+   "note": "One server holds both organisations and the same person; the stored answer is also refused to the other organisation."
+  },
+  {
+   "module": "TESTA25-02",
+   "depth": "full",
+   "note": "As TESTA26-02, in tests/server_membership.rs and tests/server_tenancy.rs."
+  },
+  {
+   "module": "TESTA24-01",
+   "depth": "full",
+   "note": "The drill leaves its loop before counting a sample if the message has been published, and requires at least one sample."
+  },
+  {
+   "module": "TESTA22-01",
+   "depth": "full",
+   "note": "Barriers are in place in the claim, coordination, leave and purge races."
+  },
+  {
+   "module": "TESTA22-02",
+   "depth": "full",
+   "note": "tests/server_sync.rs compares the count before removing repeats."
+  },
+  {
+   "module": "TESTA22-03",
+   "depth": "full",
+   "note": "Any text frame before the close fails the stream test."
+  },
+  {
+   "module": "TESTA22-04",
+   "depth": "full",
+   "note": "tests/web.rs reads the log after the server stopped."
+  },
+  {
+   "module": "TESTA22-05",
+   "depth": "full",
+   "note": "The test uses a real file and a real upload."
+  },
+  {
+   "module": "ARCH26-002",
+   "depth": "partial",
+   "note": "Only the named test, a_scan_that_nobody_waits_for_ends, was read: it needs one of 200 abandoned scans to end early. The implementation was not traced here. That the limit of eight has no test is already recorded."
+  },
+  {
+   "module": "ARCH25-002",
+   "depth": "not_read",
+   "note": "Outside the files of this part; left to the pass on the structure."
+  },
+  {
+   "module": "tests/server.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/server_uploads.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/server_stream.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/web.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/server_transfers.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/server_transitions.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/exit_s07.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/exit_s08.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/exit_s09.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/exit_s10.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/exit_s11.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/sync.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/operational_drills.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts. The latency and recovery targets are recorded, not required, as its header says."
+  },
+  {
+   "module": "tests/backup.rs",
+   "depth": "full",
+   "note": "Read in full, partly in a condensed view that joins wrapped lines and hides expect texts."
+  },
+  {
+   "module": "tests/server_account_leave.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_claims.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_coordination.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_deletions.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_leave.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_lifecycle.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_membership.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_messages.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_purge.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_retention.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_sync.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_tenancy.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/server_trim.rs",
+   "depth": "partial",
+   "note": "The tests were read; the setup helpers at the top were only searched for function names, assertions and swallowed errors."
+  },
+  {
+   "module": "tests/support/",
+   "depth": "full",
+   "note": "All files read: agent, host, leak, mod, proxy, scratch, server, skip, terminal."
+  },
+  {
+   "module": "web/src/**/*.test.*",
+   "depth": "full",
+   "note": "All six files: utils, clipboard, approvals, session, threads and pages."
+  },
+  {
+   "module": "product code",
+   "depth": "partial",
+   "note": "Only the lines needed to follow a test: uploads, membership, coordination, agents, limiter, disk check, sync snapshot, queue order, state folder."
+  }
+ ],
+ "checks_run": [
+  "Reading with sed, cat and a condensed view in Python; searches with grep",
+  "Search of the server, exit, web, sync, backup and drill tests for fixed dates and waits",
+  "The report was parsed as JSON and its keys were compared with the schema"
+ ],
+ "limitations": [
+  "No build, test, network, git or docker was run, so no test was seen to pass or to fail; that a test can fail is a judgement from the code.",
+  "review-context/changes.diff, baseline.md and coverage.md were not read.",
+  "Tests that upload a file need a disk less than 85% full, because the real server refuses otherwise. They fail visibly, so this is not a finding.",
+  "Two race tests in tests/web.rs wait 700 ms for a request to reach the held database. A slower request would let them pass without the race; not reported, as this is ample for a local request.",
+  "The Linux flows with a Secret Service were judged by reading only."
+ ],
+ "release_blockers": []
+}

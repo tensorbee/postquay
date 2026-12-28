@@ -12,6 +12,7 @@ use crate::server::auth::tokens::{self, hash_secret};
 use crate::server::context::AuthContext;
 use crate::server::error::AuthError;
 use crate::server::events::rfc3339_utc;
+use crate::server::membership;
 use crate::server::people::{self, InvitePurpose};
 use crate::server::tenancy;
 use base64::Engine;
@@ -967,16 +968,33 @@ pub fn create_link(
     context: &AuthContext,
     now: SystemTime,
 ) -> Result<Zeroizing<String>, AuthError> {
-    if tokens::is_script_device(connection, &context.device_id)? {
+    let transaction =
+        internal(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    if tokens::is_script_device(&transaction, &context.device_id)? {
         return Err(AuthError::Forbidden);
     }
-    let code = people::new_code();
+    // The computer may have signed out since the request came in. That leaves its
+    // place among the devices, so its token is what tells.
     let now_text = rfc3339_utc(now);
-    internal(connection.execute(
+    let is_signed_in: bool = internal(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM access_tokens
+                       WHERE token_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2)",
+        params![
+            context.token_hash.as_ref().map(<[u8; 32]>::as_slice),
+            now_text
+        ],
+        |row| row.get(0),
+    ))?;
+    if !is_signed_in {
+        return Err(AuthError::InvalidToken);
+    }
+    membership::require_active_member(&transaction, context)?;
+    let code = people::new_code();
+    internal(transaction.execute(
         "DELETE FROM web_links WHERE expires_at < ?1 OR device_id = ?2",
         params![now_text, context.device_id],
     ))?;
-    internal(connection.execute(
+    internal(transaction.execute(
         "INSERT INTO web_links (code_hash, org_id, account_id, device_id, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -987,6 +1005,7 @@ pub fn create_link(
             rfc3339_utc(now + LINK_LIFETIME)
         ],
     ))?;
+    internal(transaction.commit())?;
     Ok(code)
 }
 
@@ -1349,12 +1368,16 @@ mod tests {
             account_id: outcome.account_id,
             device_id: issued.device_id,
             credential_id: "credential".to_owned(),
-            token_hash: None,
+            token_hash: Some(hash_secret(&issued.access_token)),
             expires_at: String::new(),
         };
         let late = create_link(&mut connection, &context, at(2)).expect("link");
         assert!(redeem_link(&mut connection, &late, None, at(62)).is_err());
         let code = create_link(&mut connection, &context, at(70)).expect("link");
+        assert_eq!(
+            create_link(&mut connection, &context, at(902)).expect_err("token expired"),
+            AuthError::InvalidToken
+        );
         let session = redeem_link(&mut connection, &code, None, at(71))
             .expect("open")
             .expect("a new session");
@@ -1364,6 +1387,12 @@ mod tests {
                 .strong
         );
         assert!(redeem_link(&mut connection, &code, None, at(73)).is_err());
+        // The computer signs out while the request waits for its turn.
+        tokens::logout(&mut connection, &issued.refresh_secret, at(74)).expect("sign out");
+        assert_eq!(
+            create_link(&mut connection, &context, at(74)).expect_err("signed out"),
+            AuthError::InvalidToken
+        );
     }
 
     fn saved(connection: &Connection, outcome: &SetupOutcome) -> Saved {

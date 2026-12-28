@@ -1349,6 +1349,8 @@ pub struct QueueEntry {
     pub sender_agent_id: String,
     pub operation_id: String,
     pub message_id: String,
+    /// The conversation it belongs to, see [`name_threads`].
+    pub thread_id: String,
     pub generation: i64,
     pub digest: String,
     pub staged_files: String,
@@ -1397,6 +1399,7 @@ pub fn reconciliation_entries(
                 sender_agent_id: row.get(3)?,
                 operation_id: row.get(4)?,
                 message_id: row.get(5)?,
+                thread_id: String::new(),
                 generation: row.get(6)?,
                 digest: row.get(7)?,
                 staged_files: row.get(8)?,
@@ -1410,8 +1413,11 @@ pub fn reconciliation_entries(
             })
         })
         .map_err(|_| journal_error())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|_| journal_error())
+    let mut entries = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    name_threads(connection, &mut entries)?;
+    Ok(entries)
 }
 
 /// Profiles that have at least one queued or uncertain row, used to schedule
@@ -1452,6 +1458,73 @@ pub fn channels_with_pending(connection: &Connection) -> Result<Vec<String>, Err
         .map_err(|_| journal_error())
 }
 
+/// Say which conversation each of these rows belongs to. They are in the order
+/// of the queue. A reply may answer a message that itself still waits, and is
+/// therefore not among the messages yet.
+fn name_threads(connection: &Connection, entries: &mut [QueueEntry]) -> Result<(), ErrorBody> {
+    let mut waiting: HashMap<String, String> = HashMap::new();
+    for entry in entries {
+        let parent = entry
+            .payload
+            .as_deref()
+            .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+            .and_then(|payload| payload["reply_to"].as_str().map(str::to_owned));
+        entry.thread_id = match parent {
+            None => entry.message_id.clone(),
+            Some(parent) => thread_of(connection, &entry.channel_id, parent, &waiting)?,
+        };
+        waiting.insert(entry.message_id.clone(), entry.thread_id.clone());
+    }
+    Ok(())
+}
+
+fn thread_of(
+    connection: &Connection,
+    channel_id: &str,
+    parent: String,
+    waiting: &HashMap<String, String>,
+) -> Result<String, ErrorBody> {
+    if let Some(thread_id) = waiting.get(&parent) {
+        return Ok(thread_id.clone());
+    }
+    let known = attachments::message_thread(connection, channel_id, &parent)?;
+    Ok(known.unwrap_or(parent))
+}
+
+/// Whether an older message of the same conversation still waits to be sent. A
+/// younger one must not overtake it: the server refuses a reply to a thread
+/// that is resolved, or to a message it does not have. One whose sender waits
+/// for the answer does not count, since the sender learns what became of it.
+/// `parent` is what the operation answers, when it is not stored yet.
+pub fn waits_behind(
+    connection: &Connection,
+    channel_id: &str,
+    operation_id: &str,
+    parent: Option<&str>,
+) -> Result<bool, ErrorBody> {
+    let mut entries = channel_queue_entries(connection, channel_id)?;
+    let own = entries
+        .iter()
+        .position(|entry| entry.operation_id == operation_id);
+    let thread_id = match (own, parent) {
+        (Some(own), _) => {
+            entries.truncate(own + 1);
+            entries.pop().expect("the own row").thread_id
+        }
+        (None, Some(parent)) => {
+            let waiting = entries
+                .iter()
+                .map(|entry| (entry.message_id.clone(), entry.thread_id.clone()))
+                .collect();
+            thread_of(connection, channel_id, parent.to_owned(), &waiting)?
+        }
+        (None, None) => return Ok(false),
+    };
+    Ok(entries.iter().any(|entry| {
+        entry.thread_id == thread_id && (entry.allow_queue || entry.staged_files != "[]")
+    }))
+}
+
 /// One stored queued or uncertain row by operation ID, or `None`.
 pub fn queue_entry(
     connection: &Connection,
@@ -1475,6 +1548,7 @@ pub fn queue_entry(
                     sender_agent_id: row.get(3)?,
                     operation_id: row.get(4)?,
                     message_id: row.get(5)?,
+                    thread_id: String::new(),
                     generation: row.get(6)?,
                     digest: row.get(7)?,
                     staged_files: row.get(8)?,
@@ -2259,6 +2333,7 @@ pub fn channel_queue_entries(
                 sender_agent_id: row.get(3)?,
                 operation_id: row.get(4)?,
                 message_id: row.get(5)?,
+                thread_id: String::new(),
                 generation: row.get(6)?,
                 digest: row.get(7)?,
                 staged_files: row.get(8)?,
@@ -2272,8 +2347,11 @@ pub fn channel_queue_entries(
             })
         })
         .map_err(|_| journal_error())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|_| journal_error())
+    let mut entries = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())?;
+    name_threads(connection, &mut entries)?;
+    Ok(entries)
 }
 
 fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
@@ -5830,6 +5908,65 @@ mod tests {
                 .is_empty(),
             "held drafts are never replayed by reconciliation"
         );
+    }
+
+    #[test]
+    fn a_message_waits_behind_an_older_one_of_its_conversation() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let mut send = |parent: Option<&str>| {
+            let operation_id = Uuid::new_v4().to_string();
+            let mut fields = send_fields(&operation_id, true, "synthetic");
+            let sent = match parent {
+                None => send_remote(journal.connection_mut(), &context, &fields),
+                Some(parent) => {
+                    fields.remove("to");
+                    fields.insert("parent_id".into(), json!(parent));
+                    fields.insert("kind".into(), json!("status"));
+                    fields.insert("subject".into(), json!("working"));
+                    fields.insert("requires_response".into(), json!(false));
+                    reply_remote(journal.connection_mut(), &context, &fields)
+                }
+            };
+            sent.unwrap()
+        };
+        let question = send(None);
+        let other = send(None);
+        let reply = send(Some(&question.message_id));
+        // It answers one that itself still waits.
+        let last = send(Some(&reply.message_id));
+        let connection = journal.connection();
+        let behind = |operation_id: &str, parent: Option<&str>| {
+            waits_behind(connection, &context.channel_id, operation_id, parent).unwrap()
+        };
+        assert!(!behind(&question.operation_id, None));
+        assert!(!behind(&other.operation_id, None));
+        assert!(behind(&reply.operation_id, None));
+        assert!(behind(&last.operation_id, None));
+        assert!(behind("new", Some(&last.message_id)));
+        assert!(!behind("new", Some("somewhere else")));
+        assert!(!behind("new", None));
+        let threads: Vec<_> = channel_queue_entries(connection, &context.channel_id)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.thread_id)
+            .collect();
+        let (one, two) = (&question.message_id, &other.message_id);
+        assert_eq!(threads.iter().collect::<Vec<_>>(), [one, two, one, one]);
+        // The senders of these wait for the answer themselves.
+        let consent = |allowed: i64| {
+            connection
+                .execute("UPDATE outbox SET allow_queue = ?1", [allowed])
+                .unwrap()
+        };
+        consent(0);
+        assert!(!behind(&last.operation_id, None));
+        consent(1);
+        // Once it is settled nothing waits for it.
+        connection
+            .execute("UPDATE outbox SET state = 'accepted'", [])
+            .unwrap();
+        assert!(!behind(&last.operation_id, Some(&reply.message_id)));
     }
 
     /// Several in one second, and a clock that was set back in between.

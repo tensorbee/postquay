@@ -1597,35 +1597,6 @@ fn operator_coordination_commands_refuse_a_session_and_keep_the_journal_read_onl
 }
 
 #[test]
-fn live_coordination_views_keep_no_color_and_narrow_resize() {
-    let home = home();
-    let mut service = start(&home);
-    wait_ready(&home);
-    prepare(&home);
-
-    let mut view = Pty::spawn(&home, 100, 30, true);
-    assert!(view.wait_text("cleanroom", Duration::from_secs(30)));
-    assert!(
-        !view.raw().contains("\u{1b}[38;2") && !view.raw().contains("\u{1b}[48;2"),
-        "NO_COLOR emitted truecolor in the live view: {:?}",
-        view.raw()
-    );
-
-    view.resize(40, 12);
-    assert!(
-        view.wait_text("Resize", Duration::from_secs(3)),
-        "narrow live view did not render the resize hint: {:?}",
-        view.text()
-    );
-
-    view.send(b"q");
-    assert!(view.wait_exit(Duration::from_secs(30)).success());
-    assert!(run(&home, &["service", "stop"]).status.success());
-    wait_exit(&mut service);
-    cleanup(&home);
-}
-
-#[test]
 fn history_key_refuses_a_local_channel_without_opening_a_preview() {
     let home = home();
     let mut service = start(&home);

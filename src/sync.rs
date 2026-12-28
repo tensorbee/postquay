@@ -333,6 +333,11 @@ pub struct SyncRuntime {
     /// Sends that got no answer lately. They go last, so that one of them does
     /// not keep the others waiting.
     pub unanswered: HashMap<String, std::time::Instant>,
+    /// Uploads that wait for an older message of their conversation, and when
+    /// that was last looked at.
+    pub upload_behind: HashMap<String, std::time::Instant>,
+    /// Profiles with a message held back behind one that is being sent.
+    pub held_back: std::collections::HashSet<String>,
     /// Channels whose rows a pass skipped because their checks were not done,
     /// with their profile. The profile is due again once the checks are.
     pub reconcile_waiting: HashMap<String, String>,
@@ -412,6 +417,8 @@ impl Default for SyncRuntime {
             own_wait: std::collections::HashSet::new(),
             reconcile_later: HashMap::new(),
             unanswered: HashMap::new(),
+            upload_behind: HashMap::new(),
+            held_back: std::collections::HashSet::new(),
             reconcile_waiting: HashMap::new(),
             being_sent: std::collections::HashSet::new(),
             remote_full: false,
@@ -449,6 +456,49 @@ impl SyncRuntime {
             profile_id.to_owned(),
             std::time::Instant::now() + crate::workers::QUEUE_BACKOFF,
         );
+    }
+
+    /// A message waits behind an older one of its conversation. The next send
+    /// of the profile that ends starts the queue, or else its usual time.
+    pub fn hold_back(&mut self, profile_id: &str) {
+        self.held_back.insert(profile_id.to_owned());
+        self.reconcile_later
+            .entry(profile_id.to_owned())
+            .or_insert_with(|| std::time::Instant::now() + crate::workers::QUEUE_BACKOFF);
+    }
+
+    /// A send of this profile ended, so what waited behind it can be looked at.
+    pub fn a_send_ended(&mut self, profile_id: &str) {
+        if self.held_back.remove(profile_id) {
+            self.reconcile_due.insert(profile_id.to_owned());
+        }
+    }
+
+    /// Whether an older message of its conversation keeps this upload waiting.
+    /// The queue is read for it once a second at most.
+    pub fn is_behind(
+        &mut self,
+        connection: &Connection,
+        operation: &crate::messages::PendingUploadOperation,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        self.upload_behind
+            .retain(|_, at| now < *at + std::time::Duration::from_secs(1));
+        if self.upload_behind.contains_key(&operation.operation_id) {
+            return true;
+        }
+        let behind = crate::messages::waits_behind(
+            connection,
+            &operation.channel_id,
+            &operation.operation_id,
+            None,
+        )
+        .unwrap_or(true);
+        if behind {
+            self.upload_behind
+                .insert(operation.operation_id.clone(), now);
+        }
+        behind
     }
 
     pub fn sign_in(&self, profile_id: &str) -> u64 {

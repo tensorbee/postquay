@@ -239,11 +239,17 @@ pub fn run() -> Result<(), ServiceError> {
 }
 
 /// Take the lock of the service. One that was told to stop answers before it has
-/// ended, so it is waited for. One that runs is not.
-fn lock_after_a_stop(state: &Path) -> Result<std::fs::File, ServiceError> {
+/// ended, so it is waited for. One that runs is not. An uninstall holds the lock
+/// too, until `program` is gone. Nothing may start then, or touch the folder.
+fn lock_after_a_stop(state: &Path, program: Option<&Path>) -> Result<std::fs::File, ServiceError> {
     let deadline = Instant::now() + crate::self_update::STOP_TIMEOUT;
+    let is_removed = || program.is_some_and(|program| !program.exists());
     loop {
+        if is_removed() {
+            return Err(uninstalled());
+        }
         match ipc::acquire_lock(state) {
+            Ok(_) if is_removed() => return Err(uninstalled()),
             Err(ipc::Error::AlreadyRunning)
                 if Instant::now() < deadline
                     && Lifecycle::load(state)
@@ -256,14 +262,23 @@ fn lock_after_a_stop(state: &Path) -> Result<std::fs::File, ServiceError> {
     }
 }
 
+fn uninstalled() -> ServiceError {
+    ServiceError::Update(ErrorBody::new(
+        "service_unavailable",
+        false,
+        "Postquay was uninstalled, so the service was not started.",
+    ))
+}
+
 fn run_foreground(explicit_start: bool) -> Result<(), ServiceError> {
+    let program = crate::self_update::managed_program();
     let path = state_dir()?;
     let state = match ipc::ensure_state_dir(&path, true)? {
         Some(path) => path,
         None => unreachable!("start always creates the state directory"),
     };
     let lock = if explicit_start {
-        lock_after_a_stop(&state)?
+        lock_after_a_stop(&state, program.as_deref())?
     } else {
         ipc::acquire_lock(&state)?
     };
@@ -527,7 +542,7 @@ fn run_daemon(
     let _ = crate::wake::sweep(journal.connection());
     // F-055: a batch left `running` by a crash is abandoned before serving so a
     // resumed import skips the already-committed IDs and never duplicates one.
-    let _ = crate::legacy::import::abandon_running_batches(journal.connection());
+    let _ = crate::legacy::import::abandon_running_batches(journal.connection(), None);
     // F-056: keep the writer frozen for every cutover from its freeze on and the
     // attachment retired after activation, so a crash cannot resume publishing.
     let _ = crate::legacy::cutover::reconcile_startup(journal.connection());
@@ -832,7 +847,16 @@ fn daemon_loop(
                 {
                     answer(connection, limit_response(outcome));
                 }
-                if let Some(upload) = entry.upload {
+                if let Some(upload) = entry.upload
+                    && !messages::waits_behind(
+                        journal.connection(),
+                        &upload.channel_id,
+                        &upload.operation_id,
+                        None,
+                    )
+                    // `resume_uploads` starts it when its turn comes.
+                    .unwrap_or(true)
+                {
                     add_upload(&mut pending_uploads, *upload);
                 }
             } else if !pending_attachments[attach_index].timed_out
@@ -1742,19 +1766,21 @@ pub fn state() -> Result<Value, ServiceError> {
 }
 
 pub fn stop() -> Result<Value, ServiceError> {
-    match request_with("stop", json!({}), false) {
-        Ok(value) => Ok(value),
-        Err(ServiceError::Unavailable) => offline_manual_stop(),
-        Err(error) => Err(error),
-    }
+    change_lifecycle(&state_dir()?, "stop", |lifecycle| {
+        lifecycle.set_manual_stop(true)
+    })
 }
 
 pub fn pause() -> Result<Value, ServiceError> {
-    set_paused(true)
+    change_lifecycle(&state_dir()?, "pause", |lifecycle| {
+        lifecycle.set_paused(true)
+    })
 }
 
 pub fn resume() -> Result<Value, ServiceError> {
-    set_paused(false)
+    change_lifecycle(&state_dir()?, "resume", |lifecycle| {
+        lifecycle.set_paused(false)
+    })
 }
 
 pub fn install_at_login() -> Result<Value, ServiceError> {
@@ -3033,56 +3059,50 @@ fn stopped_state_value() -> Result<Value, ServiceError> {
     ))
 }
 
-fn offline_manual_stop() -> Result<Value, ServiceError> {
-    let request_id = domain::request_id();
-    let path = state_dir()?;
-    let state = match ipc::ensure_state_dir(&path, true)? {
-        Some(state) => state,
-        None => unreachable!("stop creates the state directory"),
-    };
-    match ipc::acquire_lock(&state) {
-        Ok(_lock) => {
-            let mut lifecycle = Lifecycle::load(&state)?;
-            lifecycle.set_manual_stop(true)?;
-            Ok(lifecycle_value(
-                request_id,
-                "stopped",
-                lifecycle.preferences(),
-                installed_at_login(),
-            ))
+/// Change how the service runs: by itself while it does, otherwise in its folder.
+/// One that starts or ends holds the lock and answers nothing for a moment. It
+/// is asked again until it does either, or the change would be lost.
+fn change_lifecycle(
+    path: &Path,
+    command: &str,
+    change: impl Fn(&mut Lifecycle) -> Result<(), LifecycleError>,
+) -> Result<Value, ServiceError> {
+    let deadline = Instant::now() + crate::self_update::STOP_TIMEOUT;
+    let mut state = None;
+    loop {
+        let answer = request_at(path, command, json!({}), false);
+        let is_away = match &answer {
+            Ok(value) => value["error"]["code"] == "service_unavailable",
+            Err(error) => matches!(error, ServiceError::Unavailable | ServiceError::Io(_)),
+        };
+        if !is_away {
+            return answer;
         }
-        Err(ipc::Error::AlreadyRunning) => request_with("stop", json!({}), false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn set_paused(paused: bool) -> Result<Value, ServiceError> {
-    let command = if paused { "pause" } else { "resume" };
-    match request_with(command, json!({}), false) {
-        Ok(value) => Ok(value),
-        Err(ServiceError::Unavailable) => {
-            let request_id = domain::request_id();
-            let path = state_dir()?;
-            let state = match ipc::ensure_state_dir(&path, true)? {
-                Some(state) => state,
-                None => unreachable!("pause and resume create the state directory"),
-            };
-            match ipc::acquire_lock(&state) {
-                Ok(_lock) => {
-                    let mut lifecycle = Lifecycle::load(&state)?;
-                    lifecycle.set_paused(paused)?;
-                    Ok(lifecycle_value(
-                        request_id,
-                        "stopped",
-                        lifecycle.preferences(),
-                        installed_at_login(),
-                    ))
-                }
-                Err(ipc::Error::AlreadyRunning) => request_with(command, json!({}), false),
-                Err(error) => Err(error.into()),
+        // Made once: one that an uninstall removes meanwhile stays removed.
+        let folder = match &state {
+            Some(folder) => folder,
+            None => state.insert(match ipc::ensure_state_dir(path, true)? {
+                Some(folder) => folder,
+                None => unreachable!("the state directory is created"),
+            }),
+        };
+        match ipc::acquire_lock(folder) {
+            Ok(_lock) => {
+                let mut lifecycle = Lifecycle::load(folder)?;
+                change(&mut lifecycle)?;
+                return Ok(lifecycle_value(
+                    domain::request_id(),
+                    "stopped",
+                    lifecycle.preferences(),
+                    installed_at_login(),
+                ));
             }
+            Err(ipc::Error::AlreadyRunning) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(ipc::Error::AlreadyRunning) => return answer,
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -3280,6 +3300,10 @@ fn request_at_with(
         }
         Err(error) => return Err(error.into()),
     };
+    if buffer.is_empty() {
+        // It ended before it took the request.
+        return Err(ServiceError::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
     // The response has been read; confirm it so the Windows server can
     // disconnect without discarding buffered pipe data.
     let _ = connection.acknowledge();
@@ -5659,6 +5683,10 @@ fn resume_uploads(
         if progress.is_empty() {
             continue;
         }
+        // Its files wait as well, so nothing of it goes out too early.
+        if sync_runtime.is_behind(journal.connection(), &operation) {
+            continue;
+        }
         let retry_at = sync_runtime.upload_retry_at.get(&operation.operation_id);
         if retry_at.is_some_and(|at| Instant::now() < *at) {
             continue;
@@ -5708,6 +5736,7 @@ fn note_upload_end(sync_runtime: &mut SyncRuntime, upload: &PendingUpload) {
     match upload.end {
         UploadEnd::Settled => {
             sync_runtime.upload_retry_at.remove(&upload.operation_id);
+            sync_runtime.a_send_ended(&upload.profile_id);
         }
         UploadEnd::Uncertain => {
             sync_runtime.reconcile_due.insert(upload.profile_id.clone());
@@ -5919,9 +5948,10 @@ fn check_resolution_evidence(
     let parent_id = fields
         .get("parent_id")
         .and_then(Value::as_str)
+        .map(standard_id)
         .ok_or_else(invalid_payload)?;
     let thread_id =
-        attachments::message_thread(journal.connection(), &context.channel_id, parent_id)?
+        attachments::message_thread(journal.connection(), &context.channel_id, &parent_id)?
             .ok_or_else(invalid_parent)?;
 
     for item in &evidence {
@@ -5997,11 +6027,10 @@ fn check_resolution_evidence(
                 if row.state != attachments::VerificationState::Verified.as_str() {
                     return Err(attachments::evidence_unverified());
                 }
-                let present = row
-                    .cache_path
-                    .as_deref()
-                    .map(Path::new)
-                    .is_some_and(Path::exists);
+                let present = match row.cache_path.as_deref().map(Path::new) {
+                    Some(path) => path.try_exists().map_err(|_| files_unread())?,
+                    None => false,
+                };
                 if !present {
                     attachments::mark_corrupt(
                         journal.connection(),
@@ -7468,12 +7497,7 @@ fn dispatch_async(
                 if pending_work {
                     return Err(ErrorBody::legacy_not_isolated("pending_work", Some(counts)));
                 }
-                if active_imports.contains(&resolved.channel_id)
-                    || crate::legacy::import::running_batch(
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )?
-                {
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(import_running());
                 }
                 // The full read-only share scan (every manifest and file
@@ -7530,13 +7554,7 @@ fn dispatch_async(
                 else {
                     return Err(ErrorBody::legacy_conflict("not_attached"));
                 };
-                if active_imports.contains(&resolved.channel_id)
-                    || import_in_progress(
-                        active_imports,
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )?
-                {
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(import_running());
                 }
                 let (receiver, handle) = start_scan(attachment.share_root.clone())?;
@@ -7594,13 +7612,7 @@ fn dispatch_async(
                 if row.state != crate::legacy::cutover::STATE_PLANNED {
                     return Err(ErrorBody::legacy_conflict("state"));
                 }
-                if active_imports.contains(&resolved.channel_id)
-                    || import_in_progress(
-                        active_imports,
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )?
-                {
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(import_running());
                 }
                 // Stop this device's writer before the watermark is read. The
@@ -7682,12 +7694,7 @@ fn dispatch_async(
                 ) {
                     return Err(ErrorBody::legacy_conflict("state"));
                 }
-                if active_imports.contains(&resolved.channel_id)
-                    || crate::legacy::import::running_batch(
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )?
-                {
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(import_running());
                 }
                 if resolved.desired != "stopped" {
@@ -7893,13 +7900,7 @@ fn dispatch_async(
                 ) {
                     return Err(ErrorBody::legacy_conflict("state"));
                 }
-                if active_imports.contains(&resolved.channel_id)
-                    || import_in_progress(
-                        active_imports,
-                        journal.connection(),
-                        &resolved.channel_id,
-                    )?
-                {
+                if import_in_progress(active_imports, journal.connection(), &resolved.channel_id)? {
                     return Err(import_running());
                 }
                 // Validate the operator-named target off the service thread
@@ -8037,14 +8038,7 @@ fn dispatch_async(
                             rusqlite::params![channel_id],
                         )
                         .map_err(|_| bindings::journal_error())?;
-                    if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
-                        journal.connection(),
-                        channel_id,
-                        spool_dir.root(),
-                        None,
-                    ) {
-                        runtime.reconcile(channel_id, jobs);
-                    }
+                    hand_over(journal, runtime, spool_dir, channel_id, None);
                 }
                 Ok(data)
             })();
@@ -8776,7 +8770,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
-                                    sync_runtime.being_sent.contains(&staged.operation_id),
+                                    sync_runtime,
                                 ));
                             }
                             Err(error) => {
@@ -8875,13 +8869,10 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id), _, _)) => {
-                    let allow_queue = may_wait(journal, &context, &fields);
                     let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
-                    if !allow_queue && !sendable {
-                        pending_result = Some(DispatchResult::Reply(
-                            failure(request_id, send_unavailable_without_consent()),
-                            false,
-                        ));
+                    if let Some(error) = reply_refusal(journal, &context, &fields, sendable) {
+                        pending_result =
+                            Some(DispatchResult::Reply(failure(request_id, error), false));
                     } else {
                         match messages::reply_remote(journal.connection_mut(), &context, &fields) {
                             Ok(staged) => {
@@ -8895,7 +8886,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
-                                    sync_runtime.being_sent.contains(&staged.operation_id),
+                                    sync_runtime,
                                 ));
                             }
                             Err(error) => {
@@ -8996,13 +8987,10 @@ fn dispatch_async(
                             return DispatchResult::Reply(failure(request_id, error), false);
                         }
                     };
-                    let allow_queue = may_wait(journal, &context, &fields);
                     let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
-                    if !allow_queue && !sendable {
-                        pending_result = Some(DispatchResult::Reply(
-                            failure(request_id, send_unavailable_without_consent()),
-                            false,
-                        ));
+                    if let Some(error) = reply_refusal(journal, &context, &fields, sendable) {
+                        pending_result =
+                            Some(DispatchResult::Reply(failure(request_id, error), false));
                     } else {
                         match messages::resolve_remote(
                             journal.connection_mut(),
@@ -9021,7 +9009,7 @@ fn dispatch_async(
                                     &grant,
                                     &staged,
                                     sendable,
-                                    sync_runtime.being_sent.contains(&staged.operation_id),
+                                    sync_runtime,
                                 ));
                             }
                             Err(error) => {
@@ -9368,7 +9356,9 @@ fn import_in_progress(
     if imports.contains(channel_id) {
         return Ok(true);
     }
-    crate::legacy::import::running_batch(connection, channel_id)
+    // This service runs every import, so this one ended and could not write it.
+    crate::legacy::import::abandon_running_batches(connection, Some(channel_id))?;
+    Ok(false)
 }
 
 /// Refuse an operator command the legacy adapter cannot represent (F-054). The
@@ -9466,9 +9456,6 @@ fn legacy_publish_after_commit(
     let Some(channel_id) = envelope.context.get("channel_id").and_then(Value::as_str) else {
         return;
     };
-    if !crate::legacy::adapter::is_attached(journal.connection(), channel_id).unwrap_or(false) {
-        return;
-    }
     // What waits already is with the adapter, or comes with its next start.
     let Some(message_id) = envelope
         .data
@@ -9477,13 +9464,27 @@ fn legacy_publish_after_commit(
     else {
         return;
     };
-    if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
+    hand_over(journal, legacy, spool, channel_id, Some(message_id));
+}
+
+/// Give the adapter what waits to be written to the share, or `only` one
+/// message. What cannot be read now is handed over on a later round.
+fn hand_over(
+    journal: &Journal,
+    legacy: &crate::legacy::LegacyRuntime,
+    spool: &Spool,
+    channel_id: &str,
+    only: Option<&str>,
+) {
+    match crate::legacy::adapter::pending_publish_jobs(
         journal.connection(),
         channel_id,
         spool.root(),
-        Some(message_id),
+        only,
     ) {
-        legacy.reconcile(channel_id, jobs);
+        Ok(jobs) if jobs.is_empty() => {}
+        Ok(jobs) => legacy.reconcile(channel_id, jobs),
+        Err(_) => legacy.missed(channel_id),
     }
 }
 
@@ -9577,6 +9578,9 @@ fn apply_legacy_events(
     pending: &mut Vec<PendingIngest>,
 ) {
     use crate::legacy::adapter::Event;
+    for channel_id in legacy.take_missed() {
+        hand_over(journal, legacy, spool_dir, &channel_id, None);
+    }
     while let Some(event) = legacy.try_event() {
         match event {
             Event::Scanned { channel_id, at } => {
@@ -9592,11 +9596,16 @@ fn apply_legacy_events(
                 channel_id,
                 records,
             } => {
-                let Ok(Some(attachment)) =
-                    crate::legacy::adapter::attachment(journal.connection(), &channel_id)
-                else {
-                    continue;
-                };
+                let attachment =
+                    match crate::legacy::adapter::attachment(journal.connection(), &channel_id) {
+                        Ok(Some(attachment)) => attachment,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            let ids = records.into_iter().map(|record| record.message_id);
+                            legacy.retry(&channel_id, ids.collect());
+                            continue;
+                        }
+                    };
                 // A verified peer message proves the share is readable again.
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
@@ -9727,14 +9736,7 @@ fn apply_legacy_events(
                     rusqlite::params![channel_id],
                 );
                 // One that opens for the first time knows of none of these.
-                if let Ok(jobs) = crate::legacy::adapter::pending_publish_jobs(
-                    journal.connection(),
-                    &channel_id,
-                    spool_dir.root(),
-                    None,
-                ) {
-                    legacy.reconcile(&channel_id, jobs);
-                }
+                hand_over(journal, legacy, spool_dir, &channel_id, None);
             }
         }
     }
@@ -16837,6 +16839,7 @@ fn resolve_deferred(
                 sync_runtime.reconcile_due.insert(profile_id);
                 return failure(request_id, error);
             }
+            sync_runtime.a_send_ended(&profile_id);
             match report.outcome {
                 WorkerOutcome::MessagePublished {
                     message_id: returned,
@@ -17056,6 +17059,7 @@ fn resolve_deferred(
             match report.outcome {
                 WorkerOutcome::QueueReconciled { outcomes, again } => {
                     note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
+                    sync_runtime.a_send_ended(&profile_id);
                     // One agent was refused. Whether the person is still a
                     // member is asked separately.
                     for outcome in &outcomes {
@@ -19431,6 +19435,49 @@ fn may_wait(
     })
 }
 
+fn behind_older(
+    journal: &Journal,
+    channel_id: &str,
+    staged: &messages::RemoteMessage,
+) -> Result<bool, ErrorBody> {
+    // A message of its own conversation has none before it.
+    if staged.reply_to.is_none() {
+        return Ok(false);
+    }
+    messages::waits_behind(journal.connection(), channel_id, &staged.operation_id, None)
+}
+
+/// Why a reply that may not be queued cannot go now, if so.
+fn reply_refusal(
+    journal: &Journal,
+    context: &bindings::Context,
+    fields: &Map<String, Value>,
+    sendable: bool,
+) -> Option<ErrorBody> {
+    if may_wait(journal, context, fields) {
+        return None;
+    }
+    if !sendable {
+        return Some(send_unavailable_without_consent());
+    }
+    let field = |name| fields.get(name).and_then(Value::as_str).map(standard_id);
+    let behind = messages::waits_behind(
+        journal.connection(),
+        &context.channel_id,
+        &field("operation_id").unwrap_or_default(),
+        field("parent_id").as_deref(),
+    );
+    match behind {
+        Ok(false) => None,
+        Ok(true) => Some(ErrorBody::new(
+            "remote_unavailable",
+            true,
+            "An earlier message of this conversation still waits to be sent; retry when it is gone or send with allow_queue: true to queue this one behind it.",
+        )),
+        Err(error) => Some(error),
+    }
+}
+
 /// The retryable refusal for a send without consent while the profile is not
 /// connected. It names the explicit per-send flag.
 fn send_unavailable_without_consent() -> ErrorBody {
@@ -19457,9 +19504,20 @@ fn deliver_staged(
     grant: &session::Grant,
     staged: &messages::RemoteMessage,
     sendable: bool,
-    is_being_sent: bool,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
+    let is_being_sent = sync_runtime.being_sent.contains(&staged.operation_id);
     let state = messages::outbox_state(journal.connection(), context, &staged.operation_id);
+    let sendable = sendable
+        && match behind_older(journal, &context.channel_id, staged) {
+            Ok(false) => true,
+            // The queue sends it when its turn comes.
+            Ok(true) => {
+                sync_runtime.hold_back(profile_id);
+                false
+            }
+            Err(error) => return DispatchResult::Reply(failure(request_id, error), false),
+        };
     let submitted = match state.as_ref().map(Option::as_deref) {
         // A second attempt could fail and hide that the first one arrived.
         Ok(Some("queued")) if is_being_sent => Err(being_sent()),
@@ -21050,6 +21108,7 @@ fn queue_request(
         channel_id: entry.remote_channel_id,
         agent_id: entry.sender_agent_id,
         message_id: entry.message_id,
+        thread_id: entry.thread_id,
         operation_id: entry.operation_id,
         allow_queue: entry.allow_queue,
         replay,
@@ -21064,10 +21123,16 @@ fn queue_request(
 fn prepare_queue_entries(
     journal: &mut Journal,
     entries: Vec<messages::QueueEntry>,
+    // Conversations with an older message that this pass does not send.
+    mut waiting: HashSet<String>,
 ) -> (Vec<QueueReconcileEntry>, bool) {
     let mut prepared = Vec::new();
     let mut again = false;
     for entry in entries {
+        if waiting.contains(&entry.thread_id) {
+            again = true;
+            continue;
+        }
         // A queued row with files belongs to the upload state machine until it
         // is published, also after a restart. Asking for its receipt here would
         // find none and give the message and its files up. The server knows the
@@ -21081,11 +21146,13 @@ fn prepare_queue_entries(
             &entry.operation_id,
         ) else {
             again = true;
+            waiting.insert(entry.thread_id);
             continue;
         };
         let is_ready =
             |item: &messages::UploadProgress| item.state == "complete" && item.upload_id.is_some();
         if !progress.is_empty() && (entry.state == "queued" || !progress.iter().all(is_ready)) {
+            waiting.insert(entry.thread_id);
             continue;
         }
         if entry.is_expired() {
@@ -21106,8 +21173,10 @@ fn prepare_queue_entries(
                     // Hold before submission: a barred consented row must never
                     // reach a replay, even though its receipt is unknown.
                     // When that fails it stays queued for the next pass.
-                    again |=
-                        messages::hold_draft(journal.connection_mut(), &entry, reason).is_err();
+                    if messages::hold_draft(journal.connection_mut(), &entry, reason).is_err() {
+                        again = true;
+                        waiting.insert(entry.thread_id);
+                    }
                     continue;
                 }
                 // A barred row without consent is reconciled by receipt only.
@@ -21123,7 +21192,10 @@ fn prepare_queue_entries(
                 }
                 prepared.push(queue_request(entry, progress));
             }
-            Err(_) => again = true,
+            Err(_) => {
+                again = true;
+                waiting.insert(entry.thread_id);
+            }
         }
     }
     (prepared, again)
@@ -21426,11 +21498,14 @@ fn background_queue_reconcile(
         // unchecked channel is marked due and skipped; the probe and feed
         // schedule themselves on the next tick.
         let mut checked = Vec::new();
+        let mut waiting = HashSet::new();
         for entry in entries {
             // Its first attempt is still under way, and may yet be refused. A
             // second one could bring it there after its sender was told so.
             if sync_runtime.being_sent.contains(&entry.operation_id) {
                 sync_runtime.reconcile_soon(&profile_id);
+                sync_runtime.held_back.insert(profile_id.clone());
+                waiting.insert(entry.thread_id);
                 continue;
             }
             let channel_id = &entry.channel_id;
@@ -21454,8 +21529,16 @@ fn background_queue_reconcile(
         if checked.is_empty() {
             continue;
         }
-        checked.sort_by_key(|entry| sync_runtime.unanswered.get(&entry.operation_id).copied());
-        let (prepared, again) = prepare_queue_entries(journal, checked);
+        // One that got no answer goes last, with all of its conversation.
+        let mut unanswered: HashMap<String, Instant> = HashMap::new();
+        for entry in &checked {
+            if let Some(at) = sync_runtime.unanswered.get(&entry.operation_id) {
+                let last = unanswered.entry(entry.thread_id.clone()).or_insert(*at);
+                *last = (*last).max(*at);
+            }
+        }
+        checked.sort_by_key(|entry| unanswered.get(&entry.thread_id).copied());
+        let (prepared, again) = prepare_queue_entries(journal, checked, waiting);
         if again {
             sync_runtime.reconcile_soon(&profile_id);
         }
@@ -23531,6 +23614,133 @@ mod tests {
         workers.stop_all();
     }
 
+    /// The first message is a question. The others answer what the pair says.
+    fn conversation(journal: &Journal, channel_id: &str, agent_id: &str) -> [String; 3] {
+        let rows = [(); 3].map(|()| queue_row(journal, channel_id, agent_id, true, "queued"));
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET payload = json_set(payload, '$.kind', 'answer', '$.reply_to',
+                     (SELECT message_id FROM outbox WHERE operation_id = ?1))
+                 WHERE operation_id = ?2",
+                rusqlite::params![rows[0], rows[2]],
+            )
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn a_queue_pass_keeps_the_order_of_a_conversation() {
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        let [question, other, reply] = conversation(&journal, &channel_id, &agent_id);
+        let mut sync_runtime = checked(&channel_id);
+        let (events, _receiver) = mpsc::channel();
+        let mut workers = WorkerRegistry::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(RecordingAuthHttp::default()),
+            Arc::new(BarrierRemote::default()),
+            Arc::new(NoStream),
+            test_files(),
+            events,
+        );
+        let mut pass = |journal: &mut Journal, sync_runtime: &mut SyncRuntime| -> Vec<String> {
+            sync_runtime.reconcile_due.insert(profile_id.clone());
+            let jobs = background_queue_reconcile(
+                journal,
+                &ProfileRuntime::empty(),
+                &mut workers,
+                sync_runtime,
+                Room::left(&[]),
+            );
+            jobs.into_iter()
+                .flat_map(|job| match job.kind {
+                    DeferredKind::QueueReconcile { operation_ids, .. } => operation_ids,
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        // One without an answer goes last, and what follows it stays behind it.
+        sync_runtime
+            .unanswered
+            .insert(question.clone(), Instant::now());
+        let all = [other.clone(), question.clone(), reply.clone()];
+        assert_eq!(pass(&mut journal, &mut sync_runtime), all);
+        sync_runtime.unanswered.clear();
+
+        // While it is on its way only the other conversation goes on. Its end
+        // starts the queue again.
+        sync_runtime.being_sent.insert(question.clone());
+        assert_eq!(pass(&mut journal, &mut sync_runtime), [other.as_str()]);
+        assert!(sync_runtime.reconcile_due.is_empty());
+        sync_runtime.a_send_ended(&profile_id);
+        assert!(sync_runtime.reconcile_due.contains(&profile_id));
+        sync_runtime.being_sent.clear();
+
+        // The files of the first one are not uploaded yet.
+        journal
+            .connection()
+            .execute_batch(&format!(
+                "INSERT INTO spool_files
+                     (spool_id, channel_id, profile_id, name, size_bytes, sha256, state,
+                      created_at, staged_at)
+                 SELECT operation_id, channel_id, '{profile_id}', 'a.txt', 1,
+                        printf('%064d', 0), 'staged', created_at, created_at
+                 FROM outbox WHERE operation_id = '{question}';
+                 INSERT INTO upload_progress
+                     (channel_id, sender_agent_id, operation_id, manifest_index, spool_id, name,
+                      size_bytes, sha256, state, updated_at)
+                 SELECT channel_id, sender_agent_id, operation_id, 1, operation_id, 'a.txt', 1,
+                        printf('%064d', 0), 'uploading', created_at
+                 FROM outbox WHERE operation_id = '{question}';"
+            ))
+            .expect("progress");
+        assert_eq!(pass(&mut journal, &mut sync_runtime), [other.as_str()]);
+        workers.stop_all();
+    }
+
+    #[test]
+    fn a_direct_reply_does_not_overtake_a_waiting_message() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id): (String, String) = harness
+            .journal
+            .connection()
+            .query_row("SELECT channel_id, agent_id FROM bindings", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("agent");
+        let waiting = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+        let parent = messages::queue_entry(harness.journal.connection(), &waiting)
+            .expect("read")
+            .expect("row")
+            .message_id;
+        let reply = |allow_queue: bool| {
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "reply",
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "parent_id": parent,
+                "kind": "status",
+                "subject": "working",
+                "body": "",
+                "allow_queue": allow_queue,
+            })
+        };
+        let refused = harness.dispatch(&reply(false)).error.expect("refused");
+        assert_eq!(refused.code, "remote_unavailable");
+        assert!(refused.retryable && refused.description.contains("earlier message"));
+        assert_eq!(harness.count("outbox"), 1, "nothing is stored");
+
+        let queued = harness.dispatch(&reply(true));
+        let data = queued.data.unwrap_or_else(|| panic!("{:?}", queued.error));
+        assert_eq!(data["state"], "queued");
+        assert_eq!(harness.sync_runtime.held_back.len(), 1);
+        harness.workers.stop_all();
+    }
+
     fn waiting(profile_id: &str, count: usize) -> Vec<PendingRemote> {
         (0..count)
             .map(|_| PendingRemote {
@@ -24480,6 +24690,171 @@ mod tests {
             assert!(Instant::now() < deadline, "{done} of 8");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// The journal cannot be read for a moment. Nothing is forgotten.
+    #[test]
+    fn a_message_of_an_old_share_survives_a_failed_read() {
+        use crate::legacy::adapter::{Event, IngestRecord};
+        let mut harness = Harness::new();
+        let id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let record = IngestRecord {
+            message_id: id.clone(),
+            thread_id: id.clone(),
+            parent_id: None,
+            kind: "question".into(),
+            subject: String::new(),
+            body: "synthetic".into(),
+            requires_response: true,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            sender_role: "INFRA".into(),
+            recipient_role: "OWNER".into(),
+            share_manifest_digest: String::new(),
+            attachment_manifest_digest: None,
+            attachments: Vec::new(),
+        };
+        let (legacy, retried) = crate::legacy::LegacyRuntime::with_events(vec![Event::Ingested {
+            channel_id: channel_id.clone(),
+            records: vec![record],
+        }]);
+        let rename = |harness: &Harness, from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            let connection = harness.journal.connection();
+            connection.execute_batch(&sql).expect("rename");
+        };
+        rename(&harness, "legacy_attachments", "unreadable");
+        let mut pending = Vec::new();
+        apply_legacy_events(
+            &mut harness.journal,
+            &legacy,
+            &harness.spool_dir,
+            &mut pending,
+        );
+        assert_eq!(retried(), [id.as_str()]);
+
+        let sent = Envelope::success(
+            Uuid::new_v4().to_string(),
+            json!({"channel_id": channel_id}),
+            json!({"message_id": id}),
+        );
+        legacy_publish_after_commit(&harness.journal, Some(&legacy), &harness.spool_dir, &sent);
+        let mut round = |harness: &mut Harness| {
+            apply_legacy_events(
+                &mut harness.journal,
+                &legacy,
+                &harness.spool_dir,
+                &mut pending,
+            );
+            let missed = legacy.take_missed();
+            missed.iter().for_each(|channel| legacy.missed(channel));
+            missed.len()
+        };
+        assert_eq!(round(&mut harness), 1, "it is tried again");
+        rename(&harness, "unreadable", "legacy_attachments");
+        assert_eq!(round(&mut harness), 0);
+    }
+
+    /// An import whose end could not be written must not close its channel.
+    #[test]
+    fn only_an_import_that_runs_keeps_its_channel_closed() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        harness.local_capabilities(workspace.path());
+        let connection = harness.journal.connection();
+        let channel_id: String = connection
+            .query_row("SELECT channel_id FROM channels", [], |row| row.get(0))
+            .expect("channel");
+        connection
+            .execute(
+                "INSERT INTO legacy_import_batches
+                 (batch_id, channel_id, legacy_channel_id, share_root, role_map_json, state,
+                  started_at, has_more)
+                 VALUES (?1, ?2, ?1, '/synthetic', '{}', 'running', '2026-01-01T00:00:00Z', 0)",
+                [&Uuid::new_v4().to_string(), &channel_id],
+            )
+            .expect("batch");
+        let state = || -> String {
+            connection
+                .query_row("SELECT state FROM legacy_import_batches", [], |row| {
+                    row.get(0)
+                })
+                .expect("state")
+        };
+        let other = HashSet::from([Uuid::new_v4().to_string()]);
+        let own = HashSet::from([channel_id.clone()]);
+        assert!(import_in_progress(&own, connection, &channel_id).expect("read"));
+        assert_eq!(state(), "running");
+        assert!(!import_in_progress(&other, connection, "another").expect("read"));
+        assert_eq!(state(), "running");
+        assert!(!import_in_progress(&other, connection, &channel_id).expect("read"));
+        assert_eq!(state(), "abandoned");
+    }
+
+    fn private_folder() -> tempfile::TempDir {
+        let state = tempfile::tempdir().expect("state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(state.path(), private).expect("private");
+        }
+        state
+    }
+
+    /// A service that starts or ends has the lock and does not answer.
+    #[test]
+    fn a_stop_waits_for_a_service_that_starts_or_ends() {
+        let folder = private_folder();
+        let state = folder.path();
+        let lock = ipc::acquire_lock(state).expect("lock");
+        let answer = thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                change_lifecycle(state, "stop", |lifecycle| lifecycle.set_manual_stop(true))
+            });
+            thread::sleep(Duration::from_millis(150));
+            assert!(!stop.is_finished());
+            drop(lock);
+            stop.join().expect("thread").expect("stopped")
+        });
+        assert_eq!(answer["data"]["state"], "stopped", "{answer}");
+        let lifecycle = Lifecycle::load(state).expect("lifecycle");
+        assert!(lifecycle.preferences().manual_stop);
+    }
+
+    /// An uninstall keeps the lock until the program is gone.
+    #[test]
+    fn a_start_that_waited_does_not_outlive_an_uninstall() {
+        let folder = private_folder();
+        let state = folder.path();
+        let program = state.join("program");
+        std::fs::write(&program, b"synthetic").expect("program");
+        drop(lock_after_a_stop(state, Some(&program)).expect("nothing holds it"));
+        let mut lifecycle = Lifecycle::load(state).expect("lifecycle");
+        lifecycle.set_manual_stop(true).expect("stopped");
+        let lock = ipc::acquire_lock(state).expect("lock");
+        let started = thread::scope(|scope| {
+            let start = scope.spawn(|| lock_after_a_stop(state, Some(&program)));
+            thread::sleep(Duration::from_millis(100));
+            assert!(!start.is_finished());
+            std::fs::remove_file(&program).expect("uninstall");
+            drop(lock);
+            start.join().expect("thread")
+        });
+        assert!(matches!(started, Err(ServiceError::Update(_))));
+        assert!(lock_after_a_stop(state, None).is_ok());
+    }
+
+    /// It took the call and ended before it read it.
+    #[test]
+    fn a_line_closed_without_an_answer_is_a_broken_one() {
+        let folder = private_folder();
+        let (calls, received) = mpsc::channel();
+        let accept = AcceptLoop::start(folder.path().to_path_buf(), calls).expect("accept");
+        thread::spawn(move || drop(received.recv_timeout(Duration::from_secs(20))));
+        let answer = request_at(folder.path(), "snapshot", json!({}), false);
+        assert!(matches!(answer, Err(ServiceError::Io(_))), "{answer:?}");
+        accept.stop(folder.path());
     }
 
     /// Otherwise each repeat of an interrupted command reads the whole share
@@ -26931,6 +27306,53 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_waits_for_the_older_message_of_its_conversation() {
+        let mut fixture = UploadFixture::new(b"evidence", 0, 0);
+        let connection = fixture.journal.connection();
+        let (channel_id, agent_id): (String, String) = connection
+            .query_row(
+                "SELECT channel_id, sender_agent_id FROM outbox",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row");
+        let older = queue_row(&fixture.journal, &channel_id, &agent_id, true, "queued");
+        connection
+            .execute_batch("UPDATE outbox SET rowid = 0 WHERE staged_files = '[]'")
+            .expect("older");
+        connection
+            .execute(
+                "UPDATE outbox SET payload = json_set(payload, '$.reply_to',
+                     (SELECT message_id FROM outbox WHERE operation_id = ?1))
+                 WHERE operation_id <> ?1",
+                [&older],
+            )
+            .expect("a reply");
+        let started = |fixture: &mut UploadFixture| {
+            let mut pending = Vec::new();
+            resume_uploads(
+                &fixture.journal,
+                &fixture.profiles,
+                &mut fixture.sync_runtime,
+                &mut pending,
+                MAX_PENDING_ATTACHMENTS,
+            );
+            pending.len()
+        };
+        assert_eq!(started(&mut fixture), 0);
+        fixture
+            .journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET state = 'accepted' WHERE operation_id = ?1",
+                [&older],
+            )
+            .expect("sent");
+        fixture.sync_runtime.upload_behind.clear();
+        assert_eq!(started(&mut fixture), 1);
+    }
+
+    #[test]
     fn an_uncertain_send_with_files_is_left_to_its_receipt() {
         let mut fixture = UploadFixture::new(b"evidence", 0, 0);
         // The file arrived, but the answer to its completion was lost.
@@ -27583,7 +28005,8 @@ mod tests {
         let entry = messages::queue_entry(harness.journal.connection(), &operation_id)
             .expect("queue lookup")
             .expect("queued row");
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry.clone()], HashSet::new());
         assert!(
             prepared.is_empty(),
             "a queued upload must not be replayed before its entries complete"
@@ -27601,7 +28024,8 @@ mod tests {
             .expect("complete progress");
         // Only the publish is left, and the upload does that itself: without a
         // receipt a message that may not queue would be given up.
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry.clone()], HashSet::new());
         assert!(prepared.is_empty(), "a queued upload belongs to the upload");
         let uploads = messages::pending_upload_operations(harness.journal.connection()).unwrap();
         assert_eq!(uploads.len(), 1);
@@ -27609,7 +28033,8 @@ mod tests {
             state: "uncertain".into(),
             ..entry
         };
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry], HashSet::new());
         assert_eq!(prepared.len(), 1);
         let replay = prepared[0].replay.as_ref().expect("replay");
         assert_eq!(replay.attachments.len(), 1);
@@ -27628,13 +28053,15 @@ mod tests {
         connection
             .execute("DELETE FROM upload_progress", [])
             .expect("no rows");
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry.clone()]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry.clone()], HashSet::new());
         assert!(prepared.iter().all(|entry| entry.replay.is_none()));
         let connection = harness.journal.connection();
         connection
             .execute("ALTER TABLE upload_progress RENAME TO unreadable", [])
             .expect("unreadable");
-        let (prepared, again) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        let (prepared, again) =
+            prepare_queue_entries(&mut harness.journal, vec![entry], HashSet::new());
         assert!(prepared.is_empty() && again, "it is looked at again");
     }
 
@@ -27736,7 +28163,8 @@ mod tests {
         let entry = messages::queue_entry(connection, &before)
             .expect("read")
             .expect("row");
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry], HashSet::new());
         assert!(prepared[0].replay.is_none() && !prepared[0].allow_queue);
         let nothing = QueueOutcome::NotCommitted {
             operation_id: before.clone(),
@@ -27770,7 +28198,8 @@ mod tests {
         let entry = messages::queue_entry(harness.journal.connection(), &passed)
             .expect("read")
             .expect("row");
-        let (prepared, _) = prepare_queue_entries(&mut harness.journal, vec![entry]);
+        let (prepared, _) =
+            prepare_queue_entries(&mut harness.journal, vec![entry], HashSet::new());
         assert!(prepared[0].replay.is_none(), "never sent again");
     }
 
@@ -28750,6 +29179,7 @@ mod tests {
             sender_agent_id: sender.clone(),
             operation_id: operation_id.clone(),
             message_id: message_id.clone(),
+            thread_id: message_id.clone(),
             generation: 1,
             digest: String::new(),
             staged_files: "[]".into(),
@@ -32295,15 +32725,49 @@ mod tests {
         assert_eq!(state(&harness), "verified");
         // One that is gone is.
         std::fs::remove_dir(&path).expect("no folder");
-        let refused = harness.resolve(&capability, &answer_id, evidence);
+        let refused = harness.resolve(&capability, &answer_id, evidence.clone());
         assert_eq!(refused.error.expect("refused").code, "evidence_unverified");
         assert_eq!(state(&harness), "corrupt");
 
-        // Restoring the bytes lets the same evidence commit.
+        // Restoring the bytes lets the same evidence commit. The parent's ID may
+        // be in capital letters, as without evidence.
         std::fs::rename(&aside, &path).expect("restore spool");
+
+        // The same for a downloaded file. No system can look at such a path.
+        let connection = harness.journal.connection();
+        connection
+            .execute_batch("SAVEPOINT remote")
+            .expect("savepoint");
+        connection
+            .execute(
+                "UPDATE message_attachments SET origin = 'remote', spool_id = NULL, blob_id = ?1,
+                        cache_path = ?2, verification_state = 'verified', error = NULL",
+                rusqlite::params![Uuid::new_v4().to_string(), "no\0path"],
+            )
+            .expect("remote");
+        let refused = harness.resolve(&capability, &answer_id, evidence.clone());
+        assert!(refused.error.expect("refused").retryable);
+        assert_eq!(state(&harness), "verified");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE message_attachments SET cache_path = ?1",
+                [aside.to_str().expect("utf8")],
+            )
+            .expect("gone");
+        let refused = harness.resolve(&capability, &answer_id, evidence);
+        assert_eq!(refused.error.expect("refused").code, "evidence_unverified");
+        assert_eq!(state(&harness), "corrupt");
+        harness
+            .journal
+            .connection()
+            .execute_batch("ROLLBACK TO remote; RELEASE remote")
+            .expect("local again");
+
         let resolved = harness.resolve(
             &capability,
-            &answer_id,
+            &answer_id.to_uppercase(),
             json!([{"message_id": root_id, "file_id": 1}]),
         );
         assert!(resolved.error.is_none(), "{resolved:?}");

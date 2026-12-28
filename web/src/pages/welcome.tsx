@@ -297,7 +297,8 @@ export function Join({
               <a className="font-semibold underline" href="/sign-in">
                 sign in
               </a>
-              . If not, ask an administrator for a new link.
+              . If not, ask whoever runs the server for a reset link. They make it there with{' '}
+              <code className="font-mono">postquay server reset</code>.
             </p>
           )}
         </section>

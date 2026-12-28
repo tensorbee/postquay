@@ -5397,7 +5397,7 @@ impl LiveState {
                     86_400 => "daily".to_owned(),
                     604_800 => "weekly".to_owned(),
                     0 => "off".to_owned(),
-                    _ => "weekly".to_owned(),
+                    other => crate::retention::age_text(other),
                 },
                 policy.max_batch_threads.max(1).to_string(),
             ),
@@ -6196,6 +6196,7 @@ impl LiveState {
                 })
             }
             CoordFormKind::HistoryPolicy { basis, .. } => {
+                let kept_interval = basis.as_ref().map(|terms| terms.limits[1]);
                 if let Some(reason) = self.mutation_block() {
                     form.error = reason.to_owned();
                     self.coord_form = Some(form);
@@ -6263,6 +6264,13 @@ impl LiveState {
                     "daily" => Some(86_400),
                     "weekly" => Some(604_800),
                     "off" => None,
+                    // Set elsewhere, and kept as it is.
+                    other
+                        if kept_interval
+                            .is_some_and(|kept| other == crate::retention::age_text(kept)) =>
+                    {
+                        kept_interval.and_then(|kept| u64::try_from(kept).ok())
+                    }
                     _ => {
                         form.error = "Interval must be daily, weekly or off.".to_owned();
                         self.coord_form = Some(form);
@@ -9287,7 +9295,7 @@ mod tests {
             "channel": "remote",
             "enabled": false,
             "older_than_seconds": 129_600,
-            "interval_seconds": 604_800,
+            "interval_seconds": 3_600,
             "max_batch_threads": 100,
             "max_batch_bytes": 536_870_912,
             "estimate": {"threads": 0, "messages": 0, "attachments": 0,
@@ -9298,15 +9306,30 @@ mod tests {
         state.history_policy = Some(policy);
         assert!(text(&render(&state, 120, 40, true)).contains("older than 36h"));
         assert_eq!(state.handle_key(KeyCode::Char('g')), KeyAction::Continue);
+        let enabled = |state: &mut LiveState, interval: &str| {
+            let form = state.coord_form.as_mut().expect("form");
+            assert_eq!(form.fields[1].value, "no");
+            form.fields[1].value = "yes".into();
+            assert_eq!(form.fields[3].value, "1h");
+            form.fields[3].value = interval.into();
+        };
+        let form = state.coord_form.clone();
+        enabled(&mut state, "2h");
+        assert_eq!(state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert!(state.coord_form.as_ref().unwrap().error.contains("daily"));
+        state.coord_form = form;
+        enabled(&mut state, "1h");
         let pinned = state.coord_form.as_ref().expect("form").channel_id.clone();
         match state.handle_key(KeyCode::Enter) {
             KeyAction::Submit(OperatorAction::HistoryPolicy {
                 channel,
                 profile,
                 older_than_seconds,
+                interval_seconds,
                 ..
             }) => {
-                // An age that is not a number of days stays as it is.
+                // What this form does not offer stays as it is.
+                assert_eq!(interval_seconds, Some(3_600));
                 assert_eq!(older_than_seconds, Some(129_600));
                 assert_eq!(channel, pinned);
                 assert_ne!(channel, state.snapshot.as_ref().unwrap().channels[0].name);

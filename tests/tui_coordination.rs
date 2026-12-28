@@ -1044,6 +1044,12 @@ mod acceptance {
             assert!(!raw.contains("pqa_"), "token leaked");
         }
 
+        // Every view above was opened with NO_COLOR.
+        for view in [&view_a, &view_b] {
+            for colour in ["38;2;", "48;2;", "38;5;", "48;5;"] {
+                assert!(!view.raw().contains(colour), "NO_COLOR still sent {colour}");
+            }
+        }
         view_a.send(b"q");
         view_b.send(b"q");
         assert!(view_a.wait_exit(Duration::from_secs(10)).success());

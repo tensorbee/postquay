@@ -217,6 +217,8 @@ ss -ltn</pre>
 
 <pre class="cmd">runuser -u postquay -- postquay server setup</pre>
 
+<p>Every <code>postquay server</code> command runs as the <code>postquay</code> user in the same way, so put <code>runuser -u postquay --</code> before the commands below.</p>
+
 <p>Without a terminal, give the answers as options:</p>
 
 <pre class="cmd">postquay server setup --organisation Acme --name "Sam Lee" --address https://comms.example.invalid</pre>
