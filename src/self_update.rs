@@ -513,7 +513,10 @@ fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport,
     let directory = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.join(SNAPSHOT_DIR));
-    prepare_directory(&directory)?;
+    match out {
+        Some(chosen) => prepare_chosen_directory(chosen)?,
+        None => prepare_directory(&directory)?,
+    }
 
     let source_size = fs::metadata(&journal_path).map_err(|_| not_found())?.len();
     if let Some(headroom) = crate::server::uploads::headroom(&directory)
@@ -567,6 +570,15 @@ fn take_snapshot(out: Option<&Path>, for_update: bool) -> Result<SnapshotReport,
         let _ = fs::remove_file(&final_path);
     }
     result
+}
+
+/// A folder that somebody named may be there for others too. Only a new one is
+/// closed to them; the copy itself always is.
+fn prepare_chosen_directory(directory: &Path) -> Result<(), ErrorBody> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        _ => prepare_directory(directory),
+    }
 }
 
 fn prepare_directory(directory: &Path) -> Result<(), ErrorBody> {
@@ -927,25 +939,23 @@ fn remove_path_block(edit: &PathEdit) -> Result<bool, ErrorBody> {
     let metadata = fs::metadata(&file).map_err(|_| ErrorBody::uninstall_conflict())?;
     let mode = file_mode(&metadata);
     let bytes = fs::read(&file).map_err(|_| ErrorBody::uninstall_conflict())?;
-    let text = String::from_utf8(bytes).map_err(|_| ErrorBody::uninstall_conflict())?;
     let start_marker = format!("# >>> {} >>>", edit.marker);
     let end_marker = format!("# <<< {} <<<", edit.marker);
-    let mut lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|line| line.trim() == start_marker) else {
+    // Everything else stays as it is, whatever its encoding.
+    let mut lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    let at = |lines: &[&[u8]], marker: &str| {
+        lines
+            .iter()
+            .position(|line| line.trim_ascii() == marker.as_bytes())
+    };
+    let Some(start) = at(&lines, &start_marker) else {
         return Ok(false);
     };
-    let Some(offset) = lines[start..]
-        .iter()
-        .position(|line| line.trim() == end_marker)
-    else {
+    let Some(offset) = at(&lines[start..], &end_marker) else {
         return Ok(false);
     };
     lines.drain(start..=start + offset);
-    let mut updated = lines.join("\n");
-    if text.ends_with('\n') {
-        updated.push('\n');
-    }
-    write_atomic(&file, updated.as_bytes(), mode)?;
+    write_atomic(&file, &lines.concat(), mode)?;
     Ok(true)
 }
 
@@ -4738,6 +4748,24 @@ mod tests {
         assert!(!staged.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_for_a_copy_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().expect("base");
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        let shared = base.path().join("shared");
+        fs::create_dir(&shared).expect("shared");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("mode");
+        prepare_chosen_directory(&shared).expect("shared");
+        assert_eq!(mode(&shared), 0o755);
+        let new = base.path().join("new");
+        prepare_chosen_directory(&new).expect("new");
+        assert_eq!(mode(&new), 0o700);
+        fs::write(base.path().join("file"), "synthetic").expect("file");
+        assert!(prepare_chosen_directory(&base.path().join("file")).is_err());
+    }
+
     /// These are the lines and the record that `packaging/install.sh` writes.
     #[test]
     fn the_lines_of_the_installer_are_removed_from_every_file() {
@@ -4748,7 +4776,11 @@ mod tests {
         assert!(installer.contains(&format!("PATH_END='{end}'")));
         let home = tempfile::tempdir().expect("home");
         for name in [".profile", ".zshrc"] {
-            let text = format!("mine\n{start}\nexport PATH=synthetic\n{end}\nalso mine\n");
+            // The first line is not UTF-8, the last has the line end of Windows.
+            let mut text = b"# caf\xe9\n".to_vec();
+            text.extend(
+                format!("{start}\nexport PATH=synthetic\n{end}\nalso mine\r\n").into_bytes(),
+            );
             fs::write(home.path().join(name), text).expect("profile");
         }
         // Many people keep these files elsewhere and link to them.
@@ -4762,8 +4794,8 @@ mod tests {
         };
         assert!(remove_path_blocks(&edit).expect("removed"));
         for name in [".profile", ".zshrc"] {
-            let left = fs::read_to_string(home.path().join(name)).expect("profile");
-            assert_eq!(left, "mine\nalso mine\n");
+            let left = fs::read(home.path().join(name)).expect("profile");
+            assert_eq!(left, b"# caf\xe9\nalso mine\r\n");
         }
         assert!(home.path().join(".zshrc").is_symlink());
         assert!(!remove_path_blocks(&edit).expect("nothing left"));

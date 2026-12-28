@@ -125,8 +125,7 @@ impl Connection {
     /// command the daemon answers after a profile worker finishes; local
     /// commands keep `ANSWER_TIMEOUT`.
     pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
-        self.stream
-            .set_read_timeout(Some(timeout.min(READ_SLICE)))?;
+        unless_closed(self.stream.set_read_timeout(Some(timeout.min(READ_SLICE))))?;
         self.read_timeout = timeout;
         Ok(())
     }
@@ -156,6 +155,17 @@ fn prepare(stream: &UnixStream, owner: u32) -> Result<()> {
     stream.set_read_timeout(Some(READ_SLICE))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(())
+}
+
+/// macOS refuses to set a timeout once the other side has closed. What it sent
+/// before can still be read, and nothing waits for more.
+fn unless_closed(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {
+            Ok(())
+        }
+        set => set,
+    }
 }
 
 pub struct Listener {
@@ -242,7 +252,14 @@ fn connect_to(endpoint: &Path) -> Result<Connection> {
         }
         Err(error) => return Err(error.into()),
     };
-    prepare(&stream, process_owner())?;
+    connected(stream)
+}
+
+/// The other side may have answered and closed already.
+fn connected(stream: UnixStream) -> Result<Connection> {
+    verify_peer(&stream, process_owner())?;
+    unless_closed(stream.set_read_timeout(Some(READ_SLICE)))?;
+    unless_closed(stream.set_write_timeout(Some(IO_TIMEOUT)))?;
     Ok(Connection {
         stream,
         read_timeout: IO_TIMEOUT,
@@ -795,6 +812,25 @@ mod tests {
             read_message(&mut parts(), 7, Duration::ZERO, false),
             Err(Error::Io(error)) if super::super::is_timeout(&error)
         ));
+    }
+
+    /// A launcher answers a command and closes, often before the command goes on.
+    #[test]
+    fn an_answer_is_read_after_the_other_side_closed() {
+        let dir = PrivateDir::new("closed");
+        let endpoint = dir.path().join("socket");
+        let listener = StdListener::bind(&endpoint).unwrap();
+        for answer in ["synthetic", ""] {
+            let stream = UnixStream::connect(&endpoint).unwrap();
+            let (mut launcher, _) = listener.accept().unwrap();
+            launcher.write_all(answer.as_bytes()).unwrap();
+            drop(launcher);
+            let mut connection = connected(stream).unwrap();
+            connection
+                .set_read_timeout(super::super::ANSWER_TIMEOUT)
+                .unwrap();
+            assert_eq!(connection.recv(64).unwrap(), answer.as_bytes());
+        }
     }
 
     #[test]

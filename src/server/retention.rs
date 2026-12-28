@@ -3002,29 +3002,15 @@ pub async fn worker(
 ) {
     loop {
         state.trim_notify().notified().await;
-        let mut include_failed = true;
-        loop {
-            let jobs = match list_pending(&database, include_failed).await {
-                Ok(jobs) => jobs,
-                Err(_) => {
-                    tracing::warn!("trim worker could not list pending jobs");
-                    break;
-                }
-            };
-            if jobs.is_empty() {
-                break;
-            }
-            for job_id in &jobs {
-                run_trim_job(&state, &database, &data_dir, job_id).await;
-            }
-            include_failed = false;
-            match list_pending(&database, false).await {
-                Ok(remaining) if !remaining.is_empty() => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                _ => break,
-            }
-        }
+        crate::server::purge::settle_jobs(
+            "trim",
+            |include_failed| list_pending(&database, include_failed),
+            |job_id| {
+                let (state, database, data_dir) = (&state, &database, &data_dir);
+                async move { run_trim_job(state, database, data_dir, &job_id).await }
+            },
+        )
+        .await;
     }
 }
 

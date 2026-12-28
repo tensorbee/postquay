@@ -50,6 +50,9 @@ pub const DELETE_BATCH: usize = 500;
 /// `step_failed`, so an error message can never leak into `error_class`.
 const FAILURE_CLASSES: &[&str] = &["file_delete_failed", "rescan_failed", "step_failed"];
 
+/// What a job waits on that a legal hold stopped.
+const LEGAL_HOLD: &str = "legal_hold";
+
 /// The phases a `failed` job may resume from. The checkpoint keeps the phase
 /// that could not finish, so a restart repeats that step rather than skipping
 /// it (S7-R2 decision 13).
@@ -97,6 +100,8 @@ pub enum PurgeStepAction {
         channel_id: String,
     },
     /// Delete the channel's stage and blob directories outside the writer.
+    /// A legal hold is set. Nothing of it goes on before a restart without one.
+    Held,
     DeleteFiles {
         channel_id: String,
     },
@@ -1395,12 +1400,33 @@ pub fn step(
     connection: &mut Connection,
     job_id: &str,
     now: SystemTime,
+    legal_hold: bool,
 ) -> Result<PurgeStepAction, AuthError> {
     let now_text = rfc3339_utc(now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_job(&transaction, job_id)?;
+    // From `rescanning` on nothing is left that a hold could keep.
+    let doing = match job.phase.as_str() {
+        "failed" => checkpoint_phase(&job.checkpoint_json).unwrap_or_default(),
+        phase => phase.to_owned(),
+    };
+    let waits = checkpoint(&job.checkpoint_json).get("waiting_on") == Some(&json!(LEGAL_HOLD));
+    let holds = legal_hold
+        && matches!(
+            doing.as_str(),
+            "requested" | "revoking" | "draining" | "inventory" | "deleting"
+        );
+    if holds != waits {
+        let waiting_on = holds.then_some(LEGAL_HOLD);
+        let update = json!({"waiting_on": waiting_on});
+        update_job(&transaction, job_id, &job.phase, &update, &now_text)?;
+    }
+    if holds {
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(PurgeStepAction::Held);
+    }
     let action = match job.phase.as_str() {
         "completed" => PurgeStepAction::Completed,
         "failed" => {
@@ -2443,14 +2469,16 @@ pub fn purge_phrase(channel_name: &str, channel_id: &str) -> String {
     format!("PURGE {} {}", channel_name, &channel_id[..8])
 }
 
-/// Pending job IDs on a read connection, including `failed` jobs that resume
-/// at startup. Only IDs leave the database.
+/// Pending job IDs on a read connection. `failed` jobs and those that a legal
+/// hold stopped are only looked at again when the worker starts or is asked. Only IDs leave the database.
 fn pending_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
     let connection = crate::server::db::open_reader(database).map_err(|_| AuthError::Internal)?;
     let mut statement = connection
         .prepare(
             "SELECT job_id FROM purge_jobs
-             WHERE phase <> 'completed' AND (?1 OR phase <> 'failed')
+             WHERE phase <> 'completed'
+               AND (?1 OR (phase <> 'failed'
+                   AND checkpoint_json NOT LIKE '%\"waiting_on\":\"legal_hold\"%'))
              ORDER BY created_at, job_id",
         )
         .map_err(|_| AuthError::Internal)?;
@@ -2704,8 +2732,44 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                     return;
                 }
             }
-            PurgeStepAction::Completed | PurgeStepAction::Failed => return,
+            PurgeStepAction::Completed | PurgeStepAction::Failed | PurgeStepAction::Held => {
+                return;
+            }
         }
+    }
+}
+
+/// How long to wait after the list of jobs could not be read.
+const LIST_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 5_000 });
+
+/// Run every unfinished job until none is left. Nobody else wakes the worker for
+/// a job that stands, so a list that cannot be read is read again. A failed job
+/// is tried once.
+pub(crate) async fn settle_jobs<Listing, Running>(
+    kind: &'static str,
+    list: impl Fn(bool) -> Listing,
+    run: impl Fn(String) -> Running,
+) where
+    Listing: Future<Output = Result<Vec<String>, AuthError>>,
+    Running: Future<Output = ()>,
+{
+    let mut first = true;
+    loop {
+        let Ok(jobs) = list(first).await else {
+            tracing::warn!(kind, "the worker could not list its jobs and tries again");
+            tokio::time::sleep(LIST_AGAIN).await;
+            continue;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        if !first {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for job_id in jobs {
+            run(job_id).await;
+        }
+        first = false;
     }
 }
 
@@ -2722,29 +2786,15 @@ pub async fn worker(
         // At startup and after a new request, retry a failed job once from its
         // checkpoint. If it fails again, leave it for the next restart instead
         // of spinning on the same verification failure.
-        let mut include_failed = true;
-        loop {
-            let jobs = match list_pending(&database, include_failed).await {
-                Ok(jobs) => jobs,
-                Err(_) => {
-                    tracing::warn!("purge worker could not list pending jobs");
-                    break;
-                }
-            };
-            if jobs.is_empty() {
-                break;
-            }
-            for job_id in &jobs {
-                run_job(&state, &database, &data_dir, job_id).await;
-            }
-            include_failed = false;
-            match list_pending(&database, false).await {
-                Ok(remaining) if !remaining.is_empty() => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                _ => break,
-            }
-        }
+        settle_jobs(
+            "purge",
+            |include_failed| list_pending(&database, include_failed),
+            |job_id| {
+                let (state, database, data_dir) = (&state, &database, &data_dir);
+                async move { run_job(state, database, data_dir, &job_id).await }
+            },
+        )
+        .await;
     }
 }
 
@@ -2754,6 +2804,34 @@ mod tests {
     use crate::server::config::LifecycleConfig;
     use crate::server::test_support::{fixture_channel, migrated_connection};
     use rusqlite::params;
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_read_again() {
+        // What each reading finds, the last one first.
+        let lists = std::cell::RefCell::new(vec![
+            Ok(vec![]),
+            Err(AuthError::Internal),
+            Ok(vec!["second".to_owned()]),
+            Err(AuthError::Internal),
+        ]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ran = std::cell::RefCell::new(Vec::new());
+        settle_jobs(
+            "synthetic",
+            |include_failed| {
+                asked.borrow_mut().push(include_failed);
+                std::future::ready(lists.borrow_mut().pop().expect("a list"))
+            },
+            |job_id| {
+                ran.borrow_mut().push(job_id);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(*ran.borrow(), ["second"]);
+        // Failed jobs are still tried once after the first list was lost.
+        assert_eq!(*asked.borrow(), [true, true, false, false]);
+    }
 
     fn account(connection: &Connection, org_id: &str) -> String {
         let account = Uuid::new_v4().to_string();
@@ -2992,10 +3070,10 @@ mod step_tests {
             .unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         assert!(matches!(
-            step(&mut connection, &job, now).unwrap(),
+            step(&mut connection, &job, now, false).unwrap(),
             PurgeStepAction::Continue
         ));
-        let action = step(&mut connection, &job, now).expect("revoking step");
+        let action = step(&mut connection, &job, now, false).expect("revoking step");
         assert!(
             matches!(action, PurgeStepAction::Drain { .. }),
             "{action:?}"
@@ -3564,11 +3642,11 @@ mod failure_tests {
 
         // The resume repeats the file step instead of skipping it.
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("file step"),
+            step(&mut connection, &job, now(), false).expect("file step"),
             PurgeStepAction::DeleteFiles { .. }
         ));
     }
@@ -3593,7 +3671,7 @@ mod failure_tests {
             "{}",
         );
 
-        let action = step(&mut connection, &job, now()).expect("verify");
+        let action = step(&mut connection, &job, now(), false).expect("verify");
         assert!(matches!(action, PurgeStepAction::Failed), "{action:?}");
         let (phase, checkpoint, _, error_class, _, report_json) = job_row(&connection, &job);
         assert_eq!(phase, "failed");
@@ -3607,11 +3685,11 @@ mod failure_tests {
         // A resume at `rescanning` would only rescan files and fail forever;
         // the recorded phase must delete the leftover rows.
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         loop {
-            match step(&mut connection, &job, now()).expect("delete") {
+            match step(&mut connection, &job, now(), false).expect("delete") {
                 PurgeStepAction::DeleteFiles { .. } => break,
                 PurgeStepAction::Continue => {}
                 other => panic!("unexpected action {other:?}"),
@@ -3650,7 +3728,7 @@ mod failure_tests {
             )
             .unwrap();
         loop {
-            let action = step(&mut connection, &job, now()).expect("step");
+            let action = step(&mut connection, &job, now(), false).expect("step");
             let kept = channel_rows(&connection, RETIREMENTS, &channel);
             let tombstones = channel_rows(&connection, "channel_tombstones", &channel);
             assert_eq!((kept, tombstones), {
@@ -3693,7 +3771,7 @@ mod failure_tests {
             )
             .unwrap();
 
-        let action = step(&mut connection, &job, now()).expect("verify");
+        let action = step(&mut connection, &job, now(), false).expect("verify");
         assert!(matches!(action, PurgeStepAction::Failed), "{action:?}");
         let (phase, checkpoint, _, error_class, _, report_json) = job_row(&connection, &job);
         assert_eq!(phase, "failed");
@@ -3704,7 +3782,7 @@ mod failure_tests {
         assert_eq!(report["live_rows"].as_i64(), Some(0));
         assert_eq!(report["payload_files"].as_i64(), Some(1));
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::ScanFiles { .. }
         ));
     }
@@ -3736,7 +3814,7 @@ mod failure_tests {
         assert_eq!(checkpoint["phase"].as_str(), Some("revoking"));
 
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("resume"),
+            step(&mut connection, &job, now(), false).expect("resume"),
             PurgeStepAction::Continue
         ));
         let resumed: String = connection
@@ -3757,9 +3835,58 @@ mod failure_tests {
             .unwrap();
         assert_eq!(report, "{}");
         assert!(matches!(
-            step(&mut connection, &job, now()).expect("revoke"),
+            step(&mut connection, &job, now(), false).expect("revoke"),
             PurgeStepAction::Drain { .. }
         ));
+    }
+
+    /// The hold may be set while a purge waits for a backup or has failed.
+    #[test]
+    fn a_legal_hold_stops_a_purge_that_was_already_requested() {
+        for (phase, resume, held) in [
+            ("requested", "requested", true),
+            ("draining", "draining", true),
+            ("deleting", "deleting", true),
+            ("failed", "deleting", true),
+            ("failed", "rescanning", false),
+            ("rescanning", "rescanning", false),
+        ] {
+            let mut connection = migrated_connection();
+            let channel = fixture_channel(&connection);
+            let checkpoint = json!({"phase": resume, "waiting_on": "backup"}).to_string();
+            let job = job_for(&connection, &channel, phase, &checkpoint, "{}");
+            let action = step(&mut connection, &job, now(), true).expect("step");
+            assert_eq!(matches!(action, PurgeStepAction::Held), held, "{phase}");
+            let stored = |connection: &Connection| {
+                let row: (String, String) = connection
+                    .query_row(
+                        "SELECT phase, checkpoint_json FROM purge_jobs WHERE job_id = ?1",
+                        params![job],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("job");
+                (row.0, super::checkpoint(&row.1))
+            };
+            if !held {
+                continue;
+            }
+            let (after, checkpoint) = stored(&connection);
+            assert_eq!(after, phase);
+            assert_eq!(checkpoint["phase"].as_str(), Some(resume));
+            assert_eq!(checkpoint["waiting_on"].as_str(), Some("legal_hold"));
+            // The worker does not ask for it over and over.
+            let folder = tempfile::tempdir().expect("folder");
+            let file = folder.path().join("copy.sqlite3");
+            connection
+                .execute("VACUUM INTO ?1", [file.to_str()])
+                .expect("copy");
+            assert!(pending_jobs(&file, false).expect("jobs").is_empty());
+            assert_eq!(pending_jobs(&file, true).expect("jobs"), [job.as_str()]);
+            // Without the hold it goes on, and says so.
+            let action = step(&mut connection, &job, now(), false).expect("step");
+            assert!(!matches!(action, PurgeStepAction::Held), "{phase}");
+            assert!(stored(&connection).1["waiting_on"].is_null(), "{phase}");
+        }
     }
 
     #[test]

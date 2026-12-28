@@ -23,6 +23,8 @@ use std::process::Command;
 struct Signature {
     path: Vec<String>,
     flags: BTreeSet<String>,
+    /// Whether a word may follow the path.
+    argument: bool,
     raw: String,
 }
 
@@ -62,6 +64,7 @@ fn parse_signature(text: &str) -> Signature {
     let mut path = Vec::new();
     let mut flags = BTreeSet::new();
     let mut building_path = true;
+    let mut argument = false;
     if let Some(first) = text.split_whitespace().next() {
         let first = first.trim_matches(|c: char| {
             c == '('
@@ -100,10 +103,12 @@ fn parse_signature(text: &str) -> Signature {
             || token.contains(')')
             || token.contains('>')
         {
+            argument |= building_path;
             building_path = false;
             continue;
         }
         if is_uppercase_placeholder(token) {
+            argument |= building_path;
             building_path = false;
             continue;
         }
@@ -117,12 +122,14 @@ fn parse_signature(text: &str) -> Signature {
         if building_path && token.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
             path.push(token.to_owned());
         } else {
+            argument |= building_path;
             building_path = false;
         }
     }
     Signature {
         path,
         flags,
+        argument,
         raw: text.to_owned(),
     }
 }
@@ -155,7 +162,10 @@ fn signatures(help: &str) -> Vec<Signature> {
                     break;
                 }
             }
-            result.push(parse_signature(&text));
+            // `postquay agent <command>` would accept any made-up command.
+            if !text.contains("<command>") {
+                result.push(parse_signature(&text));
+            }
             index = next;
         } else {
             index += 1;
@@ -293,16 +303,12 @@ fn command_lines(html: &str) -> Vec<String> {
                 continue;
             }
             let line = line.strip_prefix("$ ").unwrap_or(line);
-            if let Some(prefix) = joined.strip_suffix('\\') {
-                joined = format!("{prefix} {}", line.trim_start());
-            } else if line.ends_with('\\') {
-                joined = line.to_owned();
-            } else if !joined.is_empty() {
-                joined.push(' ');
-                joined.push_str(line);
+            joined = match joined.strip_suffix('\\') {
+                Some(before) => format!("{before} {line}"),
+                None => line.to_owned(),
+            };
+            if !joined.ends_with('\\') {
                 lines.push(std::mem::take(&mut joined));
-            } else {
-                lines.push(line.to_owned());
             }
         }
         if !joined.is_empty() {
@@ -343,7 +349,10 @@ fn command_paths(html: &str, help: &str) -> Vec<Vec<String>> {
                 .iter()
                 .zip(head.iter())
                 .all(|(expected, actual)| expected == actual);
-            if !path_matches {
+            let word = head.get(signature.path.len()).is_some_and(|next| {
+                next.chars().all(|c| c.is_ascii_lowercase() || c == '-') && !next.starts_with('-')
+            });
+            if !path_matches || (word && !signature.argument) {
                 continue;
             }
             prefix_seen = true;
@@ -452,6 +461,23 @@ fn assert_no_external_resources(html: &str) {
             "the guide must not contain a Windows command term: {term}"
         );
     }
+}
+
+#[test]
+fn a_command_that_does_not_exist_is_noticed() {
+    let help = help_text();
+    let block = |command: &str| format!("<pre class=\"cmd\">{command}</pre>");
+    for command in [
+        "postquay agent bogus --json",
+        "postquay web bogus",
+        "postquay agent claim \\\n  SYNTHETIC --json\npostquay agent bogus --json",
+    ] {
+        let html = block(command);
+        let checked = std::panic::catch_unwind(|| command_paths(&html, &help));
+        assert!(checked.is_err(), "{command}");
+    }
+    let paths = command_paths(&block("postquay agent claim \\\n  SYNTHETIC --json"), &help);
+    assert_eq!(paths, [["agent", "claim"]]);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! F-045 local cache trimming acceptance through the real `postquay service`
-//! binary. The journal is seeded directly with a synthetic signed-in profile
-//! and a remote channel; the profile is offline, so the daemon's worker fails
-//! closed on the missing secret and the local commands run without any server.
+//! binary. The journal is seeded directly with a synthetic signed-out profile
+//! and a remote channel, so the service asks no keychain and the local commands
+//! run without any server.
 //!
 //! Every state directory, cache file, message and attachment is disposable and
 //! synthetic. No credential, identity provider, channel or live server is
@@ -147,32 +147,17 @@ fn seed(database: &Path, home: &Path, options: Seed) {
     } else {
         None
     };
-    // A purged or revoked channel is seeded with a signed-out profile so the
-    // daemon does not replace its marker with a credential reauthentication
-    // pause before the preview reads it.
-    let desired_state = if options.purged || options.revoked {
-        "signed_out"
-    } else {
-        "signed_in"
-    };
-    let observed_state = if options.purged || options.revoked {
-        "signed_out"
-    } else {
-        "offline"
-    };
     connection
         .execute(
             "INSERT INTO profiles
              (profile_id, name, origin, account_id, device_id, credential_ref,
               desired_state, observed_state, created_at, updated_at)
              VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
-                     'postquay/synthetic', ?4, ?5, ?6, ?6)",
+                     'postquay/synthetic', 'signed_out', 'signed_out', ?4, ?4)",
             rusqlite::params![
                 PROFILE_ID,
                 "00000000-0000-4000-8000-0000000000e9",
                 DEVICE_ID,
-                desired_state,
-                observed_state,
                 timestamp
             ],
         )

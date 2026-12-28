@@ -1,9 +1,9 @@
 //! F-024 operator sync surface through the real `postquay service start` binary.
 //!
-//! The journal is seeded directly with a synthetic signed-in profile and a
-//! remote channel. No credential, identity provider or remote server is
-//! contacted; the daemon's worker fails closed on the missing secret and the
-//! cursor/repair state is read from the journal.
+//! The journal is seeded directly with a synthetic signed-out profile and a
+//! remote channel. A signed-in one would make the service ask the keychain of
+//! whoever runs the test. No identity provider or remote server is contacted;
+//! the cursor/repair state is read from the journal.
 
 mod support;
 
@@ -108,7 +108,7 @@ fn seed(database: &Path) {
              (profile_id, name, origin, account_id, device_id, credential_ref,
               desired_state, observed_state, created_at, updated_at)
              VALUES (?1, 'ops', 'https://comms.example.test', ?2, ?3,
-                     'postquay/synthetic', 'signed_in', 'offline', ?4, ?4)",
+                     'postquay/synthetic', 'signed_out', 'signed_out', ?4, ?4)",
             rusqlite::params![
                 PROFILE_ID,
                 "00000000-0000-4000-8000-0000000000e1",

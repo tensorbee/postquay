@@ -24,6 +24,9 @@ pub const MAX_SHUTDOWN_TIMEOUT_SECONDS: u64 = 300;
 /// The minimum restore window is seven days (S7-R4). Values below it are
 /// refused so an operator cannot shorten the documented window by mistake.
 pub const MIN_RESTORE_WINDOW_SECONDS: u64 = 604_800;
+/// A hundred years. Much later the year no longer has four digits, and the end
+/// of a period would count as already over.
+const MAX_LIFECYCLE_SECONDS: u64 = 3_153_600_000;
 pub const DEFAULT_RESTORE_WINDOW_SECONDS: u64 = MIN_RESTORE_WINDOW_SECONDS;
 
 /// `[lifecycle]` settings. All policies default to off, so purge is refused
@@ -335,6 +338,13 @@ pub fn parse(contents: &str) -> Result<ValidatedConfig, ConfigError> {
             "lifecycle.restore_window_seconds must be at least 604800 (seven days).",
         ));
     }
+    if config.lifecycle.restore_window_seconds > MAX_LIFECYCLE_SECONDS
+        || config.lifecycle.retention_seconds > MAX_LIFECYCLE_SECONDS
+    {
+        return Err(ConfigError::Invalid(
+            "lifecycle.restore_window_seconds and lifecycle.retention_seconds are in seconds and must be at most 3153600000 (100 years).",
+        ));
+    }
     let lifecycle = LifecycleConfig {
         restore_window_seconds: config.lifecycle.restore_window_seconds,
         legal_hold: config.lifecycle.legal_hold,
@@ -448,12 +458,22 @@ mod tests {
         assert_eq!(config.lifecycle.retention_seconds, 2_592_000);
         assert!(config.lifecycle.second_approver);
 
-        let text = format!(
-            "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\nrestore_window_seconds = 604799\n",
-            auth_section("")
-        );
-        let error = parse(&text).expect_err("refused");
-        assert_eq!(error.code(), "invalid_config");
+        // Ten years in milliseconds are a mistake, not ten thousand years.
+        for (setting, valid) in [
+            ("restore_window_seconds = 604799", false),
+            ("restore_window_seconds = 315360000000", false),
+            ("retention_seconds = 315360000000", false),
+            ("retention_seconds = 3153600000", true),
+        ] {
+            let text = format!(
+                "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\n{setting}\n",
+                auth_section("")
+            );
+            match parse(&text) {
+                Ok(_) => assert!(valid, "{setting}"),
+                Err(error) => assert!(!valid && error.code() == "invalid_config", "{setting}"),
+            }
+        }
 
         let text = format!(
             "[server]\ndata_dir = \"/tmp/x\"\n{}\n[lifecycle]\nsecret = \"inline\"\n",

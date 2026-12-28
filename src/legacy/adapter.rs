@@ -1927,6 +1927,28 @@ fn existing_matches(
     Ok(false)
 }
 
+/// Record that a message could not be written to the share. One that a detach
+/// closed in the meantime stays closed, and one that is held stays held.
+pub fn publish_failed(
+    connection: &Connection,
+    channel_id: &str,
+    message_id: &str,
+    class: &str,
+    permanent: bool,
+) -> Result<(), ErrorBody> {
+    connection
+        .execute(
+            "UPDATE legacy_publish
+             SET state = CASE WHEN ?4 THEN 'failed' ELSE state END,
+                 attempts = attempts + 1, last_error = ?3,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1 AND message_id = ?2 AND state IN ('pending','held')",
+            params![channel_id, message_id, class, permanent],
+        )
+        .map_err(|_| crate::bindings::journal_error())?;
+    Ok(())
+}
+
 /// The pending publish jobs for one channel, with spool paths. Used at start
 /// and after a freeze resumes so no committed message is lost from the share.
 pub fn pending_publish_jobs(
@@ -3359,6 +3381,34 @@ mod tests {
         assert_eq!(value["attachments"][0]["counts"]["published"], 0);
         assert_eq!(value["attachments"][0]["counts"]["ingested"], 0);
         assert_eq!(value["attachments"][0]["state"], "idle");
+    }
+
+    /// The news of a failure may come after a detach closed the message.
+    #[test]
+    fn a_late_failure_does_not_open_a_closed_publication() {
+        let (_temp, mut journal) = journal();
+        attach(&journal);
+        insert_message(&journal, "question", None);
+        let transaction = journal.connection_mut().transaction().expect("tx");
+        enqueue_publication(&transaction, CHANNEL, MESSAGE).expect("enqueue");
+        transaction.commit().expect("commit");
+        let connection = journal.connection();
+        for (before, permanent, after) in [
+            ("pending", false, "pending"),
+            ("held", false, "held"),
+            ("failed", false, "failed"),
+            ("published", true, "published"),
+            ("pending", true, "failed"),
+        ] {
+            connection
+                .execute("UPDATE legacy_publish SET state = ?1", [before])
+                .expect("state");
+            publish_failed(connection, CHANNEL, MESSAGE, "io_error", permanent).expect("failed");
+            let state: String = connection
+                .query_row("SELECT state FROM legacy_publish", [], |row| row.get(0))
+                .expect("state");
+            assert_eq!(state, after, "{before}");
+        }
     }
 
     #[test]

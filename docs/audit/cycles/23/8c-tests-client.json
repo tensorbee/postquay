@@ -1,0 +1,226 @@
+{
+ "summary": "The six fixes of cycle 22 in this part hold. Five small weaknesses remain in the tests: three can pass although the product is wrong, one can pass without having tested anything, and one depends on a fixed sleep. No defect of the product was found. About half of the client test files were read only in part or not at all.",
+ "findings": [
+  {
+   "id": "TESTB23-001",
+   "title": "The guide check accepts any made-up `postquay agent` command",
+   "category": "test that accepts a wrong result",
+   "location": "tests/guide.rs: parse_signature, command_paths, command_lines; src/cli.rs:6439",
+   "evidence": "The help has the line `postquay agent <command> --json`. parse_signature stops the path at `<command>`, so it yields the path [agent] with the flag --json. command_paths accepts a guide command when any signature path is a prefix of it and its flags are a subset. `postquay agent bogus --json` therefore matches [agent]. The same prefix rule accepts words after other short paths, for example `postquay web bogus`. The file header promises that a command naming a verb the binary does not accept fails the test. Separately, command_lines joins the line that follows a finished backslash continuation to the command before it, because the finished command stays in `joined`; operator-reference.html has such a block near line 601 (two `wake configure` commands), so the verb of the second command is never looked at.",
+   "reproduction": "By reading: put `postquay agent bogus --json` in a class=cmd block. best = the [agent] signature, no panic. Not run, because the brief forbids it.",
+   "root_cause": "Longest-prefix matching with no check that the rest are arguments, a catch-all help line that counts as a signature, and a continuation that is only flushed by the next line.",
+   "impact": "A renamed or mistyped agent command in the guides would not be noticed. The agent verbs the guides name today are all in the help's own list, so nothing shipped is wrong.",
+   "recommendation": "Leave out signatures with a `<command>` placeholder, and refuse a lower-case word that follows the matched path when that signature takes no argument there. In command_lines, push the joined command as soon as a line without a trailing backslash ends it.",
+   "tradeoffs": "Slightly stricter parsing of the help text.",
+   "verification": "Unit cases for command_paths: `postquay agent bogus --json` must panic, and a continued command followed by a second one must give two lines.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB23-002",
+   "title": "The wake view test cannot tell verified from unverified, or a disabled binding from the notice",
+   "category": "test that cannot fail",
+   "location": "tests/tui_wake.rs:518-552; src/ui.rs view_wake; src/tui.rs:7178",
+   "evidence": "wait_text is a plain substring search of the screen. The view prints ` \u00b7 verified` or ` \u00b7 unverified`, and `verified` is in both. After the disable, the test first waits for the notice `Host wake disabled`, sends `r`, and then waits for `disabled`. The notice already on the screen satisfies that at once.",
+   "reproduction": "By reading: make view_wake always print ` \u00b7 unverified`, or make `r` not refresh the binding. Both assertions still hold.",
+   "root_cause": "The searched words are parts of other text on the same screen.",
+   "impact": "A wrong verified state, or a wake that is still shown as enabled after it was disabled, would pass this test.",
+   "recommendation": "Wait for ` \u00b7 verified` with its separator, and for the binding's own text, for example `host \u00b7 disabled`, after the refresh.",
+   "tradeoffs": "None.",
+   "verification": "Break each state in view_wake for a moment; the test must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB23-003",
+   "title": "Two retention tests look for message text that was never stored",
+   "category": "test that cannot fail",
+   "location": "tests/tui_retention.rs:127-169 and 495; tests/cli_retention.rs:145-164",
+   "evidence": "z_g_c_and_r_are_history_scoped_and_never_render_content asserts that the screen lacks `synthetic body`. seed_remote_journal inserts a profile, a channel, an agent and a membership, but no message, and the string appears nowhere else in the file. a_policy_command_without_a_service_is_reported_without_any_content asserts the same with no service and no journal content.",
+   "reproduction": "Search for `synthetic body` in both files: only the assertions match.",
+   "root_cause": "The sentinel was not seeded.",
+   "impact": "The promise in the first test's name, that these views never show content, is not held by it. Leaking text would pass.",
+   "recommendation": "Seed one message whose subject and body are the sentinels in seed_remote_journal, as the history test in tests/tui.rs does, and check both on every view. Drop the content assertions from the test without a service.",
+   "tradeoffs": "One more seeded row.",
+   "verification": "Render the body in the retention view for a moment; the test must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB23-004",
+   "title": "The test of a session older than the wake does not prove that the session ever asked",
+   "category": "test that can pass vacuously",
+   "location": "tests/wake.rs:918-987",
+   "evidence": "The session's script runs `agent inbox --json >/dev/null 2>&1 || true` in a loop. The test then asserts that nothing was marked or verified. It never checks that one of these calls succeeded, before or after the wake was requested. If each call is refused, the assertions hold for the wrong reason.",
+   "reproduction": "By reading: let the script call a command that always fails. started stays None, session_started stays 0, and the test passes.",
+   "root_cause": "The result of the poll is thrown away, and fixed sleeps of 300 and 750 ms stand in for it.",
+   "impact": "The rule that an earlier session never verifies a later wake could be untested without anybody noticing.",
+   "recommendation": "Let the script append a line to a file after each successful inbox call. After the wake request is recorded, wait until that file has grown by two lines, then assert.",
+   "tradeoffs": "None; it also replaces a sleep.",
+   "verification": "Make the script's command fail; the test must fail.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "TESTB23-005",
+   "title": "Tests of a pending wait only sleep 400 ms and hope that it is pending",
+   "category": "time dependence",
+   "location": "tests/agent_wait.rs:142, 179, 204, 292, 323, 367",
+   "evidence": "spawn_session returns when `session launch` prints its session line. The `agent wait` process starts after that. The tests sleep 400 ms and go on. In wait_returns_a_new_item_with_ids_only a wait that registers after the publish starts from the newer head and would end with a timeout. In the stop, revoke, archive and purge tests, and in a_pending_wait_does_not_block_other_reads, a late wait still gives the expected answer although nothing was pending.",
+   "reproduction": "Delay the start of the wait by more than 400 ms, for example on a loaded CI machine. Not run.",
+   "root_cause": "Nothing observable tells the test that the wait has registered.",
+   "impact": "One test can fail under load, and five can pass without testing a pending wait.",
+   "recommendation": "At least assert a lower bound that shows that the wait was held, or wait for an observable sign of registration. For the first test pass `--after-seq HEAD`, so that either order gives the new item.",
+   "tradeoffs": "A sign of registration may need a small diagnostic count; the lower bound needs none.",
+   "verification": "Add a delay before the wait in the spawned session; the tests must fail clearly or still pass for the right reason.",
+   "severity": "P4",
+   "confidence": "medium",
+   "status": "suspected",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Tests that sign in run again inside a private keyring with their own HOME and XDG folders.",
+  "CI fails when the keyring tools are missing instead of leaving those tests out.",
+  "All 34 names used to run a test again inside the keyring match an existing test.",
+  "Doctor and history tests plant markers before they check that nothing leaks.",
+  "Actions and toolchains are pinned in the workflows."
+ ],
+ "coverage": [
+  {
+   "module": "TESTB22-001",
+   "depth": "full",
+   "note": "Gone: support/leak.rs reads the database and its -wal file; profiles.rs and exit_s09.rs use it and look for the bare code."
+  },
+  {
+   "module": "TESTB22-002",
+   "depth": "full",
+   "note": "Gone: support/skip.rs fails when POSTQUAY_REQUIRE_SECRET_SERVICE is set, preview.yml sets it on Linux, and verify.py prints what did not run."
+  },
+  {
+   "module": "TESTB22-003",
+   "depth": "partial",
+   "note": "The named suites are cfg(unix) now. Whether they pass on macOS was not run."
+  },
+  {
+   "module": "TESTB22-004",
+   "depth": "full",
+   "note": "Gone: attachments.rs asserts that the large send is not finished after the other calls. How much time the copy leaves on a fast machine was not measured."
+  },
+  {
+   "module": "TESTB22-005",
+   "depth": "full",
+   "note": "Gone: scripts/test_host_pilot.py puts only the folder of the stand-ins on PATH, and the stand-ins name their interpreter."
+  },
+  {
+   "module": "TESTB22-006",
+   "depth": "full",
+   "note": "Gone: the expiry test in session.rs uses five seconds and waits past them."
+  },
+  {
+   "module": "TEST-01",
+   "depth": "full",
+   "note": "Gone: verify.py runs the web tests and compares web/dist."
+  },
+  {
+   "module": "TESTA22-01 to TESTA22-05",
+   "depth": "not_read",
+   "note": "Server and web tests; left to the other readers."
+  },
+  {
+   "module": ".github/workflows/preview.yml, release.yml",
+   "depth": "full",
+   "note": "No finding."
+  },
+  {
+   "module": "scripts/verify.py, release.py, sync_agent_skills.py, sprint_workflow.py, host_pilot.py and their test_*.py",
+   "depth": "full",
+   "note": "No finding."
+  },
+  {
+   "module": "tests/test_installer.py, test_release.py, test_pipe_install.py, test_deploy.py, test_preview.py",
+   "depth": "full",
+   "note": "No finding."
+  },
+  {
+   "module": "tests/linux_reboot/test_linux_reboot.py",
+   "depth": "full",
+   "note": "Opt-in. The guest files (init, snapshot.c) were not read."
+  },
+  {
+   "module": "tests/guide.rs, skills.rs, cli_retention.rs",
+   "depth": "full",
+   "note": "TESTB23-001, TESTB23-003."
+  },
+  {
+   "module": "tests/support/agent.rs, host.rs, leak.rs, mod.rs, server.rs, skip.rs, terminal.rs",
+   "depth": "full",
+   "note": "No finding."
+  },
+  {
+   "module": "tests/doctor.rs",
+   "depth": "full",
+   "note": "No finding."
+  },
+  {
+   "module": "tests/onboard.rs",
+   "depth": "partial",
+   "note": "All but the first 19 lines."
+  },
+  {
+   "module": "tests/support/proxy.rs, tests/agent_wait.rs, agent_contract.rs, session.rs, lifecycle.rs, tui.rs, tui_retention.rs, tui_wake.rs",
+   "depth": "partial",
+   "note": "Most of each. TESTB23-002, -003, -005."
+  },
+  {
+   "module": "tests/attachments.rs, queue.rs, wake.rs, credential_store.rs, cli.rs, detach.rs, release.rs",
+   "depth": "partial",
+   "note": "Several hundred lines of each. TESTB23-004."
+  },
+  {
+   "module": "tests/profiles.rs, cli_lifecycle.rs, purge_job.rs, exit_s09.rs, retirement_convergence.rs, tui_coordination.rs, service.rs, threads.rs",
+   "depth": "skimmed",
+   "note": "Only the parts around the earlier fixes, sign-in and single assertions."
+  },
+  {
+   "module": "tests/attribution, auth, backup, claims, coordination, deploy, exit_s07, exit_s08, exit_s10, exit_s11, installer, journal_schema, leave, legacy_*, lifecycle_admin, local_trim, native_macos, operational_drills, release_reproduction, restore_regression, retention_*, self_update, sync, transitions, trim_job, tui_lifecycle, web (.rs)",
+   "depth": "not_read",
+   "note": "Searched for names and patterns only."
+  },
+  {
+   "module": "tests/server*.rs",
+   "depth": "not_read",
+   "note": "Taken to belong to the other readers of this area."
+  },
+  {
+   "module": "src/supervisor.rs, self_update.rs, client/credential.rs, ui.rs, tui.rs, doctor.rs, cli.rs",
+   "depth": "skimmed",
+   "note": "Only to follow calls. The uninstall tests leave HOME as it is, but uninstall_for_install removes a login unit only if it starts a program in the given install folder, so a real one is safe."
+  }
+ ],
+ "checks_run": [
+  "Read-only searches and reading with grep, sed and cat.",
+  "A read-only Python script compared the names of tests that run themselves again with the existing tests: 34 of 34 match.",
+  "A read-only Python script looked for guide blocks in which a command follows a continued one: one found.",
+  "The report was parsed as JSON and its keys were compared with the schema."
+ ],
+ "limitations": [
+  "No build, test, network, git, docker or process command was run, as the brief requires. All reproductions are by reading.",
+  "The brief did not list the files of this part, so files on the client side were taken first; many were not read, see coverage.",
+  "TESTB23-005 was not reproduced."
+ ],
+ "release_blockers": []
+}

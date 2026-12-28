@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link } from '@/components/link'
 import { Button } from '@/components/ui/button'
 import { Page } from '@/components/layout'
@@ -294,9 +294,15 @@ function ChannelView({
   useEffect(() => {
     if (reading === wasReading.current) return
     wasReading.current = reading
-    if (reading) pane.current?.focus()
-    else pressed.current?.focus()
+    if (reading) {
+      pane.current?.focus({ preventScroll: true })
+      pane.current?.scrollIntoView({ block: 'start' })
+    } else pressed.current?.focus()
   }, [reading])
+  // Each conversation is read from its beginning.
+  useLayoutEffect(() => {
+    if (pane.current) pane.current.scrollTop = 0
+  }, [thread?.id])
   const agents = (detail.data?.agents ?? [])
     .filter((agent) => agent.state === 'active')
     .map((agent) => `${agent.name} (${agent.person})`)

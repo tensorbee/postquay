@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import type { Me } from '@/lib/api'
 import { useTitle } from '@/lib/router'
 import { cn } from '@/lib/utils'
@@ -58,6 +58,11 @@ export function Frame({
   banner?: ReactNode
   children: ReactNode
 }) {
+  // Every page is read from its beginning.
+  const main = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (main.current) main.current.scrollTop = 0
+  }, [path])
   return (
     <div className="flex min-h-dvh flex-col md:h-dvh md:flex-row">
       <header className="on-ink flex shrink-0 flex-col gap-4 bg-ink p-4 text-white md:w-56 md:gap-8 md:p-6">
@@ -87,7 +92,9 @@ export function Frame({
       </header>
       <div className="flex min-w-0 flex-1 flex-col md:overflow-hidden">
         {banner}
-        <main className="min-h-0 flex-1 md:overflow-y-auto">{children}</main>
+        <main ref={main} className="min-h-0 flex-1 md:overflow-y-auto">
+          {children}
+        </main>
       </div>
     </div>
   )

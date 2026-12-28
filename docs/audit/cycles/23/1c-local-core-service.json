@@ -1,0 +1,156 @@
+{
+ "summary": "Lines 4117-13034 of src/service.rs were read in full and followed into the modules they call. One defect needs a change: a late event of the legacy adapter reopens a publication that a detach closed. The earlier fixes checked in this part hold in the code.",
+ "findings": [
+  {
+   "id": "LC23C-01",
+   "title": "A publication that detach closed goes back to waiting, blocks an import and can be written to the next share",
+   "category": "Messaging integrity and durability",
+   "location": "src/service.rs:9655-9668 (apply_legacy_events, Event::PublishFailed) with src/service.rs:7322-7378 (legacy_detach); src/legacy/adapter.rs:1192-1262 (process_publishes)",
+   "evidence": "legacy_detach stops the adapter, then sets every 'pending' or 'held' legacy_publish row to 'failed' with last_error 'detached' and deletes the attachment. It does not apply or drop the events the adapter sent before it stopped. The next pass of daemon_loop calls apply_legacy_events (src/service.rs:704), and its PublishFailed arm runs UPDATE legacy_publish SET state = 'pending' ... WHERE channel_id = ?1 AND message_id = ?2, with no condition on the present state and no check that the channel is still attached. LegacyRuntime::ask even moves waiting events to `kept` during the stop, so they are certain to be applied later. docs/legacy-protocol.md:213 promises that detach marks pending and held publications failed with class 'detached'.",
+   "reproduction": "By reading, not run. 1. Attach a local channel to share A and start it. 2. Make our role directory unwritable or fill the disk, while the share stays readable: probe() passes, create_temporary fails, and process_publishes sends PublishFailed{permanent:false} at every poll interval (1 s by default). 3. Send a message; its row is 'pending'. 4. Run `postquay legacy detach`. If an attempt fails while the service waits for its next call, or while stop_channel waits for the adapter thread, that event is still unread when detach marks the row failed. 5. The next loop pass sets the row back to 'pending' with last_error 'io_error'. 6. `legacy import` into that channel is now refused with legacy_not_isolated, reason pending_work (src/service.rs:9331 and the check in legacy_import). 7. Or attach the channel to share B and start it: legacy_attach does not look at pending publications, and pending_publish_jobs selects the row, so the message written for share A is published to share B.",
+   "root_cause": "Adapter events carry no identity of the attachment they belong to, and the service applies them without looking at the present state, also after a command has ended that attachment.",
+   "impact": "A message that detach reported as closed is waiting again. With another share it reaches a peer it was not written for. Without one, an import stays refused, and only another attach and detach clears it. It needs an unlucky moment, but a share that cannot be written is a likely reason to detach, and it then produces such an event every second.",
+   "recommendation": "Apply a PublishFailed only to a row that is still 'pending' and only while the channel has an attachment, for example AND state = 'pending' AND EXISTS(SELECT 1 FROM legacy_attachments WHERE channel_id = ?1). Keep Published unconditional, because the message is on the share. An event from before a detach that arrives after a quick new attachment would need the share ID in the event as well; closing the rows as 'failed' already covers it through the state condition.",
+   "tradeoffs": "None of note. A late permanent failure after a detach would keep the class 'detached' instead of its own.",
+   "verification": "A service test with an attached channel and one pending publication: queue Event::PublishFailed{permanent:false}, run legacy_detach, then apply_legacy_events, and expect state 'failed' and last_error 'detached'. It fails on the present code.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Upload progress is stored at each step, and a failed journal write keeps the message and its files instead of failing it.",
+  "A hydration result is written in the same transaction that checks that the channel and message are still there.",
+  "Refusals for a full service come before any worker or file work starts.",
+  "Shutdown records unanswered sends as uncertain and answers every caller that waits."
+ ],
+ "coverage": [
+  {
+   "module": "src/service.rs:4117-13034",
+   "depth": "full",
+   "note": "Read completely: hydrations, waits, uploads, checksums, dispatch, legacy adapter, import and cutover steps, wake after delivery, remote commands, history commands and the local policy."
+  },
+  {
+   "module": "src/service.rs:652-1425",
+   "depth": "full",
+   "note": "Read to follow the calls: daemon_loop, shutdown and give_up."
+  },
+  {
+   "module": "src/service.rs:13035-13130 and 16600-16800",
+   "depth": "partial",
+   "note": "Only history helpers and the answer to a publish."
+  },
+  {
+   "module": "src/service.rs, everything else",
+   "depth": "not_read",
+   "note": "Belongs to other passes; some tests were read, see below."
+  },
+  {
+   "module": "src/messages.rs",
+   "depth": "partial",
+   "note": "Outbox state changes, expiry, doubt, upload queries, readability of a thread. The rest was not read."
+  },
+  {
+   "module": "src/legacy/adapter.rs",
+   "depth": "partial",
+   "note": "Runtime, thread loop, commands, scan, publications, pending jobs, share_in_use, messages_on_share."
+  },
+  {
+   "module": "src/legacy/cutover.rs",
+   "depth": "partial",
+   "note": "freeze_attachment, complete_delta, record_parity, close_on_detach, reconcile_startup."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Ordering and bounds of the plan, channel_is_importable, start of commit_chunk."
+  },
+  {
+   "module": "src/server/messages.rs",
+   "depth": "partial",
+   "note": "Publish up to the lease check, to see that a stored receipt is answered before most refusals."
+  },
+  {
+   "module": "src/bindings.rs, src/spool.rs, src/file_io.rs, src/wake.rs, src/workers.rs, src/attachments.rs",
+   "depth": "partial",
+   "note": "Only the functions called from the assigned lines."
+  },
+  {
+   "module": "src/journal.rs, src/domain.rs, src/contract.rs, src/ipc/, src/retention.rs",
+   "depth": "not_read",
+   "note": "Other passes; only single lines found by search."
+  },
+  {
+   "module": "LC-003",
+   "depth": "full",
+   "note": "A lost sign-in ends the upload and keeps its row, progress and files; poll also stops when the profile is reauth_required or locked. The test asserts all three."
+  },
+  {
+   "module": "LC-004",
+   "depth": "partial",
+   "note": "Checksums come from the file pool through PendingChecksums; the command runs again with the results. Test not read."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "held_reason is checked before other refusals, and an unknown upload is reserved again once. Test not read."
+  },
+  {
+   "module": "LC20-01",
+   "depth": "full",
+   "note": "history_retrieve refuses a detached channel before the request; the test covers that. The second check, when the answer arrives, is outside the lines read."
+  },
+  {
+   "module": "LC20B-02",
+   "depth": "full",
+   "note": "Policy, preview and apply use share_in_use; a policy that is left pauses and can be switched off. The test covers the policy."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "full",
+   "note": "A refused or unanswered send in doubt becomes uncertain and asks for its receipt; an upload does the same when its attempts run out. The test covers both values of the doubt."
+  },
+  {
+   "module": "LC21B-01",
+   "depth": "partial",
+   "note": "messages_on_share compares the share ID. Published after a detach stores no share ID, which errs on the safe side. Test not read."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "changes_the_server covers duty, override, rename, assignment and device label. The settling by receipt in src/workers.rs was not read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "full",
+   "note": "mark_unanswered and doubt_operation turn queue_expired into uncertain, and give_up calls the second for a queue pass. The test calls the message functions directly, not give_up."
+  },
+  {
+   "module": "LC22C-02",
+   "depth": "full",
+   "note": "complete_delta runs when nothing more is left, whatever is unresolved; activation asks for the exact count. The test reaches parity_ok."
+  },
+  {
+   "module": "LC19-01",
+   "depth": "partial",
+   "note": "All legacy commands in the lines read use resolve_legacy_channel. Tests not read."
+  },
+  {
+   "module": "LC18-01, LC19-02",
+   "depth": "partial",
+   "note": "The IDs in the commands read pass through standard_id or a parsed UUID. Tests not read."
+  }
+ ],
+ "checks_run": [
+  "Reading and searching the source, the tests named in coverage, docs/legacy-protocol.md, docs/agents.md and review-context/findings.md. No build and no test was run."
+ ],
+ "limitations": [
+  "The finding was traced in code and not reproduced by running it.",
+  "Where coverage says that a test was not read, whether it can fail was not judged.",
+  "review-context/changes.diff, evidence.md, baseline.md and coverage.md were not read.",
+  "Performance was not measured."
+ ],
+ "release_blockers": []
+}

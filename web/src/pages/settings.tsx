@@ -6,7 +6,7 @@ import { useRecentSignIn } from '@/components/recent-sign-in'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
-import { api, useAction, useData, type Me, type ServerState } from '@/lib/api'
+import { api, SIGNED_OUT, useAction, useData, type Me, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, type CreateOptions } from '@/lib/passkeys'
 import { ago, clock, day } from '@/lib/utils'
 
@@ -60,7 +60,7 @@ export function Settings({
           onClick={() =>
             void leave.run(async () => {
               await api('POST', '/sign-out')
-              await onChanged()
+              window.dispatchEvent(new Event(SIGNED_OUT))
             })
           }
         >

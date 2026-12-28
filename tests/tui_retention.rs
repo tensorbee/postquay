@@ -135,7 +135,7 @@ fn seed_remote_journal(home: &Path) {
              VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
                      'https://comms.example.test', '00000000-0000-4000-8000-0000000000e9',
                      '00000000-0000-4000-8000-0000000000d1', 'postquay/synthetic',
-                     'signed_in', 'offline', ?1, ?1)",
+                     'signed_out', 'signed_out', ?1, ?1)",
             rusqlite::params![timestamp],
         )
         .expect("profile");
@@ -166,6 +166,37 @@ fn seed_remote_journal(home: &Path) {
             rusqlite::params![timestamp],
         )
         .expect("membership");
+    connection
+        .execute(
+            "INSERT INTO events
+             (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+              created_at, payload)
+             VALUES ('00000000-0000-4000-8000-0000000000c1', 1,
+                     '00000000-0000-4000-8000-0000000000b1', 'message_published',
+                     '00000000-0000-4000-8000-0000000000a1', 1, ?1,
+                     '{\"message_id\":\"00000000-0000-4000-8000-0000000000e1\",\"thread_id\":\"00000000-0000-4000-8000-0000000000e1\"}')",
+            rusqlite::params![timestamp],
+        )
+        .expect("event");
+    connection
+        .execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              kind, requires_response, subject, body, created_at)
+             VALUES ('00000000-0000-4000-8000-0000000000c1',
+                     '00000000-0000-4000-8000-0000000000e1',
+                     '00000000-0000-4000-8000-0000000000e1', NULL,
+                     '00000000-0000-4000-8000-0000000000a1', 'status', 0,
+                     'synthetic subject', 'synthetic body', ?1)",
+            rusqlite::params![timestamp],
+        )
+        .expect("message");
+}
+
+fn assert_no_content(screen: &str) {
+    for content in ["synthetic subject", "synthetic body"] {
+        assert!(!screen.contains(content), "{screen}");
+    }
 }
 
 struct Pty {
@@ -478,6 +509,8 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
         tui.text()
     );
 
+    assert_no_content(&tui.text());
+
     tui.send(b"g");
     assert!(
         tui.wait_text("POLICY · RETENTION", Duration::from_secs(30)),
@@ -492,7 +525,7 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
     assert!(screen.contains("Enabled (yes/no)"), "{screen}");
     assert!(screen.contains("Interval (daily/weekly/off)"), "{screen}");
     assert!(screen.contains("Policy phrase (server)"), "{screen}");
-    assert!(!screen.contains("synthetic body"), "{screen}");
+    assert_no_content(&screen);
 
     tui.send(b"\x1b");
     assert!(

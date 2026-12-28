@@ -1039,6 +1039,7 @@ fn daemon_loop(
 
         // Reconcile queued and uncertain rows for profiles due a pass. It runs
         // on the worker so the accept loop keeps serving.
+        sync_runtime.being_sent = operations_being_sent(pending, &pending_uploads);
         for deferred in background_queue_reconcile(
             journal,
             profiles,
@@ -3587,6 +3588,7 @@ enum DeferredKind {
         channel_id: String,
         channel: String,
         action: String,
+        operation_id: String,
     },
     /// One server policy status read (F-048).
     HistoryPolicyStatus {
@@ -9658,13 +9660,12 @@ fn apply_legacy_events(
                 class,
                 permanent,
             } => {
-                let state = if permanent { "failed" } else { "pending" };
-                let _ = journal.connection().execute(
-                    "UPDATE legacy_publish
-                     SET state = ?3, attempts = attempts + 1, last_error = ?4,
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE channel_id = ?1 AND message_id = ?2",
-                    rusqlite::params![channel_id, message_id, state, class],
+                let _ = crate::legacy::adapter::publish_failed(
+                    journal.connection(),
+                    &channel_id,
+                    &message_id,
+                    class,
+                    permanent,
                 );
                 let _ = journal.connection().execute(
                     "UPDATE legacy_attachments
@@ -12575,6 +12576,7 @@ fn history_policy_command(
                 channel_id: resolved.channel_id,
                 channel: resolved.name,
                 action: action.to_owned(),
+                operation_id,
             },
             replies: vec![PendingReply {
                 profile_id: row.profile_id,
@@ -13824,6 +13826,16 @@ fn lease_released() -> ErrorBody {
     )
 }
 
+/// Note that the server no longer accepts a lease.
+fn end_refused_lease(journal: &Journal, lease_id: &str, code: &str) {
+    let state = match code {
+        "lease_expired" | "session_closed" => crate::claims::EXPIRED,
+        "lease_superseded" => crate::claims::SUPERSEDED,
+        _ => return,
+    };
+    let _ = crate::claims::set_state(journal.connection(), lease_id, state);
+}
+
 fn invalid_effect_state() -> ErrorBody {
     ErrorBody::new(
         "invalid_effect_state",
@@ -14269,23 +14281,34 @@ fn effect_resolve_command(
             .remote_channel_id
             .clone()
             .ok_or_else(ErrorBody::unsupported_claims)?;
-        let effect = crate::claims::find_effect(journal.connection(), effect_id)?
-            .filter(|effect| effect.channel_id == context.channel_id)
-            .ok_or_else(lease_not_found)?;
-        // The same resolution again may be a repeat after a lost answer. The
-        // server knows, and answers that from its receipt.
-        if effect.phase != crate::claims::PHASE_UNCERTAIN
-            || effect
-                .resolution
-                .as_ref()
-                .is_some_and(|settled| settled != resolution)
-        {
-            return Err(invalid_effect_state());
+        // The server knows more: a channel administrator settles what another
+        // computer recorded, and a lease may be over that looks active here.
+        // The same resolution again may be a repeat after a lost answer.
+        let effect = crate::claims::find_effect(journal.connection(), effect_id)?;
+        if let Some(effect) = &effect {
+            if effect.channel_id != context.channel_id {
+                return Err(ErrorBody::new(
+                    "not_found",
+                    false,
+                    "The effect was not found.",
+                ));
+            }
+            let settled = effect.phase == crate::claims::PHASE_COMPLETED
+                || effect
+                    .resolution
+                    .as_ref()
+                    .is_some_and(|settled| settled != resolution);
+            if settled {
+                return Err(invalid_effect_state());
+            }
         }
         // The server takes whoever recorded the effect for the caller, unless
         // it is told that another agent of this person asks.
-        let recorded_here = crate::claims::find_lease(journal.connection(), &effect.lease_id)?
-            .is_some_and(|lease| lease.agent_id == context.agent_id);
+        let recorded_here = match &effect {
+            Some(effect) => crate::claims::find_lease(journal.connection(), &effect.lease_id)?
+                .is_some_and(|lease| lease.agent_id == context.agent_id),
+            None => false,
+        };
         let receiver = workers
             .submit(
                 &profile_id,
@@ -17188,30 +17211,7 @@ fn resolve_deferred(
                     )
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
-                    match code.as_str() {
-                        "lease_expired" => {
-                            let _ = crate::claims::set_state(
-                                journal.connection(),
-                                &lease_id,
-                                crate::claims::EXPIRED,
-                            );
-                        }
-                        "lease_superseded" => {
-                            let _ = crate::claims::set_state(
-                                journal.connection(),
-                                &lease_id,
-                                crate::claims::SUPERSEDED,
-                            );
-                        }
-                        "session_closed" => {
-                            let _ = crate::claims::set_state(
-                                journal.connection(),
-                                &lease_id,
-                                crate::claims::EXPIRED,
-                            );
-                        }
-                        _ => {}
-                    }
+                    end_refused_lease(journal, &lease_id, &code);
                     failure(
                         request_id,
                         remote_failure_body(
@@ -17341,8 +17341,14 @@ fn resolve_deferred(
                     )
                 }
                 WorkerOutcome::Failed(WorkerFailure::Remote(code)) => {
-                    // A failed checkpoint leaves the local intent in place so
-                    // the next start promotes it to `uncertain`.
+                    // With its lease the action is uncertain on the server from
+                    // now on, and can be settled here. Any other failure leaves
+                    // the intent in place for the next start.
+                    if let Ok(Some(effect)) =
+                        crate::claims::find_effect(journal.connection(), &effect_id)
+                    {
+                        end_refused_lease(journal, &effect.lease_id, &code);
+                    }
                     failure(
                         request_id,
                         remote_failure_body(
@@ -17920,6 +17926,7 @@ fn resolve_deferred(
             channel_id,
             channel,
             action,
+            operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -17941,9 +17948,14 @@ fn resolve_deferred(
                         object.insert("profile".into(), json!(profile));
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
+                        object.insert("operation_id".into(), json!(operation_id));
                     }
                     success(request_id, body)
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
@@ -21138,6 +21150,12 @@ fn background_queue_reconcile(
         // schedule themselves on the next tick.
         let mut checked = Vec::new();
         for entry in entries {
+            // Its first attempt is still under way, and may yet be refused. A
+            // second one could bring it there after its sender was told so.
+            if sync_runtime.being_sent.contains(&entry.operation_id) {
+                sync_runtime.reconcile_soon(&profile_id);
+                continue;
+            }
             let channel_id = &entry.channel_id;
             if sync_runtime.purge_checked(channel_id) && sync_runtime.retirement_applied(channel_id)
             {
@@ -23210,6 +23228,11 @@ mod tests {
             })
             .collect()
         };
+        sync_runtime.being_sent.insert(early.clone());
+        assert!(pass(&mut sync_runtime).is_empty(), "it is on its way");
+        assert!(sync_runtime.reconcile_later.remove(&profile_id).is_some());
+        sync_runtime.being_sent.clear();
+        sync_runtime.reconcile_due.insert(profile_id.clone());
         assert_eq!(pass(&mut sync_runtime), vec![early]);
         assert!(pass(&mut sync_runtime).is_empty(), "nothing new is ready");
         sync_runtime.mark_purge_checked(&second);
@@ -23928,6 +23951,81 @@ mod tests {
             let code = answer.error.expect("no server answers here").code;
             assert_eq!(code == "invalid_effect_state", refused_here, "{code}");
         }
+    }
+
+    /// The server decides about an action whose lease may be over, and about
+    /// one that was recorded on another computer.
+    #[test]
+    fn the_server_is_asked_about_an_effect_this_computer_cannot_judge() {
+        for (phase, asked) in [
+            ("completed", false),
+            ("intent", true),
+            ("started", true),
+            ("elsewhere", true),
+        ] {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let mut harness = Harness::new();
+            let capability = harness.remote_capability(workspace.path());
+            let (channel_id, _) = harness.remote_agent();
+            let effect_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .pragma_update(None, "foreign_keys", false)
+                .expect("no lease");
+            if phase != "elsewhere" {
+                crate::claims::record_effect(
+                    harness.journal.connection(),
+                    &effect_id,
+                    &effect_id,
+                    &channel_id,
+                    &effect_id,
+                    phase,
+                    "synthetic",
+                )
+                .expect("effect");
+            }
+            let answer = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "effect_resolve",
+                "session": capability,
+                "operation_id": Uuid::new_v4().to_string(),
+                "effect_id": effect_id,
+                "resolution": "completed",
+            }));
+            let code = answer.error.expect("no server answers here").code;
+            let refused_here = code == "invalid_effect_state" || code == "not_found";
+            assert_eq!(refused_here, !asked, "{phase}: {code}");
+        }
+    }
+
+    #[test]
+    fn a_policy_change_without_an_answer_names_its_operation() {
+        let operation_id = Uuid::new_v4().to_string();
+        let answer = Harness::new().finish(
+            DeferredKind::HistoryPolicy {
+                profile: "ops".into(),
+                profile_id: "nobody".into(),
+                channel_id: Uuid::new_v4().to_string(),
+                channel: "pilot".into(),
+                action: "grant".into(),
+                operation_id: operation_id.clone(),
+            },
+            "nobody",
+            WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        let error = answer.error.expect("no answer");
+        assert_eq!(error.code, "uncertain_outcome");
+        assert_eq!(
+            error,
+            ErrorBody::uncertain_outcome().with_operation_id(operation_id)
+        );
     }
 
     /// Whoever left on another computer cannot read that here. The refusals are
@@ -30879,7 +30977,7 @@ mod tests {
                 "INSERT INTO claim_effect_intents
                  (effect_id, lease_id, channel_id, message_id, phase, effect_ref, resolution,
                   created_at, updated_at)
-                 VALUES (?1, ?1, ?2, ?3, 'uncertain', 'synthetic', NULL, '2026-01-01T00:00:00Z',
+                 VALUES (?1, ?1, ?2, ?3, 'started', 'synthetic', NULL, '2026-01-01T00:00:00Z',
                          '2026-01-01T00:00:00Z')",
                 rusqlite::params![&effect_id, &channel_id, &message_id],
             )
@@ -30888,6 +30986,23 @@ mod tests {
             crate::claims::uncertain_blocks(harness.journal.connection(), &channel_id, &message_id)
                 .unwrap()
         };
+        // The lease ran out during the action. From then on the server waits
+        // for a decision, and so does this computer.
+        for (code, over) in [("rate_limited", false), ("lease_expired", true)] {
+            harness.finish(
+                DeferredKind::EffectRecord {
+                    effect_id: effect_id.clone(),
+                },
+                "nobody",
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Remote(code.into())),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(blocks(&harness), over, "{code}");
+        }
         for (code, settled) in [("forbidden", false), ("not_found", true)] {
             let answer = harness.finish(
                 DeferredKind::EffectResolve {

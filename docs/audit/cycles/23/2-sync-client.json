@@ -1,0 +1,567 @@
+{
+ "summary": "Nothing was found in the client side of remote messaging that still needs a change. The fixes of cycles 21 and 22 that touch this area hold when read, and the regression tests read for them assert the behaviour that was wrong. This rests on reading alone: nothing was built or run, and parts of src/service.rs were not read.",
+ "findings": [],
+ "strengths": [
+  "Only the service thread writes the journal; workers, file jobs and the wake thread answer through channels.",
+  "A send whose outcome is unknown keeps that doubt when it is held, set aside, expired, exported or discarded, and its receipt is asked for before anything is sent again.",
+  "Renewing a credential is serialised for all threads of a profile, and late reports of an older sign-in are dropped.",
+  "Purge and retirement checks come before any replay.",
+  "Work of the service is limited in total and per profile, so one silent server leaves places for the others.",
+  "Launched programs run in their own process group and are asked to end before they are killed."
+ ],
+ "coverage": [
+  {
+   "module": "src/workers.rs",
+   "depth": "partial",
+   "note": "Production code (lines 1-5048) read apart from roughly lines 2700-2755, which were only seen in part. Of the tests, only the one for LC21C-01 was read."
+  },
+  {
+   "module": "src/sync.rs",
+   "depth": "partial",
+   "note": "Lines 380-2992 read. The type definitions in lines 1-379 were not read, apart from single hits of a search. Tests not read."
+  },
+  {
+   "module": "src/sync_quarantine.rs",
+   "depth": "full",
+   "note": "Production code read; tests not read."
+  },
+  {
+   "module": "src/client/mod.rs, src/client/credential.rs, src/client/ws.rs",
+   "depth": "full",
+   "note": "Production code read; tests not read. A 403 at the WebSocket upgrade ends the sign-in after one renewal, also when a device in between sent it and not our server. docs/system.md states this rule for 401 and 403, so it is not reported as a defect."
+  },
+  {
+   "module": "src/client/http.rs",
+   "depth": "partial",
+   "note": "Lines 1-260, 845-1066, 1213-1345 and 1693-1763 read. The remaining route wrappers were looked at by signature only."
+  },
+  {
+   "module": "src/profiles.rs",
+   "depth": "full",
+   "note": "Production code (1-582) read; tests not read."
+  },
+  {
+   "module": "src/snapshot.rs",
+   "depth": "full",
+   "note": "Production code (1-1353) read; tests not read. The time a snapshot takes was not measured."
+  },
+  {
+   "module": "src/attachments.rs",
+   "depth": "full",
+   "note": "Production code (1-842) read; tests not read."
+  },
+  {
+   "module": "src/wake.rs",
+   "depth": "full",
+   "note": "Production code (1-1691) read; tests not read. The Windows branches were read but Windows is not supported in this release."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Read: the main loop up to the wait for a call, the scheduling of background work, uploads, downloads, the login, send, reply, resolve, detach and queue commands, most of the handling of worker answers, worker events and status changes. Not read: many other operator commands, parts of the answer handling between lines 16330 and 18390 (among them history retrieval), and the tests apart from three."
+  },
+  {
+   "module": "src/messages.rs, src/bindings.rs",
+   "depth": "partial",
+   "note": "messages.rs: the outbox, held draft, quarantine, discard, resubmit and receipt functions. bindings.rs: detach, bind and the session targets. The rest was not read."
+  },
+  {
+   "module": "src/server",
+   "depth": "partial",
+   "note": "Only searched to check what the client relies on: which errors carry 403 and which carry details."
+  },
+  {
+   "module": "SC22-001",
+   "depth": "partial",
+   "note": "Verified by reading. sync_quarantine.rs copies the mark when it sets a row aside and marks an uncertain one; discard reads it before it deletes. a_discard_of_a_message_set_aside_says_that_it_may_have_arrived covers queued, uncertain and held rows and would fail without the copy."
+  },
+  {
+   "module": "LC22-01",
+   "depth": "partial",
+   "note": "Verified by reading. Same cause and fix as SC22-001; same test read."
+  },
+  {
+   "module": "LC22C-03",
+   "depth": "partial",
+   "note": "Verified by reading. Same cause and fix as SC22-001; same test read."
+  },
+  {
+   "module": "LC22D-01",
+   "depth": "partial",
+   "note": "Verified by reading. Same cause and fix as SC22-001; same test read."
+  },
+  {
+   "module": "LC22C-01",
+   "depth": "partial",
+   "note": "Verified by reading. mark_unanswered and doubt_operation also turn a queue_expired row into uncertain, and such an entry is only asked about. a_message_that_expired_on_its_way_is_asked_about asserts both and that there is no replay."
+  },
+  {
+   "module": "LC22B-01",
+   "depth": "partial",
+   "note": "Verified by reading. The detach keeps the state purged and its reason. a_purged_channel_stays_purged_after_a_detach_and_a_stop goes through detach, stop and reattach and asserts state, reason and refusal."
+  },
+  {
+   "module": "LC22B-02",
+   "depth": "partial",
+   "note": "Verified by reading. The detach counts doubted rows inside the transaction before it discards them; the export carries the mark. a_quarantined_send_is_exported_and_discarded_with_the_channel asserts the count and the exported mark."
+  },
+  {
+   "module": "LC21C-01",
+   "depth": "partial",
+   "note": "Verified by reading. Duty creation and override are settled through mutation_with_recovery. a_dropped_override_or_duty_is_settled_from_its_receipt covers both, with and without a receipt; a_change_that_timed_out_says_that_it_may_have_happened covers the timeout."
+  },
+  {
+   "module": "LC21-01",
+   "depth": "partial",
+   "note": "Verified by reading. mark_refused keeps a doubted row uncertain, and a broken upload marks it unanswered. a_send_the_last_run_may_have_made_is_not_given_up compares a doubted row with one that is not."
+  },
+  {
+   "module": "ARCH20-001",
+   "depth": "partial",
+   "note": "Verified by reading. The effect resolution sends the agent. an_agent_does_not_resolve_what_its_sibling_recorded asserts the refusal for a sibling and a stranger and success for the recorder."
+  },
+  {
+   "module": "LC-001",
+   "depth": "partial",
+   "note": "Verified by reading. Pause and resume both leave out purged, revoked, archived, detached and provisioning channels, and reopening touches only locked or reauth_required ones."
+  },
+  {
+   "module": "SYNC-003",
+   "depth": "partial",
+   "note": "Verified by reading. remote_session_target and running_remote_targets both require origin remote_self."
+  },
+  {
+   "module": "PQ-018",
+   "depth": "partial",
+   "note": "Verified by reading. The loop waits with IDLE_POLL when nothing is in progress, and resting uploads do not count as work. The wake-up rate was not measured."
+  },
+  {
+   "module": "SC2-007",
+   "depth": "partial",
+   "note": "Verified by reading. The wake thread parks when nothing runs or waits, and submit, cancel and stop unpark it."
+  },
+  {
+   "module": "SC3-007",
+   "depth": "partial",
+   "note": "Verified by reading. stop_closed looks every second at each busy binding, and a missing binding is stopped too."
+  },
+  {
+   "module": "SC5-007",
+   "depth": "partial",
+   "note": "Verified by reading. After its launcher ended, an entry stays until its process group is empty and is ended at the same limit."
+  },
+  {
+   "module": "SC15-002",
+   "depth": "partial",
+   "note": "Verified by reading. At most 50 agents of a channel; enforce_wire_budget then shortens list after list."
+  },
+  {
+   "module": "SC18-001",
+   "depth": "partial",
+   "note": "Verified by reading. The snapshot carries the reason of a removal in removed."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "Verified by reading. The client accepts pages of up to 1 MiB; only the client side was looked at."
+  },
+  {
+   "module": "LC21-02",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC20-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC18-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC18-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC17-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC17-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC17-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "ARCH18-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC16-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC15-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC13-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC12-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC11-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC10-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC10-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC10-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC9-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC9-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC9-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC9-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC8-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC8-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC8-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC8-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC7-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-005",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC6-006",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-005",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC5-006",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC4-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC4-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC4-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC4-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-005",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-006",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-008",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC3-009",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-001",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-003",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-005",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC2-006",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-002",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-006",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-007",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-009",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-010",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-011",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-013",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SYNC-014",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "PQ-004",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "PQ-017",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "PQ-022",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "PQ-024",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "The fix is present in the current code and the described cause is gone, as far as reading shows. The body of its regression test was not read."
+  },
+  {
+   "module": "SC11-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "SC13-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "LC5-01",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "CLI10-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "CLI10-002",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "CLI15-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "CLI21-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  },
+  {
+   "module": "CLI22-001",
+   "depth": "not_read",
+   "note": "Not verified in this pass beyond its row in the findings table."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, grep, cat, wc and ls.",
+  "Read the bodies of nine regression tests of cycles 20 to 22.",
+  "Searched src and tests for the test names given in the rows of the findings table for this area and some neighbours. Three did not match a Rust function: two are shortened in the table and exist under longer names, the third is a Python test that exists.",
+  "Parsed this report as JSON and checked its fields against the required ones of the schema."
+ ],
+ "limitations": [
+  "No build, test, server, network, git or docker was used, so no fix was confirmed by running it and no test was seen to fail without its fix.",
+  "Most regression tests were not opened; that they exist was checked by name only.",
+  "Parts of src/service.rs, src/sync.rs (types), src/client/http.rs, src/messages.rs and src/bindings.rs were not read; see coverage.",
+  "Races, load, memory and timing were judged from the code, not measured."
+ ],
+ "release_blockers": []
+}

@@ -923,12 +923,14 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
 
     // A manual session is approved before the wake and keeps polling `inbox`.
     let stop = harness.home.join("poll.stop");
+    let answered = harness.home.join("poll.answered");
     let script = harness.home.join("poll.sh");
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do\n  '{pq}' agent inbox --json >/dev/null 2>&1 || true\n  sleep 0.1\ndone\n",
+            "#!/bin/sh\nwhile [ ! -f '{stop}' ]; do\n  '{pq}' agent inbox --json >/dev/null 2>&1 && echo ok >> '{answered}'\n  sleep 0.1\ndone\n",
             stop = stop.display(),
+            answered = answered.display(),
             pq = env!("CARGO_BIN_EXE_postquay"),
         ),
     )
@@ -955,7 +957,9 @@ fn a_session_started_before_the_wake_never_marks_or_verifies_it() {
     });
     // The session keeps calling inbox after the request, but it was issued
     // before the wake, so it can neither mark nor verify it (S9-R3).
-    sleep(Duration::from_millis(750));
+    let calls = || fs::read_to_string(&answered).map_or(0, |text| text.lines().count());
+    let before = calls();
+    harness.wait_for("two more answered calls", || calls() >= before + 2);
     let record = harness.record(&message);
     assert!(
         record.started.is_none(),

@@ -137,6 +137,23 @@ fn read_body_with_limit(response: ureq::Response, maximum: usize) -> Result<Valu
     serde_json::from_slice(&buffer).map_err(|_| ClientError::InvalidResponse)
 }
 
+/// An answer that is not a success. One from a proxy may be a page for people,
+/// which says as much as an empty one: its status counts.
+fn refusal(
+    status: u16,
+    response: ureq::Response,
+    maximum: usize,
+) -> Result<HttpResponse, ClientError> {
+    Ok(HttpResponse {
+        status,
+        retry_after: read_retry_after(&response),
+        body: match read_body_with_limit(response, maximum) {
+            Err(_) if from_a_proxy(status) => Value::Null,
+            body => body?,
+        },
+    })
+}
+
 fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse, ClientError> {
     let agent = agent();
     let result = match method {
@@ -158,11 +175,7 @@ fn request(method: &str, url: &str, body: Option<&Value>) -> Result<HttpResponse
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -237,11 +250,7 @@ pub fn session(origin: &str, access_token: &str) -> Result<HttpResponse, ClientE
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -866,11 +875,7 @@ fn bearer_get_with_limit(
                 body: read_body_with_limit(response, maximum)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body_with_limit(response, maximum)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, maximum),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -889,11 +894,7 @@ fn bearer_patch(url: &str, access_token: &str, body: &Value) -> Result<HttpRespo
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -920,11 +921,7 @@ fn bearer_patch_bytes(
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -1030,11 +1027,7 @@ fn bearer_post_with(
                 body: read_body_with_limit(response, maximum)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -1053,11 +1046,7 @@ fn bearer_delete(url: &str, access_token: &str) -> Result<HttpResponse, ClientEr
                 body: read_body(response)?,
             })
         }
-        Err(ureq::Error::Status(status, response)) => Ok(HttpResponse {
-            status,
-            retry_after: read_retry_after(&response),
-            body: read_body(response)?,
-        }),
+        Err(ureq::Error::Status(status, response)) => refusal(status, response, MAX_RESPONSE_BYTES),
         Err(ureq::Error::Transport(_)) => Err(ClientError::ServiceUnavailable),
     }
 }
@@ -1930,6 +1919,43 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// The page of a proxy says as much as an empty answer: try again.
+    #[test]
+    fn the_error_page_of_a_proxy_keeps_its_status() {
+        for (status, kept, signed_in) in [
+            ("502 Bad Gateway", true, false),
+            ("503 Service Unavailable", true, true),
+            ("404 Not Found", false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub listener");
+            let origin = format!("http://{}", listener.local_addr().expect("stub address"));
+            let proxy = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept one request");
+                read_request_headers(&mut stream);
+                let page = "<html>Synthetic</html>";
+                let length = page.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{page}"
+                )
+                .expect("answer");
+                // Closing with a part of the request unread would take the answer back.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+            });
+            let answer = if signed_in {
+                bearer_get(&format!("{origin}/v1/session"), "SYNTHETIC")
+            } else {
+                invite_preview(&origin, "SYNTHETIC")
+            };
+            proxy.join().expect("proxy");
+            match answer {
+                Ok(answer) => assert!(kept && from_a_proxy(answer.status) && answer.body.is_null()),
+                Err(error) => assert!(!kept && error == ClientError::InvalidResponse),
+            }
+        }
     }
 
     fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {

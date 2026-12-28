@@ -230,6 +230,9 @@ const channel = {
   visibility: 'team',
 }
 const hint = () => Feed.last.listeners.get('channel')?.({ data: '{"channel_id":"c1"}' })
+// jsdom lays nothing out, so it has no such function.
+Element.prototype.scrollIntoView = () => {}
+
 const written = (seq: number, body: string) => ({
   seq,
   message_id: `m${seq}`,
@@ -782,6 +785,51 @@ test('a page that cannot learn whom it acts for stops showing the last person', 
   answers['GET /state'] = () => state
   press('Try again')
   await screen.findByRole('navigation')
+})
+
+test('nothing of a person is left after a sign-out when the server does not answer', async () => {
+  answers['GET /state'] = () => state
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['GET /channels'] = () => ({ channels: [] })
+  answers['GET /activity'] = () => ({ activity: [] })
+  history.replaceState(null, '', '/settings')
+  render(<App />)
+  await screen.findByRole('navigation')
+  answers['GET /state'] = () => new Refusal(500, 'internal')
+  press('Sign out')
+  await screen.findByText('The server did not answer')
+  expect(asked).toContain('POST /sign-out')
+  expect(screen.queryByRole('navigation')).toBeNull()
+  history.replaceState(null, '', '/')
+})
+
+test('each conversation and each page opens at its beginning', async () => {
+  answers['GET /state'] = () => state
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['GET /channels'] = () => ({ channels: [channel] })
+  answers['GET /channels/c1'] = () => ({ ...channel, head_seq: 2, agents: [] })
+  answers['GET /channels/c1/messages'] = () => ({
+    messages: [written(1, 'first words'), written(2, 'second words')],
+    next_after_seq: 2,
+    visible_from_seq: 1,
+    head_seq: 2,
+    retention_revision: 0,
+    has_more: false,
+  })
+  answers['GET /people'] = () => ({ people: [] })
+  render(<App />)
+  await screen.findByText('second words')
+  const pane = screen.getByRole('region', { name: 'Conversation' })
+  pane.scrollTop = 500
+  fireEvent.click(screen.getByRole('button', { name: /Synthetic 1/ }))
+  await screen.findByText('first words')
+  expect(pane.scrollTop).toBe(0)
+  const main = screen.getByRole('main')
+  main.scrollTop = 500
+  fireEvent.click(screen.getByRole('link', { name: 'People' }))
+  await screen.findByRole('heading', { name: 'People' })
+  expect(main.scrollTop).toBe(0)
+  history.replaceState(null, '', '/')
 })
 
 test('a late answer about a removed person asks about that person', async () => {

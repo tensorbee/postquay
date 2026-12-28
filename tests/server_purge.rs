@@ -1298,6 +1298,18 @@ fn a_restart_resumes_deleting_without_a_second_tombstone() {
         body["phase"].as_str() == Some("draining")
     });
 
+    // A legal hold also stops a purge that was requested before it was set.
+    let config = directory.join("server.toml");
+    let text = std::fs::read_to_string(&config).expect("configuration");
+    let held = format!("{text}\n[lifecycle]\nlegal_hold = true\n");
+    std::fs::write(&config, held).expect("hold");
+    let server = restart_with(server, |_| {});
+    wait_for_phase(&server, &token, &job_id, |body| {
+        body["checkpoint"]["waiting_on"].as_str() == Some("legal_hold")
+            && body["phase"].as_str() == Some("draining")
+    });
+    std::fs::write(&config, text).expect("no hold");
+
     // Stop mid-flight, simulate a partial deletion and resume from `deleting`.
     let channel = channel_id.clone();
     let job = job_id.clone();

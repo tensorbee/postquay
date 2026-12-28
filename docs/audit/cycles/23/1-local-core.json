@@ -1,0 +1,70 @@
+{
+ "summary": "Read the non-test code of src/messages.rs and lines 1-4117 of src/service.rs in full and followed the send, hold, expiry, resubmit, discard, upload and shutdown paths out of them. The fixes of cycles 21 and 22 that concern this code remove their causes. One new P4 defect was found by tracing the code: a queue pass can include a send whose first attempt is still waiting in the worker, so a send already reported as refused can be sent once more, or have its refusal code replaced. Nothing was built or run.",
+ "findings": [
+  {
+   "id": "LC23-01",
+   "title": "A queue pass can take up a send whose first attempt is still under way, and send it after the caller was told it failed",
+   "category": "messaging integrity",
+   "location": "src/service.rs:21058-21200 background_queue_reconcile and prepare_queue_entries (20775); effects in apply_queue_outcomes (21255-21335), src/messages.rs mark_accepted (1092) and mark_state (1117)",
+   "evidence": "A plain send is stored as outbox state 'queued' (messages.rs stage_remote) and stays so while its DeferredKind::Publish waits in the profile worker. background_queue_reconcile reads every row in state 'queued' or 'uncertain' (messages::reconciliation_entries) and filters only on the purge check, the retirement feed, files, expiry, the barrier and whether the channel runs. It never looks at sync_runtime.being_sent or at the Publish jobs in pending. Repeat, discard, detach and resubmit all have that guard. Publish and QueueReconcile use the same worker queue (workers.rs WorkerHandle::queue), so the pass runs right after the publish, with the replay request it copied before the publish was answered. If the publish was refused, mark_refused has recorded 'failed' and the caller has the error. The pass then finds no receipt and, for a row with allow_queue, posts the message again (workers.rs queue_pass). mark_accepted has no state guard and turns 'failed' into 'accepted'. For a row without consent the outcome is NotCommitted, and mark_state replaces the stored refusal code with 'not_committed'.",
+   "reproduction": "By code trace, not run. Two agents of one profile send at nearly the same time. (1) The server answers the first, which has allow_queue, with 503 queue_full. The Publish branch at service.rs 16714-16735 puts the profile into reconcile_due at once, and WorkerFailure::Remote leaves the profile connected. (2) The second send is still in the worker queue or on the network, state 'queued'. The next loop submits a QueueReconcile that contains it. (3) The second publish is refused, for example claim_held on a reply with allow_queue; its caller gets that error and the row becomes 'failed'. (4) The claim is released or runs out before the pass reaches the row. A pass may start rows for 10 seconds. The pass posts the reply and the server accepts it. Without allow_queue, step 4 needs no change on the server: the receipt's result always changes from the real code to not_committed.",
+   "root_cause": "The queue pass treats state 'queued' as 'nobody is sending this', but the first attempt of a direct send uses the same state.",
+   "impact": "An agent told that its message was refused may send it again with a new operation ID, and the recipient then has it twice. More often, only the reason in the receipt is lost. The double delivery needs an overlapping pass and a refusal whose cause ends between the two attempts, so it is rare. No message is lost.",
+   "recommendation": "Leave out of a pass every operation that a pending Publish or upload is sending, and keep the profile due so that the row is looked at after that answer. Take the set from the pending jobs at that moment: sync_runtime.being_sent is refreshed only just before the next request is read, so it does not yet hold a publish that was submitted in the previous turn of the loop. As a second guard, let NotCommitted, Failed and Held outcomes change only rows that are still queued or uncertain.",
+   "tradeoffs": "A row in flight is reconciled one pass later. The function needs the set of running operations as one more argument.",
+   "verification": "A service test with one pending Publish and its profile in reconcile_due: no QueueReconcile job may name that operation, and the profile must stay due. A second test: a NotCommitted outcome for a row already 'failed' with 'claim_held' must leave its result unchanged.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "Message, event, outbox, attachment and legacy publication rows of a local send commit in one transaction, and a repeat is answered from its stored digest before any rule about the present state of the thread.",
+  "An ambiguous publish is never reported as a clean failure: only a 4xx with a server code or the documented queue_full counts as definite, and otherwise the receipt decides.",
+  "The mark that a message may have arrived follows it through queue, hold, resubmit and quarantine, and one that expired is asked about without being sent again.",
+  "Capacity for remote work is checked before a worker starts, background work leaves places for commands, and one profile cannot take all of them.",
+  "A stopping service records sends without an answer as uncertain and answers every caller that still waits."
+ ],
+ "coverage": [
+  {"module": "src/messages.rs", "depth": "full", "note": "Lines 1-4247, all non-test code. Of the tests, lines 6150-6215 and 6293-6678."},
+  {"module": "src/service.rs 1-4117", "depth": "full", "note": "All lines of the assigned part."},
+  {"module": "src/service.rs after 4117", "depth": "partial", "note": "Read to follow calls: about 4125-5700, 6410-6930, 8000-8160, 8740-8800, 13679-13752, 16600-17075, 19133-19320, 19871-20186, 20723-20845, 21046-21345, 21562-21660, and single tests. The rest was not read."},
+  {"module": "src/workers.rs", "depth": "partial", "note": "Job queues, worker loop, publish and its recovery, failure classes and the queue pass."},
+  {"module": "src/sync_quarantine.rs", "depth": "full", "note": "Lines 1-263, the non-test code."},
+  {"module": "src/bindings.rs", "depth": "partial", "note": "Only detach, lines 400-560."},
+  {"module": "src/spool.rs", "depth": "partial", "note": "Only reclaim and the start sweep."},
+  {"module": "src/server/messages.rs", "depth": "partial", "note": "Order of checks in publish_with_hints, to see which refusals come before the receipt lookup."},
+  {"module": "src/ipc/unix.rs", "depth": "partial", "note": "Only accept and close."},
+  {"module": "src/journal.rs, src/domain.rs, src/contract.rs, src/retention.rs, src/file_io.rs, src/ipc/windows.rs", "depth": "not_read", "note": "Not part of this pass; at most single lines were seen in searches."},
+  {"module": "review-context/changes.diff", "depth": "not_read", "note": "The current code was read instead."},
+  {"module": "PQ-005", "depth": "full", "note": "complete_progress names one manifest index; the other files keep their state."},
+  {"module": "PQ-007", "depth": "full", "note": "validate_local_reply lets a repeat pass, and publish answers it from the stored receipt or refuses changed content."},
+  {"module": "PQ-062", "depth": "partial", "note": "dispatch_async refuses with service_busy before a worker job is started. Its test was not looked at."},
+  {"module": "PQ-063", "depth": "full", "note": "resubmit_commit deletes exactly one source row or refuses. a_message_discarded_during_a_resubmit_stays_discarded would fail without it."},
+  {"module": "LC-003", "depth": "partial", "note": "An upload ends when the sign-in is lost, rests between attempts, and is resumed only for a profile that can send. Its test was not read."},
+  {"module": "LC-005", "depth": "partial", "note": "keep_for_a_late_result and settle_unanswered record a late send as uncertain and make its profile due. Its test was not read."},
+  {"module": "LC-012", "depth": "partial", "note": "The end of daemon_loop records unanswered sends and answers all waiting callers; calls read later are answered after the listener stopped. Its test was not read."},
+  {"module": "LC2-02", "depth": "partial", "note": "A full file queue only delays the next chunk. Its test was not read."},
+  {"module": "LC3-02", "depth": "partial", "note": "deliver_staged publishes only a queued row, asks for the receipt of an uncertain one and returns the receipt of a settled one. The queue pass is a second way to send; see LC23-01."},
+  {"module": "LC9-02", "depth": "full", "note": "set_aside answers a repeat with send_held and the receipt with held or quarantined."},
+  {"module": "LC17-01", "depth": "partial", "note": "The repeat by the caller is refused as being_sent, and mark_refused leaves a send in doubt alone. The queue pass does not have the same guard; see LC23-01."},
+  {"module": "LC21-01", "depth": "full", "note": "mark_refused turns a refusal of a doubted send into uncertain, and an upload that gives up does the same. a_send_the_last_run_may_have_made_is_not_given_up covers both the doubted and the plain case and can fail."},
+  {"module": "LC21-02", "depth": "full", "note": "move_to_held and resubmit_commit carry the mark and discard reports it. a_discard_says_that_the_message_may_have_arrived checks both values. The sentence for the person was not checked."},
+  {"module": "LC22-01, LC22C-03, LC22D-01", "depth": "full", "note": "quarantine_rows copies the mark from queued and held rows and sets it for uncertain ones; discard reads it before the row goes. The test covers five cases and can fail."},
+  {"module": "LC22B-02", "depth": "partial", "note": "detach counts the doubted rows in the same transaction before it discards them, and the export names each. The test and the sentence for the person were only seen in a search."},
+  {"module": "LC22B-01", "depth": "partial", "note": "The detach statement keeps the purged state and its reason. The stop and reattach paths and the test were not read."},
+  {"module": "LC22C-01", "depth": "full", "note": "mark_unanswered and doubt_operation bring back a row that failed only because its time ran out, and an expired row is never sent again. The test calls both functions and can fail."}
+ ],
+ "checks_run": [
+  "Read-only shell commands to read and search the checkout; no build, test or program was run",
+  "The report was parsed as JSON and its keys and enum values were compared with the schema"
+ ],
+ "limitations": [
+  "LC23-01 is confirmed by tracing the code, not by a run or a failing test.",
+  "Nothing was measured. The results in evidence.md were not repeated.",
+  "Only the earlier findings listed in coverage were verified in the code. The others of the local core belong to code that this pass did not read."
+ ],
+ "release_blockers": []
+}

@@ -1292,8 +1292,12 @@ impl Writer {
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeStep { job_id, reply } => {
-                            let result =
-                                crate::server::purge::step(&mut connection, &job_id, clock.now());
+                            let result = crate::server::purge::step(
+                                &mut connection,
+                                &job_id,
+                                clock.now(),
+                                lifecycle.legal_hold,
+                            );
                             let _ = reply.send(result);
                         }
                         WriteRequest::PurgeDrainClear { job_id, reply } => {

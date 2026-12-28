@@ -516,7 +516,7 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
         tui.text()
     );
     assert!(
-        tui.wait_text("verified", Duration::from_secs(30)),
+        tui.wait_text(" · verified", Duration::from_secs(30)),
         "the verified state was not rendered: {:?}",
         tui.text()
     );
@@ -546,7 +546,7 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
     );
     tui.send(b"r");
     assert!(
-        tui.wait_text("disabled", Duration::from_secs(30)),
+        tui.wait_text(" · disabled", Duration::from_secs(30)),
         "the refreshed block did not show the binding disabled: {:?}",
         tui.text()
     );

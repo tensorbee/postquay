@@ -294,6 +294,8 @@ pub fn set_effect_phase(
     Ok(())
 }
 
+/// Store what the server settled. It may know before this computer that the
+/// lease of an open effect is over.
 pub fn resolve_effect(
     connection: &Connection,
     effect_id: &str,
@@ -302,8 +304,10 @@ pub fn resolve_effect(
     connection
         .execute(
             "UPDATE claim_effect_intents
-             SET resolution = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE effect_id = ?2 AND phase = 'uncertain' AND resolution IS NULL",
+             SET phase = 'uncertain', resolution = ?1,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE effect_id = ?2 AND phase IN ('intent','started','uncertain')
+               AND resolution IS NULL",
             params![resolution, effect_id],
         )
         .map_err(|_| journal_error())?;
@@ -519,6 +523,36 @@ mod tests {
                 .as_deref(),
             Some(RESOLUTION_NOT_STARTED)
         );
+    }
+
+    /// The server may settle an action whose lease still looks active here.
+    #[test]
+    fn a_settled_effect_is_stored_whatever_this_computer_believed() {
+        let journal = journal();
+        let connection = journal.connection();
+        grant(connection, LEASE, 1);
+        for (effect_id, phase, settled) in [
+            ("00000000-0000-4000-8000-0000000000e1", PHASE_STARTED, true),
+            (
+                "00000000-0000-4000-8000-0000000000e2",
+                PHASE_COMPLETED,
+                false,
+            ),
+        ] {
+            record_effect(
+                connection, effect_id, LEASE, CHANNEL, MESSAGE, phase, "deploy-1",
+            )
+            .expect("effect");
+            resolve_effect(connection, effect_id, RESOLUTION_NOT_STARTED).expect("resolve");
+            let effect = find_effect(connection, effect_id)
+                .expect("find")
+                .expect("effect");
+            assert_eq!(effect.resolution.is_some(), settled, "{phase}");
+            assert_eq!(effect.phase == PHASE_UNCERTAIN, settled, "{phase}");
+        }
+        // Nothing holds the message any more when its lease ends later.
+        set_state(connection, LEASE, EXPIRED).expect("end");
+        assert!(!uncertain_blocks(connection, CHANNEL, MESSAGE).expect("block"));
     }
 
     #[test]

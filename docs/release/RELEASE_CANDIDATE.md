@@ -58,7 +58,7 @@ Linux x86-64 is built and tested natively here. Linux arm64 and macOS archives u
 - **Local journal schema:** 19. The committed local migrations stay byte-identical.
 - F-060 adds no migration. No server migration and no local migration are performed by this story (S11-R2).
 - `tests/journal_schema.rs` proves the local journal stays at 19, the update state adds no journal table and a schema-1 fixture upgrades to 19 across restarts. The server migration tests prove schema 015.
-- A release manifest carries `local_schema_min`, `local_schema_max` and `protocol_major`; the installer and updater refuse an incompatible release before activation.
+- A release manifest carries `local_schema_min`, `local_schema_max` and `protocol_major`. The updater refuses an incompatible release before activation. The installer does not compare them: after `--allow-downgrade` an older program may refuse a newer journal (`schema_newer`) until a newer release is installed again.
 - The migration gate is a release precondition: a manifest that requires a newer schema must be accompanied by the matching snapshot and migration evidence.
 
 ## Release verification checklist

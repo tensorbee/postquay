@@ -61,7 +61,10 @@ export function App() {
     const look = () => {
       if (changedElsewhere()) void changed()
     }
-    const signedOut = () => void refresh()
+    // The same after a sign-out.
+    const signedOut = async () => {
+      if (!(await refresh())) setState(undefined)
+    }
     window.addEventListener(SIGNED_OUT, signedOut)
     window.addEventListener(IDENTITY_CHANGED, changed)
     window.addEventListener('focus', look)

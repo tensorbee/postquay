@@ -370,6 +370,8 @@ export function SignIn({
               <Button
                 key={entry.organisation_id}
                 variant="outline"
+                // The name of an organisation can be long.
+                className="h-auto min-h-10 max-w-full py-2 text-left whitespace-normal"
                 disabled={busy}
                 onClick={() => enter(entry.organisation_id)}
               >

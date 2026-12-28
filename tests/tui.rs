@@ -1657,7 +1657,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
 
 /// Seed one synthetic remote profile, channel, thread and cached attachment
 /// directly into the journal. No credential, identity provider or server is
-/// contacted; the profile is offline and every local command works without it.
+/// contacted; the profile is signed out, so the keychain is not asked either, and every local command works without it.
 fn seed_remote_journal(home: &Path) {
     let timestamp = "2020-01-01T00:00:00Z";
     let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
@@ -1669,7 +1669,7 @@ fn seed_remote_journal(home: &Path) {
              VALUES ('00000000-0000-4000-8000-0000000000f1', 'ops',
                      'https://comms.example.test', '00000000-0000-4000-8000-0000000000e9',
                      '00000000-0000-4000-8000-0000000000d1', 'postquay/synthetic',
-                     'signed_in', 'offline', ?1, ?1)",
+                     'signed_out', 'signed_out', ?1, ?1)",
             rusqlite::params![timestamp],
         )
         .expect("profile");

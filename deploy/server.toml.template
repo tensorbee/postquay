@@ -22,8 +22,9 @@ access_token_ttl_seconds = 900
 refresh_token_ttl_seconds = 7776000
 
 # Lifecycle policy. The restore window is at least seven days. A global legal
-# hold refuses every purge; retention_seconds adds a floor after archive (0 is
-# off); second_approver requires a different administrator to approve a purge.
+# hold refuses every purge and stops one that is under way; retention_seconds
+# adds a floor after archive (0 is off); second_approver requires a different
+# administrator to approve a purge. Both periods are at most 100 years.
 [lifecycle]
 restore_window_seconds = 604800
 legal_hold = false

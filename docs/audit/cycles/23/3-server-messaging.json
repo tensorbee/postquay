@@ -1,0 +1,582 @@
+{
+ "summary": "No finding that still needs a change. The two fixes pending review, 3SM22-01 and 3SM22-02, are right in the current code and their tests would fail without them. A fresh read of the server messaging area found no provable fault. All of it by reading; nothing was run.",
+ "findings": [],
+ "strengths": [
+  "One writer and one immediate transaction for each change, with membership, channel state, session and revision checked again inside it.",
+  "Receipts are compared by digest, and long results are read back from immutable events, so a retry gives the same answer.",
+  "Hints are sent only after the commit and hold no content; a slow reader is disconnected or told to reload and loses nothing.",
+  "Removing a member, revoking a device, archiving and leaving all end sessions, claims and role leases and keep interrupted actions as uncertain."
+ ],
+ "coverage": [
+  {
+   "module": "src/server/messages.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/sync.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/sessions.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/agents.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/roster.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/duties.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/claims.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/coordination.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/uploads.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/db.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/transitions.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/events.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/stream.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/work.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/context.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/shutdown.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/account_leave.rs",
+   "depth": "full",
+   "note": "All non-test code read in order. Tests read only where they cover an earlier finding."
+  },
+  {
+   "module": "src/server/migrate.rs",
+   "depth": "full",
+   "note": "All non-test code read, with schema files 001, 004-010, 013, 014 and 018."
+  },
+  {
+   "module": "src/server/schema/002,003,011,012,015,016,017",
+   "depth": "not_read",
+   "note": "Known only through the queries and the schema check that use them."
+  },
+  {
+   "module": "src/threads.rs",
+   "depth": "full",
+   "note": "All non-test code and parts of the tests."
+  },
+  {
+   "module": "src/server/membership.rs",
+   "depth": "partial",
+   "note": "Create, redeem, join, lists and all shared access helpers read. Creating, previewing and listing invitations not read."
+  },
+  {
+   "module": "src/server/tenancy.rs",
+   "depth": "partial",
+   "note": "Changing and removing members, revoking devices and the last-administrator guard read. Bootstrap, listing and adding not read."
+  },
+  {
+   "module": "src/server/lifecycle.rs",
+   "depth": "partial",
+   "note": "Archive and restore read. Preview, status and purge estimates not read."
+  },
+  {
+   "module": "src/server/mod.rs",
+   "depth": "partial",
+   "note": "Lines 60-843."
+  },
+  {
+   "module": "src/server/routes (messages, coordination, uploads, sessions, transitions)",
+   "depth": "full",
+   "note": "Non-test code."
+  },
+  {
+   "module": "src/server/routes/claims.rs",
+   "depth": "full",
+   "note": "Read in two parts."
+  },
+  {
+   "module": "src/server/routes/channels.rs",
+   "depth": "partial",
+   "note": "Lines 1-360."
+  },
+  {
+   "module": "src/server/web/api.rs",
+   "depth": "partial",
+   "note": "Only the live feed."
+  },
+  {
+   "module": "src/server/retention.rs, src/server/purge.rs",
+   "depth": "skimmed",
+   "note": "Searched for what they delete from the tables of this area, and two short passages read. Belongs mostly to another pass."
+  },
+  {
+   "module": "src/server/http.rs, limiter.rs, error.rs",
+   "depth": "skimmed",
+   "note": "Only searched for limits and bounded answers."
+  },
+  {
+   "module": "review-context/changes.diff",
+   "depth": "skimmed",
+   "note": "Only the list of changed files; the current code was read instead."
+  },
+  {
+   "module": "review-context/baseline.md",
+   "depth": "not_read",
+   "note": ""
+  },
+  {
+   "module": "docs/system.md, docs/release/, docs/coordination.md, docs/delivery.md",
+   "depth": "not_read",
+   "note": "Only the Limits section of docs/hld/17-keys-and-web-app.md was read."
+  },
+  {
+   "module": "PQ-009",
+   "depth": "full",
+   "note": "Fixed in the current code. check_quota also runs when a cancelled upload is restarted."
+  },
+  {
+   "module": "PQ-010",
+   "depth": "full",
+   "note": "Fixed in the current code. A failed completion puts the stage file back; a missing one expires the upload."
+  },
+  {
+   "module": "PQ-028",
+   "depth": "full",
+   "note": "Fixed in the current code. Rename and assign ask is_org_admin inside the write transaction, not the role read with the request."
+  },
+  {
+   "module": "PQ-043",
+   "depth": "full",
+   "note": "Fixed in the current code. Claims and unsettled effects are looked up for the whole thread."
+  },
+  {
+   "module": "PQ-044",
+   "depth": "full",
+   "note": "Fixed in the current code. A change that changed nothing stores its receipt too."
+  },
+  {
+   "module": "PQ-045",
+   "depth": "full",
+   "note": "Fixed in the current code. Archive and restore both close open proposals and consume all previews."
+  },
+  {
+   "module": "PQ-046",
+   "depth": "full",
+   "note": "Fixed in the current code. can_take_work checks the owner's organisation membership; approved_sides drops consent of a former owner or member."
+  },
+  {
+   "module": "PQ-047",
+   "depth": "full",
+   "note": "Fixed in the current code. require_can_answer runs at preview, creation, override and leave."
+  },
+  {
+   "module": "PQ-048",
+   "depth": "full",
+   "note": "Fixed in the current code. Long lists stay out of the receipt, which names the events; whole_result reads them back. Test read: it covers 0, 25, 26 and more than one event, and compares the replay."
+  },
+  {
+   "module": "PQ-050",
+   "depth": "full",
+   "note": "Fixed in the current code. Delivery is recorded only for the exact event IDs of the page."
+  },
+  {
+   "module": "PQ-051",
+   "depth": "full",
+   "note": "Fixed in the current code. An error reading attachments fails the page."
+  },
+  {
+   "module": "PQ-052",
+   "depth": "full",
+   "note": "Fixed in the current code. stage_is_over is asked again under the upload lock."
+  },
+  {
+   "module": "PQ-053",
+   "depth": "full",
+   "note": "Fixed in the current code. remove_unrecorded_blobs runs after the grace period."
+  },
+  {
+   "module": "PQ-054",
+   "depth": "full",
+   "note": "Fixed in the current code. Every send has SEND_TIMEOUT."
+  },
+  {
+   "module": "PQ-055",
+   "depth": "full",
+   "note": "Fixed in the current code. Faults of the server close with 1011, not as a refused sign-in."
+  },
+  {
+   "module": "3SM2-01",
+   "depth": "full",
+   "note": "Fixed in the current code. receipt_id turns any accepted operation ID into a UUID key."
+  },
+  {
+   "module": "3SM2-02",
+   "depth": "full",
+   "note": "Fixed in the current code. The open channel and membership are required before writing and again at commit."
+  },
+  {
+   "module": "3SM2-04",
+   "depth": "full",
+   "note": "Fixed in the current code. end_claims_of_closed_sessions is called when a session closes, on assign, on revocation of a device or member, and on archive."
+  },
+  {
+   "module": "3SM2-07",
+   "depth": "full",
+   "note": "Fixed in the current code. Stop flag for sockets and workers, bounded wait, readers closed, writer last."
+  },
+  {
+   "module": "3SM2-08",
+   "depth": "full",
+   "note": "Fixed in the current code. The feed remembers hidden channels until members change or 30 s pass, and deliver has a time limit."
+  },
+  {
+   "module": "3SM2-09",
+   "depth": "full",
+   "note": "Fixed in the current code. Completing too early keeps the bytes."
+  },
+  {
+   "module": "3SM3-01",
+   "depth": "full",
+   "note": "Fixed in the current code. See 3SM2-01."
+  },
+  {
+   "module": "3SM3-02",
+   "depth": "full",
+   "note": "Fixed in the current code. Renaming an agent that left answers membership_revoked."
+  },
+  {
+   "module": "3SM3-04",
+   "depth": "full",
+   "note": "Fixed in the current code. Archive ends sessions, claims and role leases in its own transaction."
+  },
+  {
+   "module": "3SM3-05",
+   "depth": "full",
+   "note": "Fixed in the current code. require_heard refuses a silent session; it is closed and replaced."
+  },
+  {
+   "module": "3SM3-06",
+   "depth": "full",
+   "note": "Fixed in the current code. unreconciled_effect_of_agent is asked by both ways of leaving."
+  },
+  {
+   "module": "3SM3-08",
+   "depth": "full",
+   "note": "Fixed in the current code. See 3SM2-07."
+  },
+  {
+   "module": "3SM4-02",
+   "depth": "full",
+   "note": "Fixed in the current code. abandoned_effect is used by the view and by the resolution."
+  },
+  {
+   "module": "3SM4-03",
+   "depth": "full",
+   "note": "Fixed in the current code. See 3SM3-05."
+  },
+  {
+   "module": "3SM4-04",
+   "depth": "full",
+   "note": "Fixed in the current code. One broadcast queue per organisation."
+  },
+  {
+   "module": "3SM4-05",
+   "depth": "full",
+   "note": "Fixed in the current code. See 3SM2-02."
+  },
+  {
+   "module": "3SM5-01",
+   "depth": "full",
+   "note": "Fixed in the current code. settle holds the upload lock until the writer has answered."
+  },
+  {
+   "module": "3SM5-05",
+   "depth": "full",
+   "note": "Fixed in the current code. Lists end at 500 with exact counts beside them."
+  },
+  {
+   "module": "3SM5-06",
+   "depth": "full",
+   "note": "Fixed in the current code. The roster says when it was truncated."
+  },
+  {
+   "module": "3SM5-07",
+   "depth": "full",
+   "note": "Fixed in the current code. The cursor uses a saturating addition."
+  },
+  {
+   "module": "3SM6-01",
+   "depth": "full",
+   "note": "Fixed in the current code. reply_recipient sends a clarification by the requester to the current holder."
+  },
+  {
+   "module": "3SM6-02",
+   "depth": "full",
+   "note": "Fixed in the current code. item_to_close is used by the preview and the apply of decline and cancel."
+  },
+  {
+   "module": "3SM6-03",
+   "depth": "full",
+   "note": "Fixed in the current code. Requested IDs are sorted before they are compared. Test read, both orders."
+  },
+  {
+   "module": "3SM6-04",
+   "depth": "full",
+   "note": "Fixed in the current code. error.rs cuts the named items at 500."
+  },
+  {
+   "module": "3SM7-01",
+   "depth": "full",
+   "note": "Fixed in the current code. places_taken counts active agents and pending invitations, with a separate limit of 10,000."
+  },
+  {
+   "module": "3SM7-02",
+   "depth": "full",
+   "note": "Fixed in the current code. The server ends when the writer ends."
+  },
+  {
+   "module": "3SM7-04",
+   "depth": "full",
+   "note": "Fixed in the current code. The test now names the items in both orders."
+  },
+  {
+   "module": "3SM8-01",
+   "depth": "full",
+   "note": "Fixed in the current code. reply_recipient falls back to the author of the parent when nobody holds the work and the author is still there."
+  },
+  {
+   "module": "3SM8-02",
+   "depth": "full",
+   "note": "Fixed in the current code. An answer to what an earlier holder asked goes to the requester."
+  },
+  {
+   "module": "3SM8-03",
+   "depth": "full",
+   "note": "Fixed in the current code. is_uuid requires 36 characters."
+  },
+  {
+   "module": "3SM9-01",
+   "depth": "full",
+   "note": "Fixed in the current code. The newest open session decides, in the view and in the checks."
+  },
+  {
+   "module": "3SM10-01",
+   "depth": "full",
+   "note": "Fixed in the current code. finish_writes flushes and syncs before the offset is recorded."
+  },
+  {
+   "module": "3SM11-01",
+   "depth": "full",
+   "note": "Fixed in the current code. hand_over waits a bounded time."
+  },
+  {
+   "module": "3SM12-01",
+   "depth": "full",
+   "note": "Fixed in the current code. uploads_by_blob and claim_effects_by_lease exist in migration 018 and in the schema check. The query plan was not measured."
+  },
+  {
+   "module": "3SM12-02",
+   "depth": "full",
+   "note": "Fixed in the current code. The same effect ID with another lease or reference is refused."
+  },
+  {
+   "module": "3SM13-01",
+   "depth": "full",
+   "note": "Fixed in the current code. The view is read in one read transaction."
+  },
+  {
+   "module": "3SM15-01",
+   "depth": "full",
+   "note": "Fixed in the current code. commit_leave splits returned work into unchecked and checked events. Test read, both cases."
+  },
+  {
+   "module": "3SM15-02",
+   "depth": "full",
+   "note": "Fixed in the current code. parse_apply no longer accepts the two fields."
+  },
+  {
+   "module": "3SM18-02",
+   "depth": "full",
+   "note": "Fixed in the current code. proposal_holders names every holder for notices and receipts."
+  },
+  {
+   "module": "3SM20-01",
+   "depth": "full",
+   "note": "Fixed in the current code. read_state orders by what waits for the caller and drops what ran out more than a day ago. Test read."
+  },
+  {
+   "module": "3SM20-02",
+   "depth": "full",
+   "note": "Fixed in the current code. Rename and assign publish a members_changed hint."
+  },
+  {
+   "module": "3SM21-01",
+   "depth": "full",
+   "note": "Fixed in the current code. See 3SM20-02."
+  },
+  {
+   "module": "3SM22-01",
+   "depth": "full",
+   "note": "Fixed in the current code. RECEIPT_SQL compares the account recorded in the message's event, and only falls back to the agent's present account. The test asserts that the sender still gets the receipt after assign and the new holder does not, so it fails with the old query. Trims delete neither events nor message receipts, so the attribution stays."
+  },
+  {
+   "module": "3SM22-02",
+   "depth": "full",
+   "note": "Fixed in the current code. The view reserves 320 bytes for each receipt that was asked for before it adds effects and members, and lists the named one first. The test adds 400 members, requires that some were left out, that the named receipt is there and that the view stays below 63 KiB."
+  },
+  {
+   "module": "PQ-041",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. The receipt query is bound to channel and sender."
+  },
+  {
+   "module": "PQ-042",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Attribution takes the acting agent of the request."
+  },
+  {
+   "module": "PQ-049",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. The view counts what it leaves out."
+  },
+  {
+   "module": "3SM2-05",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. The view has a byte limit for all its parts."
+  },
+  {
+   "module": "3SM2-06",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Receipts of long departures name an event instead."
+  },
+  {
+   "module": "3SM3-03",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. The view takes every active agent of the account."
+  },
+  {
+   "module": "3SM3-07",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Transfer events are split."
+  },
+  {
+   "module": "3SM4-01",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Returned work has no holder and is open to other members."
+  },
+  {
+   "module": "3SM5-03",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Holder and requester rules read in src/threads.rs."
+  },
+  {
+   "module": "3SM5-04",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Effects come first and the rest is counted."
+  },
+  {
+   "module": "3SM7-03",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. Returned work counts as unaddressed."
+  },
+  {
+   "module": "3SM10-02",
+   "depth": "partial",
+   "note": "Code looks right; its test exists but was not read. The schema check names all indexes of 018."
+  },
+  {
+   "module": "3SM18-01",
+   "depth": "partial",
+   "note": "The server side of the override preview was read; the command was not. Its tests exist."
+  },
+  {
+   "module": "PQ-015",
+   "depth": "partial",
+   "note": "The regression test exists; the recheck in uploads.rs was read."
+  },
+  {
+   "module": "CONC-04",
+   "depth": "partial",
+   "note": "Reads go through blocking reader calls and shutdown is tracked. The purge and trim workers were not read."
+  },
+  {
+   "module": "PQ-056",
+   "depth": "partial",
+   "note": "The server's roster limit was read; the client's limit was not. The test exists."
+  },
+  {
+   "module": "3SM2-03",
+   "depth": "partial",
+   "note": "The state is checked again under the lock. As recorded, the race has no test."
+  },
+  {
+   "module": "3SM5-02",
+   "depth": "partial",
+   "note": "The client side was not read; only that its test exists was checked."
+  },
+  {
+   "module": "3SM16-01",
+   "depth": "partial",
+   "note": "The server refuses the fields; the operator command was not read."
+  },
+  {
+   "module": "3SM19-01",
+   "depth": "partial",
+   "note": "Client side, not read; only that its tests exist was checked."
+  }
+ ],
+ "checks_run": [
+  "Read and searched the checkout with sed, grep, cat, ls and wc.",
+  "Read the tests of 3SM22-01, 3SM22-02, PQ-048, 3SM6-03, 3SM15-01 and 3SM20-01 to see whether they can fail."
+ ],
+ "limitations": [
+  "Nothing was built or run, as the brief requires: whether a test can fail was judged by reading it.",
+  "No performance or query plan was measured. Races were judged from the locks and transactions.",
+  "The modules marked partial, skimmed or not_read above were not fully reviewed."
+ ],
+ "release_blockers": []
+}

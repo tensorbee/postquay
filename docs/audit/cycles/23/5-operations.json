@@ -1,0 +1,661 @@
+{
+ "summary": "The earlier fixes of this area that were checked are present in the current code; none was found wrong or incomplete. The fresh review found two minor defects (uninstall with a profile that is not UTF-8; self snapshot --out changing the permissions of an existing folder) and one wrong sentence in the release record. Nothing of P0 to P2 was found. All of this rests on reading; nothing was built or run.",
+ "findings": [
+  {
+   "id": "C23-OPS-001",
+   "title": "Uninstall is impossible when a shell profile is not UTF-8, and it stops the service first",
+   "category": "reliability",
+   "location": "src/self_update.rs: remove_path_block (line 921), remove_path_blocks (900), uninstall (723); packaging/install.sh: do_uninstall (1162), add_path_block (673)",
+   "evidence": "remove_path_block reads the profile with String::from_utf8(bytes).map_err(uninstall_conflict) before it looks for its marker. remove_path_blocks also reads the sibling .profile and .zshrc whenever a PATH edit is recorded, whether or not the installer wrote to them. uninstall() calls it after service::stop() and supervisor::uninstall_for_install; the checks before that point only test that the file is a regular file. The installer appends to such a file without looking at its bytes. install.sh --uninstall runs the installed program first and exits with its status when it fails, so its own removal code (awk) is not reached.",
+   "reproduction": "1. Have one byte that is not UTF-8 in ~/.zshrc or ~/.profile, for instance a comment in Latin-1. 2. Install with install.sh --path --yes. 3. Turn on start at login and start the service. 4. Run postquay uninstall --yes, or install.sh --uninstall --yes. Traced result: the service is stopped, the login item is removed, then uninstall_conflict (6): \"The managed install is unmanaged or has drifted from its recorded ownership.\" Every later attempt ends the same way.",
+   "root_cause": "A text file of the user is treated as if it had to be UTF-8, and the content is only read after the first irreversible steps.",
+   "impact": "The program cannot be uninstalled by either documented way; the service and its login item are gone, and the message does not name the file or the reason. No data is lost.",
+   "recommendation": "Search for the marker lines and remove them on bytes. If a file still cannot be handled, leave it, name it in the output and go on with the uninstall.",
+   "tradeoffs": "None of note: the marker lines are ASCII, so working on bytes changes nothing for other files.",
+   "verification": "Unit test beside the_lines_of_the_installer_are_removed_from_every_file: a profile with the byte 0xE9 outside the block, in the recorded file and in the sibling; the block must go and all other bytes must stay. Not run here; established by reading.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C23-OPS-002",
+   "title": "self snapshot --out changes the permissions of an existing folder to 0700",
+   "category": "reliability",
+   "location": "src/self_update.rs: prepare_directory (line 572), take_snapshot (496)",
+   "evidence": "take_snapshot passes the --out folder to prepare_directory, which ends with set_mode(directory, 0o700) also when the folder already existed. set_mode turns a failed chmod into write_failed. docs/installation.md line 36 documents the modes of the files (0600) but not that the folder is changed.",
+   "reproduction": "a) mkdir -m 0755 /srv/shared; postquay self snapshot --out /srv/shared: the folder is 0700 afterwards and other users and programs lose access to it. b) postquay self snapshot --out /tmp as an ordinary user: chmod of a folder owned by root is refused, so the command fails with write_failed although the folder is writable.",
+   "root_cause": "One helper serves both the private folder of the program (<state>/snapshots) and a folder chosen by the user.",
+   "impact": "Silent loss of access to a shared folder, or a refused snapshot in a folder where writing is allowed. The snapshot itself is 0600 in any case, so the change is not needed to protect it.",
+   "recommendation": "Set 0700 only on a folder that this call creates, and on the default folder below the state directory. Leave an existing --out folder as it is.",
+   "tradeoffs": "In an existing folder that others can read, the names of the snapshot and of index.json become visible; the contents stay 0600.",
+   "verification": "Test: an existing 0755 folder keeps its mode and receives a 0600 snapshot; a new folder is 0700. Not run here; established by reading.",
+   "severity": "P3",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  },
+  {
+   "id": "C23-OPS-003",
+   "title": "The release record says that the installer refuses an incompatible schema or protocol; it does not check them",
+   "category": "documentation",
+   "location": "docs/release/RELEASE_CANDIDATE.md line 61; packaging/install.sh: read_manifest, check_release_order (565)",
+   "evidence": "The record says of local_schema_min, local_schema_max and protocol_major: \"the installer and updater refuse an incompatible release before activation\". A search of packaging/install.sh and tests/installer.rs finds none of the three names; the installer checks signature, target, expiry, sequence and trust only. The updater does check them (src/release.rs).",
+   "reproduction": "Publish two signed releases whose local_schema_max differ. Migrate the journal with the newer one, then run install.sh --allow-downgrade --version OLD --yes. The installer activates OLD; nothing compares the journal with local_schema_max.",
+   "root_cause": "The statement was written for the updater and extended to the installer without the check.",
+   "impact": "Someone who relies on the record expects a guard that is absent. The old program refuses a newer journal (schema_newer), so no data is damaged, but the service does not start until a newer release is installed again.",
+   "recommendation": "Correct the sentence to name the updater only, and say that an installer downgrade can leave a program that refuses a newer journal. A check in the installer would be the larger alternative.",
+   "tradeoffs": "Correcting the text leaves the behaviour as it is; it needs --allow-downgrade, which is an explicit choice.",
+   "verification": "Read the corrected line against install.sh. If a check is added instead: an installer test with a journal newer than local_schema_max.",
+   "severity": "P4",
+   "confidence": "high",
+   "status": "confirmed",
+   "effort": "small",
+   "regression_risk": "low"
+  }
+ ],
+ "strengths": [
+  "An update is journalled step by step, and each cut-off point that was traced has a recovery that keeps either the old or the new program usable.",
+  "A rollback is refused when newer writes would be lost, and an unknown state counts as such a write.",
+  "Releases are verified by signature, size, digest, target, expiry and sequence before a downloaded program runs.",
+  "A backup copies one held state of the database, and a restore checks the set before it touches the target.",
+  "Workflow actions are pinned by digest, and every locked npm package has an integrity value."
+ ],
+ "coverage": [
+  {
+   "module": "C22-OPS-001",
+   "depth": "full",
+   "note": "Fixed. finish_replacement takes the journal fingerprint again after the health check and before service::resume(); rollback does the same. Sends, replies, resolves and attachments are refused while paused, so no local write slips into the baseline. The test in tests/self_update.rs writes a row right after the pause ends and expects rollback_would_lose_writes; it can fail without the fix, though it depends on timing. Checked by reading; no test was run."
+  },
+  {
+   "module": "C21-OPS-001",
+   "depth": "full",
+   "note": "Fixed. restart_prior_service ends the pause before it starts the service; recovery also clears it when the update is given up. Checked by reading; no test was run."
+  },
+  {
+   "module": "C21-OPS-002",
+   "depth": "full",
+   "note": "Fixed. deploy/README.md asks for a backup before a new program is put in place. Checked by reading; no test was run."
+  },
+  {
+   "module": "C21-OPS-003",
+   "depth": "full",
+   "note": "Fixed. restore removes its temporary copy when the final step fails; the test puts a file into the target during the restore and counts leftovers, so it can fail. Checked by reading; no test was run."
+  },
+  {
+   "module": "C20-OPS-001",
+   "depth": "full",
+   "note": "Fixed. background_start puts the service in its own process group. Checked by reading; no test was run."
+  },
+  {
+   "module": "C20-OPS-002",
+   "depth": "full",
+   "note": "Fixed. rollback.md and README say to connect the computers again. Checked by reading; no test was run."
+  },
+  {
+   "module": "C19-OPS-001",
+   "depth": "full",
+   "note": "Fixed. from_limits and state_before are in place. Checked by reading; no test was run."
+  },
+  {
+   "module": "C19-OPS-002",
+   "depth": "full",
+   "note": "Fixed. provision.sh keeps the configuration unless --replace-config is given. Checked by reading; no test was run."
+  },
+  {
+   "module": "C18-OPS-001",
+   "depth": "full",
+   "note": "Fixed. put_previous_back restores the journal first, then the link. Checked by reading; no test was run."
+  },
+  {
+   "module": "C17-OPS-001",
+   "depth": "full",
+   "note": "Fixed. readable_before is in place. Checked by reading; no test was run."
+  },
+  {
+   "module": "C17-OPS-002",
+   "depth": "full",
+   "note": "Fixed. compare works on trimmed text. Checked by reading; no test was run."
+  },
+  {
+   "module": "C17-OPS-003",
+   "depth": "full",
+   "note": "Fixed. The text about the .lock of the other side is right. Checked by reading; no test was run."
+  },
+  {
+   "module": "C15-OPS-001",
+   "depth": "full",
+   "note": "Fixed. fetch_rotation reads from stable in check, update and resumed update. Checked by reading; no test was run."
+  },
+  {
+   "module": "C15-OPS-002",
+   "depth": "full",
+   "note": "Fixed. Keys are compared by key_words. Checked by reading; no test was run."
+  },
+  {
+   "module": "C14-OPS-001",
+   "depth": "full",
+   "note": "Fixed. A rotation that is not needed is not applied. Checked by reading; no test was run."
+  },
+  {
+   "module": "C14-OPS-002",
+   "depth": "full",
+   "note": "Fixed. rotate signs before it writes. Checked by reading; no test was run."
+  },
+  {
+   "module": "C14-OPS-003",
+   "depth": "full",
+   "note": "Fixed in docs/publishing.md. Checked by reading; no test was run."
+  },
+  {
+   "module": "C13-OPS-001",
+   "depth": "full",
+   "note": "Fixed. is_protocol_file and the reserved-name reason are in place. Checked by reading; no test was run."
+  },
+  {
+   "module": "C13-OPS-002",
+   "depth": "full",
+   "note": "Fixed in docs/publishing.md. Checked by reading; no test was run."
+  },
+  {
+   "module": "C13-OPS-004",
+   "depth": "full",
+   "note": "Fixed. Caddyfile uses ?Cache-Control. Checked by reading; no test was run."
+  },
+  {
+   "module": "C13-OPS-005",
+   "depth": "full",
+   "note": "Fixed. write_bundle handles a bare name. Checked by reading; no test was run."
+  },
+  {
+   "module": "C13-OPS-006",
+   "depth": "full",
+   "note": "Fixed. npm audit --omit=dev is in CI. Checked by reading; no test was run."
+  },
+  {
+   "module": "C12-OPS-001",
+   "depth": "full",
+   "note": "Fixed. An unknown fingerprint restores. Checked by reading; no test was run."
+  },
+  {
+   "module": "C12-OPS-002",
+   "depth": "full",
+   "note": "Fixed. The adapter checks what is waiting and a failed send. Checked by reading; no test was run."
+  },
+  {
+   "module": "C12-OPS-003",
+   "depth": "full",
+   "note": "Fixed. remove_old_releases keeps current and previous. Checked by reading; no test was run."
+  },
+  {
+   "module": "C11-OPS-001",
+   "depth": "full",
+   "note": "Fixed. Nothing is put back when the service resumed and the journal differs. Checked by reading; no test was run."
+  },
+  {
+   "module": "C11-OPS-003",
+   "depth": "full",
+   "note": "Fixed. remove_old_copies is in place. Checked by reading; no test was run."
+  },
+  {
+   "module": "C11-OPS-004",
+   "depth": "full",
+   "note": "Fixed. keep_previous compares contents. Checked by reading; no test was run."
+  },
+  {
+   "module": "C10-OPS-001",
+   "depth": "full",
+   "note": "Fixed. A program that still runs is not replaced. Checked by reading; no test was run."
+  },
+  {
+   "module": "C10-OPS-002",
+   "depth": "full",
+   "note": "Fixed in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C10-OPS-003",
+   "depth": "full",
+   "note": "Fixed. sync_dir handles an empty parent. Checked by reading; no test was run."
+  },
+  {
+   "module": "C9-OPS-001",
+   "depth": "full",
+   "note": "Fixed. remove_unrecorded_release. Checked by reading; no test was run."
+  },
+  {
+   "module": "C9-OPS-003",
+   "depth": "full",
+   "note": "Fixed. caddy validate runs as the caddy user. Checked by reading; no test was run."
+  },
+  {
+   "module": "C9-OPS-004",
+   "depth": "full",
+   "note": "Fixed. holds_state ignores lifecycle.json. Checked by reading; no test was run."
+  },
+  {
+   "module": "C9-OPS-005",
+   "depth": "full",
+   "note": "Fixed. same_manifest on collision. Checked by reading; no test was run."
+  },
+  {
+   "module": "C9-OPS-006",
+   "depth": "full",
+   "note": "Fixed. cut_off_rollback. Checked by reading; no test was run."
+  },
+  {
+   "module": "C8-OPS-001",
+   "depth": "full",
+   "note": "Fixed. install_root_for_exe follows links. Checked by reading; no test was run."
+  },
+  {
+   "module": "C8-OPS-002",
+   "depth": "full",
+   "note": "Fixed. The notes of the updater are removed on uninstall. Checked by reading; no test was run."
+  },
+  {
+   "module": "C8-OPS-003",
+   "depth": "full",
+   "note": "Fixed. .unfinished-install is handled. Checked by reading; no test was run."
+  },
+  {
+   "module": "C8-OPS-005",
+   "depth": "full",
+   "note": "Fixed. manual_stop is reset. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-001",
+   "depth": "full",
+   "note": "Fixed. finish_rollback. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-002",
+   "depth": "full",
+   "note": "Fixed. A last line without an end is handled by the installer. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-003",
+   "depth": "full",
+   "note": "Fixed. verify_replaced_update. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-005",
+   "depth": "full",
+   "note": "Fixed. The profile path is resolved, so links stay links. See C23-OPS-001 for the encoding in the same function. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-006",
+   "depth": "full",
+   "note": "Fixed. Firewall text. Checked by reading; no test was run."
+  },
+  {
+   "module": "C7-OPS-007",
+   "depth": "full",
+   "note": "Fixed. Caddy log filter. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-001",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-002",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-003",
+   "depth": "full",
+   "note": "The fix is present in the current code. The safe.directory setting can only be proven on GitHub. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-004",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-005",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-006",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-007",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-008",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C6-OPS-009",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-001",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-002",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-003",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-004",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-005",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-006",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-007",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-008",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-009",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "C5-OPS-010",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS4-01",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS4-03",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS4-04",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS4-05",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS3-01",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS3-02",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS3-03",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS3-04",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS3-05",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-01",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-02",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-03",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-04",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-05",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-06",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-07",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS2-09",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "PQ-078",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "PQ-081",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-01",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-02",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-03",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-04",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-05",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-06",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-07",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-08",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-09",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "OPS-10",
+   "depth": "full",
+   "note": "The fix is present in the current code. Checked by reading; no test was run."
+  },
+  {
+   "module": "src/self_update.rs",
+   "depth": "partial",
+   "note": "Practically all production code read; unit tests mostly by name."
+  },
+  {
+   "module": "src/release.rs",
+   "depth": "partial",
+   "note": "Lines 1-900 read; the end and the tests not."
+  },
+  {
+   "module": "src/backup.rs",
+   "depth": "partial",
+   "note": "Production code from about line 560 read; lines 1-560 only as a list of functions; tests mostly by name."
+  },
+  {
+   "module": "src/doctor.rs",
+   "depth": "partial",
+   "note": "Production code read almost whole; tests not."
+  },
+  {
+   "module": "src/server/check.rs",
+   "depth": "partial",
+   "note": "Production code whole, some tests."
+  },
+  {
+   "module": "src/supervisor.rs",
+   "depth": "partial",
+   "note": "macOS and Linux production code read; tests not."
+  },
+  {
+   "module": "src/service.rs",
+   "depth": "partial",
+   "note": "Only start, stop, pause, resume, state and the pause guards of the write paths."
+  },
+  {
+   "module": "src/legacy/writer.rs, share.rs",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "src/legacy/adapter.rs, cutover.rs",
+   "depth": "partial",
+   "note": "Adapter 533-1560 and 1930-2110; cutover 267-860, 1248-1480, 1595-1940 and 2022-2380."
+  },
+  {
+   "module": "src/legacy/import.rs",
+   "depth": "partial",
+   "note": "Lines 390-720 (commit of a chunk, scan of the share)."
+  },
+  {
+   "module": "src/legacy/protocol.rs",
+   "depth": "skimmed",
+   "note": "Types and part of the parsers."
+  },
+  {
+   "module": "src/legacy/inventory.rs",
+   "depth": "not_read",
+   "note": "Only the list of functions."
+  },
+  {
+   "module": "packaging/install.sh",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "deploy/",
+   "depth": "full",
+   "note": "All files; README.md nearly whole."
+  },
+  {
+   "module": "scripts/release.py, scripts/verify.py",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "scripts/host_pilot.py, sprint_workflow.py, sync_agent_skills.py",
+   "depth": "not_read",
+   "note": "Tools of the development process; not read."
+  },
+  {
+   "module": ".github/workflows/release.yml, preview.yml",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "build.rs, Cargo.toml, deny.toml",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "Cargo.lock, web/package-lock.json",
+   "depth": "skimmed",
+   "note": "Searched for sources and integrity values only: 376 Rust packages, all from crates.io; 243 npm entries, all from registry.npmjs.org and all with an integrity value. No check for known vulnerabilities."
+  },
+  {
+   "module": "docs/publishing.md, docs/release/",
+   "depth": "full",
+   "note": "Read whole."
+  },
+  {
+   "module": "docs/installation.md",
+   "depth": "partial",
+   "note": "Single paragraphs and searches."
+  },
+  {
+   "module": "review-context/",
+   "depth": "partial",
+   "note": "findings.md (rows of this area) and evidence.md; baseline.md, coverage.md and changes.diff not read."
+  }
+ ],
+ "checks_run": [
+  "Read-only reading and text search in the reviewed checkout.",
+  "Counts of sources and integrity values in Cargo.lock and web/package-lock.json by text search.",
+  "The report file was parsed and compared with the keys and allowed values of the schema."
+ ],
+ "limitations": [
+  "Nothing was built or run: no tests, no installer, no service, no network, git or docker, as the brief requires. The findings and the state of the earlier fixes are established by reading.",
+  "Most regression tests of earlier fixes were seen by name only. Those of C22-OPS-001 and C21-OPS-003 were read.",
+  "No vulnerability database was consulted for the dependencies.",
+  "Behaviour on GitHub, on a real server and on real macOS and Linux service managers could not be checked.",
+  "The parts marked partial, skimmed or not_read in coverage may hold defects that this pass did not see."
+ ],
+ "release_blockers": []
+}
