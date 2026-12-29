@@ -396,7 +396,7 @@ fn a_local_send_and_reply_show_attachment_metadata_and_private_files() {
         !logs.contains("synthetic body"),
         "logs must not contain a body"
     );
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let payloads: Vec<String> = connection
         .prepare("SELECT payload FROM events")
         .expect("prepare")
@@ -472,7 +472,7 @@ fn escapes_duplicates_and_quota_are_refused_without_a_reference() {
         assert_eq!(value["error"]["retryable"].as_bool(), Some(false));
     }
 
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let spool_rows: i64 = connection
         .query_row("SELECT count(*) FROM spool_files", [], |row| row.get(0))
         .expect("count");
@@ -545,7 +545,7 @@ fn interrupted_staging_and_orphan_files_are_swept_on_start() {
     let _ = local_channel(&home, &workspace);
     stop(&home, guard);
 
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let channel_id: String = connection
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'cleanroom' AND profile_id IS NULL",
@@ -575,7 +575,7 @@ fn interrupted_staging_and_orphan_files_are_swept_on_start() {
 
     let guard = start(&home);
     wait_ready(&home);
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let rows: i64 = connection
         .query_row(
             "SELECT count(*) FROM spool_files WHERE spool_id = ?1",
@@ -854,7 +854,7 @@ fn a_local_attachment_is_rehashed_and_gates_evidence_based_resolution() {
 
     // The resolution event records the explicit evidence and the verification
     // time without adding a schema column.
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = open_db(home.join("journal.sqlite"));
     let payload: String = connection
         .query_row(
             "SELECT payload FROM events WHERE kind = 'message_published'
@@ -902,4 +902,13 @@ fn a_local_attachment_is_rehashed_and_gates_evidence_based_resolution() {
 
     stop(&home, guard);
     cleanup(&home, &workspace);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

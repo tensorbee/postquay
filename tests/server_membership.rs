@@ -146,7 +146,7 @@ fn split_invite(invite: &str) -> (String, String) {
 }
 
 fn head(database: &std::path::Path, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -157,7 +157,7 @@ fn head(database: &std::path::Path, channel_id: &str) -> i64 {
 }
 
 fn max_seq(database: &std::path::Path, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE channel_id = ?1",
@@ -171,7 +171,7 @@ fn invitation_row(
     database: &std::path::Path,
     invite_id: &str,
 ) -> (String, String, Option<String>, Option<String>) {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, secret_hash, consumed_by_account_id, consumed_agent_id
@@ -183,7 +183,7 @@ fn invitation_row(
 }
 
 fn agent_names(database: &std::path::Path, channel_id: &str) -> Vec<(String, Option<String>)> {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     let mut statement = connection
         .prepare(
             "SELECT name, retired_at FROM channel_agent_names WHERE channel_id = ?1 ORDER BY name",
@@ -857,8 +857,7 @@ fn channels_and_retired_names_survive_a_restart() {
         let _ = (status, stderr);
     }
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("open");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         connection
             .execute(
                 "UPDATE channel_agent_names SET retired_at = '2026-01-01T00:00:00Z'
@@ -959,7 +958,7 @@ fn invitation_secrets_never_appear_in_logs_or_the_database() {
     );
     assert!(!wal_text.contains(&secret), "the WAL stores only the hash");
 
-    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let connection = support::server::open_db(&database);
     let payloads: String = connection
         .query_row(
             "SELECT group_concat(payload) FROM events WHERE channel_id = ?1",

@@ -103,6 +103,12 @@ impl TestServer {
             .join("server.sqlite3")
     }
 
+    /// Open this server's SQLite database with a 5 s busy timeout.
+    #[allow(dead_code)]
+    pub fn open_db(&self) -> rusqlite::Connection {
+        open_db(self.database())
+    }
+
     /// Pin the bound loopback address as `public_origin` in both
     /// `server_settings` (for live invitation minting) and `server.toml` (so
     /// subsequent restarts bind the same port without an initial port race).
@@ -136,9 +142,7 @@ impl TestServer {
         }
         let with_origin = format!("{}\n", lines.join("\n"));
         std::fs::write(config, with_origin).expect("write server.toml");
-        let db = rusqlite::Connection::open(self.database()).expect("open server db");
-        db.busy_timeout(Duration::from_secs(5))
-            .expect("set busy timeout");
+        let db = self.open_db();
         db.execute(
             "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
              VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
@@ -236,7 +240,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(19));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(20));
     assert!(
         readiness
             .get("deletions_applied")
@@ -332,8 +336,7 @@ fn organisation_of(address: SocketAddr, name: &str) -> String {
         .expect("server configuration");
     let database =
         Path::new(config["server"]["data_dir"].as_str().expect("data_dir")).join("server.sqlite3");
-    rusqlite::Connection::open(database)
-        .expect("server database")
+    open_db(database)
         .query_row(
             "SELECT o.org_id FROM organisations o
              LEFT JOIN org_memberships m ON m.org_id = o.org_id AND m.state = 'active'
@@ -504,6 +507,17 @@ pub fn delete(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, Val
 }
 
 /// A raw request, used to check the request body limit.
+/// Open a SQLite database with a 5 s busy timeout so concurrent server or
+/// daemon background writers do not cause transient `SQLITE_BUSY` flakes.
+#[allow(dead_code)]
+pub fn open_db(path: impl AsRef<Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
+}
+
 pub fn raw_request(address: SocketAddr, request: &[u8]) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(address).ok()?;
     stream.set_read_timeout(Some(WAIT)).ok()?;

@@ -608,8 +608,7 @@ fn a_person_who_left_a_channel_can_join_it_again() {
     // This computer recorded that somebody archived the channel. A folder there
     // is not ready, and the way back is told.
     text(&sam.run(&["service", "stop"]));
-    rusqlite::Connection::open(sam.home.path().join("journal.sqlite"))
-        .expect("journal")
+    support::server::open_db(sam.home.path().join("journal.sqlite"))
         .execute(
             "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'",
             [],

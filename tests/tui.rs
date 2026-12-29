@@ -935,7 +935,7 @@ fn snapshot_is_read_only_bounded_and_rejects_sessions() {
     );
     assert_eq!(with_session["error"]["retryable"].as_bool(), Some(false));
 
-    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let database = open_db(home.join("journal.sqlite"));
     for index in 0..101 {
         database
             .execute(
@@ -982,7 +982,7 @@ fn snapshot_bounds_large_history_and_keeps_a_quiet_channel() {
         .success()
     );
 
-    let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let database = open_db(home.join("journal.sqlite"));
     let loud_channel: String = database
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'loud'",
@@ -1634,7 +1634,7 @@ fn history_key_refuses_a_local_channel_without_opening_a_preview() {
 /// contacted; the profile is signed out, so the keychain is not asked either, and every local command works without it.
 fn seed_remote_journal(home: &Path) {
     let timestamp = "2020-01-01T00:00:00Z";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO profiles
@@ -2014,7 +2014,7 @@ fn unicode_and_ascii_widths_keep_the_action_bar_in_place() {
     migrate(&home);
     seed_remote_journal(&home);
     {
-        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        let database = open_db(home.join("journal.sqlite"));
         database
             .execute(
                 "UPDATE channels SET name = '東京e\u{301}' WHERE name = 'pilot'",
@@ -2070,7 +2070,7 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
     view.send(b"infra");
 
     {
-        let database = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+        let database = open_db(home.join("journal.sqlite"));
         database
             .execute(
                 "UPDATE channels SET name = 'renamed' WHERE name = 'cleanroom'",
@@ -2239,4 +2239,13 @@ fn settings_updates_opens_with_comma_and_never_contacts_a_host_unasked() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

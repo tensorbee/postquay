@@ -224,7 +224,7 @@ fn seed_override(server: &TestServer, admin_token: &str, channel_id: &str) -> Ov
 }
 
 fn cycle_counts(server: &TestServer, channel_id: &str) -> (i64, i64, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let audit: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM override_audit
@@ -393,7 +393,7 @@ fn stop_edit_deadline(server: TestServer, channel_id: &str) -> TestServer {
     let (_, _, directory) = server.stop_keep_directory();
     let database = directory.path().join("server.sqlite3");
     {
-        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let connection = support::server::open_db(&database);
         connection
             .execute(
                 "UPDATE channel_lifecycle
@@ -863,7 +863,7 @@ fn restore_and_purge_cannot_both_win() {
     let (_, _, directory) = server.stop_keep_directory();
     let database = directory.path().join("server.sqlite3");
     let (generation, revision): (i64, i64) = {
-        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let connection = support::server::open_db(&database);
         connection
             .execute(
                 "UPDATE channel_lifecycle
@@ -886,7 +886,7 @@ fn restore_and_purge_cannot_both_win() {
     let purge_ticket = uuid::Uuid::new_v4().to_string();
     let restore_ticket = uuid::Uuid::new_v4().to_string();
     {
-        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let connection = support::server::open_db(&database);
         for (ticket, action) in [(&purge_ticket, "purge"), (&restore_ticket, "restore")] {
             connection
                 .execute(
@@ -1105,8 +1105,7 @@ fn set_role(server: &TestServer, role: &str) {
 fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
     let (_, _, directory) = server.stop_keep_directory();
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -1116,7 +1115,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
 }
 
 fn phase_of(server: &TestServer, channel_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT phase FROM channel_lifecycle WHERE channel_id = ?1",
@@ -1127,7 +1126,7 @@ fn phase_of(server: &TestServer, channel_id: &str) -> String {
 }
 
 fn count_rows(server: &TestServer, sql: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(sql, rusqlite::params![channel_id], |row| row.get(0))
         .expect("count")
@@ -1491,8 +1490,7 @@ fn a_restart_resumes_deleting_without_a_second_tombstone() {
 
     // A further restart resumes nothing and never writes the proof again.
     let proof = |server: &TestServer| -> (String, String, i64) {
-        rusqlite::Connection::open(server.database())
-            .expect("database")
+        support::server::open_db(server.database())
             .query_row(
                 "SELECT purged_at, COALESCE(audit_ref, ''),
                         (SELECT COUNT(*) FROM lifecycle_audit a
@@ -1931,7 +1929,7 @@ fn a_restored_pre_purge_backup_with_an_override_applies_its_deletion_log() {
         Some(false)
     );
     let database = restored_data.join("server.sqlite3");
-    let connection = rusqlite::Connection::open(&database).expect("database");
+    let connection = support::server::open_db(&database);
     for table in [
         "channels",
         "channel_lifecycle",

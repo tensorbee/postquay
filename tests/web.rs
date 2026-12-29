@@ -580,7 +580,7 @@ fn a_member_has_no_rights_of_an_administrator() {
     let key = key["key_id"].as_str().expect("key").to_owned();
     // A computer of the administrator.
     token(&server, "sam");
-    let database = rusqlite::Connection::open(server.database()).expect("database");
+    let database = support::server::open_db(server.database());
     let device: String = database
         .query_row(
             "SELECT device_id FROM devices WHERE account_id = ?1",
@@ -1143,7 +1143,7 @@ fn no_cache_keeps_what_the_web_app_was_told() {
 #[test]
 fn a_made_up_secret_never_reaches_the_writer() {
     let server = start();
-    let busy = rusqlite::Connection::open(server.database()).expect("database");
+    let busy = support::server::open_db(server.database());
     busy.execute_batch("BEGIN IMMEDIATE").expect("lock");
     for path in ["refresh", "logout"] {
         let (status, body) = post(
@@ -1209,7 +1209,7 @@ fn a_secret_that_is_over_never_reaches_the_writer() {
     );
     let key = json!({"key": made["key"]});
     assert_eq!(exchange(key.clone()).0, 200, "{made}");
-    let busy = rusqlite::Connection::open(server.database()).expect("database");
+    let busy = support::server::open_db(server.database());
     // Their name is not allowed to turn the operator's terminal around.
     let named = operator(server.address, &["invite", "Rob\u{202e}in"]);
     assert_eq!(named["name"], "Rob\u{202e}in");

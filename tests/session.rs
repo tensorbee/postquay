@@ -1076,7 +1076,7 @@ fn stale_generation_fails_closed() {
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
 
-    let db = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let db = open_db(home.join("journal.sqlite"));
     db.execute(
         "UPDATE channels SET generation = generation + 1 WHERE name = 'cleanroom'",
         [],
@@ -1112,7 +1112,7 @@ fn lost_membership_fails_closed() {
     );
     assert_eq!(context["ok"].as_bool(), Some(true));
 
-    let db = rusqlite::Connection::open(home.join("journal.sqlite")).unwrap();
+    let db = open_db(home.join("journal.sqlite"));
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let channel_id: String = db
         .query_row(
@@ -1145,4 +1145,13 @@ fn lost_membership_fails_closed() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut child);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

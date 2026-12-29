@@ -310,7 +310,7 @@ fn record_effect(
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -321,7 +321,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM mutation_receipts WHERE channel_id = ?1 AND kind = ?2",
@@ -332,7 +332,7 @@ fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -343,7 +343,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -355,7 +355,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM named_duties
@@ -367,7 +367,7 @@ fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -379,7 +379,7 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, String, i64)> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT lease_id, holder_agent_id, state, fencing FROM coordinator_leases
@@ -396,7 +396,7 @@ fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, St
 }
 
 fn claim_states(server: &TestServer, channel_id: &str, message_id: &str) -> Vec<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT state FROM claims
@@ -411,7 +411,7 @@ fn claim_states(server: &TestServer, channel_id: &str, message_id: &str) -> Vec<
 }
 
 fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String, Option<String>) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let state: String = connection
         .query_row(
             "SELECT state FROM channel_agents WHERE channel_id = ?1 AND agent_id = ?2",
@@ -431,7 +431,7 @@ fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String
 }
 
 fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -442,7 +442,7 @@ fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> St
 }
 
 fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM agent_sessions
@@ -454,7 +454,7 @@ fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
 }
 
 fn channel_state(server: &TestServer, channel_id: &str) -> (String, i64, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state, generation, head_seq FROM channels WHERE channel_id = ?1",
@@ -870,7 +870,7 @@ fn leave_with_a_consenting_request_moves_work_duty_and_role() {
         membership_state(server, channel_id, &world.member_agent),
         "active"
     );
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let member_role: String = connection
         .query_row(
             "SELECT role FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -1183,7 +1183,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     let proposal_id = request_proposal(&world, &work_id, &duty_id, false, &handover);
     {
         // A synthetic expiry, so the test never waits 24 hours.
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .execute(
                 "UPDATE transfer_proposals SET expires_at = '2000-01-01T00:00:00Z'
@@ -1214,7 +1214,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     // The expired pending proposal is marked in the leave transaction, with
     // one `proposal_closed` event and one receipt per party, and nothing moves.
     let state: String = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM transfer_proposals WHERE proposal_id = ?1",
@@ -1226,7 +1226,7 @@ fn a_leave_naming_an_expired_proposal_marks_it_and_refuses_with_proposal_closed(
     assert_eq!(state, "expired");
     assert_eq!(event_count(server, "proposal_closed", channel_id), 1);
     let receipts: i64 = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT count(*) FROM notice_receipts r
@@ -1587,11 +1587,11 @@ fn a_lost_leave_response_is_recovered_from_the_departure_receipt() {
 #[test]
 fn no_server_migration_is_added() {
     let world = world();
-    let connection = rusqlite::Connection::open(world.server.database()).expect("database");
+    let connection = support::server::open_db(world.server.database());
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 19, "a new server migration must update this check");
+    assert_eq!(version, 20, "a new server migration must update this check");
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",

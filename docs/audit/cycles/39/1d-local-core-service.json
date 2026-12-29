@@ -1,0 +1,242 @@
+{
+  "summary": "Independent read-only audit of src/service.rs lines 13004-22781 (local retention policy scheduling, remote command handlers, resolve_deferred, profile/worker state transitions, sync/tombstone/retirement application, queue reconciliation, and session/attachment helpers) plus cross-module call tracing into src/profiles.rs, src/bindings.rs, src/messages.rs, src/sync.rs, src/workers.rs, src/retention.rs, src/attachments.rs, src/file_io.rs, src/snapshot.rs, and src/wake.rs. Most Cycle 35-38 fixes in this slice are verified sound (including LC38D-02, LC38D-03, LC38C-02, LC37D-02, LC37D-03, LC36-01/LC36D-01, LC36D-02, LC36D-03, LC36D-05/LC37D-01, LC36D-06, SC37-003, SC38-001). Four substantiated defects remain: (1) LC38D-01's fix is both overbroad (falsely holding consented publishes as grant_revoked after non-revocation token-expiry re-login) and incomplete (DeferredKind::QueueReconcile still bypasses S4-R3 when re-login completes while a pass is in flight, and Publish Uncertain/Panicked drops mark_state errors before holding); (2) apply_tombstone on HTTP 404 omits demoting memberships.origin = 'remote_self' to 'remote_peer', poisoning agent selection, heartbeats, first_visible, and subsequent leave detection after rejoin; (3) drain_worker_events silently discards apply_worker_status errors on WorkerEvent::StreamAuth while pausing the stream and stopping the worker; and (4) DeferredKind::Rename/Assign omit operation_id on WorkerFailure::Unavailable and do not use mutation_with_recovery despite server 3SM37-01 receipts.",
+  "findings": [
+    {
+      "id": "LC39D-01",
+      "title": "Incomplete and overbroad LC38D-01 fix: sign_in check falsely holds consented sends on non-revocation re-login while QueueReconcile still bypasses S4-R3 on mid-pass re-login",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:17266-17311, 17354-17384 (resolve_deferred DeferredKind::Publish), 17490-17559 (resolve_deferred DeferredKind::QueueReconcile), 22106-22148 (hold_after_revocation, hold_publish_after_revocation)",
+      "evidence": "1) In hold_publish_after_revocation (src/service.rs:22133-22136), `if sign_in != sync_runtime.sign_in(profile_id) { hold_refused(journal, operation_id, \"grant_revoked\", false)?; return Ok(true); }` treats every sign_in epoch increment as a revocation. However, login_complete (src/service.rs:8770-8773) increments `sync_runtime.sign_ins` on every re-login, including non-revocation token expiry (`invalid_token`/`token_expired`, which profiles::is_revoked explicitly excludes per S4-R3 and SC3-001). 2) Conversely, operations_being_sent (src/service.rs:6796-6809) excludes all `operation_ids` of any in-flight `DeferredKind::QueueReconcile` (which can remain in `pending` for up to 75s + 600s LATE_RESULT_TIMEOUT via keep_for_a_late_result), so both apply_worker_status and login_complete's `messages::hold_profile_drafts(..., &sync_runtime.being_sent)` skip those rows while login_complete clears `profiles.last_error = NULL` and sets `observed_state = 'connected'`. When QueueReconcile finishes, `hold_after_revocation` (src/service.rs:17556, 22106-22124) only checks the current `profiles` row (`observed_state == REAUTH_REQUIRED && is_revoked(last_error)`), sees `revoked == false`, and leaves the pre-revocation queued rows in `outbox` to replay under the new sign-in. (PendingUpload in UploadPhase::Publish is similarly in `being_sent` at line 6805 without revocation-epoch tracking.) 3) In DeferredKind::Publish `Uncertain` and `Panicked` arms (src/service.rs:17266-17284, 17354-17376), `let _ = messages::mark_state(..., \"uncertain\", ...)` discards SQLite write errors before calling hold_publish_after_revocation (so a transient write error moves the row to held_drafts with `may_have_arrived = 0`), and returning `ErrorBody::grant_revoked()` drops `operation_id` and hides `uncertain_outcome` even though the POST may have committed before revocation.",
+      "reproduction": "Path A (false hold on expiry): 1. Start a consented `Publish` (`allow_queue: true`, `sign_in = 0`) on profile P. 2. While it is in flight, another request receives `invalid_token` (token expiry, not revoked), setting `profiles.observed_state = 'reauth_required', last_error = 'invalid_token'`. 3. User re-logs in via `login_complete`, bumping `sync_runtime.sign_ins[P]` from 0 to 1. 4. The in-flight Publish returns `WorkerOutcome::Failed(WorkerFailure::Unavailable)` or `ReauthRequired`. 5. `hold_publish_after_revocation` sees `0 != 1`, moves the draft to `held_drafts` with `reason = 'grant_revoked'`, and returns `grant_revoked` instead of keeping it queued. Path B (S4-R3 bypass in QueueReconcile): 1. Start a `QueueReconcile` pass for profile P containing consented queued `op1` (`op1` is in `being_sent`). 2. While the pass is in flight (or in its 600s `LATE_RESULT_TIMEOUT` window), profile P is revoked (`grant_revoked`); `hold_profile_drafts` skips `op1`. 3. User re-logs in via `login_complete`; `hold_profile_drafts` again skips `op1`, `upsert_signed_in` clears `last_error = NULL`, and `reconcile_due` is set. 4. The old `QueueReconcile` finishes with `QueueOutcome::Retry { operation_id: op1 }` (or `Failed(Unavailable)`). 5. `hold_after_revocation` sees `last_error == NULL` (`revoked == false`), leaving `op1` queued in `outbox` to replay automatically under the new sign-in.",
+      "root_cause": "LC38D-01 reused the unconditional `sign_ins` counter (which cannot distinguish revocation re-login from ordinary expiry re-login) and only instrumented `DeferredKind::Publish`, omitting the parallel `DeferredKind::QueueReconcile` (and `PendingUpload` publish) paths that share the exact same `being_sent` exclusion in `hold_profile_drafts` and `login_complete`.",
+      "impact": "Under Path B, messages queued before an administrator revoked a device grant can silently replay under a subsequent sign-in, violating S4-R3 and reopening SC3-001/LC38D-01. Under Path A, a routine token expiry + re-login during an in-flight consented send falsely quarantines the message as `grant_revoked` and breaks automatic retry. On Publish `Uncertain`/`Panicked`, swallowing `mark_state` failure risks losing `may_have_arrived = 1`, and returning `grant_revoked` hides `uncertain_outcome` and `operation_id` from the caller.",
+      "recommendation": "Add a dedicated per-profile `revocation_epoch: HashMap<String, u64>` on `SyncRuntime`, incremented only when a revocation (`profiles::is_revoked`) is applied or observed on re-login (never on non-revocation expiry). Capture `revocation_epoch` on `DeferredKind::Publish`, `DeferredKind::QueueReconcile`, and `PendingUpload`. Check `captured_epoch != sync_runtime.revocation_epoch(profile_id)` (in addition to current revoked DB state) in both `hold_publish_after_revocation` and `hold_after_revocation` (and on `PendingUpload` publish failure). In `DeferredKind::Publish` `Uncertain`/`Panicked`, propagate `messages::mark_state` errors instead of discarding with `let _ =` before holding, and preserve `operation_id`/uncertainty signalling to the caller.",
+      "tradeoffs": "Adds one small `HashMap<String, u64>` in process-local `SyncRuntime` and one `u64` field on `QueueReconcile` and `PendingUpload`; zero schema change and zero extra DB queries.",
+      "verification": "Add unit tests in src/service.rs covering: (1) non-revocation `invalid_token` + `login_complete` during in-flight consented `Publish` leaves the row `queued` (not `held_drafts`/`grant_revoked`); (2) revocation + `login_complete` during in-flight `DeferredKind::QueueReconcile` moves `operation_ids` to `held_drafts` with `reason = 'grant_revoked'` when `QueueReconcile` finishes with `Retry` or `Failed(Unavailable)`; (3) `Publish` `Uncertain` when `outbox` UPDATE fails does not move the row to `held_drafts` with `may_have_arrived = 0`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC39D-02",
+      "title": "apply_tombstone (404) does not demote memberships.origin = 'remote_self' to 'remote_peer', poisoning session target, heartbeats, first_visible, and leave checks after rejoin",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:20735-20770 (apply_tombstone, 404 arm); cf. src/service.rs:21724-21750 (stop_departed_channel) and src/bindings.rs:1787-1810 (adopt_remote_channel), 2065-2097 (remote_session_target, running_remote_targets)",
+      "evidence": "When an account leaves locally via `AccountLeave` or last-agent `TransitionApply`, `stop_departed_channel` (src/service.rs:21737-21741, added in LC36D-04) executes `UPDATE memberships SET origin = 'remote_peer' WHERE channel_id = ?1 AND origin = 'remote_self'`. By contrast, `apply_tombstone` on HTTP 404 (src/service.rs:20735-20770) duplicates wake cancellation, `desired_state = 'stopped'`, `mark_purge_held`, and `bump_epoch`, and calls `messages::hold_channel_drafts(..., \"membership_revoked\")` (which only updates `channels`, not `memberships` — src/messages.rs:2254-2265, 2365-2379), omitting the `memberships` demotion. Later, `bindings::adopt_remote_channel` (src/bindings.rs:1787-1810) inserts the rejoined agent as `remote_self` and clears `membership_revoked` without demoting prior `remote_self` rows. `bindings::remote_session_target` (src/bindings.rs:2065-2078) selects `ORDER BY m.joined_at, m.agent_id LIMIT 1`, `bindings::running_remote_targets` (src/bindings.rs:2083-2097) iterates all `remote_self` memberships, `sync::FIRST_VISIBLE` (src/sync.rs:3042-3046) computes `MIN(visible_from_seq) WHERE origin = 'remote_self'`, and `messages::has_another_agent` (src/messages.rs:2154-2164) checks `EXISTS(... WHERE origin = 'remote_self')`.",
+      "reproduction": "1. Device B holds remote channel C with `agent_1` (`origin = 'remote_self'`, `joined_at = T1`, `visible_from_seq = 1`). 2. The account leaves channel C on Device A (or an admin removes the account). 3. Device B probes `/tombstone`, gets HTTP 404, and runs `apply_tombstone` (src/service.rs:20735-20770): channel C is stopped and marked `membership_revoked`, but `agent_1` remains `origin = 'remote_self'`. 4. Even before rejoin, `bindings::roster`, `bindings::bind_resolved`, and `session_launch` (`bindings::binding_context`) still accept `agent_1` as a bindable own agent. 5. The account later rejoins channel C with a new `agent_2` (`joined_at = T2 > T1`, `visible_from_seq = 500`); `adopt_remote_channel` inserts `agent_2` as `remote_self` and clears `membership_revoked`, leaving both `agent_1` and `agent_2` as `remote_self`. 6. On `channel start`, `remote_session_target` picks the departed `agent_1` (older `joined_at`), `running_remote_targets` sends 30s heartbeats for `agent_1` (causing 404s and spurious tombstone probes via `ask_whether_removed`), `sync::FIRST_VISIBLE` reports `1` instead of `500`, operator coordination resolves `agent_1`, and if `agent_2` later departs via `TransitionApply`, `has_another_agent` sees `agent_1` and falsely returns `still_member: true`, skipping `stop_departed_channel`.",
+      "root_cause": "`apply_tombstone` (404 arm) manually replicated channel-stop logic instead of calling `stop_departed_channel` (or demoting `memberships.origin` from `remote_self` to `remote_peer`), leaving stale `remote_self` ownership rows after remote membership revocation.",
+      "impact": "After leaving a channel on another computer or being removed by an admin and later rejoining with a new agent, the local device selects the dead agent for remote sessions, heartbeats, and operator coordination, reports an incorrect `first_visible` floor, and fails to stop the channel if the rejoined agent later departs. Before rejoin, local roster and binding commands still treat the revoked agent as owned (`remote_self`).",
+      "recommendation": "In `apply_tombstone` (`404 =>` arm), demote `memberships` (`UPDATE memberships SET origin = 'remote_peer' WHERE channel_id = ?1 AND origin = 'remote_self'`) alongside stopping `channels.desired_state = 'stopped'` (ideally inside one transaction or by delegating to `stop_departed_channel` with error propagation), and map SQLite execution errors to `bindings::journal_error()` rather than `invalid_remote_response()`.",
+      "tradeoffs": "Minimal code change; aligns 404 tombstone revocation with `AccountLeave`, `TransitionApply`, and `sync::follow_departure`.",
+      "verification": "Add a unit test in src/service.rs that runs `apply_tombstone` with HTTP 404 on a channel holding `agent_1` (`remote_self`, `visible_from_seq = 1`), asserts `agent_1` is demoted to `remote_peer`, then calls `bindings::adopt_remote_channel` with `agent_2` (`visible_from_seq = 500`) and asserts `remote_session_target` returns `agent_2`, `sync::first_visible` returns `500`, and `has_another_agent(..., agent_2)` returns `false`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC39D-03",
+      "title": "drain_worker_events discards apply_worker_status errors on WorkerEvent::StreamAuth while pausing the stream and stopping the worker",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:21242-21268 (drain_worker_events, WorkerEvent::StreamAuth arm)",
+      "evidence": "In `drain_worker_events` (src/service.rs:21242-21268), the `WorkerEvent::StreamAuth` handler calls `let _ = apply_worker_status(journal, profiles, sync_runtime, &profile_id, ...)` and unconditionally executes `sync_runtime.note_stream(...)`, `sync_runtime.note_stream_paused(&profile_id)`, and `workers.stop(&profile_id)`. With LC38D-02's atomic `set_observed_and_pause_channels`, a transient SQLite write error inside `mark_profile_reauth` or `mark_profile_locked` rolls back the journal update and leaves `ProfileRuntime` unchanged (still `CONNECTED` / `OFFLINE` with `last_error = None`), yet `drain_worker_events` drops the error, pauses the stream, and stops the worker so no retry ever occurs.",
+      "reproduction": "1. Profile P has an active WebSocket stream and `observed_state = 'connected'`, plus queued drafts in `outbox`. 2. The server revokes the device and closes the stream with 1008 (`membership_lapsed`), emitting `WorkerEvent::StreamAuth { profile_id: P, error: \"membership_lapsed\" }`. 3. A transient SQLite write failure (e.g., busy/full journal) causes `mark_profile_reauth` inside `apply_worker_status` to return `Err(journal_error)` and roll back. 4. `drain_worker_events` ignores the error, marks `stream_paused[P] = true`, and calls `workers.stop(P)`. 5. Result: `profiles.observed_state` and `ProfileRuntime` stay `connected` with `last_error = NULL`, queued drafts are not held, `login_preflight`/`login_complete` refuse re-login with `profile_exists` (`row.is_connected() == true`), the stream stays paused forever, and a daemon restart forgets the revocation (breaking SC4-001). For `error == \"credential_store_unavailable\"`, `ProfileRuntime` never enters `LOCKED`, so `StoreCheck::run` never polls to reopen the store.",
+      "root_cause": "`WorkerEvent::StreamAuth` uses `let _ = apply_worker_status(...)` and tears down the worker unconditionally instead of recording a pending retry when the journal write fails (unlike `WorkerEvent::Hint`/`Ready`, which queue retries via `sync_runtime.unread` at src/service.rs:21193-21228).",
+      "impact": "A transient SQLite error at the moment a live stream reports revocation or a locked credential store drops the revocation/lock transition permanently, leaving the profile falsely `connected` with a stopped stream, unheld drafts, blocked re-login, and lost revocation memory across restart.",
+      "recommendation": "Store failed `StreamAuth` transitions in a per-profile pending map on `SyncRuntime` (cleared on re-login or logout) and retry `apply_worker_status` at the start of `drain_worker_events` on subsequent loop ticks until it succeeds, while keeping `workers.stop(&profile_id)` and `note_stream_paused(&profile_id)` in place so stale `Connected` reports cannot overwrite the pending transition.",
+      "tradeoffs": "Adds one small `HashMap<String, String>` on `SyncRuntime` and a trivial empty-map check per tick; matches the existing `sync_runtime.unread` pattern.",
+      "verification": "Add a unit test in src/service.rs that blocks `UPDATE profiles` via a temporary SQLite trigger, sends `WorkerEvent::StreamAuth { error: \"membership_lapsed\" }`, verifies `drain_worker_events` records the pending auth failure, drops the trigger, runs `drain_worker_events` again, and asserts the profile transitions to `reauth_required` / `membership_lapsed` and queued drafts are held as `grant_revoked`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC39D-04",
+      "title": "DeferredKind::Rename and DeferredKind::Assign omit operation_id on WorkerFailure::Unavailable and skip mutation_with_recovery despite server 3SM37-01 receipts",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:16950-16997 (resolve_deferred DeferredKind::Rename and DeferredKind::Assign), 16470-16481 (change_failure_body); src/workers.rs:2045-2075 (WorkerRequest::RenameAgent and AssignAgent)",
+      "evidence": "Cycle 37 (3SM37-01) added `coordination::write_receipt` to server `agents::rename` and `agents::assign` transactions so `GET /v1/operations/{operation_id}` can settle lost responses, and Cycle 36 (LC36D-05) added `operation_id` to `DeferredKind::Rename` and `DeferredKind::Assign`, registered them in `operation_of` (src/service.rs:19303-19304), and emitted `.with_operation_id(operation_id)` on `WorkerOutcome::Panicked`, `remote_timeout`, and `cut_off`. However, `WorkerRequest::RenameAgent` and `WorkerRequest::AssignAgent` (src/workers.rs:2045-2075) still call plain `remote_body` rather than `mutation_with_recovery`, and `resolve_deferred` (src/service.rs:16966-16968, 16990-16992) passes `WorkerOutcome::Failed(worker_failure)` to `change_failure_body(&worker_failure)` (src/service.rs:16470-16481), which returns `service_unavailable` with `details: {\"may_have_happened\": true}` and no `operation_id` (and no `Uncertain` arm with `.with_operation_id(operation_id)`).",
+      "reproduction": "1. Invoke `agent_rename` or `agent_assign` (where the CLI generates a fresh `operation_id` internally). 2. The server commits the rename/assign (and writes its `mutation_receipt` per 3SM37-01), then drops the HTTP connection before sending the response. 3. `remote_body` returns `WorkerFailure::Unavailable` without checking `GET /v1/operations/{operation_id}`. 4. `resolve_deferred` returns `service_unavailable` with `details: {\"may_have_happened\": true}` and no `operation_id`, whereas a worker panic or daemon timeout on the exact same command returns `operation_id`.",
+      "root_cause": "When 3SM37-01 added server-side mutation receipts for `rename` and `assign` and LC36D-05 added `operation_id` to `DeferredKind::Rename`/`Assign`, the worker calls and `Failed` arms in `resolve_deferred` remained on the older pre-receipt `remote_body` + `change_failure_body` pattern.",
+      "impact": "A dropped response after a committed `agent rename` or `agent assign` is not automatically settled from its server receipt, and the returned error omits `operation_id`, preventing callers from reconciling via `GET /v1/operations/{operation_id}`.",
+      "recommendation": "Use `mutation_with_recovery` for `WorkerRequest::RenameAgent` and `WorkerRequest::AssignAgent` in `src/workers.rs` (passing `operation_id`), and handle `WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked` in `DeferredKind::Rename` and `DeferredKind::Assign` with `ErrorBody::uncertain_outcome().with_operation_id(operation_id)` (matching `DutyCreate`, `CoordinatorOverride`, `LifecycleAction`, and `HistoryTrim`).",
+      "tradeoffs": "Adds one bounded receipt lookup (`GET /v1/operations/{id}`) on transport failure during rename/assign, consistent with all other receipt-backed mutations.",
+      "verification": "Add a unit test in src/service.rs verifying `DeferredKind::Rename` and `DeferredKind::Assign` return `uncertain_outcome` with `operation_id` on `WorkerFailure::Uncertain`, and a worker test in src/workers.rs verifying a dropped response after a committed rename/assign is recovered via `fetch_operation`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict single-writer journal architecture on the daemon thread with bounded file I/O pools, bounded per-profile background slots (`Room`), and explicit deferred state machines keeps local commands responsive under remote outages.",
+    "Strong fail-closed discipline in recent cycles: atomic IMMEDIATE transactions in `profiles.rs` (`set_observed_and_pause_channels`, `set_observed_and_reopen_channels`), strict type validation on optional IPC fields (`LC37D-03`, `LC38C-02`), and explicit exhaustive matches on `DeferredKind` (`operation_of`, `changes_the_server`) prevent silent drift when new commands are added.",
+    "High-signal regression tests in `src/service.rs::tests::cycle38_local_service_regressions` and `multi_agent_transition_leave_cancels_departing_agent_wakes_and_invalidates_cache` use SQLite triggers to inject real partial-write failures rather than mocking away storage boundaries."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read in full assigned lines 13004-22781 (all non-test code in this pass's range). Also read lines 400-3400, 3401-4200, 5000-9800, 12200-13003, and 38000-38738 to follow callers/callees (`run_daemon`, `daemon_loop`, `dispatch_async`, `login_complete`, `channel_start`, `PendingAttach`, `PendingUpload`, `cycle38_local_service_regressions`). Did not read lines 1-399, 4201-4999, 9801-12199, or 22782-37999 (earlier tests)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to verify LC38D-02 (`set_observed_and_pause_channels`, `set_observed_and_reopen_channels`), `upsert_signed_in`, `ProfileRuntime::restore`, `is_revoked`, and `pause/resume/reopen_profile_channels`. Did not read lines 801-1156 (tests)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2150 to verify LC36D-03 (`set_observed_lifecycle`), `detach`, `reattach`, `apply_purged`, `adopt_remote_channel`, `remote_session_target`, and `running_remote_targets`. Did not read lines 2151-2803 (tests)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1601-3450 to verify `expire_queued`, `doubt_operation`, `barrier_for`, `hold_draft`, `hold_agent_drafts`, `has_another_agent`, `give_up_agent`, `hold_channel_drafts`, `hold_profile_drafts`, `mark_membership_revoked`, `resubmit_source`, `resubmit_commit`, and `accept_held`. Did not read lines 1-1600 or 3451-7819."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 to verify `SyncRuntime`, `apply_retirements`, `ingest_events_notifying`, `ingest_snapshot`, `rehydrate_thread`, `follow_up_target`, `purge_target`, and `FIRST_VISIBLE`. Did not read lines 3201-6513 (tests)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 801-3800 and 4200-5600 to verify `WorkerReport`, `run_job`, `HistoryRetrieve`, `RenameAgent`, `AssignAgent`, `mutation_with_recovery`, `queue_pass`, `held_reason`, and `logout`. Did not read lines 1-800, 3801-4199, or 5601-9801."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 700-1200 to follow `local_preview`, `local_policy_set`, and `start_local_trim_triggered`. Did not read lines 1-699 or 1201-3639."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-350 to follow deterministic `cache_file` path layout and attachment state helpers. Did not read lines 351-1338."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Read lines 1-350 and 450-840 to follow `FilePool::remove` fallback semantics. Did not read lines 351-449 or 841-1736."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-350 to verify `CoordinationCache::fill`, `invalidate`, `invalidate_generation`, `note_transition`, and `block`. Did not read lines 351-2576."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 250-450 and 1020-1250 to follow `WakeSupervisor::stop_closed` and `cancel` behavior. Did not read remaining lines."
+    },
+    {
+      "module": "LC38D-01",
+      "depth": "full",
+      "note": "Verified in src/service.rs:17266-17384, 22126-22148, and 38386-38460. Fix is incomplete and overbroad: `sign_in != sync_runtime.sign_in` falsely holds consented publishes after non-revocation expiry re-login, `DeferredKind::QueueReconcile` (`hold_after_revocation`) still lacks revocation-epoch tracking and bypasses S4-R3 on mid-pass re-login, and `Publish` `Uncertain`/`Panicked` ignores `mark_state` errors before holding. Reported as LC39D-01."
+    },
+    {
+      "module": "LC38D-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:14049-14062, 17056-17067, 19485-19496, 19525-19535, 19557-19567, src/profiles.rs:256-306, src/workers.rs:5192-5215, and src/service.rs:38462-38534. `set_observed_and_pause_channels` and `set_observed_and_reopen_channels` are atomic IMMEDIATE transactions; logout retry after `store.delete` + DB failure succeeds cleanly via `CredentialError::NotFound => Ok(())`; already-signed-out retry cleans up runtime/stream state idempotently."
+    },
+    {
+      "module": "LC38D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:16913 and 38297-38315. `DeferredKind::WebLink` maps `WorkerOutcome::Panicked` to `ErrorBody::reauth_required()`."
+    },
+    {
+      "module": "LC38C-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:19866-19918 and 38347-38384. `may_wait` returns `Result<bool, ErrorBody>` rejecting non-boolean `allow_queue` with `invalid_payload`, and `reply_refusal` propagates the error before offline or ordering checks."
+    },
+    {
+      "module": "LC37D-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:18842-18868, src/messages.rs:2166-2182, and src/service.rs:38057-38176. Multi-agent `TransitionApply` leave propagates `has_another_agent` errors, demotes the departing agent via `give_up_agent`, and cancels its wakes/launchers via `wake::bindings_of_agent`/`cancel_binding`."
+    },
+    {
+      "module": "LC37D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:13044-13048, 13857-13870, 13922-13935, and 15284-15288. All four IPC command handlers strictly reject non-string `profile`/`event_id` with `invalid_request`."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "full",
+      "note": "Verified fixed (along with duplicate LC36D-01) in src/service.rs:19484-19514, 19584-19628, and 21678-21720. `collect_purge_checks` runs before profile/channel state mutations in `reopen_profile`, `set_profile_connected`, and `login_complete`, and `apply_purge_checks` runs after DB commit."
+    },
+    {
+      "module": "LC36D-02",
+      "depth": "full",
+      "note": "Verified fixed (along with duplicate SC36-001) in src/service.rs:21854-21865 and src/sync.rs:2978-2998. `background_retirement_checks` uses `sync::follow_up_target`, keeping stopped mid-snapshot/catching-up channels draining."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed (with LC35D-04) in src/bindings.rs:956-988 and src/messages.rs:2365-2379. `set_observed_lifecycle` and `mark_membership_revoked` preserve `purged` (and its `last_error`), `detached`, and `membership_revoked` `last_error`."
+    },
+    {
+      "module": "LC36D-04",
+      "depth": "full",
+      "note": "Verified fixed for `AccountLeave` and last-agent `TransitionApply` via `stop_departed_channel` (src/service.rs:18259, 18850, 21724-21750). Found parallel gap in `apply_tombstone` (404 arm, src/service.rs:20735-20770) which omits demoting `remote_self` memberships; reported as LC39D-02."
+    },
+    {
+      "module": "LC36D-05",
+      "depth": "full",
+      "note": "Verified fixed (with LC35D-05 and LC37D-01) across all `WorkerOutcome::Panicked` arms in `resolve_deferred` (src/service.rs:16622-19292). Minor remaining gap on `Rename`/`Assign` `WorkerFailure::Unavailable` omitting `operation_id` reported as LC39D-04."
+    },
+    {
+      "module": "LC36D-06",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:19260-19277. `DeferredKind::Sync` checks `ready` before `failed` (`retry_fetch`) before `hinted`, preserving exponential backoff when hints arrive during failing fetches."
+    },
+    {
+      "module": "LC35D-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:22300-22316. `barrier_body` maps `thread_retired` and `channel_detached` to their documented error codes."
+    },
+    {
+      "module": "LC35D-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:22004. `background_queue_reconcile` calls `sync_runtime.want_replay(channel_id)`, preserving backoffs and in-flight checks."
+    },
+    {
+      "module": "LC35D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:3181-3235 and src/service.rs:17605-17628. `resubmit_commit` atomically re-checks held draft reasons and outbox expiry inside its transaction."
+    },
+    {
+      "module": "SC37-003",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:18075, 18260, 18881, 18962, 19002 and src/snapshot.rs:206-248. `note_transition` sets `invalidated = true`, and all four coordination mutation handlers call `coordination.invalidate(&channel_id)`."
+    },
+    {
+      "module": "SC38-001",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:17322, 17513, 17661, 20767, 21749 and src/sync.rs:1886-2142. `sync_runtime.bump_epoch` is called across all revocation/departure paths and `sync.rs` preserves `membership_revoked`/`purged`/`detached` and `last_error`."
+    },
+    {
+      "module": "PQ-089",
+      "depth": "full",
+      "note": "Verified fixed (with LC31D-02) in src/service.rs:17315-17347. `DeferredKind::Publish` re-queues `sync_runtime.reconcile_due` when `hold_refused` or `mark_refused` fails."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:21714-21720 (`mark_purge_checks` returns `Result<(), ErrorBody>` via `collect_purge_checks`)."
+    }
+  ],
+  "checks_run": [
+    "Static code audit and cross-module execution-path tracing only; no builds, tests, or shell commands were run per read-only audit rules."
+  ],
+  "limitations": [
+    "Did not compile or execute Rust unit/integration tests, benchmarks, or live binaries per read-only review boundaries.",
+    "Scoped to src/service.rs lines 13004-22781 and directly called helpers in neighboring modules; other slices of src/service.rs and other crates/UI components belong to sibling review passes."
+  ],
+  "release_blockers": []
+}

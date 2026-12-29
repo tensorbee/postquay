@@ -2270,7 +2270,7 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
         .to_owned();
 
     let database = home.join("journal.sqlite");
-    let connection = rusqlite::Connection::open(&database).expect("open journal");
+    let connection = open_db(&database);
     let (received, notified, requested): (Option<String>, Option<String>, Option<String>) =
         connection
             .query_row(
@@ -2342,7 +2342,7 @@ fn local_delivery_records_stages_and_the_supervisor_reports_an_outcome() {
 
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let connection = open_db(&database);
         let outcome: Option<String> = connection
             .query_row(
                 "SELECT wake_outcome FROM wake_records
@@ -2480,4 +2480,13 @@ fn a_legacy_role_lock_is_held_while_running_and_released_on_stop() {
     drop(guard_second);
     cleanup(&first);
     cleanup(&second);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

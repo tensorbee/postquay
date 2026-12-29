@@ -662,6 +662,7 @@ async fn serve_async(
         let sweep_dir = config.data_dir.clone();
         let sweep_clock = state.clock();
         let sweep_locks = state.upload_locks();
+        let sweep_readers = state.auth().map(|auth| auth.readers.clone());
         background.spawn(async move {
             loop {
                 let now = sweep_clock.now();
@@ -691,6 +692,7 @@ async fn serve_async(
                             // writer on a blocking task (S5-R6).
                             let directory = sweep_dir.clone();
                             let locks = Arc::clone(&sweep_locks);
+                            let readers = sweep_readers.clone();
                             match tokio::task::spawn_blocking(move || {
                                 uploads::apply_sweep(
                                     plan,
@@ -698,6 +700,7 @@ async fn serve_async(
                                     block_blobs,
                                     &lease_ids,
                                     &locks,
+                                    readers.as_ref(),
                                 )
                             })
                             .await

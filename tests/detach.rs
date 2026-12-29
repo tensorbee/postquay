@@ -146,7 +146,7 @@ fn raw_request(home: &Path, command: &str, fields: Value) -> Value {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn seed_profile(connection: &rusqlite::Connection) {

@@ -517,7 +517,7 @@ fn assert_no_frame(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -528,7 +528,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn channel_state(server: &TestServer, channel_id: &str) -> (String, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state, generation FROM channels WHERE channel_id = ?1",
@@ -542,7 +542,7 @@ fn lifecycle_row(
     server: &TestServer,
     channel_id: &str,
 ) -> (String, Option<String>, Option<String>, Option<i64>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT phase, archived_at, restore_deadline, archived_generation,
@@ -563,7 +563,7 @@ fn lifecycle_row(
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -575,7 +575,7 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 fn lease_states(server: &TestServer, channel_id: &str) -> Vec<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT state FROM coordinator_leases WHERE channel_id = ?1
@@ -590,7 +590,7 @@ fn lease_states(server: &TestServer, channel_id: &str) -> Vec<String> {
 }
 
 fn event_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -601,7 +601,7 @@ fn event_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
 }
 
 fn ticket_consumed(server: &TestServer, ticket_id: &str) -> Option<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT consumed_at FROM lifecycle_tickets WHERE ticket_id = ?1",
@@ -612,7 +612,7 @@ fn ticket_consumed(server: &TestServer, ticket_id: &str) -> Option<String> {
 }
 
 fn audit_actions(server: &TestServer, channel_id: &str) -> Vec<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT action FROM lifecycle_audit WHERE channel_id = ?1
@@ -647,8 +647,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -1023,8 +1022,7 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     assert!(ticket_consumed(server, &ticket_id).is_some());
 
     // Exactly seven days, computed by SQLite from the stored strings.
-    let window: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let window: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT CAST(strftime('%s', restore_deadline) AS INTEGER)
                     - CAST(strftime('%s', archived_at) AS INTEGER)
@@ -1058,7 +1056,7 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     assert_eq!(count(server, "notice_receipts", channel_id), notices_before);
     // Nobody could end these later, so they end with it. The action that was
     // under way is kept for somebody to look into.
-    let database = rusqlite::Connection::open(server.database()).expect("database");
+    let database = support::server::open_db(server.database());
     let number = |sql: &str| -> i64 {
         database
             .query_row(sql, rusqlite::params![channel_id], |row| row.get(0))
@@ -1238,8 +1236,7 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     );
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("channel_not_open"));
-    let messages_before: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let messages_before: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1",
             rusqlite::params![channel_id],
@@ -1269,8 +1266,7 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
     );
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("channel_not_open"));
-    let messages_after: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let messages_after: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1",
             rusqlite::params![channel_id],
@@ -1307,7 +1303,7 @@ fn archive_freezes_writes_and_keeps_the_coordinator() {
 
 impl World {
     fn admin_token_account(&self) -> String {
-        let connection = rusqlite::Connection::open(self.server.database()).expect("database");
+        let connection = support::server::open_db(self.server.database());
         connection
             .query_row(
                 "SELECT account_id FROM channel_memberships
@@ -1427,8 +1423,7 @@ fn who_is_no_administrator_any_more_neither_archives_nor_restores() {
     let world = world();
     let server = &world.server;
     let (token, channel_id) = (&world.admin_token, &world.channel_id);
-    let account: String = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let account: String = support::server::open_db(server.database())
         .query_row(
             "SELECT account_id FROM channel_memberships WHERE channel_id = ?1 AND role = 'admin'",
             [channel_id],
@@ -1777,11 +1772,11 @@ fn lifecycle_status_reports_the_coordinator_and_last_audit() {
 #[test]
 fn no_local_migration_is_added_for_lifecycle() {
     let world = world();
-    let connection = rusqlite::Connection::open(world.server.database()).expect("database");
+    let connection = support::server::open_db(world.server.database());
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 19, "a new server migration must update this check");
+    assert_eq!(version, 20, "a new server migration must update this check");
     for table in [
         "channel_lifecycle",
         "lifecycle_tickets",

@@ -159,8 +159,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -214,7 +213,7 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(body["max_batch_bytes"].as_i64(), Some(536_870_912));
     assert_eq!(body["interval_seconds"].as_i64(), Some(604_800));
     assert_eq!(body["estimate"]["threads"].as_i64(), Some(0));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let previews: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_previews WHERE channel_id = ?1",
@@ -337,7 +336,7 @@ fn a_server_policy_defaults_off_and_needs_admin_a_fresh_sign_in_and_the_phrase()
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["replayed"].as_bool(), Some(true));
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let audits: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_audit
@@ -491,7 +490,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     };
     assert_eq!(body["pause_reason"].as_str(), Some("volume_exceeded"));
     assert_eq!(body["last_outcome"].as_str(), Some("paused"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1",
@@ -553,7 +552,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     assert_eq!(body["pause_reason"], Value::Null);
     assert_eq!(body["last_outcome"].as_str(), Some("completed"));
     assert_eq!(body["last_report"]["retired_threads"].as_i64(), Some(2));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs WHERE channel_id = ?1 AND source = 'policy'",
@@ -621,7 +620,7 @@ fn a_due_policy_pauses_on_volume_and_runs_once_after_missed_slots() {
     };
     assert_eq!(body["pause_reason"].as_str(), Some("grant_expired"));
     assert_eq!(body["last_outcome"].as_str(), Some("paused"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let jobs: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM trim_jobs
@@ -726,7 +725,7 @@ fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"].as_str(), Some("retention_blocked"));
     assert_eq!(body["reason"].as_str(), Some("operator_revoked"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let (grantor, threads): (String, i64) = connection
         .query_row(
             "SELECT granted_by_account_id, max_batch_threads
@@ -774,7 +773,7 @@ fn an_update_is_refused_when_the_grantor_is_revoked_and_a_new_grant_resumes() {
         body["granted_by_account_id"].as_str(),
         Some(second_account.as_str())
     );
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let grantor: String = connection
         .query_row(
             "SELECT granted_by_account_id FROM retention_policies WHERE channel_id = ?1",

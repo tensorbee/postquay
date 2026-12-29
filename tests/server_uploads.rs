@@ -367,7 +367,7 @@ fn server_row(server: &TestServer, sql: &str, upload_id: &str) -> Option<(String
 }
 
 fn attachment_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("open database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
@@ -953,7 +953,7 @@ fn offset_checked_upload_publish_and_download() {
     assert_eq!(huge_status, 413, "a JSON body over 128 KiB stays refused");
 
     // The blob row is immutable and the size/digest are recorded.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let (stored_size, stored_sha): (i64, String) = connection
         .query_row(
             "SELECT size_bytes, sha256 FROM blobs WHERE blob_id = ?1",
@@ -1029,7 +1029,7 @@ fn a_digest_mismatch_discards_the_stage_and_commits_no_blob() {
         .join(&channel_id)
         .join(&upload_id);
     assert!(!stage.exists(), "a digest mismatch discards the stage");
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let blobs: i64 = connection
         .query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
         .expect("blob count");
@@ -1470,7 +1470,7 @@ fn evidence_resolution_accepts_only_committed_same_thread_attachments() {
     );
 
     // A refused resolution writes no resolution row.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let resolutions: i64 = connection
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1 AND kind = 'resolution'",
@@ -1534,7 +1534,7 @@ fn an_upload_survives_a_failure_while_it_is_being_completed() {
         .join(&upload_id);
 
     // The database cannot record the finished upload.
-    let blocker = rusqlite::Connection::open(server.database()).expect("database");
+    let blocker = support::server::open_db(server.database());
     blocker
         .execute_batch(
             "CREATE TRIGGER synthetic_failure BEFORE INSERT ON blobs

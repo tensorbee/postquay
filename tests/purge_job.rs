@@ -272,8 +272,7 @@ mod acceptance {
         let (status, _stderr, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");

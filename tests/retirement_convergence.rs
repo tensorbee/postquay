@@ -338,7 +338,7 @@ fn wait_lag_zero(home: &Path, limit: Duration) {
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn message_row(home: &Path, message_id: &str) -> (String, String, Option<String>, Option<String>) {
@@ -612,8 +612,7 @@ fn a_reconnected_client_clears_retired_bodies() {
 
     // The server never saw the reply.
     let server_database = server.database();
-    let published: i64 = rusqlite::Connection::open(&server_database)
-        .expect("open server database")
+    let published: i64 = support::server::open_db(&server_database)
         .query_row(
             "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
             rusqlite::params![reply_message_id],

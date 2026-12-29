@@ -383,7 +383,7 @@ fn attach(node: &Node, share: &Path, channel: &str) {
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn count(connection: &rusqlite::Connection, table: &str, channel_id: &str) -> i64 {

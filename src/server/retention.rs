@@ -1902,7 +1902,48 @@ fn retire_thread(
             params![&job.channel_id, thread_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    // (b) attachments, then replies before the root.
+    // (b) mark completed uploads of retired messages before deleting their
+    // message_attachments so even a cancelled, failed, or archived trim lets
+    // the hourly sweep reclaim blobs and never leaves unredacted metadata
+    // (3SM39-01), then delete attachments and replies before the root.
+    // Query message_attachments first (PK lookup) and update uploads by
+    // (blob_id, channel_id) via `uploads_by_blob` so attachment-free messages
+    // do zero work on `uploads`.
+    let mut retired_blobs = Vec::new();
+    {
+        let mut lookup = transaction
+            .prepare_cached(
+                "SELECT blob_id FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for message_id in &message_ids {
+            let rows = lookup
+                .query_map(params![&job.channel_id, message_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                retired_blobs.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        }
+    }
+    if !retired_blobs.is_empty() {
+        let mut mark_upload = transaction
+            .prepare_cached(
+                "UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, ?3),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE blob_id = ?1 AND channel_id = ?2 AND state = 'complete'",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for blob_id in &retired_blobs {
+            mark_upload
+                .execute(params![blob_id, &job.channel_id, now_text])
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
     of_each_message("DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2")?;
     for message_id in &message_ids {
         transaction

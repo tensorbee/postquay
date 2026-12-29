@@ -174,7 +174,7 @@ fn sha256_file(path: &Path) -> String {
 }
 
 fn user_version(path: &Path) -> i64 {
-    let connection = rusqlite::Connection::open(path).expect("journal");
+    let connection = open_db(path);
     connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version")
@@ -206,7 +206,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     let journal = home.join("journal.sqlite");
     let before_digest = sha256_file(&journal);
     let before_version = user_version(&journal);
-    let connection = rusqlite::Connection::open(&journal).expect("journal");
+    let connection = open_db(&journal);
     let before_profiles = count(&connection, "profiles");
     let before_channels = count(&connection, "channels");
     drop(connection);
@@ -261,7 +261,7 @@ fn doctor_reports_a_healthy_install_without_writing() {
     // Read-only proof: the journal bytes, version and row counts are unchanged.
     assert_eq!(sha256_file(&journal), before_digest);
     assert_eq!(user_version(&journal), before_version);
-    let connection = rusqlite::Connection::open(&journal).expect("journal");
+    let connection = open_db(&journal);
     assert_eq!(count(&connection, "profiles"), before_profiles);
     assert_eq!(count(&connection, "channels"), before_channels);
     drop(connection);
@@ -432,7 +432,7 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
     let journal = home.join("journal.sqlite");
 
     {
-        let connection = rusqlite::Connection::open(&journal).expect("journal");
+        let connection = open_db(&journal);
         connection
             .pragma_update(None, "user_version", 19)
             .expect("set user_version");
@@ -453,7 +453,7 @@ fn doctor_reports_older_and_newer_schemas_without_migrating() {
     assert_eq!(user_version(&journal), 19, "the doctor must never migrate");
 
     {
-        let connection = rusqlite::Connection::open(&journal).expect("journal");
+        let connection = open_db(&journal);
         connection
             .pragma_update(None, "user_version", 21)
             .expect("set user_version");
@@ -799,4 +799,13 @@ fn doctor_reports_stopped_service_as_informational() {
             .as_str()
             .is_some_and(|detail| detail.contains("stopped") && detail.contains("informational"))
     );
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

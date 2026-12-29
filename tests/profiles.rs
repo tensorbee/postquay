@@ -405,6 +405,15 @@ impl PtyRun {
     }
 }
 
+impl Drop for PtyRun {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn run_flow() {
     // Start a disposable Secret Service in this dbus session.
     let mut keyring = Command::new("gnome-keyring-daemon")

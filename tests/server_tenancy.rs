@@ -109,7 +109,7 @@ fn find_member<'a>(members: &'a [Value], account_id: &str) -> &'a Value {
 }
 
 fn audit_count(database: &std::path::Path, org_id: &str, action: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT count(*) FROM org_audit WHERE org_id = ?1 AND action = ?2",
@@ -120,7 +120,7 @@ fn audit_count(database: &std::path::Path, org_id: &str, action: &str) -> i64 {
 }
 
 fn active_human_admins(database: &std::path::Path, org_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT count(*) FROM org_memberships
@@ -671,8 +671,7 @@ fn bootstrap_is_a_no_op_on_restart_and_restores_a_disabled_pinned_admin() {
         let _ = (status, stderr);
     }
     {
-        let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-            .expect("open database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         connection
             .execute(
                 "UPDATE org_memberships SET state = 'disabled'
@@ -753,7 +752,7 @@ fn tokens_and_secrets_never_appear_in_logs_or_the_server_database() {
         );
     }
 
-    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let connection = support::server::open_db(&database);
     let audit_text: String = connection
         .query_row(
             "SELECT group_concat(action || '|' || coalesce(target_account_id, '') || '|' || coalesce(target_device_id, '')) FROM org_audit",

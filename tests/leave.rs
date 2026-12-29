@@ -448,7 +448,7 @@ mod acceptance {
     }
 
     fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -459,7 +459,7 @@ mod acceptance {
     }
 
     fn server_count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -470,7 +470,7 @@ mod acceptance {
     }
 
     fn server_membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -481,7 +481,7 @@ mod acceptance {
     }
 
     fn server_agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT state FROM channel_agents WHERE channel_id = ?1 AND agent_id = ?2",
@@ -651,8 +651,7 @@ mod acceptance {
         .to_string();
         let digest = "b".repeat(64);
         {
-            let journal =
-                rusqlite::Connection::open(state.path().join("journal.sqlite")).expect("journal");
+            let journal = support::server::open_db(state.path().join("journal.sqlite"));
             journal
                 .execute_batch("PRAGMA foreign_keys = ON;")
                 .expect("foreign keys");
@@ -773,8 +772,7 @@ mod acceptance {
 
         // The local journal kept every piece of work and never marked a row
         // failed.
-        let journal =
-            rusqlite::Connection::open(state.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(state.path().join("journal.sqlite"));
         let outbox: i64 = journal
             .query_row(
                 "SELECT COUNT(*) FROM outbox WHERE channel_id = ?1",
@@ -990,8 +988,7 @@ mod acceptance {
             1
         );
         let proposal_receipts: i64 = {
-            let connection =
-                rusqlite::Connection::open(server.database()).expect("server database");
+            let connection = support::server::open_db(server.database());
             connection
                 .query_row(
                     "SELECT count(*) FROM mutation_receipts
@@ -1050,8 +1047,7 @@ mod acceptance {
             "revoked"
         );
         let member_left: i64 = {
-            let connection =
-                rusqlite::Connection::open(server.database()).expect("server database");
+            let connection = support::server::open_db(server.database());
             connection
                 .query_row(
                     "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = 'member_left'",

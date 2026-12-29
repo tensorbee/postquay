@@ -109,7 +109,7 @@ fn home(name: &str) -> PathBuf {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn channel_state(home: &Path, name: &str) -> (String, String, i64) {
@@ -362,8 +362,7 @@ mod acceptance {
             "appoint coordinator failed: {requested:?}"
         );
         {
-            let connection =
-                rusqlite::Connection::open(server.database()).expect("server database");
+            let connection = support::server::open_db(server.database());
             let holder: Option<String> = connection
                 .query_row(
                     "SELECT holder_agent_id FROM channel_coordinators WHERE channel_id = ?1",
@@ -527,7 +526,7 @@ mod acceptance {
         );
 
         // The coordinator is never reinstated by restore.
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         let holder: Option<String> = connection
             .query_row(
                 "SELECT holder_agent_id FROM channel_coordinators WHERE channel_id = ?1",

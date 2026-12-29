@@ -132,7 +132,7 @@ fn private_dir(path: &Path) {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -461,8 +461,7 @@ mod acceptance {
         assert!(!log.contains("retired body"), "{log}");
         assert!(!log.contains("queued reply"), "{log}");
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");
@@ -906,7 +905,7 @@ mod acceptance {
             assert!(evicted.is_some());
         }
         // The desk's server copy is untouched by the laptop's local trim.
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let desk_copy: String = connection
             .query_row(
                 "SELECT body FROM messages WHERE message_id = ?1",
@@ -948,8 +947,7 @@ mod acceptance {
             .to_owned();
         let completed = wait_for_trim(&desk, "eng", &job_id);
         assert_eq!(completed["data"]["kind"].as_str(), Some("trim"));
-        let revision: i64 = rusqlite::Connection::open(server.database())
-            .expect("database")
+        let revision: i64 = support::server::open_db(server.database())
             .query_row(
                 "SELECT revision FROM channel_retention WHERE channel_id = ?1",
                 rusqlite::params![remote_channel_id],
@@ -972,8 +970,7 @@ mod acceptance {
             detail["channel_id"].as_str(),
             Some(remote_channel_id.as_str())
         );
-        let open_body: String = rusqlite::Connection::open(server.database())
-            .expect("database")
+        let open_body: String = support::server::open_db(server.database())
             .query_row(
                 "SELECT body FROM messages WHERE message_id = ?1",
                 rusqlite::params![open_id],
@@ -1141,8 +1138,7 @@ mod acceptance {
             )
             .expect("held draft");
         assert_eq!(held_reason, "thread_retired");
-        let published: i64 = rusqlite::Connection::open(server.database())
-            .expect("server database")
+        let published: i64 = support::server::open_db(server.database())
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
                 rusqlite::params![reply_message_id],
@@ -1189,7 +1185,7 @@ mod acceptance {
         let restored_server = TestServer::start(&restored_config, replacement_dir);
         wait_until_ready(restored_server.address);
         let database = restored_data.join("server.sqlite3");
-        let connection = rusqlite::Connection::open(&database).expect("restored database");
+        let connection = support::server::open_db(&database);
         for body in [
             "retired body one that must disappear",
             "retired body two that must disappear",

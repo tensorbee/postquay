@@ -204,7 +204,7 @@ fn admin_token(server: &TestServer) -> String {
 }
 
 fn message_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM messages WHERE channel_id = ?1 AND message_id = ?2",
@@ -215,7 +215,7 @@ fn message_count(server: &TestServer, channel_id: &str, message_id: &str) -> i64
 }
 
 fn receipt_count(server: &TestServer, operation_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM message_receipts WHERE operation_id = ?1",
@@ -565,8 +565,7 @@ fn run_flow() {
         assert_eq!(value["data"]["state"].as_str(), Some("queued"));
     }
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         journal
             .execute(
                 "UPDATE outbox SET allow_queue = 0 WHERE operation_id = ?1",
@@ -658,7 +657,7 @@ fn run_flow() {
     server = TestServer::start(&config_path, directory);
     wait_until_ready(server.address);
     {
-        let database = rusqlite::Connection::open(server.database()).expect("server database");
+        let database = support::server::open_db(server.database());
         database
             .execute(
                 "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
@@ -728,8 +727,7 @@ fn run_flow() {
     );
     assert_eq!(refused.status.code(), Some(4));
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         let rows: i64 = journal
             .query_row(
                 "SELECT count(*) FROM outbox WHERE operation_id = ?1",
@@ -766,8 +764,7 @@ fn run_flow() {
     let value = envelope(&sent);
     assert!(sent.status.success(), "queued send failed: {value}");
     {
-        let journal =
-            rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+        let journal = support::server::open_db(home.path().join("journal.sqlite"));
         journal
             .execute(
                 "UPDATE outbox SET expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')
@@ -824,7 +821,7 @@ fn quarantined_rows_are_listed_discarded_and_refused_for_resubmit() {
     assert!(run(home.path(), &["service", "stop"]).status.success());
     drop(guard);
     let database = home.path().join("journal.sqlite");
-    let connection = rusqlite::Connection::open(&database).expect("journal");
+    let connection = support::server::open_db(&database);
     let channel_id = "00000000-0000-4000-8000-0000000000c1";
     let agent_id = "00000000-0000-4000-8000-0000000000a1";
     let regression = "00000000-0000-4000-8000-0000000000f1";

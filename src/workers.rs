@@ -1844,30 +1844,50 @@ fn run_job(
             channel_id,
             agent_id,
             body,
-        } => match remote_body(cache, identity, store, remote, |token| {
-            remote.rename_agent(&identity.origin, token, &channel_id, &agent_id, &body)
-        }) {
-            Ok(value) => WorkerReport {
-                outcome: WorkerOutcome::Renamed(value),
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
-            },
-            Err(failure) => WorkerReport::failed(failure),
-        },
+        } => {
+            let result =
+                if let Some(operation_id) = body.get("operation_id").and_then(Value::as_str) {
+                    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+                        remote.rename_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+                    })
+                } else {
+                    remote_body(cache, identity, store, remote, |token| {
+                        remote.rename_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+                    })
+                };
+            match result {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::Renamed(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::AssignAgent {
             channel_id,
             agent_id,
             body,
-        } => match remote_body(cache, identity, store, remote, |token| {
-            remote.assign_agent(&identity.origin, token, &channel_id, &agent_id, &body)
-        }) {
-            Ok(value) => WorkerReport {
-                outcome: WorkerOutcome::Assigned(value),
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
-            },
-            Err(failure) => WorkerReport::failed(failure),
-        },
+        } => {
+            let result =
+                if let Some(operation_id) = body.get("operation_id").and_then(Value::as_str) {
+                    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+                        remote.assign_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+                    })
+                } else {
+                    remote_body(cache, identity, store, remote, |token| {
+                        remote.assign_agent(&identity.origin, token, &channel_id, &agent_id, &body)
+                    })
+                };
+            match result {
+                Ok(value) => WorkerReport {
+                    outcome: WorkerOutcome::Assigned(value),
+                    status: WorkerStatus::Connected,
+                    last_sync: Some(now_text()),
+                },
+                Err(failure) => WorkerReport::failed(failure),
+            }
+        }
         WorkerRequest::PatchDevice { device_id, body } => {
             match remote_body(cache, identity, store, remote, |token| {
                 remote.patch_device(&identity.origin, token, &device_id, &body)
@@ -9795,6 +9815,151 @@ mod tests {
         assert!(
             matches!(outcomes[1], QueueOutcome::Accepted { seq: 42, .. }),
             "non-consented uncertain row must still settle via receipt lookup: {outcomes:?}"
+        );
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rename_and_assign_recover_committed_receipt_on_transport_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DroppedMutationRemote {
+            receipt: Value,
+            fetches: AtomicUsize,
+        }
+
+        impl RemoteApi for DroppedMutationRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn rename_agent(
+                &self,
+                _origin: &str,
+                _token: &str,
+                _channel_id: &str,
+                _agent_id: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn assign_agent(
+                &self,
+                _origin: &str,
+                _token: &str,
+                _channel_id: &str,
+                _agent_id: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn fetch_operation(
+                &self,
+                _origin: &str,
+                _token: &str,
+                _operation_id: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: self.receipt.clone(),
+                    retry_after: None,
+                })
+            }
+        }
+
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let (mut cache, mut sessions) = cached_state();
+        let files = crate::file_io::FilePool::start(1, 4, Arc::new(crate::file_io::RealFs))
+            .expect("file pool");
+        let (event_tx, _event_rx) = mpsc::channel();
+        let remote = DroppedMutationRemote {
+            receipt: serde_json::json!({
+                "operation_id": "00000000-0000-4000-8000-000000000077",
+                "result": {"agent_id": "ag-1", "display_name": "renamed"}
+            }),
+            fetches: AtomicUsize::new(0),
+        };
+        let ren = run_job(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &NoAuth,
+            &remote,
+            &files,
+            &event_tx,
+            WorkerRequest::RenameAgent {
+                channel_id: "ch-1".into(),
+                agent_id: "ag-1".into(),
+                body: serde_json::json!({
+                    "operation_id": "00000000-0000-4000-8000-000000000077",
+                    "display_name": "renamed"
+                }),
+            },
+        );
+        assert!(
+            matches!(ren.outcome, WorkerOutcome::Renamed(ref v) if v["display_name"] == "renamed"),
+            "{ren:?}"
+        );
+        let asn = run_job(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &NoAuth,
+            &remote,
+            &files,
+            &event_tx,
+            WorkerRequest::AssignAgent {
+                channel_id: "ch-1".into(),
+                agent_id: "ag-1".into(),
+                body: serde_json::json!({
+                    "operation_id": "00000000-0000-4000-8000-000000000077",
+                    "target_account_id": "acc-2"
+                }),
+            },
+        );
+        assert!(
+            matches!(asn.outcome, WorkerOutcome::Assigned(ref v) if v["agent_id"] == "ag-1"),
+            "{asn:?}"
         );
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 2);
     }

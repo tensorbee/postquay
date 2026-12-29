@@ -290,7 +290,7 @@ fn leave_body(operation_id: &str, transfer: Option<&str>) -> Value {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -301,7 +301,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -312,7 +312,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM mutation_receipts WHERE channel_id = ?1 AND kind = ?2",
@@ -323,7 +323,7 @@ fn receipt_count(server: &TestServer, channel_id: &str, kind: &str) -> i64 {
 }
 
 fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -334,7 +334,7 @@ fn membership_state(server: &TestServer, channel_id: &str, agent_id: &str) -> St
 }
 
 fn membership_role(server: &TestServer, channel_id: &str, agent_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT role FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -345,7 +345,7 @@ fn membership_role(server: &TestServer, channel_id: &str, agent_id: &str) -> Str
 }
 
 fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String, Option<String>) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let state: String = connection
         .query_row(
             "SELECT state FROM channel_agents WHERE channel_id = ?1 AND agent_id = ?2",
@@ -365,7 +365,7 @@ fn agent_state(server: &TestServer, channel_id: &str, agent_id: &str) -> (String
 }
 
 fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM agent_sessions
@@ -377,7 +377,7 @@ fn open_sessions(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -389,7 +389,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM named_duties
@@ -401,7 +401,7 @@ fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -413,7 +413,7 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 fn active_claims(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM claims
@@ -425,7 +425,7 @@ fn active_claims(server: &TestServer, channel_id: &str, agent_id: &str) -> i64 {
 }
 
 fn active_device_grants(server: &TestServer, account_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM device_org_grants
@@ -589,8 +589,7 @@ fn account_leave_revokes_membership_sessions_agents_work_and_role() {
     assert_eq!(count(server, "messages", channel_id), 1);
     assert_eq!(active_device_grants(server, &world.member_account), 1);
 
-    let notices: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let notices: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT count(*) FROM notice_receipts
              WHERE channel_id = ?1 AND event_id = ?2 AND notice = 'change'",
@@ -629,8 +628,7 @@ fn account_leave_revokes_membership_sessions_agents_work_and_role() {
 fn a_person_with_many_agents_can_leave() {
     let world = world();
     let agents = 99;
-    rusqlite::Connection::open(world.server.database())
-        .expect("database")
+    support::server::open_db(world.server.database())
         .execute_batch(&format!(
             "CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS
                  (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {agents})
@@ -720,8 +718,7 @@ fn the_last_channel_admin_needs_a_transfer_and_promotes_it() {
 fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) -> TestServer {
     let (_, _, directory) = server.stop_keep_directory();
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -878,8 +875,7 @@ fn an_uncertain_effect_refuses_the_account_leave() {
     assert_eq!(active_claims(server, channel_id, &world.member_agent), 1);
 
     // It stays the agent's to settle when the work is no longer in its hands.
-    rusqlite::Connection::open(server.database())
-        .expect("database")
+    support::server::open_db(server.database())
         .execute("UPDATE work_assignments SET holder_agent_id = NULL", [])
         .expect("work without a holder");
     let (status, refused) = account_leave(
@@ -950,11 +946,11 @@ fn a_non_member_and_another_organisation_get_the_uniform_not_found() {
 #[test]
 fn account_leave_adds_no_server_migration() {
     let world = world();
-    let connection = rusqlite::Connection::open(world.server.database()).expect("database");
+    let connection = support::server::open_db(world.server.database());
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 19, "a new server migration must update this check");
+    assert_eq!(version, 20, "a new server migration must update this check");
     let tables: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

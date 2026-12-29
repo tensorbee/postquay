@@ -187,7 +187,7 @@ fn claim_payload(operation_id: &str) -> Vec<u8> {
 }
 
 fn journal_count(home: &Path, table: &str) -> i64 {
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(home.join("journal.sqlite"));
     connection
         .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
             row.get(0)
@@ -197,7 +197,7 @@ fn journal_count(home: &Path, table: &str) -> i64 {
 
 #[cfg(target_os = "linux")]
 fn lease_state(home: &Path, lease_id: &str) -> String {
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(home.join("journal.sqlite"));
     connection
         .query_row(
             "SELECT state FROM claim_leases WHERE lease_id = ?1",
@@ -209,7 +209,7 @@ fn lease_state(home: &Path, lease_id: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn effect_phase(home: &Path, effect_id: &str) -> String {
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(home.join("journal.sqlite"));
     connection
         .query_row(
             "SELECT phase FROM claim_effect_intents WHERE effect_id = ?1",
@@ -554,8 +554,7 @@ mod acceptance {
     }
 
     fn inbox_count(home: &Path) -> i64 {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT count(*) FROM messages m JOIN channels c ON c.channel_id = m.channel_id
@@ -822,8 +821,7 @@ mod acceptance {
 
         // Another computer of an administrator, which did not record the effect,
         // resolves it. Then a fresh claim succeeds with a higher fencing number.
-        rusqlite::Connection::open(state.path().join("journal.sqlite"))
-            .expect("journal")
+        support::server::open_db(state.path().join("journal.sqlite"))
             .execute(
                 "DELETE FROM claim_effect_intents WHERE effect_id = ?1",
                 [&effect_id],

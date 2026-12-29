@@ -101,7 +101,7 @@ const CHANNEL_ID: &str = "00000000-0000-4000-8000-0000000000c1";
 const AGENT_ID: &str = "00000000-0000-4000-8000-0000000000a1";
 
 fn seed(database: &Path) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     let timestamp = "2026-01-01T00:00:00Z";
     connection
         .execute(
@@ -168,7 +168,7 @@ fn seed(database: &Path) {
 }
 
 fn cursor(database: &Path) -> (String, i64, Option<i64>, Option<String>) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, last_seq, snapshot_head, last_error
@@ -180,7 +180,7 @@ fn cursor(database: &Path) -> (String, i64, Option<i64>, Option<String>) {
 }
 
 fn outbox(database: &Path) -> (String, Option<i64>) {
-    let connection = rusqlite::Connection::open(database).expect("open journal");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT state, remote_seq FROM outbox WHERE channel_id = ?1",
@@ -202,7 +202,7 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     wait_ready(&home);
     stop(&home, guard);
     {
-        let connection = rusqlite::Connection::open(&database).expect("open journal");
+        let connection = support::server::open_db(&database);
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("journal version");
@@ -699,8 +699,7 @@ mod acceptance {
         home: &Path,
         message_id: &str,
     ) -> (String, String, Option<String>, Option<String>, Option<i64>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT subject, body, evicted_at, eviction_reason, remote_seq
@@ -720,8 +719,7 @@ mod acceptance {
     }
 
     fn cursor_detail(home: &Path) -> (i64, Option<i64>, Option<i64>, String, Option<String>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT s.last_seq, s.snapshot_head, s.snapshot_generation, s.state, s.last_error
@@ -742,8 +740,7 @@ mod acceptance {
     }
 
     fn inbox_count(home: &Path) -> i64 {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT count(*) FROM messages m
@@ -769,8 +766,7 @@ mod acceptance {
     /// Locally evict one message the way `history apply` does: clear content,
     /// keep the row and its thread links, and mark it.
     fn evict_message(home: &Path, message_id: &str) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .execute(
                 "UPDATE messages
@@ -789,8 +785,7 @@ mod acceptance {
     }
 
     fn message_body(home: &Path, message_id: &str) -> (String, Option<String>) {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT body, evicted_at FROM messages WHERE message_id = ?1",
@@ -965,8 +960,7 @@ mod acceptance {
         wait_lag_zero(home.path(), Duration::from_secs(20));
         assert_eq!(inbox_count(home.path()), 3);
         {
-            let connection = rusqlite::Connection::open(home.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(home.path().join("journal.sqlite"));
             let staged: i64 = connection
                 .query_row(
                     "SELECT count(*) FROM wake_records
@@ -1188,7 +1182,7 @@ mod acceptance {
         // snapshot page sends no generation and pins the new one, so the
         // repair completes instead of looping on 409.
         {
-            let connection = rusqlite::Connection::open(server.database()).expect("database");
+            let connection = support::server::open_db(server.database());
             connection
                 .execute(
                     "UPDATE channels SET generation = generation + 1 WHERE channel_id = ?1",
@@ -1243,8 +1237,7 @@ mod acceptance {
         // It was reopened, so it waits until somebody starts it here. The rebuild
         // then goes on, and the request for its second page is held.
         let desired = || -> String {
-            rusqlite::Connection::open(home.path().join("journal.sqlite"))
-                .expect("open journal")
+            support::server::open_db(home.path().join("journal.sqlite"))
                 .query_row(
                     "SELECT desired_state FROM channels WHERE name = 'remote'",
                     [],
@@ -1427,8 +1420,7 @@ mod acceptance {
             "the placeholder records the message's server sequence"
         );
         let attachments: i64 = {
-            let connection =
-                rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+            let connection = support::server::open_db(home.path().join("journal.sqlite"));
             connection
                 .query_row(
                     "SELECT COUNT(*) FROM message_attachments WHERE message_id = ?1",

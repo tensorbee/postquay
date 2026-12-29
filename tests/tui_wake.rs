@@ -387,7 +387,7 @@ fn seed_local_journal(home: &Path) {
     let channel = "00000000-0000-4000-8000-0000000000c1";
     let agent = "00000000-0000-4000-8000-0000000000a1";
     let binding = "00000000-0000-4000-8000-0000000000b1";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO channels
@@ -590,4 +590,13 @@ fn w_shows_counts_and_failures_and_d_disables_with_a_typed_confirmation() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

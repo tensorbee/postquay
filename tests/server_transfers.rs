@@ -408,7 +408,7 @@ fn resolve_effect(
 }
 
 fn effect_row(server: &TestServer, channel_id: &str, effect_id: &str) -> (String, Option<String>) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT phase, resolution FROM claim_effects
@@ -427,7 +427,7 @@ fn claim_states(server: &TestServer, channel_id: &str, message_id: &str) -> Vec<
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -438,7 +438,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn notice_count(server: &TestServer, channel_id: &str, notice: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM notice_receipts WHERE channel_id = ?1 AND notice = ?2",
@@ -449,7 +449,7 @@ fn notice_count(server: &TestServer, channel_id: &str, notice: &str) -> i64 {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -460,7 +460,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -472,7 +472,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM named_duties
@@ -484,7 +484,7 @@ fn duty_row(server: &TestServer, channel_id: &str, duty_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision, lease_fencing FROM channel_coordinators
@@ -496,7 +496,7 @@ fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i6
 }
 
 fn approval_count(server: &TestServer, channel_id: &str, proposal_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM proposal_approvals
@@ -508,7 +508,7 @@ fn approval_count(server: &TestServer, channel_id: &str, proposal_id: &str) -> i
 }
 
 fn proposal_state(server: &TestServer, channel_id: &str, proposal_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT state FROM transfer_proposals WHERE channel_id = ?1 AND proposal_id = ?2",
@@ -519,7 +519,7 @@ fn proposal_state(server: &TestServer, channel_id: &str, proposal_id: &str) -> S
 }
 
 fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, String, i64)> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT lease_id, holder_agent_id, state, fencing FROM coordinator_leases
@@ -540,7 +540,7 @@ fn claims_for(
     channel_id: &str,
     message_id: &str,
 ) -> Vec<(String, Option<String>)> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT state, released_at FROM claims
@@ -557,7 +557,7 @@ fn claims_for(
 }
 
 fn head(server: &TestServer, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -568,7 +568,7 @@ fn head(server: &TestServer, channel_id: &str) -> i64 {
 }
 
 fn generation(server: &TestServer, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT generation FROM channels WHERE channel_id = ?1",
@@ -581,7 +581,7 @@ fn generation(server: &TestServer, channel_id: &str) -> i64 {
 /// A stable dump of every column of every row in one table, used to prove a
 /// transfer never touches authorship, sessions or credential rows.
 fn dump(server: &TestServer, table: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
         .expect("prepare");
@@ -609,7 +609,7 @@ fn dump(server: &TestServer, table: &str) -> String {
 }
 
 fn message_row(server: &TestServer, channel_id: &str, message_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT sender_agent_id, recipient_agent_id, kind, subject, body, created_at
@@ -639,7 +639,7 @@ fn message_row(server: &TestServer, channel_id: &str, message_id: &str) -> Strin
 /// The immutable attribution snapshot the `message_published` event stored for
 /// one message, which a transfer must never rewrite.
 fn message_attribution(server: &TestServer, channel_id: &str, message_id: &str) -> String {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT actor_account_id, actor_username, actor_hostname, actor_agent_name
@@ -668,7 +668,7 @@ fn message_attribution(server: &TestServer, channel_id: &str, message_id: &str) 
 }
 
 fn payloads(server: &TestServer, channel_id: &str) -> Vec<String> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut out = Vec::new();
     {
         let mut statement = connection
@@ -1137,7 +1137,7 @@ fn acceptance_lost_response_is_recovered_by_the_transfer_receipt() {
     assert_eq!(notice_count(server, channel_id, "work_changed"), 3);
     assert_eq!(count(server, "notice_receipts", channel_id), 9);
     let work_notices: Vec<String> = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let mut statement = connection
             .prepare(
                 "SELECT recipient_agent_id FROM notice_receipts
@@ -1252,7 +1252,7 @@ fn a_concurrent_revision_advance_refuses_the_whole_bundle() {
         &bundle.proposal_id,
     );
     // Another commit advances only the work revision after the offer.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE work_assignments SET revision = revision + 1
@@ -1551,7 +1551,7 @@ fn a_started_effect_on_a_crashed_holders_lease_holds_until_reconciled() {
 
     // The holder crashes: the lease is left active with a past expiry, so no
     // lease-end promotion has run for it.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE claims SET expires_at = '2000-01-01T00:00:00Z'
@@ -1817,7 +1817,7 @@ fn an_override_with_reconcile_required_commits_and_reports_the_flag() {
     // The event payload carries the flag, and the read view reports it per work
     // item from the latest transfer event (S6-R8).
     let payload: String = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT payload FROM events WHERE channel_id = ?1 AND kind = 'work_transferred'",
@@ -1903,7 +1903,7 @@ fn an_override_with_reconcile_required_commits_and_reports_the_flag() {
     );
     assert_eq!(status, 200, "{committed}");
     let payload: String = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT payload FROM events WHERE channel_id = ?1 AND kind = 'work_transferred'
@@ -1967,7 +1967,7 @@ fn an_override_tells_everyone_it_takes_work_from() {
         let proposal = made["proposal_id"].as_str().expect("proposal").to_owned();
         let (token, session) = (&world.member_token, &world.member_session);
         let accept = accept_preview(&world, token, session, &proposal);
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         if expired {
             connection
                 .execute(
@@ -2781,11 +2781,11 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     );
     assert_eq!(status, 200, "{committed}");
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 19, "a new server migration must update this check");
+    assert_eq!(version, 20, "a new server migration must update this check");
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

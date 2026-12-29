@@ -315,7 +315,7 @@ fn apply_transition(
 }
 
 fn role_leases(server: &TestServer, channel_id: &str) -> Vec<(String, String, String, i64)> {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let mut statement = connection
         .prepare(
             "SELECT lease_id, holder_agent_id, state, fencing FROM coordinator_leases
@@ -380,7 +380,7 @@ fn assert_no_frame(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -391,7 +391,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn coordinator_state(server: &TestServer, channel_id: &str) -> (Option<String>, i64, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision, self_request FROM channel_coordinators
@@ -536,8 +536,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
     let hint = read_json(&mut socket);
     assert_eq!(hint["type"].as_str(), Some("hint"));
     assert_eq!(hint["channel_id"].as_str(), Some(channel_id.as_str()));
-    let head: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let head: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
             rusqlite::params![channel_id],
@@ -568,8 +567,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
         (Some(world.member_agent.clone()), 1, 1)
     );
     assert_eq!(count(server, "coordinator_leases", channel_id), 1);
-    let changed_events: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let changed_events: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = 'coordinator_changed'",
             rusqlite::params![channel_id],
@@ -582,7 +580,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
     // and the others change. No free text is stored.
     assert_eq!(count(server, "notice_receipts", channel_id), 3);
     let notices: Vec<(String, String, i64)> = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let mut statement = connection
             .prepare(
                 "SELECT recipient_agent_id, notice, revision FROM notice_receipts
@@ -686,8 +684,7 @@ fn race_release_grant_delayed_ack_policy_and_no_admin_access() {
         .as_str()
         .expect("release event")
         .to_owned();
-    let stand_down_ack: Option<String> = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let stand_down_ack: Option<String> = support::server::open_db(server.database())
         .query_row(
             "SELECT acknowledged_at FROM notice_receipts
              WHERE channel_id = ?1 AND event_id = ?2 AND recipient_agent_id = ?3",

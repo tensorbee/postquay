@@ -1,0 +1,196 @@
+{
+  "summary": "Independent Cycle 39 operations and supply-chain audit of snapshot 3495a74. Verified Cycle 37/38 fixes (C37-OPS-001 through C37-OPS-004, C38-OPS-001) and earlier partial rejections/deferrals (OPS-12, OPS2-07, C6-OPS-004, PQ-079), and audited backup/restore, self-update, doctor, legacy adapter/import/cutover, service supervision, server check-config, packaging, deploy scripts/templates, CI/release workflows, and lockfiles afresh. Found three genuine defects in src/self_update.rs (two P2 regressions/gaps in the C38-OPS-001 rollback-recovery fix and one P3 C37-OPS-003 parity gap in rollback health-failure handling). All other audited areas are sound.",
+  "findings": [
+    {
+      "id": "C39-OPS-001",
+      "title": "Incomplete C38-OPS-001 fix: abort_rollback unconditionally calls stop_service_and_hold during service start recovery, self-deadlocking for 30 s against service.lock",
+      "category": "reliability_recovery",
+      "location": "src/self_update.rs:2224-2240 (abort_rollback), src/self_update.rs:2025-2046 (recover_pending_before_start), src/service.rs:254-275 (run_foreground)",
+      "evidence": "In src/service.rs:261-275, run_foreground acquires an exclusive flock on state/service.lock via lock_after_a_stop or ipc::acquire_lock and holds that File handle while calling self_update::recover_pending_before_start(&state), which invokes recover_pending_locked(&root, state, false) -> recover_pending_steps(..., false) with spawn_service == false. When pending.json is in PHASE_ROLLBACK_ABORTING (line 2081) or PHASE_REQUESTED with an unhealthy rollback target in finish_rollback (line 2202), recover_pending_steps calls abort_rollback(root, state_dir, &pending, false). Unlike run_update (line 2513) and finish_replacement (line 2746), which both skip stop_service_and_hold when !spawn_service because service start already holds service.lock, abort_rollback (lines 2232-2237) unconditionally executes stop_service_and_hold(state_dir) whenever active_release(root) != Some(pending.from_version). On Unix, ipc::acquire_lock opens a fresh file description on service.lock and calls File::try_lock() (flock), which returns WouldBlock -> AlreadyRunning against run_foreground's own lock handle. stop_service_and_hold then calls service::stop() against an unbound socket, spins in wait_until_stopped for STOP_TIMEOUT (30 s), and fails with service_still_running. The C38-OPS-001 unit test rollback_aborting_and_unhealthy_recovery_restore_from_version (src/self_update.rs:5140-5265) did not catch this because it calls recover_pending_steps(..., false) without first holding ipc::acquire_lock(&state_dir).",
+      "reproduction": "1. Leave a managed install with updates/pending.json in phase \"rollback_aborting\" (from_version=\"0.1.1\", to_version=\"0.1.0\") or phase \"requested\" with prior_service_state != \"unknown\" and an unhealthy 0.1.0 binary, while current -> releases/0.1.0. 2. Run `postquay service start` (or login supervisor `postquay service run`). 3. run_foreground acquires service.lock and calls recover_pending_before_start -> abort_rollback(..., spawn_service=false). 4. abort_rollback calls stop_service_and_hold(state_dir), which blocks for 30 s waiting on its own process's service.lock and exits with service_still_running instead of restoring 0.1.1 and starting.",
+      "root_cause": "abort_rollback omitted the `if spawn_service` guard around stop_service_and_hold(state_dir) that run_update and finish_replacement use to avoid contending with service::run_foreground's already-held service.lock.",
+      "impact": "A failed or interrupted rollback left in PHASE_ROLLBACK_ABORTING (or an unhealthy PHASE_REQUESTED rollback) permanently breaks `postquay service start` and login-supervisor `postquay service run` with a 30-second stall and `service_still_running` error on every restart until the user manually runs `postquay self update` or `postquay self rollback`.",
+      "recommendation": "In src/self_update.rs::abort_rollback, guard the stop/lock acquisition on spawn_service: `let held = if spawn_service { stop_service_and_hold(state_dir).map_err(|_| still_running(&pending.to_version))? } else { None };` before calling restore_current(root, &pending.from_version) and drop(held).",
+      "tradeoffs": "None. When spawn_service is false, the only caller is recover_pending_before_start invoked by service::run_foreground while it already exclusively holds service.lock, so no other daemon can be running or start concurrently.",
+      "verification": "Acquire `let _lock = crate::ipc::acquire_lock(&state_dir).unwrap();` in rollback_aborting_and_unhealthy_recovery_restore_from_version before calling recover_pending_steps(&root, &state_dir, false) (and assert completion in < 5 s), plus add an integration test in tests/self_update.rs running real `postquay service start` against a PHASE_ROLLBACK_ABORTING state and proving it restores from_version and starts without stalling.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C39-OPS-002",
+      "title": "Incomplete C38-OPS-001 / C6-OPS-004 guard: cannot_resume and abort_rollback do not check active_release for PHASE_ROLLBACK_ABORTING, silently reverting a newer install.sh release",
+      "category": "reliability_recovery",
+      "location": "src/self_update.rs:2335-2353 (cannot_resume), src/self_update.rs:2224-2269 (abort_rollback), packaging/install.sh:1353-1396 (main)",
+      "evidence": "packaging/install.sh replaces current and updates install.json on reinstall/upgrade without removing updates/pending.json (only fallback_uninstall removes pending.json). For normal update phases, cannot_resume (src/self_update.rs:2335-2346) detects that the installer put another release in place (`if active != pending.to_version && (replaced || active != pending.from_version)`) and abandons the stale journal. However, cannot_resume matches `_ => return None` for PHASE_ROLLBACK_ABORTING. When recover_pending_steps dispatches PHASE_ROLLBACK_ABORTING to abort_rollback (line 2081), abort_rollback checks only `if active_release(root).as_deref() != Some(pending.from_version.as_str())` (line 2232) without verifying that active_release is pending.to_version. Thus, if a failed rollback from 0.1.1 to 0.1.0 left PHASE_ROLLBACK_ABORTING and the user repaired their install via `packaging/install.sh` to install 0.1.2 (which sets current -> releases/0.1.2 and install.json previous_release = \"0.1.1\"), read_update_state -> follow_installer sets state.current_version = \"0.1.2\" and state.previous_version = Some(\"0.1.1\"). On the next `self update`, `self rollback`, or `service start`, abort_rollback calls restore_current(root, \"0.1.1\") and then matches `state.previous_version == Some(\"0.1.1\")` (line 2242), rewriting both updates/state.json and install.json back to 0.1.1. If 0.1.3 was installed over 0.1.2 (or 0.1.1 was deleted), abort_rollback still repoints current to releases/0.1.1 (potentially dangling) while leaving install.json/state.json at 0.1.3.",
+      "reproduction": "1. Put updates/pending.json in phase \"rollback_aborting\" with from_version=\"0.1.1\" and to_version=\"0.1.0\". 2. Run `packaging/install.sh` to install a newer release 0.1.2 (current -> releases/0.1.2, install.json release_version=\"0.1.2\", previous_release=\"0.1.1\"). 3. Run `postquay self update --yes` (or `self rollback` / `service start`). 4. cannot_resume returns None, and abort_rollback silently switches current, updates/state.json, and install.json back from 0.1.2 to 0.1.1.",
+      "root_cause": "cannot_resume omits PHASE_ROLLBACK_ABORTING from its active-release ownership check, and abort_rollback treats any active release != from_version as the aborted rollback target instead of restricting restoration to pending.to_version.",
+      "impact": "An operator who recovers from a failed rollback by running the official installer (packaging/install.sh) to install a fixed newer release has their installation silently downgraded back to the pre-rollback release (or broken with a dangling current symlink and mismatched install metadata) on the next updater command or service start.",
+      "recommendation": "In cannot_resume (src/self_update.rs:2335-2346), check PHASE_ROLLBACK_ABORTING so that if active_release(root) is neither pending.from_version nor pending.to_version (or if releases/<from_version>/<BIN_NAME> is missing), return Some(\"another release is in use now\") so the stale abort journal is discarded cleanly without touching the newer release. Also check `active == Some(pending.to_version)` defensively in abort_rollback before calling restore_current.",
+      "tradeoffs": "None. If an external install placed a third version in current, abandoning the stale rollback journal preserves the operator's explicit reinstall, matching the existing C6-OPS-004 invariant for all other update phases.",
+      "verification": "Extend an_update_goes_on_only_over_the_release_it_knows or rollback_aborting_and_unhealthy_recovery_restore_from_version in src/self_update.rs with a case where pending.phase == PHASE_ROLLBACK_ABORTING (from 0.1.1 to 0.1.0) while current -> releases/0.1.2 and install.json records 0.1.2; verify recover_pending_locked leaves current, install.json, and updates/state.json at 0.1.2 and terminates the stale pending journal.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C39-OPS-003",
+      "title": "C37-OPS-003 parity gap in self_update::rollback: failing to stop an unhealthy rollback daemon calls service::resume() on it",
+      "category": "reliability_recovery",
+      "location": "src/self_update.rs:3182-3201 (rollback)",
+      "evidence": "In rollback(), stop_for_rollback pauses the previously running daemon before switching current -> releases/<previous> and spawning the rollback target daemon for health checks (lines 3169-3172). When doctor_check_bounds fails on <previous>, rollback sets PHASE_ROLLBACK_ABORTING and calls stop_service_and_hold(&state_dir) (line 3194) to stop the unhealthy <previous> daemon before restoring state.current_version. If stop_service_and_hold fails (the unhealthy <previous> daemon did not stop within STOP_TIMEOUT), the error closure at lines 3194-3199 executes `if prior_state == \"running\" { let _ = service::resume(); }` before returning still_running(&previous). This clears paused=false in lifecycle.json and sends IPC resume to the unhealthy <previous> daemon, directly contradicting C37-OPS-003's fix in finish_replacement (lines 2749-2754), which refuses to unpause or restart when rolling back an unhealthy release fails.",
+      "reproduction": "1. Start a managed service running release 0.1.1 with previous release 0.1.0 whose daemon starts, accepts status, fails doctor --json, and ignores/hangs on service stop past STOP_TIMEOUT. 2. Run `postquay self rollback --yes`. 3. doctor_check_bounds fails, rollback writes PHASE_ROLLBACK_ABORTING, stop_service_and_hold times out, and lines 3195-3197 call service::resume() on the unhealthy 0.1.0 daemon before returning service_still_running.",
+      "root_cause": "The error closure on stop_service_and_hold in rollback() was written as if stopping the healthy pre-rollback daemon had failed (like stop_for_rollback), overlooking that the running daemon at line 3194 is now the unhealthy rollback target that just failed doctor_check_bounds.",
+      "impact": "An unhealthy rollback target binary that hangs on shutdown is explicitly unpaused (`paused=false` persisted in lifecycle.json and IPC resume issued), permitting it to resume syncing and draining queued messages despite failing health checks and being marked PHASE_ROLLBACK_ABORTING.",
+      "recommendation": "Remove `if prior_state == \"running\" { let _ = service::resume(); }` from the stop_service_and_hold error closure in rollback() (src/self_update.rs:3195-3197), keeping the unhealthy daemon paused until recovery or operator intervention restores from_version.",
+      "tradeoffs": "If the operator leaves the unhealthy rollback daemon running intentionally, they must run `postquay service resume` or finish recovery, which is strictly safer than automatically unpausing a binary that failed health verification.",
+      "verification": "Add a unit or integration test where rollback spawns a target binary that passes status, fails doctor, and holds service.lock past stop; assert that lifecycle.json remains `paused: true` and PHASE_ROLLBACK_ABORTING is preserved.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "backup.rs maintains strong off-host backup/restore invariants: read-only SQLite snapshot transaction with bounded 30 s busy retry, 60 s throttled maintenance lease renewal with flock mutual exclusion, atomic manifest-last publication, ciphertext fsync before plaintext removal, full digest and SQLite integrity verification prior to atomic target swap, comprehensive session/token/invite/ticket/policy cleanup on restore, and deletion-log ownership consistency checks.",
+    "release.rs and packaging/install.sh implement defense-in-depth release verification: Ed25519 sshsig verification over exact canonical manifest bytes, pinned trust store with monotonic rotation_seq and revocation enforcement, monotonic release_seq replay/downgrade guards, archive size/SHA-256 verification before extraction, and strict path/URL character filtering.",
+    "deploy/ templates and scripts (provision.sh, pilot-check.sh, Caddyfile.template, postquay.service, firewall.nft, server.toml.template) enforce least privilege, strip request URIs and headers from both Caddy access and default error logs, validate staged configs as the target service accounts before replacing live files, and keep schema version 19 in sync across check.rs, pilot-check.sh, and release docs.",
+    "supervisor.rs handles Linux systemd user units and macOS launchd plists safely with ownership markers, symlink refusal, atomic writes, exact escaping, and install-root-scoped removal so sibling installs cannot delete each other's login registrations.",
+    "legacy/ modules maintain strict single-writer role locking, read-only peer traversal, symlink/reparse refusal, millisecond RFC 3339 timestamp parity (C37-OPS-002), and bounded content-free inventory/cutover reporting.",
+    "GitHub workflows pin all third-party actions and manylinux container images by full SHA digest, pin rustup-init and cargo-deny by SHA-256, pin RUST_VERSION consistently across preview.yml and release.yml, gate release builds on full preview checks, and restrict publishing to pushed tags."
+  ],
+  "coverage": [
+    {
+      "module": "C37-OPS-003",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:2749-2754 and unit test put_previous_back_returns_error_when_current_cannot_be_restored (lines 5267-5312). finish_replacement now guards restart_prior_service behind `if went_back.is_ok()`, and put_previous_back returns Err when restore_current fails. However, found a parallel parity gap in rollback() (reported as C39-OPS-003)."
+    },
+    {
+      "module": "C37-OPS-004",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:3155-3217 and finish_rollback/abort_rollback. rollback() now switches current directly with restore_current without copying the binary over itself, checks restore_current errors, and keeps pending.json open on failure. Follow-up issues in the C38-OPS-001 recovery helpers are reported as C39-OPS-001 and C39-OPS-002."
+    },
+    {
+      "module": "C38-OPS-001",
+      "depth": "full",
+      "note": "Verified in src/self_update.rs:2081-2088, 2170-2280, 3164-3224, and test rollback_aborting_and_unhealthy_recovery_restore_from_version. Moving record_rollback after health checks, adding records_match_version, and checking health in finish_rollback work for the unit-tested cases, but fix is incomplete: abort_rollback self-deadlocks against service.lock when spawn_service==false (C39-OPS-001), and cannot_resume/abort_rollback do not guard PHASE_ROLLBACK_ABORTING against a newer install.sh release (C39-OPS-002)."
+    },
+    {
+      "module": "C37-OPS-001",
+      "depth": "full",
+      "note": "Verified deploy/pilot-check.sh defaults EXPECTED_SCHEMA=19, src/server/check.rs uses SCHEMA_VERSION constant, and docs/system.md, docs/release/RELEASE_CANDIDATE.md, and docs/release/RELEASE_DECISION.md all note server schema 19 and local schema 20."
+    },
+    {
+      "module": "C37-OPS-002",
+      "depth": "full",
+      "note": "Verified src/legacy/protocol.rs::rfc3339_utc_millis emits 24-byte millisecond UTC timestamps, used in src/legacy/cutover.rs::write_staging and src/legacy/adapter.rs::process_publishes, validated in cutover::verify_staging, and tested by rfc3339_utc_millis_matches_v1_parser."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "full",
+      "note": "Verified Cargo.toml and Cargo.lock: tungstenite is deduplicated to 0.29.0 (thiserror also deduplicated to 2.0.21), keyring uses async-secret-service + crypto-rust (zbus, no libdbus-sys). Partial rejection of forcing transitive dependency upgrades is sound."
+    },
+    {
+      "module": "OPS2-07",
+      "depth": "full",
+      "note": "Verified src/self_update.rs::uninstall (lines 815-830) stops a running service (which includes paused state) and waits on service.lock via wait_until_stopped before removing files or purging data. Partial rejection is sound."
+    },
+    {
+      "module": "C6-OPS-004",
+      "depth": "full",
+      "note": "Verified cannot_resume protects standard update phases against an intervening packaging/install.sh run, and POSIX sh lacks a portable lock primitive. However, PHASE_ROLLBACK_ABORTING introduced in C38-OPS-001 bypassed cannot_resume (reported as C39-OPS-002)."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified deny.toml documents RUSTSEC-2026-0724 in zbus (transient same-user D-Bus DoS; keyring 5 not yet released). Deferral justification is accurate and acceptable."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all 5391 lines covering install record parsing, journal snapshots, uninstall, update check/apply, restart journal recovery, rollback preview/apply, health checks, and unit tests. Found C39-OPS-001, C39-OPS-002, and C39-OPS-003."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines covering manifest/trust/rotation parsing, Ed25519 sshsig verification, replay/downgrade checks, and unit tests."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 covering full production implementation (Lease, AgeTool, create, restore, restore_into, deletions export, checksum/integrity/revocation handling) and initial unit tests; skimmed remaining test suite lines 3201-4444."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines covering all 10 diagnostic checks, content-free allowlisting, bundle writing, and unit tests."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines covering macOS launchd plist and Linux systemd user unit install/uninstall/install-scoped-removal and unit tests."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines covering read-only --check-config inspection, SQLite header parsing, WAL notice, headroom check, and unit tests."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "partial",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs (lines 1-800), adapter.rs (lines 1-2400), cutover.rs (lines 1-2400), and import.rs (lines 1-800); skimmed test tails."
+    },
+    {
+      "module": "src/service.rs and src/ipc/",
+      "depth": "partial",
+      "note": "Read run_foreground, run_daemon startup path, ipc/mod.rs, and ipc/unix.rs (lines 1-450) to trace service.lock ownership across self_update recovery."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines covering verification, trust merge, replay/downgrade checks, atomic swap, PATH edits, and fallback uninstall."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read provision.sh, pilot-check.sh, Caddyfile.template, postquay.service, server.toml.template, firewall.nft, README.md (via diff), and rollback.md."
+    },
+    {
+      "module": ".github/workflows/ and scripts/",
+      "depth": "full",
+      "note": "Read preview.yml, release.yml, verify.py, release.py, and host_pilot.py."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs, web/package.json, web/package-lock.json",
+      "depth": "partial",
+      "note": "Read Cargo.toml, deny.toml, build.rs, web/package.json, Cargo.lock diff, and web/package-lock.json header/structure; could not run cargo audit/deny or npm audit due to read-only no-shell audit rules."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/, docs/system.md, docs/hld/17-keys-and-web-app.md",
+      "depth": "partial",
+      "note": "Read publishing.md, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, 17-keys-and-web-app.md in full, and system.md first 46 KiB."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "skimmed",
+      "note": "Read lines 1-400 to inspect harness and service guard mechanics."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and cross-module execution-path tracing across all assigned operations and supply-chain modules (no shell commands, builds, tests, or network tools executed per audit instructions)."
+  ],
+  "limitations": [
+    "No builds, unit/integration tests, cargo-audit, cargo-deny, npm-audit, or shellcheck runs were executed because this audit pass is strictly read-only without shell execution.",
+    "Advisory freshness for Rust (RustSec) and npm vulnerability databases could not be verified live; only committed Cargo.lock, deny.toml, web/package-lock.json, and workflow configurations were inspected.",
+    "Live GitHub Actions CI/release execution (including macOS Intel, Linux x86-64, and Windows compile/lint paths) and operator-only live DigitalOcean/coding-host/legacy-share drills remain outside static snapshot inspection."
+  ],
+  "release_blockers": [
+    "C39-OPS-001 (P2): service start / service run recovery of an aborted or unhealthy rollback self-deadlocks for 30 s against its own service.lock and fails permanently with service_still_running.",
+    "C39-OPS-002 (P2): a stale PHASE_ROLLBACK_ABORTING journal silently reverts a newer release installed via packaging/install.sh on the next self update, self rollback, or service start."
+  ]
+}

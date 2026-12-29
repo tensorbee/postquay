@@ -129,7 +129,7 @@ fn wait_exit(child: &mut Child) {
 
 fn seed_remote_journal(home: &Path) {
     let timestamp = "2020-01-01T00:00:00Z";
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+    let connection = open_db(home.join("journal.sqlite"));
     connection
         .execute(
             "INSERT INTO profiles
@@ -561,4 +561,13 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
     cleanup(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

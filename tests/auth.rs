@@ -82,7 +82,7 @@ fn code_of(body: &Value) -> Option<&str> {
 }
 
 fn database(server: &TestServer) -> Connection {
-    Connection::open(server.database()).expect("database")
+    support::server::open_db(server.database())
 }
 
 fn credentials(server: &TestServer) -> i64 {

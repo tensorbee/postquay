@@ -967,6 +967,14 @@ impl Pty {
         String::from_utf8_lossy(&self.output.lock().expect("pty output")).into_owned()
     }
 
+    fn raw_len(&self) -> usize {
+        self.output.lock().expect("pty output").len()
+    }
+
+    fn raw_since(&self, offset: usize) -> String {
+        decode_lossy_since(&self.output.lock().expect("pty output"), offset)
+    }
+
     fn wait_for(&self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -1055,10 +1063,10 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     // the two-column separator at row 11, col 35 that NEW CHANNEL overwrote)
     // before resizing, otherwise an unread ESC byte in the PTY buffer collides
     // with Viewport::Inline's `\x1b[6n` cursor-position query on resize.
-    let before_esc = pty.raw().len();
+    let before_esc = pty.raw_len();
     pty.send(b"\x1b");
     let esc_deadline = Instant::now() + Duration::from_secs(15);
-    while !pty.raw()[before_esc..].contains("\x1b[11;35H│") {
+    while !pty.raw_since(before_esc).contains("\x1b[11;35H│") {
         assert!(
             Instant::now() < esc_deadline,
             "tui did not close the new-channel popup after Esc:\n{}",
@@ -1101,4 +1109,22 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     assert_eq!(envelope(&status)["data"]["state"].as_str(), Some("running"));
 
     stop(&state, &home, &mut service);
+}
+
+fn decode_lossy_since(bytes: &[u8], offset: usize) -> String {
+    String::from_utf8_lossy(&bytes[offset..]).into_owned()
+}
+
+#[test]
+fn raw_since_handles_split_multibyte_utf8_without_panicking() {
+    // Leading byte of `·` (U+00B7 = 0xC2 0xB7) arrives in chunk 1; continuation
+    // byte and `│` (U+2502 = 0xE2 0x94 0x82) arrive in chunk 2 (TESTB39-003).
+    let mut buf = vec![b'a', 0xC2];
+    let offset = buf.len();
+    // Previously, capturing String::from_utf8_lossy(&buf).len() yielded 4
+    // (1 + 3 for U+FFFD), which panicked when slicing the later 6-byte string
+    // "a·│" at byte index 4 (mid-char inside `│`).
+    buf.extend_from_slice(&[0xB7, 0xE2, 0x94, 0x82]);
+    let suffix = decode_lossy_since(&buf, offset);
+    assert!(suffix.contains('│'), "suffix={suffix:?}");
 }

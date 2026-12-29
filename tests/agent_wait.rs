@@ -332,8 +332,7 @@ fn wait_reports_a_channel_archive_instead_of_a_timeout() {
     let_it_wait(&mut child);
     // The server archive is observed locally as `archived`; the wait must
     // return its documented refusal, never a timeout.
-    let connection =
-        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(harness.home.join("journal.sqlite"));
     connection
         .execute(
             "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
@@ -363,8 +362,7 @@ fn wait_reports_a_local_purge_instead_of_a_timeout() {
     let_it_wait(&mut child);
     // A purge deletes the bindings and marks the channel purged, exactly as
     // `bindings::apply_purged` does; the session's binding no longer exists.
-    let connection =
-        rusqlite::Connection::open(harness.home.join("journal.sqlite")).expect("open journal");
+    let connection = support::server::open_db(harness.home.join("journal.sqlite"));
     let channel_id: String = connection
         .query_row(
             "SELECT channel_id FROM channels WHERE name = 'cleanroom' AND profile_id IS NULL",

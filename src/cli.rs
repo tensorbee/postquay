@@ -1305,37 +1305,58 @@ fn route_uninstall(args: &[String]) -> Route {
 }
 
 /// `coordination override-preview`: `--work` and `--duty` may be repeated.
+/// Parsed in one left-to-right pass so a missing value before `--work`/`--duty`
+/// can never stitch an earlier flag to a trailing token, and omitting `--json`
+/// returns `json_required` (CLI39-001).
 fn route_override_preview(args: &[String]) -> Route {
-    let mut lists: [Vec<String>; 2] = Default::default();
-    let mut others = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let list = match arg.as_str() {
-            "--work" => 0,
-            "--duty" => 1,
-            _ => {
-                others.push(arg.clone());
-                continue;
-            }
+    let value_flags = ["profile", "channel", "target", "handover-ref"];
+    let repeat_flags = ["work", "duty"];
+    let switch_flags = ["include-coordinator", "reconcile-required", "json"];
+    let mut values: HashMap<String, String> = HashMap::new();
+    let mut work: Vec<String> = Vec::new();
+    let mut duties: Vec<String> = Vec::new();
+    let mut switches: HashSet<String> = HashSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let Some(flag) = args[index].strip_prefix("--") else {
+            return Route::Failure(ErrorBody::unsupported());
         };
-        match args.next() {
-            Some(id) if Uuid::parse_str(id).is_ok() => lists[list].push(id.clone()),
-            _ => return Route::Failure(ErrorBody::invalid_payload()),
+        if value_flags.contains(&flag) {
+            index += 1;
+            let Some(value) = args.get(index).filter(|value| !value.starts_with("--")) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if values.insert(flag.to_owned(), value.clone()).is_some() {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+        } else if repeat_flags.contains(&flag) {
+            index += 1;
+            let value = match args.get(index) {
+                Some(value) if !value.starts_with("--") => value,
+                Some(_) => return Route::Failure(ErrorBody::unsupported()),
+                None => return Route::Failure(ErrorBody::invalid_payload()),
+            };
+            if flag == "work" {
+                work.push(value.clone());
+            } else {
+                duties.push(value.clone());
+            }
+        } else if switch_flags.contains(&flag) {
+            if !switches.insert(flag.to_owned()) {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+        } else {
+            return Route::Failure(ErrorBody::unsupported());
         }
+        index += 1;
     }
-    let [work, duties] = lists;
-    let flags = ["profile", "channel", "target", "handover-ref"];
-    let switches = ["include-coordinator", "reconcile-required", "json"];
-    let (positionals, mut values, switches) = match parse_command_args(&others, &flags, &switches) {
-        Ok(parsed) => parsed,
-        Err(error) => return Route::Failure(error),
-    };
-    let (Some(profile), Some(channel), Some(target), true, true) = (
+    if !switches.contains("json") {
+        return Route::Failure(ErrorBody::json_required());
+    }
+    let (Some(profile), Some(channel), Some(target)) = (
         values.remove("profile"),
         values.remove("channel"),
         values.remove("target"),
-        positionals.is_empty(),
-        switches.contains("json"),
     ) else {
         return Route::Failure(ErrorBody::unsupported());
     };
@@ -1345,6 +1366,8 @@ fn route_override_preview(args: &[String]) -> Route {
     if nothing
         || std::iter::once(&target)
             .chain(&handover_ref)
+            .chain(&work)
+            .chain(&duties)
             .any(|id| Uuid::parse_str(id).is_err())
     {
         return Route::Failure(ErrorBody::invalid_payload());
@@ -8279,6 +8302,119 @@ mod tests {
         match route_coordination(&bad_ov) {
             Route::Failure(err) => assert_eq!(err.code, "invalid_payload"),
             _ => panic!("expected invalid_payload"),
+        }
+
+        // CLI39-001: override-preview rejects flag-value smuggling across
+        // `--work`/`--duty`, returns `json_required` when `--json` is omitted,
+        // rejects `--work --json`, and accepts repeated/permuted flags.
+        let smuggled: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "--work",
+            holder,
+            "prod",
+            "--channel",
+            "ops",
+            "--target",
+            preview,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&smuggled) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command for smuggled --profile value"),
+        }
+        let smuggled_flag_value: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "--include-coordinator",
+            "--channel",
+            "ops",
+            "--target",
+            preview,
+            "--work",
+            holder,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&smuggled_flag_value) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command when --profile value starts with --"),
+        }
+        let preview_no_json: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "ops",
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--include-coordinator",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&preview_no_json) {
+            Route::Failure(err) => assert_eq!(err.code, "json_required"),
+            _ => panic!("expected json_required for override-preview without --json"),
+        }
+        let work_flag_val: Vec<String> = [
+            "override-preview",
+            "--profile",
+            "ops",
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--work",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&work_flag_val) {
+            Route::Failure(err) => assert_eq!(err.code, "unsupported_command"),
+            _ => panic!("expected unsupported_command for --work --json"),
+        }
+        let valid_preview: Vec<String> = [
+            "override-preview",
+            "--work",
+            holder,
+            "--duty",
+            preview,
+            "--channel",
+            "cleanroom",
+            "--target",
+            preview,
+            "--profile",
+            "ops",
+            "--work",
+            preview,
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&valid_preview) {
+            Route::CoordinationOverridePreview {
+                profile,
+                channel,
+                target,
+                work,
+                duties,
+                ..
+            } => {
+                assert_eq!(profile, "ops");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(target, preview);
+                assert_eq!(work, vec![holder.to_owned(), preview.to_owned()]);
+                assert_eq!(duties, vec![preview.to_owned()]);
+            }
+            _ => panic!("expected CoordinationOverridePreview"),
         }
     }
 }

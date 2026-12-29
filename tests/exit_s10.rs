@@ -278,7 +278,7 @@ fn cutover_export(node: &Node, channel: &str, out: &Path) -> (Value, Option<i32>
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn channel_id(node: &Node, channel: &str) -> String {

@@ -1078,17 +1078,7 @@ pub fn status(
                 .as_deref()
                 .and_then(|text| serde_json::from_str(text).ok())
                 .unwrap_or_else(|| json!({}));
-            let residual = json!({
-                "live_rows": report.get("live_rows").and_then(Value::as_i64).unwrap_or(0),
-                "staged_bytes": report.get("staged_bytes").and_then(Value::as_i64).unwrap_or(0),
-                "payload_files": report.get("payload_files").and_then(Value::as_i64).unwrap_or(0),
-                "open_file_handles": report.get("open_file_handles").and_then(Value::as_i64).unwrap_or(0),
-                "held_backups": report.get("held_backups").cloned().unwrap_or(Value::Null),
-                "sqlite_free_pages": report.get("sqlite_free_pages").and_then(Value::as_i64).unwrap_or(0),
-                "wal_bytes": report.get("wal_bytes").and_then(Value::as_i64).unwrap_or(0),
-                "snapshots": report.get("snapshots").and_then(Value::as_str).unwrap_or("unknown"),
-                "off_host_backups": report.get("off_host_backups").and_then(Value::as_str).unwrap_or("unknown"),
-            });
+            let residual = residual_from_report(&report);
             (
                 Some(json!({
                     "job_id": job.job_id,
@@ -1097,7 +1087,7 @@ pub fn status(
                     "error_class": job.error_class,
                     "completed_at": job.completed_at,
                 })),
-                Some(residual),
+                residual,
             )
         }
         None => (None, None),
@@ -1209,17 +1199,7 @@ fn purged_status(
         return Err(AuthError::NotFound);
     }
     let report: Value = serde_json::from_str(&report_json).unwrap_or_else(|_| json!({}));
-    let residual = json!({
-        "live_rows": report.get("live_rows").and_then(Value::as_i64).unwrap_or(0),
-        "staged_bytes": report.get("staged_bytes").and_then(Value::as_i64).unwrap_or(0),
-        "payload_files": report.get("payload_files").and_then(Value::as_i64).unwrap_or(0),
-        "open_file_handles": report.get("open_file_handles").and_then(Value::as_i64).unwrap_or(0),
-        "held_backups": report.get("held_backups").cloned().unwrap_or(Value::Null),
-        "sqlite_free_pages": report.get("sqlite_free_pages").and_then(Value::as_i64).unwrap_or(0),
-        "wal_bytes": report.get("wal_bytes").and_then(Value::as_i64).unwrap_or(0),
-        "snapshots": report.get("snapshots").and_then(Value::as_str).unwrap_or("unknown"),
-        "off_host_backups": report.get("off_host_backups").and_then(Value::as_str).unwrap_or("unknown"),
-    });
+    let residual = residual_from_report(&report);
     let archived_at: Option<Option<String>> = connection
         .query_row(
             "SELECT archived_at FROM channel_tombstones WHERE channel_id = ?1",
@@ -1276,7 +1256,7 @@ fn purged_status(
             "error_class": error_class,
             "completed_at": completed_at,
         })),
-        residual: Some(residual),
+        residual,
         last_audit,
     })
 }
@@ -1387,4 +1367,80 @@ fn require_channel_admin_read(
         return Err(AuthError::Forbidden);
     }
     Ok(())
+}
+
+/// Build the public `residual` report from `purge_jobs.report_json` without
+/// fabricating zeros for unobserved or failed fields (3SM39-02). Returns
+/// `None` before any observation has been recorded (empty `{}`).
+fn residual_from_report(report: &Value) -> Option<Value> {
+    let object = report.as_object()?;
+    if object.is_empty() {
+        return None;
+    }
+    let opt_i64 = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_i64)
+            .map(Value::from)
+            .unwrap_or(Value::Null)
+    };
+    Some(json!({
+        "live_rows": opt_i64("live_rows"),
+        "staged_bytes": opt_i64("staged_bytes"),
+        "payload_files": opt_i64("payload_files"),
+        "open_file_handles": opt_i64("open_file_handles"),
+        "held_backups": object.get("held_backups").cloned().unwrap_or(Value::Null),
+        "sqlite_free_pages": opt_i64("sqlite_free_pages"),
+        "wal_bytes": opt_i64("wal_bytes"),
+        "snapshots": object.get("snapshots").and_then(Value::as_str).unwrap_or("unknown"),
+        "off_host_backups": object.get("off_host_backups").and_then(Value::as_str).unwrap_or("unknown"),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_from_report_preserves_none_and_unobserved_nulls() {
+        // Empty report before purge verification yields None (not fabricated zeros).
+        assert_eq!(residual_from_report(&json!({})), None);
+
+        // Failed purge report with null live_rows/files preserves null instead of 0.
+        let failed = json!({
+            "live_rows": null,
+            "staged_bytes": null,
+            "payload_files": null,
+            "open_file_handles": 1,
+            "held_backups": null,
+            "wal_bytes": 4096,
+            "snapshots": "unknown",
+            "off_host_backups": "unknown",
+        });
+        let parsed = residual_from_report(&failed).expect("non-empty report");
+        assert_eq!(parsed["live_rows"], Value::Null);
+        assert_eq!(parsed["staged_bytes"], Value::Null);
+        assert_eq!(parsed["payload_files"], Value::Null);
+        assert_eq!(parsed["sqlite_free_pages"], Value::Null);
+        assert_eq!(parsed["open_file_handles"], json!(1));
+        assert_eq!(parsed["wal_bytes"], json!(4096));
+
+        // Verified zero report keeps exact integer zeros.
+        let verified = json!({
+            "live_rows": 0,
+            "staged_bytes": 0,
+            "payload_files": 0,
+            "open_file_handles": 0,
+            "held_backups": 0,
+            "sqlite_free_pages": 4,
+            "wal_bytes": 0,
+            "snapshots": "unknown",
+            "off_host_backups": "unknown",
+        });
+        let parsed = residual_from_report(&verified).expect("verified report");
+        assert_eq!(parsed["live_rows"], json!(0));
+        assert_eq!(parsed["staged_bytes"], json!(0));
+        assert_eq!(parsed["payload_files"], json!(0));
+        assert_eq!(parsed["sqlite_free_pages"], json!(4));
+    }
 }

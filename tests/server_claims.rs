@@ -265,7 +265,7 @@ fn world() -> World {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -348,8 +348,7 @@ fn race_two_devices_reject_superseded_replies_and_hold_uncertain_effects() {
     );
     assert_eq!(loser["expires_at"].as_str(), winner["expires_at"].as_str());
     assert_eq!(count(server, "claims", channel_id), 1);
-    let fencing: i64 = rusqlite::Connection::open(server.database())
-        .expect("database")
+    let fencing: i64 = support::server::open_db(server.database())
         .query_row(
             "SELECT last_fencing FROM claim_fencing_counters
              WHERE channel_id = ?1 AND message_id = ?2",
@@ -637,7 +636,7 @@ fn a_released_started_effect_holds_and_a_no_lease_reply_needs_the_holding_sessio
         }),
     );
     assert_eq!(status, 200, "{released}");
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let phase: String = connection
         .query_row(
             "SELECT phase FROM claim_effects WHERE channel_id = ?1 AND effect_id = ?2",
@@ -779,7 +778,7 @@ fn entitlement_visibility_replay_and_operation_conflict() {
     );
 
     // A message below the caller's visible_from_seq is the uniform 404.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let visible_after: i64 = connection
         .query_row(
             "SELECT max(seq) + 1 FROM events WHERE channel_id = ?1",
@@ -1000,7 +999,7 @@ fn effect_validation_authority_and_operator_receipts() {
     // An operator-style receipt has an account and no agent and is readable by
     // that account only.
     let operator_operation = uuid::Uuid::new_v4().to_string();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "INSERT INTO mutation_receipts

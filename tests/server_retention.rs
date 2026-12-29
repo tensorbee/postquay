@@ -158,8 +158,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -273,7 +272,7 @@ fn an_empty_preview_returns_no_ticket_and_pages_carry_the_revision() {
     assert_eq!(body["phrase"], Value::Null);
     assert_eq!(body["counts"]["threads"].as_i64(), Some(0));
     assert_eq!(body["retention_revision"].as_i64(), Some(0));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let head: i64 = connection
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -299,7 +298,7 @@ fn an_empty_preview_returns_no_ticket_and_pages_carry_the_revision() {
     assert_eq!(snapshot["retention_revision"].as_i64(), Some(0));
 
     // No preview or audit row was written for an empty candidate set.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let previews: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_previews WHERE channel_id = ?1",
@@ -515,7 +514,7 @@ fn a_resolved_thread_is_eligible_and_the_ticket_binds_it() {
         &json!({"scope": "server", "before": "2030-01-01T00:00:00Z"}),
     );
     assert_eq!(status, 200, "{preview}");
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let head: i64 = connection
         .query_row(
             "SELECT head_seq FROM channels WHERE channel_id = ?1",
@@ -684,7 +683,7 @@ fn a_workload_administrator_is_refused_on_preview_and_status() {
     assert_eq!(body["error"]["code"].as_str(), Some("operator_forbidden"));
 
     // The refusals wrote no ticket and no audit row.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let previews: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_previews WHERE channel_id IN (?1, ?2)",
@@ -724,7 +723,7 @@ fn legal_hold_blocks_the_preview_without_writing() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"].as_str(), Some("retention_blocked"));
     assert_eq!(body["reason"].as_str(), Some("legal_hold"));
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let previews: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM retention_previews WHERE channel_id = ?1",

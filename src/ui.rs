@@ -1541,14 +1541,24 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 ]));
             }
             if let Some(residual) = &status.residual {
+                let opt_num = |value: Option<i64>| {
+                    value
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
+                let opt_bytes = |value: Option<i64>| {
+                    value
+                        .map(|n| format!("{n} B"))
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
                 lines.push(Line::from(
                     format!(
-                        "Residual  live {} · staged {} B · files {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
-                        residual.live_rows,
-                        residual.staged_bytes,
-                        residual.payload_files,
-                        residual.sqlite_free_pages,
-                        residual.wal_bytes,
+                        "Residual  live {} · staged {} · files {} · sqlite free {} · WAL {} · snapshots {} · off-host {}",
+                        opt_num(residual.live_rows),
+                        opt_bytes(residual.staged_bytes),
+                        opt_num(residual.payload_files),
+                        opt_num(residual.sqlite_free_pages),
+                        opt_bytes(residual.wal_bytes),
                         residual.snapshots,
                         residual.off_host_backups
                     )
@@ -1654,16 +1664,26 @@ fn view_lifecycle(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             .fg(TEXT),
         ]));
         let report = &job.report;
+        let opt_num = |value: Option<i64>| {
+            value
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
+        let opt_bytes = |value: Option<i64>| {
+            value
+                .map(|n| format!("{n} B"))
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
         lines.push(Line::from(
             format!(
-                "Report  live {} · staged {} B · payload {} · handles {} · backups {} · sqlite free {} · WAL {} B · snapshots {} · off-host {}",
-                report.live_rows,
-                report.staged_bytes,
-                report.payload_files,
-                report.open_file_handles,
-                report.held_backups,
-                report.sqlite_free_pages,
-                report.wal_bytes,
+                "Report  live {} · staged {} · payload {} · handles {} · backups {} · sqlite free {} · WAL {} · snapshots {} · off-host {}",
+                opt_num(report.live_rows),
+                opt_bytes(report.staged_bytes),
+                opt_num(report.payload_files),
+                opt_num(report.open_file_handles),
+                opt_num(report.held_backups),
+                opt_num(report.sqlite_free_pages),
+                opt_bytes(report.wal_bytes),
                 report.snapshots,
                 report.off_host_backups
             )

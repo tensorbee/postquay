@@ -313,6 +313,13 @@ pub struct SyncRuntime {
     /// How often each profile was signed in since this service started. An
     /// answer that belongs to an earlier sign-in must not end the current one.
     pub sign_ins: HashMap<String, u64>,
+    /// Incremented ONLY when an administrator revocation (`profiles::is_revoked`)
+    /// is applied or observed on re-login — never on routine token expiry
+    /// (LC39D-01, SC39-001, LC39C-01, LC39-01).
+    pub revocation_epochs: HashMap<String, u64>,
+    /// StreamAuth transitions whose SQLite write failed transiently and must be
+    /// retried on subsequent `drain_worker_events` ticks (LC39D-03).
+    pub pending_stream_auth: HashMap<String, String>,
     /// The highest hinted head per channel, coalescing repeated hints.
     pub hint_heads: HashMap<String, i64>,
     pub hint_generations: HashMap<String, i64>,
@@ -414,6 +421,8 @@ impl Default for SyncRuntime {
             paused_streams: std::collections::HashSet::new(),
             upload_retry_at: HashMap::new(),
             sign_ins: HashMap::new(),
+            revocation_epochs: HashMap::new(),
+            pending_stream_auth: HashMap::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
             poll_due: HashMap::new(),
@@ -517,6 +526,17 @@ impl SyncRuntime {
 
     pub fn sign_in(&self, profile_id: &str) -> u64 {
         self.sign_ins.get(profile_id).copied().unwrap_or(0)
+    }
+
+    pub fn revocation_epoch(&self, profile_id: &str) -> u64 {
+        self.revocation_epochs.get(profile_id).copied().unwrap_or(0)
+    }
+
+    pub fn bump_revocation_epoch(&mut self, profile_id: &str) {
+        *self
+            .revocation_epochs
+            .entry(profile_id.to_owned())
+            .or_insert(0) += 1;
     }
 
     pub fn is_inflight(&self, channel_id: &str) -> bool {

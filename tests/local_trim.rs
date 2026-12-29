@@ -112,7 +112,7 @@ fn migrate(home: &Path) {
 }
 
 fn open(database: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(database).expect("open journal")
+    open_db(database)
 }
 
 fn cache_file(home: &Path, message_id: &str) -> PathBuf {
@@ -908,4 +908,13 @@ fn a_retired_thread_is_honoured_by_a_repeat_legacy_import() {
     }
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

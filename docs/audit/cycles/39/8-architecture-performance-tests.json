@@ -1,0 +1,198 @@
+{
+  "summary": "Independent architecture, module-boundary, performance, and resource-efficiency audit of Postquay snapshot (Cycle 39, pass 8a — structure, dependencies, performance, and resource use; tests audited by separate pass). Verified all Cycle 38 and earlier architecture/performance fixes against the actual source code. The overall architecture is clean and well-bounded: local single-writer journal discipline, dedicated FilePool and per-profile RPC/download/upload/history worker threads, bounded IPC and server queues, pooled SQLite readers on the server, and pinned release CI. Two minor (P4) incomplete-fix gaps remain from Cycle 38: (1) ARCH38-002/ARCH37-005 missed bindings::pending_counts (src/bindings.rs:367-389), the last remaining channel-scoped active-state outbox query lacking the +channel_id planner hint; and (2) ARCH38-003 introduced per-stage-file SQLite connection opens inside remove_expired_stage_files (src/server/uploads.rs:1546-1609) while holding per-upload UploadLocks, alongside bypassing db::Readers in apply_sweep and checking uploads before message_attachments on archived channels in reclaim_disk_blobs. No P0/P1/P2/P3 defects or release blockers were found in this pass.",
+  "findings": [
+    {
+      "id": "ARCH39-001",
+      "title": "Incomplete fix of ARCH38-002 / ARCH37-005: bindings::pending_counts omits +channel_id planner hint on outbox subqueries",
+      "category": "performance",
+      "location": "src/bindings.rs:367-389 (bindings::pending_counts)",
+      "evidence": "In src/bindings.rs:367-389, pending_counts executes:\n  SELECT\n    (SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND state = 'queued'),\n    (SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND state = 'uncertain'),\n    (SELECT COUNT(*) FROM held_drafts WHERE channel_id = ?1)\nIn local journal schema (src/schema.sql:112-132), outbox has PRIMARY KEY (channel_id, sender_agent_id, operation_id), UNIQUE (channel_id, message_id), and INDEX outbox_due ON outbox(state, retry_at). Every other channel-scoped active-state outbox query in the codebase (bindings::discard_pending_rows at src/bindings.rs:585, bindings::export_pending at src/bindings.rs:627, messages::count_may_have_arrived at src/messages.rs:2859, snapshot::leave_local at src/snapshot.rs:648-650, service::legacy_pending_counts at src/service.rs:9495-9498, retention::local_preview_inner at src/retention.rs:778-782, and sync_quarantine::quarantine_rows at src/sync_quarantine.rs:159,173,180) writes +channel_id = ?1 so SQLite selects outbox_due(state, retry_at) instead of scanning all historical accepted/failed rows under sqlite_autoindex_outbox_1. pending_counts is called unconditionally at the start of bindings::detach (src/bindings.rs:423) on the single daemon thread.",
+      "reproduction": "1. Populate a remote channel with thousands of historical accepted/failed rows in local outbox and zero queued/uncertain rows. 2. Run EXPLAIN QUERY PLAN on SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND state = 'queued' (the exact subquery in src/bindings.rs:370-371) or invoke bindings::detach on that channel. 3. Observe SQLite selects sqlite_autoindex_outbox_1 (channel_id=?) instead of outbox_due (state=?), scanning every historical accepted/failed outbox row for the channel twice (once for 'queued', once for 'uncertain').",
+      "root_cause": "ARCH37-005 fixed three detach-path outbox queries (count_may_have_arrived, discard_pending_rows, export_pending) and ARCH38-002 fixed snapshot::queue_summary plus four other sites, but both passes overlooked pending_counts in src/bindings.rs:367-389 right above detach().",
+      "impact": "Detaching a long-lived channel with extensive send history executes two full per-channel outbox table/index scans across all historical accepted and failed rows synchronously on the single daemon event-loop thread, adding avoidable latency proportional to lifetime sends in that channel.",
+      "recommendation": "Change both outbox subqueries in bindings::pending_counts (src/bindings.rs:370-374) to use WHERE +channel_id = ?1 AND state = 'queued' and WHERE +channel_id = ?1 AND state = 'uncertain' (or combine them into a single conditional-aggregation query over WHERE +channel_id = ?1 AND state IN ('queued','uncertain')).",
+      "tradeoffs": "Negligible; if a channel somehow had tens of thousands of simultaneously queued/uncertain rows across other channels, scanning outbox_due would inspect active rows across channels, which is bounded by queue expiry and far smaller than lifetime accepted outbox history—the exact trade-off already adopted across all other outbox queries in ARCH31-001/ARCH37-005/ARCH38-002.",
+      "verification": "Add an EXPLAIN QUERY PLAN assertion in src/bindings.rs or extend src/messages.rs / src/snapshot.rs outbox plan tests to verify pending_counts uses USING INDEX outbox_due for both subqueries, and confirm pending_counts returns identical counts with 500+ accepted rows present.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH39-002",
+      "title": "Incomplete fix of ARCH38-003: upload sweep opens a fresh SQLite reader per stage file under UploadLocks and bypasses db::Readers",
+      "category": "performance",
+      "location": "src/server/uploads.rs:1546-1609 (remove_expired_stage_files, stage_is_over) and 1614-1725 (reclaim_disk_blobs)",
+      "evidence": "In src/server/uploads.rs:1546-1586, remove_expired_stage_files walks every file under data_dir/stage/<channel_id>/<upload_id>, acquires locks.lock_blocking(&upload_id), and calls stage_is_over(database, &channel_id, &upload_id). stage_is_over (lines 1591-1608) calls crate::server::db::open_reader(database) on every single invocation—opening and closing a fresh SQLite connection (running PRAGMAs and parsing the full 19-migration schema, ~0.75 ms per open as measured in review-context/findings.md WT-06) inside the loop and while holding the per-upload mutex that serialises active chunk PATCH requests. Additionally, apply_sweep (src/server/uploads.rs:1476-1541, called from src/server/mod.rs:703-710) does not accept the server's db::Readers pool, opening yet another fresh reader in reclaim_disk_blobs (line 1625); and in reclaim_disk_blobs (lines 1692-1715), the archived-channel uploads subquery is placed before NOT EXISTS (SELECT 1 FROM message_attachments ...), performing extra uploads_by_blob/message_retirements lookups on every live archived blob before short-circuiting on message_attachments.",
+      "reproduction": "1. Stage N uploads (active or expired) under data_dir/stage/<channel_id>/<upload_id> so N files exist on disk. 2. Run uploads::apply_sweep (or trigger the hourly maintenance sweep in src/server/mod.rs:665-728). 3. Trace stage_is_over (src/server/uploads.rs:1591-1608): db::open_reader(database) is invoked N times (once per stage file), each time while holding locks.lock_blocking(&upload_id), blocking any concurrent chunk/complete handler on that upload during SQLite connection initialization.",
+      "root_cause": "When ARCH38-003 moved orphan stage-file discovery off the writer into remove_expired_stage_files, it reused the existing per-upload helper stage_is_over(database, ...) which opened its own SQLite reader rather than hoisting a single borrowed/pooled reader connection outside the directory walk.",
+      "impact": "During each hourly sweep (and at server startup), N stage files trigger N redundant SQLite connection opens and schema parses while holding per-upload mutexes, unnecessarily increasing CPU/I/O overhead and extending lock-hold time against concurrent upload chunk traffic. In archived channels with many live attachments, reclaim_disk_blobs also performs avoidable uploads/message_retirements probes before checking message_attachments.",
+      "recommendation": "Open or borrow one read-only SQLite connection (ideally from db::Readers passed into apply_sweep, with open_reader fallback only for unit tests) once at the start of remove_expired_stage_files (or share one reader across both remove_expired_stage_files and reclaim_disk_blobs) and pass &Connection into stage_is_over with prepare_cached. In reclaim_disk_blobs (lines 1692-1715), place NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.channel_id = ?1 AND a.blob_id = ?2) first so live blobs in archived channels short-circuit immediately on the unique index.",
+      "tradeoffs": "Passing &Connection (or &Readers) into apply_sweep slightly widens its signature (updating the one production caller in src/server/mod.rs and unit test helper sweep()). Keeping a single reader open across the short sweep loop is already done in reclaim_disk_blobs and stays completely off the single writer thread.",
+      "verification": "Add a unit test in src/server/uploads.rs verifying remove_expired_stage_files handles multiple active and expired stage files using a single reader connection (or count connection opens/reads), and verify live archived blobs are preserved and expired/trimmed blobs are reclaimed as before.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict single-writer SQLite discipline on both local daemon (single service loop thread) and remote server (dedicated postquay-server-writer thread with bounded SyncSender queue), isolating all blocking file/network I/O onto FilePool, per-profile worker threads, and Tokio spawn_blocking tasks.",
+    "Per-profile concurrency architecture in src/workers.rs cleanly separates RPC/WebSocket hints from slow downloads, uploads, and history retrieval across four threads sharing one deduplicated SharedToken and SessionCache, eliminating head-of-line blocking.",
+    "Explicit resource bounds across every daemon and server queue: MAX_PENDING_REMOTE (64) with reserved headroom over MAX_BACKGROUND_REMOTE (48) and MAX_PROFILE_BACKGROUND (16), MAX_PENDING_ATTACHMENTS (16), MAX_STREAMS_PER_ACCOUNT (100), Limiter MAX_KEYS (4096) with blocked-entry preservation, Password Gate Semaphore (2 concurrent Argon2id hashes), Readers idle pool (8), and bounded SSE/WebSocket channels.",
+    "Clean server schema indexing including partial index uploads_in_flight (schema 19), uploads_by_blob, events_by_thread, events_work_transferred, message_receipts_by_operation (schema 18), and local journal schema 20 event_sequence + outbox_by_operation indexes.",
+    "Reproducible and well-gated CI/release pipelines (.github/workflows/preview.yml and release.yml): actions and container images pinned by digest, Rust toolchain pinned to 1.98.1 with SHA-256-verified rustup-init, SOURCE_DATE_EPOCH set, web/dist drift checks enforced, and cargo-deny license/advisory enforcement.",
+    "Cycle 38 snapshot optimizations (ARCH38-001/SC38-002 and ARCH38-002) eliminated per-channel bindings and outbox scans in snapshot::snapshot() using pre-aggregated single-pass HashMaps and verified outbox_due plans."
+  ],
+  "coverage": [
+    {
+      "module": "ARCH38-001 / SC38-002 / ARCH37-002",
+      "depth": "full",
+      "note": "Verified FIXED in src/snapshot.rs (all_spool_bytes, all_channel_bindings collecting wake_pairs sorted by (agent_id, binding_id)) and src/wake.rs (channel_summary_for_bindings; channel_summary restricted to #[cfg(test)]). Regression test snapshot_wake_and_outbox_queries_stay_bounded_and_match_channel_summary proves 0 extra bindings.channel_id scans as channels grow and matches wake::channel_summary output including >10 truncation."
+    },
+    {
+      "module": "ARCH38-002 / ARCH37-005",
+      "depth": "full",
+      "note": "Verified MOSTLY FIXED: snapshot::all_outbox_summary uses outbox_due once per snapshot, and leave_local, legacy_pending_counts, local_preview_inner, quarantine_rows, discard_pending_rows, export_pending, and count_may_have_arrived all carry +channel_id = ?1. Audited all production outbox queries across src/ and found one remaining omission: bindings::pending_counts (src/bindings.rs:367-389) still lacks +channel_id = ?1 on its two active-state outbox subqueries (reported as ARCH39-001)."
+    },
+    {
+      "module": "ARCH38-003",
+      "depth": "full",
+      "note": "Verified MOSTLY FIXED: sweep_plan uses uploads INDEXED BY uploads_in_flight with inline single-row retired redaction and no longer scans historical blobs or expired uploads on the writer; schema 18 index uploads_by_blob covers (blob_id, channel_id) lookups in retention and reclaim_disk_blobs. Found incomplete pooling/efficiency in apply_sweep: remove_expired_stage_files calls stage_is_over which opens a fresh SQLite connection per stage file under UploadLocks, apply_sweep bypasses db::Readers, and reclaim_disk_blobs checks uploads before message_attachments on archived channels (reported as ARCH39-002)."
+    },
+    {
+      "module": "ARCH37-003",
+      "depth": "full",
+      "note": "Verified FIXED in src/server/purge.rs and src/server/retention.rs: list_pending, record_failure/record_trim_failure, and policy_tick route reads through runtime.read(...) (db::Readers pool) whenever state.auth() is present."
+    },
+    {
+      "module": "ARCH36-001 / ARCH36-002 / ARCH36-003 / ARCH36-004 / ARCH35-001",
+      "depth": "full",
+      "note": "Verified FIXED in current code: uploads_in_flight partial index in 019_upload_published.sql, DrainCache yielding in src/server/purge.rs, COMPLETION_READ_TIMEOUT = 605s in src/client/http.rs, OnceLock<HeaderValue> ETag in src/server/web/mod.rs, and UploadLocks LockReservation RAII cleanup + UUID validation in src/server/uploads.rs and src/server/routes/uploads.rs."
+    },
+    {
+      "module": "CONC-01 / CONC-02 / CONC-03 / CONC-04",
+      "depth": "full",
+      "note": "Verified FIXED: src/ipc/unix.rs enforces whole-request 2s timeout on accepted daemon connections; file hashing runs off-thread on FilePool; src/workers.rs uses separate downloads/uploads/histories threads per profile; src/server/mod.rs tracks background tasks in JoinSet and shuts down streams, Readers, and Writer cleanly in order."
+    },
+    {
+      "module": "PERF-02 / PERF-03 / PERF-04 / BUILD-01",
+      "depth": "full",
+      "note": "Verified FIXED: src/client/http.rs reuses ureq::Agent within 10s KEEP_CONNECTIONS; src/server/db.rs::Readers pools 8 idle readers and web/api.rs::live caps connections via StreamHub::open and uses runtime.read; daemon_loop uses prepare_cached and single running_targets query per tick; .github/workflows/release.yml gates on preview.yml, pins actions/images/Rust 1.98.1, sets SOURCE_DATE_EPOCH, and scripts/verify.py checks web tests and web/dist."
+    },
+    {
+      "module": "ARCH-01 / PQ-079 / OPS-12",
+      "depth": "partial",
+      "note": "Reviewed deferral/rejection rationale and confirmed sound: src/service.rs remains large (38,738 lines including tests) and splitting it is appropriately deferred as a dedicated refactoring story; deny.toml documents RUSTSEC-2026-0724 in zbus via keyring 3 pending keyring 5; Cargo.toml uses single tungstenite 0.29 and async-secret-service/crypto-rust."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1300 and 2350-2576: CoordinationCache, snapshot(), all_spool_bytes, all_outbox_summary, queue_summary, leave_local, held_drafts, roster, latest_attribution, all_channel_bindings, threads(), thread_summary, wire-budget tests, and ARCH38-001/002 regression tests."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-550: constants, status_block, read_settings, status_value, feature_value, channel_summary (#[cfg(test)]), channel_summary_for_bindings, and configure."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 340-440 and 550-655: pending_counts, detach, discard_pending_rows, export_pending."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 625-1370 and 5740-5860 plus targeted searches across daemon_loop, Room, pending queue bounds, capacity pre-checks, PendingWait, UnsettledHydrations, resume_uploads, and release_settled_uploads."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Audited all production SQL queries on outbox; read lines 860-920, 1400-1510, 1830-1891, 2550-2630, and 7650-7819."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Audited outbox queries and read lines 1760-1825 (local trim eviction and cache_bytes_remaining)."
+    },
+    {
+      "module": "src/schema.sql .. src/schema_020.sql",
+      "depth": "partial",
+      "note": "Enumerated all local tables and indexes across all 20 migrations; read schema.sql:80-132, schema_009.sql, and schema_020.sql."
+    },
+    {
+      "module": "src/ipc/mod.rs & src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read src/ipc/mod.rs in full and src/ipc/unix.rs lines 1-300 (read_message, Connection, Listener self-pipe waker, timeouts)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Read lines 1-350 (FilePool constants, FileOps, RealFs copy/chunk/cache/hash implementations)."
+    },
+    {
+      "module": "src/client/http.rs & src/workers.rs",
+      "depth": "partial",
+      "note": "Read src/client/http.rs lines 1-260 (kept_agent, streaming_agent, completion_agent, response caps) and src/workers.rs lines 1-300, 1168-1360 (per-profile thread layout, transfer threads, SharedToken, shutdown)."
+    },
+    {
+      "module": "src/legacy/mod.rs & src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read src/legacy/mod.rs in full and src/legacy/adapter.rs lines 454-620 (LegacyRuntime command dispatch and idle/backoff constants)."
+    },
+    {
+      "module": "src/server/mod.rs, db.rs, http.rs, stream.rs, limiter.rs",
+      "depth": "partial",
+      "note": "Read server/mod.rs:150-860, server/db.rs:485-620, server/http.rs:1-300 & 600-950, server/stream.rs:1-600, and server/limiter.rs in full."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read server/uploads.rs:1355-1760 & 3980-4096 (sweep_plan, apply_sweep, remove_expired_stage_files, stage_is_over, reclaim_disk_blobs, tests) and server/routes/uploads.rs:1-400 (create_upload, upload_chunk, complete_upload)."
+    },
+    {
+      "module": "src/server/retention.rs, purge.rs, sync.rs, coordination.rs",
+      "depth": "partial",
+      "note": "Read server/retention.rs:2118-2525 & 2745-2860, server/purge.rs:2465-2630 & 4755-4785, server/sync.rs:1-350, and targeted reads of server/coordination.rs."
+    },
+    {
+      "module": "src/server/web/mod.rs, api.rs, passwords.rs",
+      "depth": "full",
+      "note": "Read server/web/mod.rs:1-200, server/web/api.rs:1-1620 (all web routes and SSE live loop), and server/web/passwords.rs:1-220 (Argon2id Gate semaphore and rate limiting)."
+    },
+    {
+      "module": "src/server/schema/001..019",
+      "depth": "partial",
+      "note": "Enumerated all server tables and indexes across all 19 migrations; read 006_messages.sql, 007_uploads.sql, 013_retention.sql, 018_transfer_index.sql, and 019_upload_published.sql."
+    },
+    {
+      "module": "web/src/lib/live.ts & web/src/pages/channels.tsx",
+      "depth": "partial",
+      "note": "Read live.ts in full and channels.tsx lines 1-250 (SSE lifecycle, visibility handling, coalesced message/thread paging)."
+    },
+    {
+      "module": "docs/audit/bench.py, Cargo.toml, build.rs, deny.toml, scripts/verify.py, .github/workflows/, docs/release/",
+      "depth": "full",
+      "note": "Read all listed build, benchmark, workflow, and release-decision files in full to verify build reproducibility, dependency hygiene, and benchmark methodology."
+    },
+    {
+      "module": "tests/ and unit test suites",
+      "depth": "not_read",
+      "note": "Assigned to the companion test-audit pass per brief; only inline regression tests directly associated with verified architecture/performance fixes were inspected."
+    }
+  ],
+  "checks_run": [
+    "Static source and SQL schema audit across local and server modules inside read-only snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Exhaustive grep/AST-text search of all non-test SQL queries touching local outbox and all direct db::open_reader calls in src/server/.",
+    "Cross-check of review-context/findings.md, review-context/evidence.md, review-context/baseline.md, and review-context/coverage.md against current snapshot source.",
+    "JSON syntax and schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only audit: could not build or run cargo test, clippy, cargo audit/deny, npm test/build, or docs/audit/bench.py per review rules.",
+    "Performance measurements in review-context/baseline.md were last run cleanly after Cycle 7 (with an overloaded check after Cycle 10); no fresh runtime benchmark measurements were taken on this commit (3495a74).",
+    "Windows execution and GitHub CI/release workflow execution remain unverified locally."
+  ],
+  "release_blockers": []
+}

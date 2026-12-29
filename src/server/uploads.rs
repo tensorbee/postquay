@@ -325,7 +325,7 @@ pub fn reserve(
                 .execute(
                     "UPDATE uploads
                      SET state = 'reserved', durable_offset = 0, blob_id = NULL,
-                         completed_at = NULL, published_at = NULL, expires_at = ?2
+                         completed_at = NULL, published_at = NULL, retired_at = NULL, expires_at = ?2
                      WHERE upload_id = ?1",
                     params![existing.upload_id, expires_at],
                 )
@@ -1378,12 +1378,11 @@ pub fn sweep_plan(
         )
         .map_err(|_| AuthError::Internal)?;
 
-    // Scan only unpublished completed uploads via the `uploads_in_flight`
-    // partial index inside the writer transaction rather than scanning all
-    // historical expired uploads or all historical blobs (ARCH38-003).
-    // Orphan stage files and already-expired/deferred on-disk blobs are
-    // discovered from disk off the writer in `apply_sweep`.
-    let abandoned: Vec<(String, String, String)> = {
+    // Scan only (1) unpublished completed uploads via `uploads_in_flight` and
+    // (2) published-then-retired completed uploads via `uploads_retired_pending`
+    // inside the writer transaction, avoiding scans of historical expired
+    // uploads or historical blobs (ARCH38-003, 3SM39-01).
+    let mut abandoned: Vec<(String, String, String)> = {
         let mut statement = transaction
             .prepare(
                 "SELECT u.channel_id, u.blob_id, u.upload_id
@@ -1418,6 +1417,40 @@ pub fn sweep_plan(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|_| AuthError::Internal)?
     };
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT u.channel_id, u.blob_id, u.upload_id
+                 FROM uploads u INDEXED BY uploads_retired_pending
+                 JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+                 JOIN channels c ON c.channel_id = u.channel_id
+                 WHERE u.state = 'complete'
+                   AND u.retired_at IS NOT NULL
+                   AND u.blob_id IS NOT NULL
+                   AND b.created_at <= ?1
+                   AND COALESCE(u.completed_at, b.created_at) <= ?1
+                   AND c.state IN ('open', 'archived')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channel_lifecycle l
+                       WHERE l.channel_id = u.channel_id AND l.phase = 'purging')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM trim_jobs tj
+                       WHERE tj.channel_id = u.channel_id
+                         AND tj.phase IN ('retiring', 'reclaiming'))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_attachments a
+                       WHERE a.channel_id = u.channel_id AND a.blob_id = u.blob_id)",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let rows = statement
+            .query_map(params![grace_cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|_| AuthError::Internal)?;
+        for row in rows {
+            abandoned.push(row.map_err(|_| AuthError::Internal)?);
+        }
+    }
 
     // A reclaimed blob must not stay referenceable. Move its completed uploads
     // to `expired` in the same writer transaction, so a publish either commits a
@@ -1479,9 +1512,25 @@ pub fn apply_sweep(
     block_blobs: bool,
     lease_ids: &[String],
     locks: &UploadLocks,
+    readers: Option<&crate::server::db::Readers>,
 ) -> Result<SweepReport, AuthError> {
     let database = data_dir.join(crate::server::fs::DATABASE_FILE);
-    let removed_stage_files = remove_expired_stage_files(data_dir, &database, locks);
+    // Borrow one pooled reader connection (or open one once for direct test
+    // callers) across both stage cleanup and disk-blob reclamation instead of
+    // opening a fresh SQLite connection per stage file under UploadLocks
+    // (ARCH39-002).
+    let pooled_reader = readers.and_then(|pool| pool.get().ok());
+    let fallback_reader = if pooled_reader.is_none() {
+        crate::server::db::open_reader(&database).ok()
+    } else {
+        None
+    };
+    let reader_conn: Option<&Connection> = pooled_reader.as_deref().or(fallback_reader.as_ref());
+
+    let removed_stage_files = match reader_conn {
+        Some(connection) => remove_expired_stage_files(data_dir, connection, locks),
+        None => 0,
+    };
 
     // Re-read the leases at the plan's own timestamp, so a lease acquired after
     // the plan is still unexpired here. An unparseable plan timestamp fails
@@ -1509,8 +1558,12 @@ pub fn apply_sweep(
             }
         }
     }
-    let (disk_reclaimed, disk_skipped) =
-        reclaim_disk_blobs(data_dir, &database, &plan.ran_at, blocked, &planned);
+    let (disk_reclaimed, disk_skipped) = match reader_conn {
+        Some(connection) => {
+            reclaim_disk_blobs(data_dir, connection, &plan.ran_at, blocked, &planned)
+        }
+        None => (0, 0),
+    };
     reclaimed_blobs += disk_reclaimed;
     skipped_blobs += disk_skipped;
     if blocked {
@@ -1542,8 +1595,12 @@ pub fn apply_sweep(
 
 /// Walk `data_dir/stage/<channel_id>/<upload_id>` off the writer and remove
 /// stage files whose upload has ended and whose channel is not purging
-/// (ARCH38-003).
-fn remove_expired_stage_files(data_dir: &Path, database: &Path, locks: &UploadLocks) -> usize {
+/// (ARCH38-003, ARCH39-002).
+fn remove_expired_stage_files(
+    data_dir: &Path,
+    connection: &Connection,
+    locks: &UploadLocks,
+) -> usize {
     let is_id = |name: &std::ffi::OsStr| {
         name.to_str()
             .filter(|name| Uuid::parse_str(name).is_ok())
@@ -1573,7 +1630,7 @@ fn remove_expired_stage_files(data_dir: &Path, database: &Path, locks: &UploadLo
             // made. Its routes hold this lock while they write, so look again
             // under it.
             let _guard = locks.lock_blocking(&upload_id);
-            if !stage_is_over(database, &channel_id, &upload_id) {
+            if !stage_is_over(connection, &channel_id, &upload_id) {
                 continue;
             }
             match std::fs::remove_file(file.path()) {
@@ -1588,20 +1645,18 @@ fn remove_expired_stage_files(data_dir: &Path, database: &Path, locks: &UploadLo
 
 /// Whether an upload has ended for good and is not owned by an active purge.
 /// Unknown counts as still going.
-fn stage_is_over(database: &Path, channel_id: &str, upload_id: &str) -> bool {
-    let Ok(connection) = crate::server::db::open_reader(database) else {
-        return false;
-    };
+fn stage_is_over(connection: &Connection, channel_id: &str, upload_id: &str) -> bool {
     connection
-        .query_row(
+        .prepare_cached(
             "SELECT state IN ('expired','cancelled','failed')
                 AND NOT EXISTS (
                     SELECT 1 FROM purge_jobs j
                     WHERE j.channel_id = uploads.channel_id AND j.phase <> 'completed')
              FROM uploads WHERE upload_id = ?1 AND channel_id = ?2",
-            params![upload_id, channel_id],
-            |row| row.get(0),
         )
+        .and_then(|mut statement| {
+            statement.query_row(params![upload_id, channel_id], |row| row.get(0))
+        })
         .unwrap_or(false)
 }
 
@@ -1613,7 +1668,7 @@ fn stage_is_over(database: &Path, channel_id: &str, upload_id: &str) -> bool {
 /// Returns `(reclaimed, skipped)`.
 fn reclaim_disk_blobs(
     data_dir: &Path,
-    database: &Path,
+    connection: &Connection,
     ran_at: &str,
     blocked: bool,
     planned: &std::collections::HashSet<(String, String)>,
@@ -1621,9 +1676,7 @@ fn reclaim_disk_blobs(
     let cutoff_seconds = crate::server::sessions::parse_rfc3339_seconds(ran_at)
         .and_then(|seconds| u64::try_from(seconds).ok())
         .and_then(|seconds| seconds.checked_sub(BLOB_GRACE_SECONDS));
-    let (Some(cutoff_seconds), Ok(connection)) =
-        (cutoff_seconds, crate::server::db::open_reader(database))
-    else {
+    let Some(cutoff_seconds) = cutoff_seconds else {
         return (0, 0);
     };
     let cutoff_time = std::time::UNIX_EPOCH + Duration::from_secs(cutoff_seconds);
@@ -1694,16 +1747,16 @@ fn reclaim_disk_blobs(
                     }
                     let reclaimable: Result<bool, _> = connection.query_row(
                         "SELECT
-                             (?3 = 'open' OR (?3 = 'archived' AND NOT EXISTS (
+                             NOT EXISTS (
+                                 SELECT 1 FROM message_attachments a
+                                 WHERE a.channel_id = ?1 AND a.blob_id = ?2)
+                             AND (?3 = 'open' OR (?3 = 'archived' AND NOT EXISTS (
                                  SELECT 1 FROM uploads u
                                  WHERE u.blob_id = ?2 AND u.channel_id = ?1
                                    AND NOT EXISTS (
                                        SELECT 1 FROM message_retirements r
                                        WHERE r.channel_id = u.channel_id
                                          AND r.message_id = u.message_id))))
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM message_attachments a
-                                 WHERE a.channel_id = ?1 AND a.blob_id = ?2)
                              AND NOT EXISTS (
                                  SELECT 1 FROM uploads u
                                  WHERE u.channel_id = ?1 AND u.blob_id = ?2
@@ -1740,7 +1793,14 @@ pub fn sweep(
     let block_blobs = !lease_ids.is_empty();
     let plan = sweep_plan(connection, now, block_blobs)?;
     save_for_readers(connection, data_dir);
-    apply_sweep(plan, data_dir, block_blobs, &lease_ids, &UploadLocks::new())
+    apply_sweep(
+        plan,
+        data_dir,
+        block_blobs,
+        &lease_ids,
+        &UploadLocks::new(),
+        None,
+    )
 }
 
 /// The sweep reads the database file, and unit tests keep theirs in memory.
@@ -3631,8 +3691,8 @@ mod tests {
             assert_eq!(state, "expired", "a reclaimed upload leaves complete");
             assert_eq!(blob_id, None, "a reclaimed upload loses its blob reference");
         }
-        let report =
-            apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("apply sweep");
+        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new(), None)
+            .expect("apply sweep");
         assert_eq!(report.reclaimed_blobs, 4);
         for (_, finished) in &completed {
             assert!(
@@ -3776,7 +3836,8 @@ mod tests {
         let now = FixedClock::at(1_800_000_000).now();
         let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
         save_for_readers(&fixture.connection, data_dir);
-        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("sweep");
+        let report =
+            apply_sweep(plan, data_dir, false, &[], &UploadLocks::new(), None).expect("sweep");
         assert_eq!(report.reclaimed_blobs, 0);
         assert_eq!(report.skipped_blobs, 1);
         assert!(blob.exists());
@@ -3809,8 +3870,8 @@ mod tests {
             r#"{"owner":"backup","created_at":"2027-01-15T08:00:00Z","expires_at":"2027-01-15T14:00:00Z"}"#,
         )
         .unwrap();
-        let report =
-            apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("apply sweep");
+        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new(), None)
+            .expect("apply sweep");
         assert_eq!(report.reclaimed_blobs, 0, "a late lease preserves the blob");
         assert_eq!(report.skipped_blobs, 1);
         assert!(blob.exists(), "the blob file survives the late lease");
@@ -3918,7 +3979,7 @@ mod tests {
         assert!(reserve_for(&mut fixture, &mut input).reset_stage);
         std::fs::write(&stage, b"new!").unwrap();
         save_for_readers(&fixture.connection, data_dir);
-        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).unwrap();
+        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new(), None).unwrap();
         assert_eq!(report.removed_stage_files, 0);
         assert_eq!(std::fs::read(&stage).unwrap(), b"new!");
     }
@@ -4052,8 +4113,8 @@ mod tests {
         let first_plan = sweep_plan(&mut fixture.connection, now, false).expect("first plan");
         assert_eq!(first_plan.blob_candidates.len(), 1);
         save_for_readers(&fixture.connection, data_dir);
-        let first_report =
-            apply_sweep(first_plan, data_dir, false, &[], &UploadLocks::new()).expect("first");
+        let first_report = apply_sweep(first_plan, data_dir, false, &[], &UploadLocks::new(), None)
+            .expect("first");
         assert_eq!(first_report.reclaimed_blobs, 1);
         assert!(!blob_file.exists());
 
@@ -4064,7 +4125,8 @@ mod tests {
         assert_eq!(second_plan.expired_uploads, 0);
         save_for_readers(&fixture.connection, data_dir);
         let second_report =
-            apply_sweep(second_plan, data_dir, false, &[], &UploadLocks::new()).expect("second");
+            apply_sweep(second_plan, data_dir, false, &[], &UploadLocks::new(), None)
+                .expect("second");
         assert_eq!(second_report.reclaimed_blobs, 0);
         assert_eq!(second_report.removed_stage_files, 0);
 
@@ -4092,5 +4154,208 @@ mod tests {
             plan.join(" | ").contains("uploads_in_flight"),
             "sweep_plan must use uploads_in_flight partial index: {plan:?}"
         );
+    }
+
+    #[test]
+    fn sweep_reclaims_published_then_retired_uploads_and_reuses_pooled_reader() {
+        let mut fixture = fixture();
+        let data = tempfile::tempdir().expect("dir");
+        let data_dir = data.path();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        // Reserve, complete, and publish an upload (setting published_at) with
+        // a real message + message_attachments row.
+        let mut input = reservation(1, "secret-notes.txt", 4);
+        let upload_id = reserve_for(&mut fixture, &mut input).upload_id;
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads SET durable_offset = size_bytes, state = 'uploading'
+                 WHERE upload_id = ?1",
+                params![&upload_id],
+            )
+            .unwrap();
+        let finished = finish(&mut fixture, &upload_id);
+        let blob_id = finished.blob_id;
+        let blob_file = blob_path(data_dir, &fixture.channel_id, &blob_id);
+        std::fs::write(&blob_file, b"abcd").unwrap();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'status', 0, '', 'body', '2023-11-14T22:13:20Z')",
+                params![&fixture.channel_id, &input.message_id, &fixture.agent_id],
+            )
+            .unwrap();
+        let tx = fixture.connection.transaction().unwrap();
+        insert_published_attachments(
+            &tx,
+            &fixture.channel_id,
+            &fixture.agent_id,
+            1,
+            &input.operation_id,
+            &input.message_id,
+            &[AttachmentInput {
+                manifest_index: 1,
+                upload_id: upload_id.clone(),
+                name: input.name.clone(),
+                size_bytes: input.size_bytes,
+                sha256: input.sha256.clone(),
+            }],
+            "2023-11-14T22:13:20Z",
+        )
+        .expect("publish attachment");
+        tx.commit().unwrap();
+
+        // Simulate a trim that retired the thread (setting retired_at and
+        // deleting message_attachments while in `retiring`) and then failed/
+        // archived before `trim_files_done` could expire the upload or delete
+        // the blob file.
+        let job_id = Uuid::new_v4().to_string();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO trim_jobs
+                 (job_id, channel_id, org_id, source, actor_account_id, generation,
+                  retention_revision, cutoff, high_water_seq, eligible_digest, phase,
+                  checkpoint_json, counts_json, report_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'operator', ?4, 1, 0, '2023-11-15T00:00:00Z', 1,
+                         printf('%064d', 0), 'retiring', '{}', '{}', '{}',
+                         '2023-11-15T00:00:00Z', '2023-11-15T00:00:00Z')",
+                params![
+                    &job_id,
+                    &fixture.channel_id,
+                    &fixture.context.org.org_id,
+                    &fixture.context.account_id
+                ],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO trim_items (job_id, thread_id, size_bytes, state)
+                 VALUES (?1, ?2, 0, 'pending')",
+                params![&job_id, &input.message_id],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads
+                 SET retired_at = '2023-11-15T00:00:00Z',
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE upload_id = ?1",
+                params![&upload_id],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "DELETE FROM message_attachments WHERE channel_id = ?1 AND message_id = ?2",
+                params![&fixture.channel_id, &input.message_id],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO message_retirements
+                 (channel_id, org_id, message_id, thread_id, job_id, retention_revision, retired_at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 1, '2023-11-15T00:00:00Z')",
+                params![
+                    &fixture.channel_id,
+                    &fixture.context.org.org_id,
+                    &input.message_id,
+                    &job_id
+                ],
+            )
+            .unwrap();
+        fixture
+            .connection
+            .execute(
+                "UPDATE trim_jobs
+                 SET phase = 'failed', outcome = 'failed', completed_at = '2023-11-15T00:00:01Z'
+                 WHERE job_id = ?1",
+                params![&job_id],
+            )
+            .unwrap();
+        // Place two expired stage files on disk before archiving to exercise
+        // pooled-reader cleanup (ARCH39-002).
+        for idx in 1..=2 {
+            let mut st_input = reservation(1, &format!("stage-{idx}.bin"), 4);
+            st_input.operation_id = Uuid::new_v4().to_string();
+            st_input.message_id = Uuid::new_v4().to_string();
+            let st_id = reserve_for(&mut fixture, &mut st_input).upload_id;
+            fixture
+                .connection
+                .execute(
+                    "UPDATE uploads SET state = 'expired' WHERE upload_id = ?1",
+                    params![&st_id],
+                )
+                .unwrap();
+            let sp = stage_path(data_dir, &fixture.channel_id, &st_id);
+            std::fs::create_dir_all(sp.parent().unwrap()).unwrap();
+            std::fs::write(&sp, b"tmp").unwrap();
+        }
+        // Archive the channel so no new trim can run (3SM39-01).
+        fixture
+            .connection
+            .execute(
+                "UPDATE channels SET state = 'archived' WHERE channel_id = ?1",
+                params![&fixture.channel_id],
+            )
+            .unwrap();
+
+        // Verify EXPLAIN QUERY PLAN uses uploads_retired_pending partial index.
+        let retired_plan: Vec<String> = fixture
+            .connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT u.channel_id, u.blob_id, u.upload_id
+                 FROM uploads u INDEXED BY uploads_retired_pending
+                 WHERE u.state = 'complete' AND u.retired_at IS NOT NULL",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            retired_plan.join(" | ").contains("uploads_retired_pending"),
+            "sweep_plan must use uploads_retired_pending: {retired_plan:?}"
+        );
+
+        let now = FixedClock::at(1_800_000_000).now();
+        let plan = sweep_plan(&mut fixture.connection, now, false).expect("plan");
+        assert_eq!(plan.blob_candidates.len(), 1);
+        save_for_readers(&fixture.connection, data_dir);
+        let readers =
+            crate::server::db::Readers::new(data_dir.join(crate::server::fs::DATABASE_FILE));
+        let report = apply_sweep(
+            plan,
+            data_dir,
+            false,
+            &[],
+            &UploadLocks::new(),
+            Some(&readers),
+        )
+        .expect("apply sweep");
+        assert_eq!(report.reclaimed_blobs, 1);
+        assert_eq!(report.removed_stage_files, 2);
+        assert!(!blob_file.exists(), "retired blob file must be deleted");
+        let (state, blob_col, name, sha): (String, Option<String>, String, String) = fixture
+            .connection
+            .query_row(
+                "SELECT state, blob_id, name, sha256 FROM uploads WHERE upload_id = ?1",
+                params![&upload_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "expired");
+        assert_eq!(blob_col, None);
+        assert_eq!(name, "deleted");
+        assert_eq!(sha, "0".repeat(64));
     }
 }

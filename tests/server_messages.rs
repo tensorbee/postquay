@@ -116,7 +116,7 @@ fn question(
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -228,7 +228,7 @@ fn publish_replay_conflict_receipt_and_single_commit() {
     let (status, answered) = publish(&server, &b_token, channel_id, &answer);
     assert_eq!(status, 201, "{answered}");
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let (thread_id, parent_id, recipient): (String, Option<String>, Option<String>) = connection
         .query_row(
             "SELECT thread_id, parent_id, recipient_agent_id FROM messages
@@ -699,7 +699,7 @@ fn refusals_are_specific_and_write_nothing() {
 
     // Stale generation.
     {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .execute(
                 "UPDATE channels SET generation = 2 WHERE channel_id = ?1",
@@ -721,7 +721,7 @@ fn refusals_are_specific_and_write_nothing() {
 
     // Archived channel.
     {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .execute(
                 "UPDATE channels SET state = 'archived' WHERE channel_id = ?1",
@@ -743,7 +743,7 @@ fn refusals_are_specific_and_write_nothing() {
 
     // Closed session on an open channel.
     {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .execute(
                 "UPDATE channels SET state = 'open' WHERE channel_id = ?1",
@@ -813,7 +813,7 @@ fn a_maximal_message_is_accepted_under_the_raised_body_cap() {
     let (status, published) = publish(&server, &token, channel_id, &body);
     assert_eq!(status, 201, "{published}");
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let stored: (i64, i64) = connection
         .query_row(
             "SELECT length(subject), length(body) FROM messages WHERE message_id = ?1",
@@ -921,7 +921,7 @@ fn an_events_page_marks_only_the_callers_notices_delivered() {
     assert_eq!(status, 200, "{page}");
     assert!(page["head_seq"].as_i64().is_some());
 
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let receipts = |recipient: &str| -> Vec<Option<String>> {
         let mut statement = connection
             .prepare(
@@ -978,8 +978,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -1317,7 +1316,7 @@ mod proxy_acceptance {
     }
 
     fn count_for_message(server: &TestServer, channel_id: &str, message_id: &str) -> (i64, i64) {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let messages: i64 = connection
             .query_row(
                 "SELECT count(*) FROM messages WHERE channel_id = ?1 AND message_id = ?2",
@@ -1337,7 +1336,7 @@ mod proxy_acceptance {
     }
 
     fn count_receipts(server: &TestServer, channel_id: &str, operation_id: &str) -> i64 {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT count(*) FROM message_receipts

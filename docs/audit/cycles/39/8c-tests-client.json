@@ -1,0 +1,496 @@
+{
+  "summary": "Independent read-only audit of Postquay client integration tests, Python test suites, operational scripts, and GitHub Actions workflows for Cycle 39 (pass 8c-tests-client). Earlier fixes in this area—including TESTB38-001 (TUI History preview settlement), TESTB37-003 (ephemeral port binding in client suites), TESTB35-001 (.gitattributes LF pinning and POSIX guards in test_deploy.py), TESTB33-001 (Python UTF-8 encoding AST audit), CLI38-001/CLI38-002 (non-TTY JSON/confirmation regression tests), TEST-01 (verify.py web checks), and BUILD-01/OPS-10 (pinned CI actions, containers, and Rust toolchain)—are verified in the current snapshot, with TESTB37-004's 1 ms race fixed but its updater cleanup left unguarded on panic. Fresh review found 3 genuine test-reliability defects: (1) P3 systemic direct SQLite writes against live postquay serve and postquay service processes with a 0 ms busy_timeout across 15+ client test suites (parallel to TESTA38-001); (2) P3 unguarded child processes and a missing sentinel check in a fake doctor spin loop in tests/self_update.rs (incomplete TESTB37-004 / parallel to TESTA38-002) plus an unguarded PtyRun child in tests/profiles.rs; and (3) P4 latent UTF-8 slice panic in tests/native_macos.rs when recording a lossy-decoded byte offset across PTY read chunks. No P0/P1/P2 defects or release blockers were found in this slice.",
+  "findings": [
+    {
+      "id": "TESTB39-001",
+      "title": "Client integration tests execute direct SQLite writes against live server and service processes with a 0 ms busy_timeout",
+      "category": "testing",
+      "location": "tests/queue.rs:563,657,757; tests/sync.rs:1020,1216,1228; tests/attribution.rs:251,854; tests/detach.rs:146-148; tests/legacy_cutover.rs:284-286,820,1158,1596; tests/legacy_import.rs:365-367,826-855,944-1090; tests/legacy_adapter.rs:352,505; tests/claims.rs:817; tests/agent_wait.rs:318,353; tests/local_trim.rs:633,664; tests/tui.rs:2097; tests/wake.rs:256,1547,1683; tests/attachments.rs:491; tests/session.rs:1084,1112; tests/onboard.rs:591",
+      "evidence": "rusqlite::Connection::open defaults to a 0 ms SQLite busy timeout, causing immediate SQLITE_BUSY errors if another process holds the write lock. Multiple client test files open server.sqlite3 or journal.sqlite without setting busy_timeout and run INSERT/UPDATE/DELETE statements while a live postquay serve or postquay service start daemon is actively executing background SQLite write transactions. Examples against live postquay serve: tests/queue.rs:657 and tests/sync.rs:1216 run UPDATE channels SET generation = generation + 1 immediately after TestServer::start/wait_until_ready; tests/attribution.rs:251 runs UPDATE agent_sessions and line 854 runs INSERT INTO events against a live server. Examples against live postquay service start: tests/detach.rs:146-148 defines open() with no busy_timeout and seeds profiles, channels, messages, outbox, held_drafts, and spool_files immediately after start(&home) (lines 455, 463, 558, 667, 742, 832); tests/legacy_cutover.rs:284-286 defines journal() with no busy_timeout and executes live writes at lines 820, 1158 (add_shared_namesake), and 1596, even though line 1195 in the same file explicitly adds connection.busy_timeout(Duration::from_secs(10)) before CREATE TRIGGER; tests/legacy_import.rs:365-367 defines journal() with no busy_timeout and writes directly to journal.sqlite while node's daemon is running at lines 826-855 and 944-1090; tests/legacy_adapter.rs:352,505, tests/queue.rs:563,757, tests/sync.rs:1020,1228, tests/claims.rs:817, tests/agent_wait.rs:318,353, tests/local_trim.rs:633,664, tests/tui.rs:2097, tests/wake.rs:256,1547,1683, tests/attachments.rs:491, tests/session.rs:1084,1112, and tests/onboard.rs:591 (immediately after service stop without awaiting service.lock) follow the same pattern. By contrast, tests/doctor.rs:475, tests/self_update.rs:900, tests/attachments.rs:673, tests/legacy_cutover.rs:1195, and TestServer::pin_origin_as (fixed by TESTA38-001) already configure busy_timeout(Duration::from_secs(2..10)).",
+      "reproduction": "Run cargo test --locked across the client integration suites under parallel CPU or disk contention (such as CI runners). Whenever a test's direct rusqlite::Connection::execute overlaps a concurrent BEGIN IMMEDIATE write transaction in postquay serve (for example startup maintenance sweeps, session heartbeats, or message ingestion) or in postquay service start (the 100 ms daemon_loop, profile sync workers, legacy adapter scans, or wake supervisor), SQLite returns SQLITE_BUSY immediately because busy_timeout is 0 ms and the test panics inside .expect(...).",
+      "root_cause": "Each client integration test file defines its own local open()/journal() helper calling rusqlite::Connection::open(...) without configuring busy_timeout, and the TESTA38-001 fix was applied only to TestServer::pin_origin_as rather than centrally to test SQLite connections.",
+      "impact": "Intermittent SQLITE_BUSY ('database is locked') test flakes across 15+ integration test suites in local verification and CI (including release.yml's mandatory preview gate), reducing test signal without indicating a product defect.",
+      "recommendation": "Provide a shared helper in tests/support/ (or update each test file's open/journal helper) that sets connection.busy_timeout(Duration::from_secs(5)) on every SQLite connection opened against a live server or daemon database. Where feasible (such as tests/detach.rs and tests/legacy_import.rs), prefer seeding rows before starting the daemon or after stopping it.",
+      "tradeoffs": "A 5 s busy_timeout adds zero latency in the uncontended case and only waits when a real transient write lock is held by the live service or server; genuine deadlocks still fail promptly within 5 s.",
+      "verification": "Audit all rusqlite::Connection::open calls under tests/ to confirm busy_timeout is set whenever a live server or daemon can access the database, and run repeated parallel cargo test --locked iterations under load.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB39-002",
+      "title": "Unguarded child processes and missing sentinel check on failure paths in tests/self_update.rs (incomplete TESTB37-004) and tests/profiles.rs",
+      "category": "testing",
+      "location": "tests/self_update.rs:943-982,1129-1148,1441-1501; tests/profiles.rs:299-407,582-605",
+      "evidence": "Three test paths spawn subprocesses without unwind Drop guards (the same defect class fixed in tests/exit_s11.rs by TESTA38-002): (1) In tests/self_update.rs::a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback (lines 1441-1501), the fake broken-postquay doctor script loops `while [ ! -f '{go}' ]; do sleep 0.02; done` (lines 1456-1458) with no sentinel-file check (such as `&& [ -f '{started}' ]`) or upper iteration bound, and `child` (postquay self update, line 1469) has no Drop guard. If the wait loop or `lock.try_lock().expect(...)` panics before `fs::write(&doctor_go, \"go\")` (line 1490), `child` is left running through its 10 s health timeout and rollback concurrently with TempHome::drop deleting the temp directory, and even killing `child` on unwind without bounding or sentinel-checking the doctor loop leaves the grandchild `/bin/sh` spinning indefinitely. (2) In tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program (lines 943-982, updated for TESTB37-004) and tests/self_update.rs::interrupt_an_update (lines 1129-1148), `updater` (Child) has no Drop guard. In the TESTB37-004 test, `lock` (service.lock, declared at line 948) is declared before `updater` (line 956); on panic in the `verified` wait loop, `updater` drops without being killed, then `lock` drops and releases service.lock, unblocking the orphaned `updater` to finish activating and spawn a daemon concurrently with TempHome::drop. (3) In tests/profiles.rs:299-407, `struct PtyRun` spawns `postquay channel join` on a PTY and clones `master` (`reader_fd = master.try_clone()`, line 354) into a detached reader thread, but implements no Drop trait (unlike `Pty` in tests/tui_coordination.rs:584-591 and tests/native_macos.rs:1029-1036). If `assert!(pty.wait_for(...))` at lines 583 or 592 panics, `self.child` is never killed and dropping `self.master` does not close the master PTY fd because `reader_fd` remains open in the blocked reader thread, leaving `postquay channel join` blocked on stdin.",
+      "reproduction": "Force any assertion failure before manual cleanup in these tests (for example, fail `lock.try_lock()` at tests/self_update.rs:1489, fail the `verified` wait loop at tests/self_update.rs:975, or fail `pty.wait_for(...)` at tests/profiles.rs:592). During stack unwinding, the unguarded child process is not killed and continues executing or spinning against the torn-down temporary directory.",
+      "root_cause": "TESTB37-004 eliminated the 1 ms polling race in a_start_that_finishes_an_update_runs_the_new_program by holding service.lock, and TESTA38-002 added Drop guards and sentinel checks to tests/exit_s11.rs, but the same child-cleanup pattern was not applied to tests/self_update.rs (including the newly added C36-OPS-002 test) or PtyRun in tests/profiles.rs.",
+      "impact": "When a test fails, orphaned updater, fake doctor shell, or PTY child processes can spin indefinitely, race against TempHome::drop cleanup, or keep CI jobs hanging until the runner timeout.",
+      "recommendation": "Wrap `updater` and `child` in tests/self_update.rs in a small `ChildGuard` that kills and reaps the child in `Drop` (declared after `lock` so the child is killed before `service.lock` is released), add a sentinel-file check (removed on Drop) or iteration cap to the fake `doctor` wait loop in tests/self_update.rs:1456-1458, and implement `Drop for PtyRun` in tests/profiles.rs to kill and wait on `self.child`.",
+      "tradeoffs": "Minimal boilerplate (~20 lines total across two test files) with no change to passing test execution paths.",
+      "verification": "Inspect Drop order so child guards drop before lock files and temp directories, and verify with a temporary forced panic in each test that no postquay or `/bin/sh` child process remains after the test exits.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB39-003",
+      "title": "tests/native_macos.rs slices a lossy UTF-8 string using an earlier decoded length across streaming PTY reads",
+      "category": "testing",
+      "location": "tests/native_macos.rs:956-958,1053-1064",
+      "evidence": "In tests/native_macos.rs::tui_pty_accepts_keys_narrow_resize_no_color_and_detaches, line 1053 captures `let before_esc = pty.raw().len();` immediately after `pty.wait_for(\"submit\")` (line 1047) while the PTY reader thread (lines 933-948) is still appending raw bytes from the TUI redraw. `pty.raw()` (lines 956-958) computes `String::from_utf8_lossy(&self.output.lock().expect(\"pty output\")).into_owned()`. Line 1056 then slices `pty.raw()[before_esc..]`. The TUI renders 2-byte UTF-8 characters such as `·` (U+00B7, bytes `0xC2 0xB7`, verified in tests/tui.rs:2121,2181). If the reader thread delivers the leading byte `0xC2` at the end of `self.output` when `before_esc` is computed, `String::from_utf8_lossy` replaces that 1 byte with U+FFFD (3 UTF-8 bytes), making `before_esc = prefix_len + 3`. Once the continuation byte `0xB7` arrives, `·` encodes as 2 bytes (`prefix_len..prefix_len + 2`), so `pty.raw()[before_esc..]` panics either with an out-of-bounds index (if `raw.len() == prefix_len + 2`) or a non-char-boundary slice (if a subsequent multi-byte character such as `│` begins at `prefix_len + 2`).",
+      "reproduction": "Run `cargo test --locked --test native_macos` on macOS when the PTY read chunk delivering the frame containing `submit` splits a 2-byte UTF-8 character (`·` or `×`) across two `read()` calls at the moment `before_esc` is sampled; `pty.raw()[before_esc..]` panics on string indexing.",
+      "root_cause": "The test uses the UTF-8 byte length of a lossy-decoded snapshot (`String::from_utf8_lossy`) as a stable offset into future lossy-decoded snapshots of a growing raw byte buffer, rather than recording the byte length of `Vec<u8>` and decoding only the new slice.",
+      "impact": "Rare, non-deterministic panic in the macOS native PTY test (`macos-native` CI job) when PTY read chunk boundaries split a 2-byte or 4-byte UTF-8 sequence.",
+      "recommendation": "Add a `raw_len(&self) -> usize` helper returning `self.output.lock().expect(\"pty output\").len()` and a `raw_since(&self, offset: usize) -> String` helper returning `String::from_utf8_lossy(&self.output.lock().expect(\"pty output\")[offset..]).into_owned()`, and use `pty.raw_since(before_esc)` at line 1056.",
+      "tradeoffs": "None; slicing the monotonic raw `Vec<u8>` at a previously recorded `Vec::len()` is always in bounds and cannot panic on UTF-8 char boundaries.",
+      "verification": "Unit-test `raw_since` with a byte buffer split mid-character (`[b'a', 0xC2]` followed by `[0xB7, 0xE2, 0x94, 0x82]`) and run `cargo test --locked --test native_macos` on macOS.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong isolation discipline across client and packaging tests: ephemeral `127.0.0.1:0` server binds with `TestServer::pin_origin`, `POSTQUAY_HOME` and scratch directories for every test, disposable `dbus-run-session` + `gnome-keyring-daemon` harnesses gated by `POSTQUAY_REQUIRE_SECRET_SERVICE=1` in Linux CI, and explicit secret-leak sweeps across outputs, journals, and server databases.",
+    "High-fidelity end-to-end tests that execute the real compiled `postquay` binary, real PTYs (including terminal-mode restoration and ANSI/NO_COLOR assertions), real `ssh-keygen` Ed25519 signatures for release/installer/self-update drills, and filesystem tree snapshots verifying read-only guarantees on legacy shares.",
+    "Workflow and release hardening in `.github/workflows/preview.yml` and `.github/workflows/release.yml` is thorough: actions pinned by full commit SHA, manylinux containers pinned by digest, explicit Rust toolchain version (`1.98.1`), SHA-256 verification of `cargo-deny` and `rustup-init`, `release.yml` gated on `preview.yml`, replay-floor checks on `gh-pages`, and explicit non-blocking reporting of unsupported Windows runners.",
+    "Contract drift is actively prevented by automated tests (`tests/guide.rs` checking CLI `--help` signatures against offline HTML guides, docs, and skills; `tests/test_portable.py` enforcing explicit UTF-8 encoding in Python; `tests/test_deploy.py` enforcing LF line endings in `.gitattributes` and shell syntax; `scripts/verify.py` checking `web/dist` against `web/src`)."
+  ],
+  "coverage": [
+    {
+      "module": "TESTB38-001",
+      "depth": "full",
+      "note": "Verified fixed: tests/tui_retention.rs:495-555 clears the previous status with 'No trim job to cancel' before pressing `r` and waits for 'local retention policy read.', and both tests/tui_retention.rs and tests/tui.rs:2135-2145 assert persistent Cutoff and Candidates fields."
+    },
+    {
+      "module": "TESTB37-001",
+      "depth": "full",
+      "note": "Verified fixed in tests/self_update.rs: tests exercise install_root resolution, rollback guards, trust-store rotation, and state_dir isolation."
+    },
+    {
+      "module": "TESTB37-002",
+      "depth": "full",
+      "note": "Verified fixed in tests/installer.rs and tests/test_installer.py: installer path edits, replay floors, fallback uninstall, and argument validation are tested."
+    },
+    {
+      "module": "TESTB37-003",
+      "depth": "full",
+      "note": "Verified fixed in client test suites: tui_coordination.rs, lifecycle_admin.rs, attribution.rs, onboard.rs, queue.rs, claims.rs, sync.rs, tui_lifecycle.rs, coordination.rs, profiles.rs, detach.rs, and wake.rs bind 127.0.0.1:0 with TestServer::pin_origin/pin_origin_as or DroppingProxy::from_listener without free_port()."
+    },
+    {
+      "module": "TESTB37-004",
+      "depth": "full",
+      "note": "Partially verified / follow-up filed as TESTB39-002: tests/self_update.rs:943-982 deterministically holds service.lock until pending.json['phase'] == 'verified' (eliminating the 1 ms race), but updater still lacks a Drop kill guard so on panic lock drops before updater is killed."
+    },
+    {
+      "module": "TESTB37-005",
+      "depth": "full",
+      "note": "Verified fixed in tests/guide.rs: HTML guides, docs, and SKILL.md commands are parsed and matched against `postquay --help` signatures."
+    },
+    {
+      "module": "TESTB37-006",
+      "depth": "full",
+      "note": "Verified fixed in tests/test_release.py and scripts/release.py: deterministic tarballs, signature verification, and installer template rendering are tested."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified in code (Windows CI still unrun in this audit): .gitattributes pins `*.sh text eol=lf`, and tests/test_deploy.py guards bash -n/shellcheck with @unittest.skipIf(os.name != 'posix', ...) and adds test_gitattributes_pins_shell_scripts_to_lf."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified in code (Windows CI still unrun in this audit): tests/test_portable.py inspects tracked Python files under scripts/, tests/, and root for explicit encoding= on read_text, write_text, and text-mode open."
+    },
+    {
+      "module": "CLI38-001",
+      "depth": "full",
+      "note": "Verified fixed in tests/self_update.rs:1504-1586 (non_tty_self_update_and_rollback_emit_clean_json_and_check_sanitizes_notes)."
+    },
+    {
+      "module": "CLI38-002",
+      "depth": "full",
+      "note": "Verified fixed in tests/cli.rs:1835-1848 (json_output_never_waits_for_somebody_at_a_terminal checks --confirm and refuses --yes on channel archive)."
+    },
+    {
+      "module": "TEST-01",
+      "depth": "full",
+      "note": "Verified fixed in scripts/verify.py:11-36 (runs npm test, npm run build, and web/dist byte comparison when web/node_modules is present, and prints an explicit notice when skipped)."
+    },
+    {
+      "module": "BUILD-01",
+      "depth": "full",
+      "note": "Verified fixed in .github/workflows/preview.yml and .github/workflows/release.yml: SHA-pinned actions, digest-pinned containers, pinned RUST_VERSION 1.98.1, and checksum-verified cargo-deny and rustup-init."
+    },
+    {
+      "module": "OPS-10",
+      "depth": "full",
+      "note": "Verified fixed in .github/workflows/release.yml: release workflow gates build/sign/publish on preview.yml, pins all actions and container images by digest, and uses the project's GitHub Pages default URL."
+    },
+    {
+      "module": ".github/workflows/preview.yml",
+      "depth": "full",
+      "note": "Read in full (lines 1-128)."
+    },
+    {
+      "module": ".github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read in full (lines 1-215)."
+    },
+    {
+      "module": ".gitattributes",
+      "depth": "full",
+      "note": "Read in full; confirms *.sh text eol=lf."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-72)."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-526)."
+    },
+    {
+      "module": "scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/test_host_pilot.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-47)."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1586); found TESTB39-002."
+    },
+    {
+      "module": "tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Read in full; verified TESTB38-001."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "full",
+      "note": "Read in full; verified CLI38-002."
+    },
+    {
+      "module": "tests/native_macos.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1104); found TESTB39-003."
+    },
+    {
+      "module": "tests/profiles.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1014); found unguarded PtyRun in TESTB39-002."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-741)."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "full",
+      "note": "Read in full; sets busy_timeout properly."
+    },
+    {
+      "module": "tests/attribution.rs",
+      "depth": "full",
+      "note": "Read in full; live server SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "full",
+      "note": "Read in full; live SQLite write without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/queue.rs",
+      "depth": "full",
+      "note": "Read in full; live server and daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/claims.rs",
+      "depth": "full",
+      "note": "Read in full; live daemon SQLite write without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read in full; live server and daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/tui_lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/tui_wake.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/local_trim.rs",
+      "depth": "full",
+      "note": "Read in full; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/coordination.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-567)."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-554)."
+    },
+    {
+      "module": "tests/installer.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1532)."
+    },
+    {
+      "module": "tests/skills.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1151)."
+    },
+    {
+      "module": "tests/legacy_cutover.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-2001); live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/legacy_import.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1821); live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1070)."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1097)."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read in full."
+    },
+    {
+      "module": "tests/detach.rs",
+      "depth": "partial",
+      "note": "Read lines 1-900 and 1200-1688 of 1688; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/legacy_adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-650 of 1817; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/legacy_inventory.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 of 795."
+    },
+    {
+      "module": "tests/service.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 2050-2483 of 2483."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 750-1148 of 1148; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/tui.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 1850-2242 of 2242; verified TESTB38-001 and live SQLite write in TESTB39-001."
+    },
+    {
+      "module": "tests/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-850 and 1450-1946 of 1946; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-200 and 450-905 of 905; live daemon SQLite write at line 491 included in TESTB39-001."
+    },
+    {
+      "module": "tests/journal_schema.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 750-1132 of 1132."
+    },
+    {
+      "module": "tests/release.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 and 650-1066 of 1066."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 of 426; live daemon SQLite writes without busy_timeout included in TESTB39-001."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 of 443."
+    },
+    {
+      "module": "skills/postquay/SKILL.md",
+      "depth": "full",
+      "note": "Read in full to cross-check tests/guide.rs."
+    },
+    {
+      "module": "skills/postquay-coordinator/SKILL.md",
+      "depth": "full",
+      "note": "Read in full to cross-check tests/guide.rs."
+    },
+    {
+      "module": "docs/digitalocean.md",
+      "depth": "partial",
+      "note": "Read first 46 KiB to cross-check command promises and tests/guide.rs."
+    },
+    {
+      "module": "docs/publishing.md",
+      "depth": "full",
+      "note": "Read in full to cross-check release.yml and scripts/release.py."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "partial",
+      "note": "Read first 46 KiB to cross-check client contracts and tests/guide.rs."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Followed calls from tests/self_update.rs (install_root_for_exe, UpdateState, health/rollback paths)."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "Followed calls from tests/doctor.rs and tests/self_update.rs (lines 1-600)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "partial",
+      "note": "Followed calls from tests/installer.rs (lines 1-250)."
+    },
+    {
+      "module": "tests/server*.rs and tests/exit_*.rs",
+      "depth": "not_read",
+      "note": "Assigned to sibling test audit passes; excluded from 8c-tests-client scope."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection via read_file across the read-only exported snapshot under /private/tmp/claude-501/s/619143845653/scratchpad/neon (zero shell commands executed per parent audit boundary)."
+  ],
+  "limitations": [
+    "Read-only static review only: no shell commands, cargo test, python3 unittest, CI jobs, or JSON schema validator script were executed, per explicit audit pass constraints.",
+    "Windows CI execution for TESTB35-001 and TESTB33-001, macOS-native runner execution for tests/native_macos.rs, and live GitHub Pages publication in release.yml could not be observed dynamically.",
+    "Several very large test files (tests/service.rs, tests/detach.rs, tests/legacy_adapter.rs, tests/wake.rs, tests/tui.rs, tests/session.rs, tests/attachments.rs, tests/journal_schema.rs, tests/release.rs, tests/legacy_inventory.rs) were read partially rather than line-by-line across their middle sections; server and exit_* test suites were out of scope for this pass."
+  ],
+  "release_blockers": []
+}

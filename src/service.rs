@@ -864,8 +864,15 @@ fn daemon_loop(
         // here; no transaction is held across the copy.
         let mut attach_index = 0;
         while attach_index < pending_attachments.len() {
-            let done = pending_attachments[attach_index]
-                .poll(journal, files, spool_dir, sessions, lifecycle);
+            let done = pending_attachments[attach_index].poll(
+                journal,
+                files,
+                spool_dir,
+                sessions,
+                lifecycle,
+                profiles,
+                sync_runtime,
+            );
             if done {
                 let entry = pending_attachments.remove(attach_index);
                 if let Some(outcome) = entry.outcome.as_ref() {
@@ -1393,8 +1400,13 @@ fn daemon_loop(
         answers.push((entry.deferred.request_id, entry.connection, error));
     }
     for mut upload in pending_uploads {
-        if upload.receiver.is_some() {
-            upload.stop_unanswered(journal);
+        if upload.receiver.is_some()
+            || matches!(
+                upload.phase,
+                UploadPhase::MarkUncertain | UploadPhase::MarkAccepted { .. }
+            )
+        {
+            upload.stop_on_shutdown(journal, sync_runtime, files, spool_dir);
         }
     }
     for (request_id, connection, error) in calls_not_begun(connection_rx) {
@@ -3549,10 +3561,12 @@ enum DeferredKind {
         message_id: String,
         operation_id: String,
         allow_queue: bool,
-        /// The sign-in epoch when this publish started, used to hold a
-        /// pre-revocation draft even if re-login finished while the request was
-        /// in flight (LC38D-01).
-        sign_in: u64,
+        /// The revocation epoch when this publish started, bumped ONLY on
+        /// administrator revocation (`profiles::is_revoked`) so non-revocation
+        /// token expiry never spuriously holds consented sends while
+        /// post-revocation re-login always holds pre-revocation drafts
+        /// (LC38D-01, LC39D-01).
+        revocation_epoch: u64,
         /// The thread the committed message belongs to, used to write the
         /// content-free `handled` stage for a remote reply (F-051).
         thread_id: String,
@@ -3763,6 +3777,8 @@ enum DeferredKind {
     QueueReconcile {
         profile_id: String,
         operation_ids: Vec<String>,
+        /// The revocation epoch when this pass began (LC39D-01 / SC39-001).
+        revocation_epoch: u64,
     },
     /// Reconcile one held draft or queued row before resubmitting it.
     Resubmit {
@@ -3862,10 +3878,15 @@ struct PendingAttach {
     /// `Some` for a remote channel: the commit stages the outbox manifest and
     /// the command answers `uploading` while the daemon transfers the bytes.
     profile_id: Option<String>,
+    /// The profile's revocation epoch captured at request arrival so a
+    /// revocation + re-login during `FilePool` copy cannot bypass S4-R3
+    /// (LC39-01).
+    revocation_epoch: u64,
     upload: Option<Box<PendingUpload>>,
 }
 
 impl PendingAttach {
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         journal: &mut Journal,
@@ -3873,6 +3894,8 @@ impl PendingAttach {
         spool_dir: &Spool,
         sessions: &mut Sessions,
         lifecycle: &Lifecycle,
+        profiles: &mut ProfileRuntime,
+        sync_runtime: &SyncRuntime,
     ) -> bool {
         if self.outcome.is_some() {
             return true;
@@ -4066,6 +4089,51 @@ impl PendingAttach {
                     return true;
                 }
                 if let Some(profile_id) = self.profile_id.clone() {
+                    // Revalidate profile revocation epoch, auth state, and
+                    // offline/allow_queue consent after async FilePool copy
+                    // (LC39-01).
+                    if self.revocation_epoch != sync_runtime.revocation_epoch(&profile_id) {
+                        self.fail(journal, files, spool_dir, ErrorBody::grant_revoked());
+                        return true;
+                    }
+                    let profile_row = match profiles::find_by_id(journal.connection(), &profile_id)
+                        .map_err(profile_error_body)
+                    {
+                        Ok(row) => row,
+                        Err(error) => {
+                            self.fail(journal, files, spool_dir, error);
+                            return true;
+                        }
+                    };
+                    if profile_row.as_ref().is_some_and(|row| {
+                        row.observed_state == profiles::REAUTH_REQUIRED
+                            && profiles::is_revoked(row.last_error.as_deref())
+                    }) {
+                        self.fail(journal, files, spool_dir, ErrorBody::grant_revoked());
+                        return true;
+                    }
+                    if let Err(error) =
+                        remote_profile(journal.connection(), profiles, &self.context)
+                    {
+                        if error.code == "credential_store_unavailable" {
+                            profiles.look_for_open_store();
+                        }
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
+                    let allow_queue = match may_wait(journal, &self.context, &self.fields) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.fail(journal, files, spool_dir, error);
+                            return true;
+                        }
+                    };
+                    if !allow_queue
+                        && !profile_sendable(journal.connection(), profiles, &profile_id)
+                    {
+                        self.fail(journal, files, spool_dir, ErrorBody::remote_unavailable());
+                        return true;
+                    }
                     // Two-phase remote send (S5-R2): the outbox row and the
                     // manifest commit, the command answers `uploading` and the
                     // daemon transfers the bytes while the profile is signed in.
@@ -4181,18 +4249,22 @@ impl PendingAttach {
                                 context_with_session(&self.context, &self.grant, journal),
                                 data,
                             ));
-                            self.upload = Some(Box::new(PendingUpload::from_operation(
-                                messages::PendingUploadOperation {
-                                    channel_id: staged_remote.channel_id.clone(),
-                                    sender_agent_id: self.context.agent_id.clone(),
-                                    operation_id: staged_remote.operation_id.clone(),
-                                    message_id: staged_remote.message_id.clone(),
-                                    generation: staged_remote.generation,
-                                    profile_id,
-                                    remote_channel_id: staged_remote.remote_channel_id.clone(),
-                                },
-                                progress,
-                            )));
+                            let revocation_epoch = sync_runtime.revocation_epoch(&profile_id);
+                            self.upload = Some(Box::new(
+                                PendingUpload::from_operation(
+                                    messages::PendingUploadOperation {
+                                        channel_id: staged_remote.channel_id.clone(),
+                                        sender_agent_id: self.context.agent_id.clone(),
+                                        operation_id: staged_remote.operation_id.clone(),
+                                        message_id: staged_remote.message_id.clone(),
+                                        generation: staged_remote.generation,
+                                        profile_id,
+                                        remote_channel_id: staged_remote.remote_channel_id.clone(),
+                                    },
+                                    progress,
+                                )
+                                .with_revocation_epoch(revocation_epoch),
+                            ));
                             self.phase = AttachPhase::Done;
                             return true;
                         }
@@ -4725,6 +4797,11 @@ enum UploadPhase {
     /// Retrying the durable `uncertain` transition after a transient journal
     /// write error on an unanswered/uncertain publish (LC38C-01).
     MarkUncertain,
+    /// Retrying the durable `accepted` transition after a transient journal
+    /// write error on a committed `MessagePublished` (LC39C-03).
+    MarkAccepted {
+        seq: i64,
+    },
     Done,
 }
 
@@ -4747,6 +4824,9 @@ struct PendingUpload {
     /// How many times the whole manifest was re-reserved after a publish was
     /// refused `upload_expired`. One reset is allowed (F-030).
     publish_resets: u8,
+    /// The profile's revocation epoch when this upload/publish started so a
+    /// concurrent revocation + re-login holds it as `grant_revoked` (LC39C-01).
+    revocation_epoch: u64,
     /// Set when the server or the key store refused this computer's sign-in.
     sign_in_lost: Option<WorkerStatus>,
     end: UploadEnd,
@@ -4809,8 +4889,27 @@ impl PendingUpload {
             attempts: 0,
             sign_in_lost: None,
             publish_resets: 0,
+            revocation_epoch: 0,
             end: UploadEnd::default(),
         }
+    }
+
+    fn with_revocation_epoch(mut self, revocation_epoch: u64) -> Self {
+        self.revocation_epoch = revocation_epoch;
+        self
+    }
+
+    fn is_revoked(&self, journal: &Journal, sync_runtime: &SyncRuntime) -> bool {
+        if self.revocation_epoch != sync_runtime.revocation_epoch(&self.profile_id) {
+            return true;
+        }
+        profiles::find_by_id(journal.connection(), &self.profile_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.observed_state == profiles::REAUTH_REQUIRED
+                    && profiles::is_revoked(row.last_error.as_deref())
+            })
     }
 
     /// Poll one step. Returns true once the operation is settled (published,
@@ -4836,7 +4935,7 @@ impl PendingUpload {
             match receiver.try_recv() {
                 Ok(report) => {
                     self.receiver = None;
-                    return self.handle_report(journal, files, spool_dir, report);
+                    return self.handle_report(journal, sync_runtime, files, spool_dir, report);
                 }
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
@@ -4845,9 +4944,13 @@ impl PendingUpload {
                     // resume from the server offset and keep the spool copy.
                     self.receiver = None;
                     if matches!(self.phase, UploadPhase::Publish) {
-                        return self.stop_unanswered(journal);
+                        return self.stop_unanswered_with_revocation(journal, sync_runtime);
                     }
-                    return self.resume_after_break(journal, files, spool_dir);
+                    if self.is_revoked(journal, sync_runtime) {
+                        self.hold(journal, "grant_revoked", false);
+                        return true;
+                    }
+                    return self.resume_after_break(journal, sync_runtime, files, spool_dir);
                 }
             }
         }
@@ -4886,7 +4989,7 @@ impl PendingUpload {
                 Ok(Err(FileFailure::Io)) => {
                     // The copy may be intact, as when too many files are open.
                     self.chunk_receiver = None;
-                    return self.resume_after_break(journal, files, spool_dir);
+                    return self.resume_after_break(journal, sync_runtime, files, spool_dir);
                 }
                 Ok(Err(_)) => {
                     self.chunk_receiver = None;
@@ -4904,13 +5007,23 @@ impl PendingUpload {
         if Instant::now() < self.next_attempt {
             return false;
         }
+        if let UploadPhase::MarkAccepted { seq } = self.phase {
+            return self.commit_accepted(journal, files, spool_dir, seq);
+        }
         if matches!(self.phase, UploadPhase::MarkUncertain) {
-            return self.commit_uncertain(journal);
+            return self.commit_uncertain_with_revocation(journal, sync_runtime);
         }
         if lifecycle.preferences().paused {
             // Rest meanwhile, or the loop would spin for the whole pause.
             self.next_attempt = Instant::now() + PAUSED_UPLOAD_CHECK;
             return false;
+        }
+        // If this upload's profile was revoked (even if re-logged in already),
+        // hold the draft as `grant_revoked` before checking REAUTH_REQUIRED or
+        // submitting another request (LC39C-01 / SC39-001).
+        if self.is_revoked(journal, sync_runtime) {
+            self.hold(journal, "grant_revoked", false);
+            return true;
         }
         // Another job may have found that the sign-in is lost. Starting the
         // worker again would only repeat that answer.
@@ -5159,6 +5272,7 @@ impl PendingUpload {
             UploadPhase::Publish
             | UploadPhase::Chunk
             | UploadPhase::MarkUncertain
+            | UploadPhase::MarkAccepted { .. }
             | UploadPhase::Done => false,
         }
     }
@@ -5167,6 +5281,7 @@ impl PendingUpload {
     fn handle_report(
         &mut self,
         journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
         files: &FilePool,
         spool_dir: &Spool,
         report: WorkerReport,
@@ -5347,45 +5462,18 @@ impl PendingUpload {
                 message_id: _,
                 seq,
                 replayed: _,
-            } => {
-                if messages::mark_accepted(
-                    journal.connection(),
-                    &self.channel_id,
-                    &self.agent_id,
-                    &self.operation_id,
-                    seq,
-                )
-                .is_ok()
-                {
-                    let _ = messages::clear_progress(
-                        journal.connection(),
-                        &self.channel_id,
-                        &self.agent_id,
-                        &self.operation_id,
-                    );
-                    let ids: Vec<String> = self
-                        .entries
-                        .iter()
-                        .map(|entry| entry.spool_id.clone())
-                        .collect();
-                    // The publish is accepted: the only local copy is no longer
-                    // needed (S5-R4).
-                    spool::release(journal.connection(), files, spool_dir, &ids);
-                    self.phase = UploadPhase::Done;
-                } else {
-                    // Sent once more later, it is answered with the same receipt.
-                    self.wait_for_journal();
-                }
-                true
-            }
+            } => self.commit_accepted(journal, files, spool_dir, seq),
             WorkerOutcome::Failed(failure) => {
-                self.handle_failure(journal, files, spool_dir, failure)
+                self.handle_failure(journal, sync_runtime, files, spool_dir, failure)
             }
             WorkerOutcome::Panicked => {
                 if matches!(self.phase, UploadPhase::Publish) {
-                    self.stop_unanswered(journal)
+                    self.stop_unanswered_with_revocation(journal, sync_runtime)
+                } else if self.is_revoked(journal, sync_runtime) {
+                    self.hold(journal, "grant_revoked", false);
+                    true
                 } else {
-                    self.resume_after_break(journal, files, spool_dir)
+                    self.resume_after_break(journal, sync_runtime, files, spool_dir)
                 }
             }
             _ => {
@@ -5398,6 +5486,7 @@ impl PendingUpload {
     fn handle_failure(
         &mut self,
         journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
         files: &FilePool,
         spool_dir: &Spool,
         failure: WorkerFailure,
@@ -5461,25 +5550,40 @@ impl PendingUpload {
                 true
             }
             failure if crate::workers::is_passing(&failure) => {
-                self.resume_after_break(journal, files, spool_dir)
+                if self.is_revoked(journal, sync_runtime) {
+                    self.hold(journal, "grant_revoked", false);
+                    return true;
+                }
+                self.resume_after_break(journal, sync_runtime, files, spool_dir)
             }
             // The next attempt opens a new session, or learns why it cannot.
             WorkerFailure::Remote(code) if code == "session_closed" => {
-                self.resume_after_break(journal, files, spool_dir)
+                if self.is_revoked(journal, sync_runtime) {
+                    self.hold(journal, "grant_revoked", false);
+                    return true;
+                }
+                self.resume_after_break(journal, sync_runtime, files, spool_dir)
             }
             WorkerFailure::Uncertain => {
                 // The publish may have committed; the receipt reconciliation
                 // settles it and keeps the spool copy (S5-R4). If the journal
                 // write fails, stay in `MarkUncertain` with backoff rather than
                 // dropping into `UploadEnd::Uncertain` while `outbox` is still
-                // `queued` (LC38C-01).
-                self.commit_uncertain(journal)
+                // `queued` (LC38C-01). If revoked, move to `held_drafts` only
+                // AFTER `mark_unanswered` records `may_have_arrived = 1`
+                // (LC39C-01 / SC39-001).
+                self.commit_uncertain_with_revocation(journal, sync_runtime)
             }
-            // Nothing can be sent until someone signs in again. The stored
-            // progress stays, and `resume_uploads` starts from it after that.
+            // Nothing can be sent until someone signs in again. If the sign-in
+            // was revoked, hold the draft as `grant_revoked` (LC39C-01).
             WorkerFailure::ReauthRequired
             | WorkerFailure::Locked
-            | WorkerFailure::MissingSecret => true,
+            | WorkerFailure::MissingSecret => {
+                if self.is_revoked(journal, sync_runtime) {
+                    self.hold(journal, "grant_revoked", false);
+                }
+                true
+            }
             WorkerFailure::Remote(code) => {
                 self.fail(journal, files, spool_dir, &code);
                 true
@@ -5491,10 +5595,52 @@ impl PendingUpload {
         }
     }
 
+    /// Persist `state = 'accepted'` and release spool copies for a committed
+    /// `MessagePublished`; on a transient journal write error, keep the upload
+    /// in `UploadPhase::MarkAccepted { seq }` (protected by `being_sent`) and
+    /// retry without re-contacting the server (LC39C-03).
+    fn commit_accepted(
+        &mut self,
+        journal: &mut Journal,
+        files: &FilePool,
+        spool_dir: &Spool,
+        seq: i64,
+    ) -> bool {
+        if messages::mark_accepted(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
+            seq,
+        )
+        .is_ok()
+        {
+            let _ = messages::clear_progress(
+                journal.connection(),
+                &self.channel_id,
+                &self.agent_id,
+                &self.operation_id,
+            );
+            let ids: Vec<String> = self
+                .entries
+                .iter()
+                .map(|entry| entry.spool_id.clone())
+                .collect();
+            spool::release(journal.connection(), files, spool_dir, &ids);
+            self.phase = UploadPhase::Done;
+            true
+        } else {
+            self.phase = UploadPhase::MarkAccepted { seq };
+            self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
+            false
+        }
+    }
+
     /// Persist `state = 'uncertain'` before finishing; on a transient journal
-    /// write failure, hold this upload in `UploadPhase::MarkUncertain` with
-    /// `UPLOAD_COOLDOWN` backoff so `resume_uploads` cannot immediately spin
-    /// or fail an already-published `allow_queue = false` message (LC38C-01).
+    /// write failure, hold this upload in `UploadPhase::MarkUncertain`
+    /// (protected by `being_sent`) with `WORKER_RETRY_BACKOFF` so
+    /// `resume_uploads` cannot immediately spin or fail an already-published
+    /// `allow_queue = false` message (LC38C-01, LC39C-02).
     fn commit_uncertain(&mut self, journal: &Journal) -> bool {
         if messages::mark_unanswered(
             journal.connection(),
@@ -5509,25 +5655,60 @@ impl PendingUpload {
             true
         } else {
             self.phase = UploadPhase::MarkUncertain;
-            self.next_attempt = Instant::now() + UPLOAD_COOLDOWN;
+            self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
             false
         }
     }
 
-    /// Nobody will answer any more. When the message itself was on its way it
-    /// may have arrived, so only its receipt may settle it (S4-R1). Returns
-    /// `true` once this upload has been handled (either finished or parked in
-    /// `MarkUncertain` awaiting journal recovery).
-    fn stop_unanswered(&mut self, journal: &Journal) -> bool {
-        if !matches!(self.phase, UploadPhase::Publish) {
+    fn commit_uncertain_with_revocation(
+        &mut self,
+        journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
+    ) -> bool {
+        if !self.commit_uncertain(journal) {
             return false;
         }
-        self.commit_uncertain(journal)
+        if self.is_revoked(journal, sync_runtime) {
+            self.end = UploadEnd::Settled;
+            self.hold(journal, "grant_revoked", false);
+        }
+        true
+    }
+
+    fn stop_unanswered_with_revocation(
+        &mut self,
+        journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
+    ) -> bool {
+        if !matches!(
+            self.phase,
+            UploadPhase::Publish | UploadPhase::MarkUncertain
+        ) {
+            return false;
+        }
+        self.commit_uncertain_with_revocation(journal, sync_runtime)
+    }
+
+    /// Best-effort durable commit on daemon shutdown for any in-flight publish,
+    /// `MarkUncertain`, or `MarkAccepted` upload (LC39C-02, LC39C-03).
+    fn stop_on_shutdown(
+        &mut self,
+        journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
+        files: &FilePool,
+        spool_dir: &Spool,
+    ) {
+        if let UploadPhase::MarkAccepted { seq } = self.phase {
+            let _ = self.commit_accepted(journal, files, spool_dir, seq);
+        } else {
+            let _ = self.stop_unanswered_with_revocation(journal, sync_runtime);
+        }
     }
 
     fn resume_after_break(
         &mut self,
         journal: &mut Journal,
+        sync_runtime: &SyncRuntime,
         files: &FilePool,
         spool_dir: &Spool,
     ) -> bool {
@@ -5535,7 +5716,8 @@ impl PendingUpload {
         if self.attempts > MAX_UPLOAD_ATTEMPTS {
             // A sender who agreed to queueing keeps the message until it expires;
             // `resume_uploads` tries again while the profile can send.
-            let _ = messages::expire_queued(journal.connection());
+            let _ =
+                messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
             let waiting = messages::waiting_upload(
                 journal.connection(),
                 &self.channel_id,
@@ -5552,7 +5734,7 @@ impl PendingUpload {
             } else if waiting.is_some_and(|waiting| waiting.may_have_arrived) {
                 // The last run may have sent it. Only its receipt tells.
                 self.phase = UploadPhase::Publish;
-                return self.commit_uncertain(journal);
+                return self.commit_uncertain_with_revocation(journal, sync_runtime);
             } else {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
                 return true;
@@ -5853,7 +6035,9 @@ fn resume_uploads(
         if sync_runtime.is_behind(journal.connection(), &operation) {
             continue;
         }
-        let mut upload = PendingUpload::from_operation(operation, progress);
+        let revocation_epoch = sync_runtime.revocation_epoch(&operation.profile_id);
+        let mut upload = PendingUpload::from_operation(operation, progress)
+            .with_revocation_epoch(revocation_epoch);
         let may_wait = |upload: &PendingUpload| {
             messages::waiting_upload(
                 journal.connection(),
@@ -6838,6 +7022,7 @@ fn settle_unanswered(
     if let DeferredKind::QueueReconcile {
         profile_id,
         operation_ids,
+        ..
     } = kind
     {
         for operation_id in operation_ids {
@@ -6866,7 +7051,13 @@ fn operations_being_sent(pending: &[PendingRemote], uploads: &[PendingUpload]) -
         .flatten();
     let uploads = uploads
         .iter()
-        .filter(|upload| matches!(upload.phase, UploadPhase::Publish) && upload.receiver.is_some())
+        .filter(|upload| {
+            (matches!(upload.phase, UploadPhase::Publish) && upload.receiver.is_some())
+                || matches!(
+                    upload.phase,
+                    UploadPhase::MarkUncertain | UploadPhase::MarkAccepted { .. }
+                )
+        })
         .map(|upload| &upload.operation_id);
     replays.chain(uploads).cloned().collect()
 }
@@ -7148,7 +7339,10 @@ fn dispatch_async(
                 {
                     return Err(profile_invalid());
                 }
-                let _ = messages::expire_queued(journal.connection());
+                let _ = messages::expire_queued_excluding(
+                    journal.connection(),
+                    &sync_runtime.being_sent,
+                );
                 release_settled_uploads(journal, files, spool_dir);
                 spool::reclaim(journal.connection(), files, spool_dir);
                 messages::queue_values(journal.connection(), channel.as_deref(), profile.as_deref())
@@ -8713,7 +8907,9 @@ fn dispatch_async(
                 // waits for a person to decide (S4-R3).
                 let previous = profiles::find_by_id(journal.connection(), &profile_id)
                     .map_err(profile_error_body)?;
-                if previous.is_some_and(|row| profiles::is_revoked(row.last_error.as_deref())) {
+                let was_revoked =
+                    previous.is_some_and(|row| profiles::is_revoked(row.last_error.as_deref()));
+                if was_revoked {
                     messages::hold_profile_drafts(
                         journal.connection_mut(),
                         &profile_id,
@@ -8772,6 +8968,10 @@ fn dispatch_async(
                 workers.stop(&row.profile_id);
                 sync_runtime.stream_started.remove(&row.profile_id);
                 sync_runtime.clear_stream_paused(&row.profile_id);
+                sync_runtime.pending_stream_auth.remove(&row.profile_id);
+                if was_revoked {
+                    sync_runtime.bump_revocation_epoch(&row.profile_id);
+                }
                 workers.ensure(
                     WorkerIdentity::from_row(&row),
                     Some(access_token.to_owned()),
@@ -8779,7 +8979,10 @@ fn dispatch_async(
                 // Re-login resumes the worker and reconciles queued or
                 // uncertain rows after expiring overdue consented work. A
                 // tombstone probe precedes every replay (F-042, S7-R8).
-                let _ = messages::expire_queued(journal.connection());
+                let _ = messages::expire_queued_excluding(
+                    journal.connection(),
+                    &sync_runtime.being_sent,
+                );
                 apply_purge_checks(&purge_channels, sync_runtime);
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 sync_runtime.upload_retry_at.clear();
@@ -8867,6 +9070,10 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
                 Ok((context, grant, fields, profile_id, paths, names)) if !paths.is_empty() => {
+                    let revocation_epoch = profile_id
+                        .as_deref()
+                        .map(|id| sync_runtime.revocation_epoch(id))
+                        .unwrap_or(0);
                     pending_result = Some(start_attachment(
                         request_id,
                         context,
@@ -8878,6 +9085,7 @@ fn dispatch_async(
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
+                        revocation_epoch,
                     ));
                     (success(domain::request_id(), Value::Null), false)
                 }
@@ -9000,6 +9208,10 @@ fn dispatch_async(
                     (success(domain::request_id(), Value::Null), false)
                 }
                 Ok((context, grant, fields, profile_id, paths, names)) if !paths.is_empty() => {
+                    let revocation_epoch = profile_id
+                        .as_deref()
+                        .map(|id| sync_runtime.revocation_epoch(id))
+                        .unwrap_or(0);
                     pending_result = Some(start_attachment(
                         request_id,
                         context,
@@ -9011,6 +9223,7 @@ fn dispatch_async(
                         files,
                         sync_runtime.attachments_full,
                         profile_id,
+                        revocation_epoch,
                     ));
                     (success(domain::request_id(), Value::Null), false)
                 }
@@ -11649,8 +11862,15 @@ fn dispatch_with(
         }
         DispatchResult::DeferredAttach(mut attach) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
-            while !attach.poll(journal, files, spool_dir, sessions, lifecycle)
-                && Instant::now() < deadline
+            while !attach.poll(
+                journal,
+                files,
+                spool_dir,
+                sessions,
+                lifecycle,
+                profiles,
+                sync_runtime,
+            ) && Instant::now() < deadline
             {
                 thread::sleep(WORKER_POLL);
             }
@@ -14116,7 +14336,7 @@ fn queue_resubmit_command(
         }
         // Expiry and barriers are evaluated before the receipt lookup; a row
         // that can no longer be sent is never replayed late.
-        let _ = messages::expire_queued(journal.connection());
+        let _ = messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
         let source = messages::resubmit_source(journal.connection(), operation_id)?;
         if messages::source_expired(journal.connection(), &source)? {
             return Err(ErrorBody::queue_expired());
@@ -16409,6 +16629,7 @@ fn apply_worker_status(
         WorkerStatus::ReauthRequired { error } => {
             mark_profile_reauth(journal, profiles, profile_id, error, wake)?;
             if profiles::is_revoked(Some(error)) {
+                sync_runtime.bump_revocation_epoch(profile_id);
                 messages::hold_profile_drafts(
                     journal.connection_mut(),
                     profile_id,
@@ -16948,13 +17169,15 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::Renamed(body) => success(request_id, body),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => {
                     failure(request_id, change_failure_body(&worker_failure))
                 }
-                WorkerOutcome::Panicked => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16973,13 +17196,15 @@ fn resolve_deferred(
             }
             match report.outcome {
                 WorkerOutcome::Assigned(body) => success(request_id, body),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => {
                     failure(request_id, change_failure_body(&worker_failure))
                 }
-                WorkerOutcome::Panicked => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17081,6 +17306,7 @@ fn resolve_deferred(
                     }
                     sync_runtime.stream_started.remove(&row.profile_id);
                     sync_runtime.clear_stream_paused(&row.profile_id);
+                    sync_runtime.pending_stream_auth.remove(&row.profile_id);
                     profiles.remove_by_name(&row.name);
                     success(
                         request_id,
@@ -17123,7 +17349,7 @@ fn resolve_deferred(
             message_id,
             operation_id,
             allow_queue,
-            sign_in,
+            revocation_epoch,
             thread_id,
             kind,
         } => {
@@ -17188,23 +17414,31 @@ fn resolve_deferred(
                     }
                 }
                 WorkerOutcome::Failed(WorkerFailure::Uncertain) => {
-                    let _ = messages::mark_state(
+                    if let Err(error) = messages::mark_state(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
                         "uncertain",
                         Some("uncertain_outcome"),
-                    );
+                    ) {
+                        sync_runtime.reconcile_due.insert(profile_id.clone());
+                        return failure(request_id, error);
+                    }
                     if allow_queue {
                         match hold_publish_after_revocation(
                             journal,
                             sync_runtime,
                             &profile_id,
                             &operation_id,
-                            sign_in,
+                            revocation_epoch,
                         ) {
-                            Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
+                            Ok(true) => {
+                                return failure(
+                                    request_id,
+                                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                                );
+                            }
                             Ok(false) => {}
                             Err(error) => {
                                 sync_runtime.reconcile_due.insert(profile_id.clone());
@@ -17228,7 +17462,7 @@ fn resolve_deferred(
                         sync_runtime,
                         &profile_id,
                         &operation_id,
-                        sign_in,
+                        revocation_epoch,
                     ) {
                         Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
                         Ok(false) => {}
@@ -17299,23 +17533,31 @@ fn resolve_deferred(
                 WorkerOutcome::Panicked => {
                     // A panic during a publish says nothing about whether the
                     // request committed; it is uncertain, not reauth_required.
-                    let _ = messages::mark_state(
+                    if let Err(error) = messages::mark_state(
                         journal.connection(),
                         &channel_id,
                         &agent_id,
                         &operation_id,
                         "uncertain",
                         Some("uncertain_outcome"),
-                    );
+                    ) {
+                        sync_runtime.reconcile_due.insert(profile_id.clone());
+                        return failure(request_id, error);
+                    }
                     if allow_queue {
                         match hold_publish_after_revocation(
                             journal,
                             sync_runtime,
                             &profile_id,
                             &operation_id,
-                            sign_in,
+                            revocation_epoch,
                         ) {
-                            Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
+                            Ok(true) => {
+                                return failure(
+                                    request_id,
+                                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                                );
+                            }
                             Ok(false) => {}
                             Err(error) => {
                                 sync_runtime.reconcile_due.insert(profile_id.clone());
@@ -17388,6 +17630,7 @@ fn resolve_deferred(
         DeferredKind::QueueReconcile {
             profile_id,
             operation_ids,
+            revocation_epoch,
         } => {
             let (returned_profile, report) = reports.pop().expect("one worker reply");
             if returned_profile != profile_id {
@@ -17407,6 +17650,13 @@ fn resolve_deferred(
                     _ => (Vec::new(), None),
                 };
                 note_queue_pass(sync_runtime, &profile_id, &outcomes, after_a_fault(again));
+                let _ = hold_after_revocation(
+                    journal,
+                    sync_runtime,
+                    &profile_id,
+                    &operation_ids,
+                    revocation_epoch,
+                );
                 return failure(request_id, error);
             }
             match report.outcome {
@@ -17435,6 +17685,13 @@ fn resolve_deferred(
                     };
                     note_queue_pass(sync_runtime, &profile_id, &outcomes, again);
                     if let Err(error) = applied {
+                        let _ = hold_after_revocation(
+                            journal,
+                            sync_runtime,
+                            &profile_id,
+                            &operation_ids,
+                            revocation_epoch,
+                        );
                         return failure(request_id, error);
                     }
                 }
@@ -17449,11 +17706,24 @@ fn resolve_deferred(
                     let again = Some(crate::workers::QUEUE_BACKOFF);
                     note_queue_pass(sync_runtime, &profile_id, &[], again);
                 }
-                _ => return failure(request_id, invalid_remote_response()),
+                _ => {
+                    let _ = hold_after_revocation(
+                        journal,
+                        sync_runtime,
+                        &profile_id,
+                        &operation_ids,
+                        revocation_epoch,
+                    );
+                    return failure(request_id, invalid_remote_response());
+                }
             }
-            if let Err(error) =
-                hold_after_revocation(journal, sync_runtime, &profile_id, &operation_ids)
-            {
+            if let Err(error) = hold_after_revocation(
+                journal,
+                sync_runtime,
+                &profile_id,
+                &operation_ids,
+                revocation_epoch,
+            ) {
                 return failure(request_id, error);
             }
             success(request_id, json!({"reconciled": true}))
@@ -19504,7 +19774,7 @@ fn reopen_profile(
     sync_runtime.stream_started.remove(profile_id);
     sync_runtime.clear_stream_paused(profile_id);
     workers.ensure(WorkerIdentity::from_row(&row), None);
-    let _ = messages::expire_queued(journal.connection());
+    let _ = messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
     apply_purge_checks(&purge_channels, sync_runtime);
     sync_runtime.reconcile_due.insert(profile_id.to_owned());
     sync_runtime.upload_retry_at.clear();
@@ -19636,7 +19906,7 @@ fn set_profile_connected(
         // Reconcile queued and uncertain rows on reconnect, after expiring
         // consented rows whose deadline passed while the profile was away. A
         // tombstone probe precedes every replay (F-042, S7-R8).
-        let _ = messages::expire_queued(journal.connection());
+        let _ = messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
         apply_purge_checks(&channels, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
         sync_runtime.upload_retry_at.clear();
@@ -19938,7 +20208,7 @@ fn deliver_staged(
             profile_id,
             context,
             staged,
-            sync_runtime.sign_in(profile_id),
+            sync_runtime.revocation_epoch(profile_id),
         ),
         Ok(Some("uncertain")) if sendable => submit_receipt(
             journal,
@@ -20027,7 +20297,7 @@ fn submit_publish(
     profile_id: &str,
     context: &bindings::Context,
     staged: &messages::RemoteMessage,
-    sign_in: u64,
+    revocation_epoch: u64,
 ) -> Result<DeferredRemote, ErrorBody> {
     worker_profile(journal, profiles, workers, profile_id)?;
     let request = PublishRequest {
@@ -20059,7 +20329,7 @@ fn submit_publish(
             message_id: staged.message_id.clone(),
             operation_id: staged.operation_id.clone(),
             allow_queue: staged.allow_queue,
-            sign_in,
+            revocation_epoch,
             thread_id: reply_thread(journal, staged),
             kind: staged.kind.clone(),
         },
@@ -20761,23 +21031,37 @@ fn apply_tombstone(
             if let Some(supervisor) = wake {
                 supervisor.cancel(&bindings);
             }
-            journal
-                .connection()
-                .execute(
-                    "UPDATE channels
-                     SET desired_state = 'stopped',
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                     WHERE channel_id = ?1",
-                    rusqlite::params![channel_id],
-                )
-                .map_err(|_| invalid_remote_response())?;
-            let _ = journal.connection().execute(
+            // Stop the channel and demote all local `remote_self` memberships
+            // to `remote_peer` atomically so a later rejoin never selects a
+            // departed agent for sessions, heartbeats, `first_visible`, or
+            // `has_another_agent` (LC39D-02).
+            let tx = journal
+                .connection_mut()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| bindings::journal_error())?;
+            tx.execute(
+                "UPDATE channels
+                 SET desired_state = 'stopped',
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE channel_id = ?1",
+                rusqlite::params![channel_id],
+            )
+            .map_err(|_| bindings::journal_error())?;
+            tx.execute(
+                "UPDATE memberships
+                 SET origin = 'remote_peer'
+                 WHERE channel_id = ?1 AND origin = 'remote_self'",
+                rusqlite::params![channel_id],
+            )
+            .map_err(|_| bindings::journal_error())?;
+            let _ = tx.execute(
                 "UPDATE sync_cursors
                  SET last_error = 'membership_revoked',
                      updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                  WHERE channel_id = ?1 AND device_id = ?2",
                 rusqlite::params![channel_id, device_id],
             );
+            tx.commit().map_err(|_| bindings::journal_error())?;
             sync_runtime.mark_purge_held(channel_id);
             sync_runtime.bump_epoch(channel_id);
             Ok("membership_revoked")
@@ -21150,6 +21434,35 @@ fn drain_worker_events(
     sync_runtime: &mut SyncRuntime,
     wake: Option<&crate::wake::WakeSupervisor>,
 ) {
+    // Retry any StreamAuth transitions whose SQLite write failed transiently
+    // on an earlier tick so revocations and locks are never dropped (LC39D-03).
+    if !sync_runtime.pending_stream_auth.is_empty() {
+        let pending: Vec<(String, String)> = sync_runtime
+            .pending_stream_auth
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (profile_id, error) in pending {
+            let status = if error == "credential_store_unavailable" {
+                WorkerStatus::Locked
+            } else {
+                WorkerStatus::ReauthRequired { error }
+            };
+            if apply_worker_status(
+                journal,
+                profiles,
+                sync_runtime,
+                &profile_id,
+                &status,
+                None,
+                wake,
+            )
+            .is_ok()
+            {
+                sync_runtime.pending_stream_auth.remove(&profile_id);
+            }
+        }
+    }
     if !sync_runtime.unread.is_empty()
         && let Ok(targets) = sync::running_targets(journal.connection())
     {
@@ -21222,23 +21535,33 @@ fn drain_worker_events(
             } => {
                 // A 1008 close or a 401/403 at the upgrade pauses only this
                 // profile through the existing observed-state path. The worker
-                // is stopped so no in-flight report can clear the pause; the
-                // polling fallback follows the existing reauth rules and
-                // re-login restarts the worker and its socket.
-                let _ = apply_worker_status(
+                // is stopped so no in-flight report can clear the pause; if the
+                // SQLite write fails transiently, record it for retry on the
+                // next `drain_worker_events` tick (LC39D-03).
+                let status = if error == "credential_store_unavailable" {
+                    WorkerStatus::Locked
+                } else {
+                    WorkerStatus::ReauthRequired {
+                        error: error.clone(),
+                    }
+                };
+                if apply_worker_status(
                     journal,
                     profiles,
                     sync_runtime,
                     &profile_id,
-                    // A locked store ends no sign-in, whoever finds it locked.
-                    &if error == "credential_store_unavailable" {
-                        WorkerStatus::Locked
-                    } else {
-                        WorkerStatus::ReauthRequired { error }
-                    },
+                    &status,
                     None,
                     wake,
-                );
+                )
+                .is_err()
+                {
+                    sync_runtime
+                        .pending_stream_auth
+                        .insert(profile_id.clone(), error);
+                } else {
+                    sync_runtime.pending_stream_auth.remove(&profile_id);
+                }
                 sync_runtime.note_stream(
                     &profile_id,
                     crate::client::ws::StreamState::Polling.as_str(),
@@ -21998,7 +22321,7 @@ fn background_queue_reconcile(
             // A reconnect or re-login sets the due flag again.
             continue;
         }
-        let _ = messages::expire_queued(journal.connection());
+        let _ = messages::expire_queued_excluding(journal.connection(), &sync_runtime.being_sent);
         let Ok(entries) = messages::reconciliation_entries(journal.connection(), &profile_id)
         else {
             sync_runtime.reconcile_soon(&profile_id);
@@ -22076,12 +22399,14 @@ fn background_queue_reconcile(
             sync_runtime.reconcile_soon(&profile_id);
             continue;
         };
+        let revocation_epoch = sync_runtime.revocation_epoch(&profile_id);
         room.take(&profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::QueueReconcile {
                 profile_id: profile_id.clone(),
                 operation_ids,
+                revocation_epoch,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -22097,12 +22422,14 @@ fn background_queue_reconcile(
 /// update or the atomic held-draft move; a refusal never appends an event and
 /// nothing is retried from here.
 /// A revocation leaves alone what a pass was sending just then. Once that pass
-/// has ended, what it did not send waits for a decision like the rest.
+/// has ended, what it did not send waits for a decision like the rest — even if
+/// re-login completed mid-pass (LC39D-01 / SC39-001).
 fn hold_after_revocation(
     journal: &mut Journal,
     sync_runtime: &SyncRuntime,
     profile_id: &str,
     operation_ids: &[String],
+    revocation_epoch: u64,
 ) -> Result<(), ErrorBody> {
     let row = profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?;
     let revoked = row.is_some_and(|row| {
@@ -22113,21 +22440,32 @@ fn hold_after_revocation(
         let mut being_sent = sync_runtime.being_sent.clone();
         being_sent.retain(|operation| !operation_ids.contains(operation));
         messages::hold_profile_drafts(journal.connection_mut(), profile_id, &being_sent)?;
+    } else if revocation_epoch != sync_runtime.revocation_epoch(profile_id) {
+        for operation_id in operation_ids {
+            if let Some(entry) = messages::queue_entry(journal.connection(), operation_id)? {
+                let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
+                if entry.allow_queue || waits_for_files {
+                    messages::hold_draft(journal.connection_mut(), &entry, "grant_revoked")?;
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// If a profile was revoked (or re-logged-in after revocation) while a
+/// If a profile was revoked (even if re-logged-in after revocation) while a
 /// consented publish was in flight, hold that publish as `grant_revoked` so it
-/// can never remain queued or silently replay under a new sign-in (LC38D-01).
+/// can never remain queued or silently replay under a new sign-in. Ordinary
+/// non-revocation token expiry + re-login does NOT bump `revocation_epoch`, so
+/// consented sends remain queued across routine re-auth (LC38D-01, LC39D-01).
 fn hold_publish_after_revocation(
     journal: &mut Journal,
     sync_runtime: &SyncRuntime,
     profile_id: &str,
     operation_id: &str,
-    sign_in: u64,
+    revocation_epoch: u64,
 ) -> Result<bool, ErrorBody> {
-    if sign_in != sync_runtime.sign_in(profile_id) {
+    if revocation_epoch != sync_runtime.revocation_epoch(profile_id) {
         hold_refused(journal, operation_id, "grant_revoked", false)?;
         return Ok(true);
     }
@@ -22142,6 +22480,7 @@ fn hold_publish_after_revocation(
             sync_runtime,
             profile_id,
             std::slice::from_ref(&operation_id.to_owned()),
+            revocation_epoch,
         )?;
         return Ok(true);
     }
@@ -22641,6 +22980,7 @@ fn start_attachment(
     files: &FilePool,
     full: bool,
     profile_id: Option<String>,
+    revocation_epoch: u64,
 ) -> DispatchResult {
     if full {
         return DispatchResult::Reply(failure(request_id, service_busy()), false);
@@ -22674,6 +23014,7 @@ fn start_attachment(
         phase: AttachPhase::Inspect { receivers, results },
         outcome: None,
         profile_id,
+        revocation_epoch,
         upload: None,
     }))
 }
@@ -24790,6 +25131,7 @@ mod tests {
                 &harness.sync_runtime,
                 &profile_id,
                 &[on_its_way],
+                0,
             )
             .expect("hold");
             let held = if held > 0 { held + 1 } else { 0 };
@@ -26169,6 +26511,7 @@ mod tests {
         let mut replay = pending(DeferredKind::QueueReconcile {
             profile_id: "p".into(),
             operation_ids,
+            revocation_epoch: 0,
         });
         let (journal, ..) = queue_environment();
         assert!(keep_for_a_late_result(&journal, &mut replay).is_some());
@@ -27840,8 +28183,13 @@ mod tests {
         }
 
         fn fail_with(&mut self, failure: WorkerFailure) -> bool {
-            self.upload
-                .handle_failure(&mut self.journal, &self.files, &self.spool_dir, failure)
+            self.upload.handle_failure(
+                &mut self.journal,
+                &SyncRuntime::default(),
+                &self.files,
+                &self.spool_dir,
+                failure,
+            )
         }
 
         fn settle(&mut self) {
@@ -28018,11 +28366,35 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
             );
             journal(&trigger, &fixture);
-            fixture.settle();
-            assert_eq!(fixture.upload.end, UploadEnd::Waiting, "{table}");
-            journal("DROP TRIGGER full", &fixture);
-            assert_eq!(fixture.outbox_state().0, "queued", "{table}");
-            assert!(fixture.spool_exists(), "{table}: the only copy is kept");
+            if table == "outbox" {
+                // Post-publish `mark_accepted` journal failure keeps the upload
+                // alive in `UploadPhase::MarkAccepted { seq: 1 }` under
+                // `being_sent` until the journal recovers (LC39C-03).
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !matches!(fixture.upload.phase, UploadPhase::MarkAccepted { .. }) {
+                    assert!(
+                        !fixture.poll(),
+                        "MarkAccepted must not drop on journal error"
+                    );
+                    assert!(
+                        Instant::now() < deadline,
+                        "upload never reached MarkAccepted"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(fixture.outbox_state().0, "queued", "{table}");
+                assert!(fixture.spool_exists(), "{table}: the only copy is kept");
+                journal("DROP TRIGGER full", &fixture);
+                fixture.upload.next_attempt = Instant::now() - Duration::from_secs(1);
+                fixture.settle();
+                assert_eq!(fixture.outbox_state().0, "accepted", "{table}");
+            } else {
+                fixture.settle();
+                assert_eq!(fixture.upload.end, UploadEnd::Waiting, "{table}");
+                journal("DROP TRIGGER full", &fixture);
+                assert_eq!(fixture.outbox_state().0, "queued", "{table}");
+                assert!(fixture.spool_exists(), "{table}: the only copy is kept");
+            }
         }
         // What cannot be read is no proof that the message is over, so nothing of
         // it is given up on the word of the server or after the last attempt.
@@ -28040,7 +28412,7 @@ mod tests {
             assert!(match (publishes, attempts) {
                 (true, _) => upload.reset_publish_expired(journal, files, spool, "upload_expired"),
                 (_, 0) => upload.reset_expired(journal, files, spool, "upload_expired"),
-                _ => upload.resume_after_break(journal, files, spool),
+                _ => upload.resume_after_break(journal, &SyncRuntime::default(), files, spool),
             });
             assert_eq!(fixture.upload.end, UploadEnd::Waiting);
             rename("unreadable", "outbox", &fixture);
@@ -28191,6 +28563,7 @@ mod tests {
             };
             fixture.upload.handle_report(
                 &mut fixture.journal,
+                &SyncRuntime::default(),
                 &fixture.files,
                 &fixture.spool_dir,
                 report,
@@ -28355,6 +28728,7 @@ mod tests {
         };
         assert!(!fixture.upload.handle_report(
             &mut fixture.journal,
+            &SyncRuntime::default(),
             &fixture.files,
             &fixture.spool_dir,
             report,
@@ -28414,6 +28788,7 @@ mod tests {
         fixture.upload.phase = UploadPhase::Chunk;
         assert!(!fixture.upload.handle_report(
             &mut fixture.journal,
+            &SyncRuntime::default(),
             &fixture.files,
             &fixture.spool_dir,
             crash(),
@@ -28442,6 +28817,7 @@ mod tests {
             fixture.upload.attempts = MAX_UPLOAD_ATTEMPTS;
             assert!(fixture.upload.resume_after_break(
                 &mut fixture.journal,
+                &SyncRuntime::default(),
                 &fixture.files,
                 &fixture.spool_dir,
             ));
@@ -29122,6 +29498,7 @@ mod tests {
         let pass = DeferredKind::QueueReconcile {
             profile_id: "synthetic".to_owned(),
             operation_ids: vec![lost.clone()],
+            revocation_epoch: 0,
         };
         settle_unanswered(&harness.journal, &mut harness.sync_runtime, &pass, &[]);
         let connection = harness.journal.connection();
@@ -29856,6 +30233,8 @@ mod tests {
                 &harness.spool_dir,
                 &mut harness.sessions,
                 &harness.lifecycle,
+                &mut harness.runtime,
+                &harness.sync_runtime,
             );
             thread::sleep(Duration::from_millis(2));
         }
@@ -29869,6 +30248,8 @@ mod tests {
             &harness.spool_dir,
             &mut harness.sessions,
             &harness.lifecycle,
+            &mut harness.runtime,
+            &harness.sync_runtime,
         ) && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(2));
@@ -29974,6 +30355,8 @@ mod tests {
                 &harness.spool_dir,
                 &mut harness.sessions,
                 &harness.lifecycle,
+                &mut harness.runtime,
+                &harness.sync_runtime,
             );
             thread::sleep(Duration::from_millis(2));
         }
@@ -29986,6 +30369,8 @@ mod tests {
             &harness.spool_dir,
             &mut harness.sessions,
             &harness.lifecycle,
+            &mut harness.runtime,
+            &harness.sync_runtime,
         ) && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(2));
@@ -30051,6 +30436,8 @@ mod tests {
                 &harness.spool_dir,
                 &mut harness.sessions,
                 &harness.lifecycle,
+                &mut harness.runtime,
+                &harness.sync_runtime,
             );
             thread::sleep(Duration::from_millis(2));
         }
@@ -30070,6 +30457,8 @@ mod tests {
             &harness.spool_dir,
             &mut harness.sessions,
             &harness.lifecycle,
+            &mut harness.runtime,
+            &harness.sync_runtime,
         ) && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(2));
@@ -33229,7 +33618,7 @@ mod tests {
                     message_id: Uuid::new_v4().to_string(),
                     operation_id,
                     allow_queue: false,
-                    sign_in: 0,
+                    revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
                     kind: "question".into(),
                 },
@@ -33271,6 +33660,7 @@ mod tests {
                 DeferredKind::QueueReconcile {
                     profile_id: profile_id.clone(),
                     operation_ids: vec![operation_id],
+                    revocation_epoch: 0,
                 },
                 &profile_id,
                 WorkerReport {
@@ -33296,6 +33686,7 @@ mod tests {
             DeferredKind::QueueReconcile {
                 profile_id: "nobody".into(),
                 operation_ids: Vec::new(),
+                revocation_epoch: 0,
             },
             "nobody",
             WorkerReport {
@@ -34333,7 +34724,7 @@ mod tests {
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: operation_id.clone(),
                     allow_queue: false,
-                    sign_in: 0,
+                    revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
                     kind: "question".into(),
                 },
@@ -34387,7 +34778,7 @@ mod tests {
                 message_id: Uuid::new_v4().to_string(),
                 operation_id,
                 allow_queue,
-                sign_in: 0,
+                revocation_epoch: 0,
                 thread_id: Uuid::new_v4().to_string(),
                 kind: "question".into(),
             };
@@ -34439,6 +34830,7 @@ mod tests {
             let kind = DeferredKind::QueueReconcile {
                 profile_id: profile_id.clone(),
                 operation_ids: vec![operation_id.clone()],
+                revocation_epoch: 0,
             };
             let report = WorkerReport {
                 outcome: WorkerOutcome::QueueReconciled {
@@ -34565,7 +34957,7 @@ mod tests {
                 message_id: Uuid::new_v4().to_string(),
                 operation_id: operation_id.clone(),
                 allow_queue: true,
-                sign_in: 0,
+                revocation_epoch: 0,
                 thread_id: Uuid::new_v4().to_string(),
                 kind: "answer".into(),
             };
@@ -34639,7 +35031,7 @@ mod tests {
             message_id: Uuid::new_v4().to_string(),
             operation_id: operation_id.clone(),
             allow_queue: true,
-            sign_in: 0,
+            revocation_epoch: 0,
             thread_id: Uuid::new_v4().to_string(),
             kind: "question".into(),
         };
@@ -37788,6 +38180,7 @@ mod tests {
             next_attempt: Instant::now() - Duration::from_secs(1),
             attempts: 0,
             publish_resets: 0,
+            revocation_epoch: 0,
             sign_in_lost: None,
             end: UploadEnd::Settled,
         };
@@ -37919,6 +38312,7 @@ mod tests {
             next_attempt: Instant::now(),
             attempts: 0,
             publish_resets: 0,
+            revocation_epoch: 0,
             sign_in_lost: None,
             end: UploadEnd::Settled,
         };
@@ -38289,12 +38683,9 @@ mod tests {
             harness.journal = journal;
             harness.sync_runtime.being_sent.insert(op_id.clone());
             if relogged {
-                // Re-login bumped the sign_in epoch and cleared last_error.
-                let next = harness.sync_runtime.sign_in(&profile_id) + 1;
-                harness
-                    .sync_runtime
-                    .sign_ins
-                    .insert(profile_id.clone(), next);
+                // Re-login after revocation bumped the revocation epoch and
+                // cleared last_error.
+                harness.sync_runtime.bump_revocation_epoch(&profile_id);
             } else {
                 // Profile is currently revoked while op_id was in being_sent.
                 profiles::set_observed(
@@ -38307,6 +38698,10 @@ mod tests {
                 )
                 .unwrap();
             }
+            let is_uncertain = matches!(
+                outcome,
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked
+            );
             let answer = harness.finish(
                 DeferredKind::Publish {
                     channel_id,
@@ -38314,7 +38709,7 @@ mod tests {
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: op_id.clone(),
                     allow_queue: true,
-                    sign_in: 0,
+                    revocation_epoch: 0,
                     thread_id: Uuid::new_v4().to_string(),
                     kind: "question".into(),
                 },
@@ -38326,11 +38721,25 @@ mod tests {
                 },
                 None,
             );
+            let expected_code = if is_uncertain {
+                "uncertain_outcome"
+            } else {
+                "grant_revoked"
+            };
             assert_eq!(
                 answer.error.as_ref().map(|e| e.code),
-                Some("grant_revoked"),
+                Some(expected_code),
                 "relogged={relogged}"
             );
+            if is_uncertain {
+                assert_eq!(
+                    answer
+                        .error
+                        .as_ref()
+                        .and_then(|e| e.operation_id.as_deref()),
+                    Some(op_id.as_str())
+                );
+            }
             let reason: String = harness
                 .journal
                 .connection()
@@ -38451,6 +38860,7 @@ mod tests {
                 .unwrap();
             let done = upload.handle_failure(
                 &mut harness.journal,
+                &harness.sync_runtime,
                 &harness.files,
                 &harness.spool_dir,
                 WorkerFailure::Uncertain,
@@ -38704,6 +39114,7 @@ mod tests {
                     size_bytes: 2,
                 }],
                 profile_id: Some(profile_id),
+                revocation_epoch: 0,
                 phase: AttachPhase::Copy {
                     receivers: vec![Some(rx)],
                     results: vec![None],
@@ -38719,6 +39130,8 @@ mod tests {
                 &harness.spool_dir,
                 &mut harness.sessions,
                 &harness.lifecycle,
+                &mut harness.runtime,
+                &harness.sync_runtime,
             ));
             // Context must have been refreshed to the renamed agent.
             assert_eq!(attach.context.agent, "renamed-agent");
@@ -38733,6 +39146,637 @@ mod tests {
                 Some("journal_error")
             );
             assert!(attach.upload.is_none());
+        }
+    }
+
+    #[test]
+    fn cycle39_local_service_regressions() {
+        let remote_channel_in = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET name = ?1 WHERE profile_id = ?2",
+                    rusqlite::params![name, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET name = ?1 WHERE channel_id = ?2",
+                    rusqlite::params![name, &channel_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE agents SET display_name = 'agent' WHERE agent_id = ?1",
+                    rusqlite::params![&agent_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE memberships SET display_name = 'agent'
+                     WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![&channel_id, &agent_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .expect("restore");
+            if let Some(profile) = harness.runtime.by_id_mut(&profile_id) {
+                profile.status = profiles::CONNECTED.to_owned();
+            }
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC39D-01 Path A: non-revocation token expiry + re-login (sign_ins
+        //    bumped, revocation_epoch unchanged) must NOT falsely hold a
+        //    consented Publish as grant_revoked.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-exp");
+            let op_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            // Simulate non-revocation re-login: sign_ins bumped, revocation_epoch unchanged.
+            *harness
+                .sync_runtime
+                .sign_ins
+                .entry(profile_id.clone())
+                .or_insert(0) += 1;
+            let answer = harness.finish(
+                DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    operation_id: op_id.clone(),
+                    allow_queue: true,
+                    revocation_epoch: 0,
+                    thread_id: Uuid::new_v4().to_string(),
+                    kind: "question".into(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert!(
+                answer.error.is_none(),
+                "non-revocation re-login must keep row queued: {answer:?}"
+            );
+            let state: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "queued");
+        }
+
+        // 2. LC39D-01 Path B & SC39-001: QueueReconcile in flight across
+        //    grant_revoked + re-login (revocation_epoch bumped, DB now CONNECTED)
+        //    must move consented operation_ids to held_drafts (grant_revoked).
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-qr");
+            let op_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            harness.sync_runtime.bump_revocation_epoch(&profile_id);
+            let answer = harness.finish(
+                DeferredKind::QueueReconcile {
+                    profile_id: profile_id.clone(),
+                    operation_ids: vec![op_id.clone()],
+                    revocation_epoch: 0,
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::QueueReconciled {
+                        outcomes: vec![QueueOutcome::Retry {
+                            operation_id: op_id.clone(),
+                        }],
+                        again: Some(Duration::from_secs(10)),
+                    },
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert!(answer.error.is_none(), "{answer:?}");
+            let reason: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .expect("QueueReconcile must hold pre-revocation draft after mid-pass re-login");
+            assert_eq!(reason, "grant_revoked");
+        }
+
+        // 3. LC39D-01 Path C: Publish Uncertain with SQLite outbox UPDATE error
+        //    must fail closed without moving the row to held_drafts with may_have_arrived=0.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-unc");
+            let op_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            harness.sync_runtime.bump_revocation_epoch(&profile_id);
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_unc_outbox BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let answer = harness.finish(
+                DeferredKind::Publish {
+                    channel_id,
+                    agent_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    operation_id: op_id.clone(),
+                    allow_queue: true,
+                    revocation_epoch: 0,
+                    thread_id: Uuid::new_v4().to_string(),
+                    kind: "question".into(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_unc_outbox;")
+                .unwrap();
+            assert!(answer.error.is_some());
+            let held: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                held, 0,
+                "must not hold row with may_have_arrived=0 on mark_state error"
+            );
+        }
+
+        // 4. LC39C-01 / LC39C-02 / LC39C-03 / SC39-001 / SC39-002:
+        //    (a) MarkUncertain stays in operations_being_sent, is excluded from
+        //        expire_queued_excluding, and stop_unanswered persists uncertain.
+        //    (b) MarkAccepted keeps committed seq across transient outbox error,
+        //        stays in operations_being_sent, and commits on retry without server call.
+        //    (c) PendingUpload across revocation_epoch bump holds as grant_revoked
+        //        with may_have_arrived = 1 on Uncertain/Disconnected.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-up39");
+            let make_upload =
+                |harness: &mut Harness, allow_queue: bool| -> (String, PendingUpload) {
+                    let op_id = queue_row(
+                        &harness.journal,
+                        &channel_id,
+                        &agent_id,
+                        allow_queue,
+                        "queued",
+                    );
+                    let msg_id: String = harness
+                        .journal
+                        .connection()
+                        .query_row(
+                            "SELECT message_id FROM outbox WHERE operation_id = ?1",
+                            rusqlite::params![&op_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let mut upload = PendingUpload::from_operation(
+                        messages::PendingUploadOperation {
+                            channel_id: channel_id.clone(),
+                            sender_agent_id: agent_id.clone(),
+                            operation_id: op_id.clone(),
+                            message_id: msg_id,
+                            generation: 1,
+                            profile_id: profile_id.clone(),
+                            remote_channel_id: "rem-up".into(),
+                        },
+                        Vec::new(),
+                    );
+                    upload.phase = UploadPhase::Publish;
+                    (op_id, upload)
+                };
+
+            // (a) MarkUncertain in being_sent + excluded from expire_queued_excluding + shutdown
+            let (op_unc, mut up_unc) = make_upload(&mut harness, false);
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE outbox SET expires_at = '2020-01-01T00:00:00Z' WHERE operation_id = ?1",
+                    rusqlite::params![&op_unc],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_up39 BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            assert!(!up_unc.handle_failure(
+                &mut harness.journal,
+                &harness.sync_runtime,
+                &harness.files,
+                &harness.spool_dir,
+                WorkerFailure::Uncertain,
+            ));
+            assert!(matches!(up_unc.phase, UploadPhase::MarkUncertain));
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_up39;")
+                .unwrap();
+            let being = operations_being_sent(&[], std::slice::from_ref(&up_unc));
+            assert!(
+                being.contains(&op_unc),
+                "MarkUncertain must stay in being_sent"
+            );
+            assert_eq!(
+                messages::expire_queued_excluding(harness.journal.connection(), &being).unwrap(),
+                0,
+                "MarkUncertain row must not be expired while in being_sent"
+            );
+            assert!(
+                up_unc.stop_unanswered_with_revocation(&mut harness.journal, &harness.sync_runtime)
+            );
+            let st: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_unc],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(st, "uncertain");
+
+            // (b) MarkAccepted keeps seq across transient outbox error
+            let (op_acc, mut up_acc) = make_upload(&mut harness, false);
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_acc39 BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let done = up_acc.handle_report(
+                &mut harness.journal,
+                &harness.sync_runtime,
+                &harness.files,
+                &harness.spool_dir,
+                WorkerReport {
+                    outcome: WorkerOutcome::MessagePublished {
+                        message_id: up_acc.message_id.clone(),
+                        seq: 77,
+                        replayed: false,
+                    },
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+            );
+            assert!(!done);
+            assert!(matches!(
+                up_acc.phase,
+                UploadPhase::MarkAccepted { seq: 77 }
+            ));
+            let being_acc = operations_being_sent(&[], std::slice::from_ref(&up_acc));
+            assert!(being_acc.contains(&op_acc));
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_acc39;")
+                .unwrap();
+            up_acc.next_attempt = Instant::now() - Duration::from_secs(1);
+            assert!(up_acc.poll(
+                &mut harness.journal,
+                &harness.runtime,
+                &mut harness.workers,
+                &harness.sync_runtime,
+                &harness.lifecycle,
+                &harness.files,
+                &harness.spool_dir,
+            ));
+            let (st_acc, seq_acc): (String, Option<i64>) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state, remote_seq FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_acc],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st_acc, "accepted");
+            assert_eq!(seq_acc, Some(77));
+
+            // (c) PendingUpload across revocation_epoch bump holds as grant_revoked with may_have_arrived=1
+            let (op_rev, mut up_rev) = make_upload(&mut harness, true);
+            harness.sync_runtime.bump_revocation_epoch(&profile_id);
+            assert!(up_rev.handle_failure(
+                &mut harness.journal,
+                &harness.sync_runtime,
+                &harness.files,
+                &harness.spool_dir,
+                WorkerFailure::Uncertain,
+            ));
+            let (reason, mha): (String, i64) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason, may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_rev],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("PendingUpload must hold pre-revocation draft");
+            assert_eq!(reason, "grant_revoked");
+            assert_eq!(mha, 1);
+        }
+
+        // 5. LC39-01: PendingAttach::poll after FilePool copy must fail with
+        //    grant_revoked when revocation_epoch bumped during the copy.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-att39");
+            let root = tempfile::tempdir().unwrap();
+            let bound = bindings::bind_path(
+                harness.journal.connection_mut(),
+                root.path().to_str().unwrap(),
+                "p-att39",
+                "agent",
+                Some("p-att39"),
+            )
+            .unwrap();
+            let binding_id = bound["binding_id"].as_str().unwrap().to_owned();
+            let ctx = bindings::binding_context(harness.journal.connection(), &binding_id).unwrap();
+            let (grant, _) = harness
+                .sessions
+                .create(&ctx, &crate::session::Identity::local(root.path()), 300)
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(crate::file_io::CopyResult {
+                size: 2,
+                sha256: "0".repeat(64),
+            }))
+            .unwrap();
+            harness.sync_runtime.bump_revocation_epoch(&profile_id);
+            let mut fields = Map::new();
+            fields.insert("operation_id".into(), json!(Uuid::new_v4().to_string()));
+            fields.insert("body".into(), json!("hi"));
+            fields.insert("allow_queue".into(), json!(true));
+            let mut attach = PendingAttach {
+                request_id: Uuid::new_v4().to_string(),
+                connection: None,
+                deadline: Instant::now() + Duration::from_secs(10),
+                timed_out: false,
+                context: ctx,
+                attribution: message_attribution(&grant),
+                grant,
+                command: AttachCommand::Send,
+                fields,
+                names: vec!["f.txt".into()],
+                candidates: vec![spool::Candidate {
+                    name: "f.txt".into(),
+                    size_bytes: 2,
+                }],
+                profile_id: Some(profile_id),
+                revocation_epoch: 0,
+                phase: AttachPhase::Copy {
+                    receivers: vec![Some(rx)],
+                    results: vec![None],
+                    submit_failed: false,
+                },
+                spool_ids: Vec::new(),
+                outcome: None,
+                upload: None,
+            };
+            assert!(attach.poll(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.sessions,
+                &harness.lifecycle,
+                &mut harness.runtime,
+                &harness.sync_runtime,
+            ));
+            assert_eq!(
+                attach
+                    .outcome
+                    .as_ref()
+                    .and_then(|o| o.error.as_ref())
+                    .map(|e| e.code),
+                Some("grant_revoked")
+            );
+            assert!(attach.upload.is_none());
+            let outbox_count: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE channel_id = ?1 AND sender_agent_id = ?2",
+                    rusqlite::params![&channel_id, &agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(outbox_count, 0);
+        }
+
+        // 6. LC39D-02: apply_tombstone (404) demotes memberships.origin = 'remote_self'
+        //    to 'remote_peer' so a rejoin picks the new agent cleanly.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-tomb39");
+            let page = crate::workers::RemotePage {
+                status: 404,
+                body: "{}".into(),
+                retry_after: None,
+            };
+            let outcome = apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                "dev-1",
+                &page,
+                None,
+            )
+            .unwrap();
+            assert_eq!(outcome, "membership_revoked");
+            let origin: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![&channel_id, &agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(origin, "remote_peer");
+            let remote_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let new_agent = Uuid::new_v4().to_string();
+            bindings::adopt_remote_channel(
+                harness.journal.connection_mut(),
+                &profile_id,
+                &remote_id,
+                "p-tomb39",
+                1,
+                500,
+                &[(new_agent.clone(), "rejoined".to_owned())],
+            )
+            .unwrap();
+            let target = bindings::remote_session_target(harness.journal.connection(), &channel_id)
+                .unwrap()
+                .expect("target");
+            assert_eq!(target.2, new_agent);
+            assert!(
+                !messages::has_another_agent(harness.journal.connection(), &channel_id, &new_agent)
+                    .unwrap()
+            );
+        }
+
+        // 7. LC39D-03: drain_worker_events retries StreamAuth after transient SQLite failure.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-sa39");
+            let op_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let (tx, rx) = mpsc::channel();
+            tx.send(WorkerEvent::StreamAuth {
+                profile_id: profile_id.clone(),
+                sign_in: 0,
+                error: "membership_lapsed".into(),
+            })
+            .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_sa39 BEFORE UPDATE ON profiles
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .get(&profile_id)
+                    .map(String::as_str),
+                Some("membership_lapsed")
+            );
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_sa39;")
+                .unwrap();
+            drain_worker_events(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &rx,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert!(
+                !harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .contains_key(&profile_id)
+            );
+            let (obs, err): (String, Option<String>) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state, last_error FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(obs, profiles::REAUTH_REQUIRED);
+            assert_eq!(err.as_deref(), Some("membership_lapsed"));
+            let held: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(held, "grant_revoked");
+        }
+
+        // 8. LC39D-04: DeferredKind::Rename and DeferredKind::Assign return
+        //    uncertain_outcome with operation_id on WorkerFailure::Uncertain.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _, _) = remote_channel_in(&mut harness, "p-ren39");
+            for (kind, op) in [
+                (
+                    DeferredKind::Rename {
+                        operation_id: "op-rename-39".into(),
+                    },
+                    "op-rename-39",
+                ),
+                (
+                    DeferredKind::Assign {
+                        operation_id: "op-assign-39".into(),
+                    },
+                    "op-assign-39",
+                ),
+            ] {
+                let answer = harness.finish(
+                    kind,
+                    &profile_id,
+                    WorkerReport {
+                        outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    },
+                    None,
+                );
+                let err = answer.error.expect("error");
+                assert_eq!(err.code, "uncertain_outcome");
+                assert_eq!(err.operation_id.as_deref(), Some(op));
+            }
         }
     }
 }

@@ -217,8 +217,7 @@ impl Harness {
     }
 
     fn record(&self, message_id: &str) -> Record {
-        let connection =
-            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(self.home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT received_at, notified_at, wake_requested_at, session_started_at,
@@ -244,8 +243,7 @@ impl Harness {
     }
 
     fn seed_pending(&self, message_id: &str) {
-        let connection =
-            rusqlite::Connection::open(self.home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(self.home.join("journal.sqlite"));
         connection
             .execute(
                 "INSERT INTO wake_records
@@ -1361,8 +1359,7 @@ mod acceptance {
     }
 
     fn wake_row_opt(home: &Path, binding: &str, message_id: &str) -> Option<Record> {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT received_at, notified_at, wake_requested_at, session_started_at,
@@ -1389,8 +1386,7 @@ mod acceptance {
     }
 
     fn verified(home: &Path, binding: &str) -> bool {
-        let connection =
-            rusqlite::Connection::open(home.join("journal.sqlite")).expect("open journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         connection
             .query_row(
                 "SELECT verified_at IS NOT NULL FROM wake_settings WHERE binding_id = ?1",
@@ -1549,8 +1545,7 @@ mod acceptance {
             })
         });
         {
-            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(state.path().join("journal.sqlite"));
             connection
                 .execute(
                     "UPDATE wake_records
@@ -1615,8 +1610,7 @@ mod acceptance {
                 break;
             }
             if Instant::now() >= deadline {
-                let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                    .expect("open journal");
+                let connection = support::server::open_db(state.path().join("journal.sqlite"));
                 let row = wake_row_opt(state.path(), &binding, &second_message);
                 let cursor: Vec<(i64, String, Option<String>)> = {
                     let mut statement = connection
@@ -1635,8 +1629,7 @@ mod acceptance {
                         |row| row.get(0),
                     )
                     .expect("local message");
-                let server_db =
-                    rusqlite::Connection::open(server.database()).expect("server database");
+                let server_db = support::server::open_db(server.database());
                 let server_seq: Option<i64> = server_db
                     .query_row(
                         "SELECT seq FROM events WHERE kind = 'message_published'
@@ -1715,8 +1708,7 @@ mod acceptance {
         // stop cancels it in the same short transaction and writes no stage.
         let pending = Uuid::new_v4().to_string();
         {
-            let connection = rusqlite::Connection::open(state.path().join("journal.sqlite"))
-                .expect("open journal");
+            let connection = support::server::open_db(state.path().join("journal.sqlite"));
             connection
                 .execute(
                     "INSERT INTO wake_records
@@ -1885,7 +1877,7 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
     write_peer_message(&share, &first, "2026-01-02T03:04:05.678Z");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+        let connection = support::server::open_db(home.join("journal.sqlite"));
         let received: Option<String> = connection
             .query_row(
                 "SELECT received_at FROM wake_records
@@ -1927,7 +1919,7 @@ fn a_live_legacy_ingest_records_delivery_and_a_stopped_channel_does_not() {
     let second = Uuid::new_v4().to_string();
     write_peer_message(&share, &second, "2026-01-02T03:04:06.678Z");
     sleep(Duration::from_millis(750));
-    let connection = rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal");
+    let connection = support::server::open_db(home.join("journal.sqlite"));
     let messages: i64 = connection
         .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
         .expect("messages");

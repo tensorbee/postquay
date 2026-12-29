@@ -290,7 +290,7 @@ fn policy(server: &TestServer, token: &str, channel_id: &str, self_request: i64)
 }
 
 fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT count(*) FROM events WHERE channel_id = ?1 AND kind = ?2",
@@ -301,7 +301,7 @@ fn event_count(server: &TestServer, kind: &str, channel_id: &str) -> i64 {
 }
 
 fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             &format!("SELECT count(*) FROM {table} WHERE channel_id = ?1"),
@@ -312,7 +312,7 @@ fn count(server: &TestServer, table: &str, channel_id: &str) -> i64 {
 }
 
 fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM work_assignments
@@ -324,7 +324,7 @@ fn work_row(server: &TestServer, channel_id: &str, work_id: &str) -> (Option<Str
 }
 
 fn coordinator_row(server: &TestServer, channel_id: &str) -> (Option<String>, i64) {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(
             "SELECT holder_agent_id, revision FROM channel_coordinators
@@ -583,7 +583,7 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
         .expect("preview id")
         .to_owned();
     // Another commit advances the work revision after the preview.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE work_assignments SET revision = 2
@@ -658,7 +658,7 @@ fn stale_preview_and_revoked_successor_are_refused_without_a_write() {
         .as_str()
         .expect("preview id")
         .to_owned();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE channel_memberships SET state = 'revoked'
@@ -743,7 +743,7 @@ fn an_accept_is_refused_when_the_proposal_revision_changed() {
         .to_owned();
 
     // Another commit advances the work revision after the proposal was created.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE work_assignments SET revision = 2
@@ -877,7 +877,7 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
 
     // Vacate the role, then set the channel policy to self_request = 0: neither
     // request nor grant lets a member take the role alone.
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .execute(
             "UPDATE channel_coordinators
@@ -1092,7 +1092,7 @@ fn self_promotion_is_impossible_and_the_override_is_confirmed_and_audited() {
         .as_str()
         .expect("override id")
         .to_owned();
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     let scope: String = connection
         .query_row(
             "SELECT scope_json FROM override_audit

@@ -148,8 +148,7 @@ fn restart_with(server: TestServer, edit: impl FnOnce(&rusqlite::Connection)) ->
     let (status, _stderr, directory) = server.stop_keep_directory();
     assert_eq!(status.and_then(|status| status.code()), Some(0));
     {
-        let connection =
-            rusqlite::Connection::open(directory.path().join("server.sqlite3")).expect("database");
+        let connection = support::server::open_db(directory.path().join("server.sqlite3"));
         edit(&connection);
     }
     let config = directory.path().join("server.toml");
@@ -175,7 +174,7 @@ fn wait_for_terminal(server: &TestServer, token: &str, job_id: &str) -> Value {
 }
 
 fn count(server: &TestServer, sql: &str, channel_id: &str) -> i64 {
-    let connection = rusqlite::Connection::open(server.database()).expect("database");
+    let connection = support::server::open_db(server.database());
     connection
         .query_row(sql, rusqlite::params![channel_id], |row| row.get(0))
         .expect("count")
@@ -360,7 +359,7 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
         1
     );
     let revision: i64 = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT revision FROM channel_retention WHERE channel_id = ?1",
@@ -373,7 +372,7 @@ fn a_server_trim_retires_content_and_keeps_content_free_records() {
     // Every retirement row carries the revision this job published, so a
     // device at revision N sees the job that moved the channel to N+1.
     let retirement_revisions: Vec<i64> = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         let mut statement = connection
             .prepare(
                 "SELECT retention_revision FROM message_retirements
@@ -854,7 +853,7 @@ fn a_restart_resumes_a_retiring_job_without_a_second_event() {
         1
     );
     let revision: i64 = {
-        let connection = rusqlite::Connection::open(server.database()).expect("database");
+        let connection = support::server::open_db(server.database());
         connection
             .query_row(
                 "SELECT revision FROM channel_retention WHERE channel_id = ?1",

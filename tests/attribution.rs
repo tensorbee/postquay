@@ -253,7 +253,7 @@ fn session_lifecycle_and_offline_after_a_restart() {
     let second_id = second["session_id"].as_str().expect("session id");
     let database = server.database();
     {
-        let connection = rusqlite::Connection::open(&database).expect("database");
+        let connection = support::server::open_db(&database);
         connection
             .execute(
                 "UPDATE agent_sessions SET last_seen = '2020-01-01T00:00:00Z' WHERE session_id = ?1",
@@ -361,7 +361,7 @@ fn caller_identity_fields_are_rejected_and_labels_are_edited() {
     let (status, session) = create_session(&server, &token, channel_id, agent_id, None);
     assert_eq!(status, 201, "{session}");
     assert_eq!(session["hostname"].as_str(), Some("renamed-host"));
-    let db = rusqlite::Connection::open(server.database()).expect("server db");
+    let db = support::server::open_db(server.database());
     let preserved: String = db
         .query_row(
             "SELECT hostname_label FROM agent_sessions WHERE session_id = ?1",
@@ -568,7 +568,7 @@ fn join_as_invited_member(
 }
 
 fn session_revoked_at(database: &std::path::Path, session_id: &str) -> Option<String> {
-    let connection = rusqlite::Connection::open(database).expect("database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(
             "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
@@ -840,7 +840,7 @@ fn cross_tenant_and_null_attribution_are_uniform() {
     // through the JSON attribution rather than exposing null.
     let database = server.database();
     {
-        let connection = rusqlite::Connection::open(&database).expect("database");
+        let connection = support::server::open_db(&database);
         let head: i64 = connection
             .query_row(
                 "SELECT head_seq FROM channels WHERE channel_id = ?1",

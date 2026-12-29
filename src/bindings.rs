@@ -364,25 +364,23 @@ impl PendingCounts {
     }
 }
 
+const PENDING_COUNTS_SQL: &str = "SELECT
+               (SELECT COUNT(*) FROM outbox
+                 WHERE +channel_id = ?1 AND state = 'queued'),
+               (SELECT COUNT(*) FROM outbox
+                 WHERE +channel_id = ?1 AND state = 'uncertain'),
+               (SELECT COUNT(*) FROM held_drafts WHERE channel_id = ?1)";
+
 fn pending_counts(connection: &Connection, channel_id: &str) -> Result<PendingCounts, ErrorBody> {
     let mut counts = connection
-        .query_row(
-            "SELECT
-               (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'queued'),
-               (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'uncertain'),
-               (SELECT COUNT(*) FROM held_drafts WHERE channel_id = ?1)",
-            params![channel_id],
-            |row| {
-                Ok(PendingCounts {
-                    queued: row.get(0)?,
-                    uncertain: row.get(1)?,
-                    held: row.get(2)?,
-                    quarantined: 0,
-                })
-            },
-        )
+        .query_row(PENDING_COUNTS_SQL, params![channel_id], |row| {
+            Ok(PendingCounts {
+                queued: row.get(0)?,
+                uncertain: row.get(1)?,
+                held: row.get(2)?,
+                quarantined: 0,
+            })
+        })
         .map_err(|_| journal_error())?;
     counts.quarantined = crate::sync_quarantine::count(connection, channel_id)?;
     Ok(counts)
@@ -1294,8 +1292,13 @@ pub fn validate_session_context(
     {
         return Err(session_invalid());
     }
-    let agent = membership_name(connection, &row.channel_id, &row.agent_id)
-        .map_err(|_| membership_revoked())?;
+    let agent = membership_name(connection, &row.channel_id, &row.agent_id).map_err(|error| {
+        if error.code == "journal_error" {
+            error
+        } else {
+            membership_revoked()
+        }
+    })?;
     if row.generation != grant.generation {
         return Err(stale_generation());
     }
@@ -2799,5 +2802,138 @@ mod tests {
         let resolved = resolve_channel(journal.connection(), "ops", None).unwrap();
         let err = set_resolved_state(journal.connection(), resolved, "running").unwrap_err();
         assert_eq!(err.code, "channel_purged");
+    }
+
+    #[test]
+    fn pending_counts_uses_outbox_due_and_validate_session_preserves_journal_error() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let created = create_channel(journal.connection_mut(), "ops", "infra").unwrap();
+        let channel_id = created["channel_id"].as_str().unwrap().to_owned();
+        let agent_id = created["agent_id"].as_str().unwrap().to_owned();
+        let root = tempfile::tempdir().unwrap();
+        let bound = bind_path(
+            journal.connection_mut(),
+            root.path().to_str().unwrap(),
+            "ops",
+            "infra",
+            None,
+        )
+        .unwrap();
+        let binding_id = bound["binding_id"].as_str().unwrap().to_owned();
+        let canonical = bound["root"].as_str().unwrap().to_owned();
+
+        // LC39B-001 / ARCH39-001: seed historical accepted rows + 1 queued row on
+        // another channel and run ANALYZE so SQLite would choose sqlite_autoindex_outbox_1
+        // without the `+channel_id` planner hint, then verify `pending_counts` uses `outbox_due`.
+        let other = create_channel(journal.connection_mut(), "other-ops", "infra").unwrap();
+        let other_ch = other["channel_id"].as_str().unwrap().to_owned();
+        let other_ag = other["agent_id"].as_str().unwrap().to_owned();
+        journal.connection().execute_batch("BEGIN").unwrap();
+        for _ in 0..200 {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, payload, staged_files, state, allow_queue, queued_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', NULL, '[]', 'accepted', 1,
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![&channel_id, &agent_id, Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+        }
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, queued_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', NULL, '[]', 'queued', 1,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&other_ch, &other_ag, Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute_batch("COMMIT; ANALYZE;")
+            .unwrap();
+        let plan_sql = format!("EXPLAIN QUERY PLAN {PENDING_COUNTS_SQL}");
+        let plan: Vec<String> = journal
+            .connection()
+            .prepare(&plan_sql)
+            .unwrap()
+            .query_map(params![&channel_id], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let outbox_plans: Vec<&String> =
+            plan.iter().filter(|line| line.contains("outbox")).collect();
+        assert_eq!(outbox_plans.len(), 2, "{plan:?}");
+        assert!(
+            outbox_plans
+                .iter()
+                .all(|line| line.contains("USING INDEX outbox_due")),
+            "pending_counts must use outbox_due: {plan:?}"
+        );
+        assert_eq!(
+            pending_counts(journal.connection(), &channel_id)
+                .unwrap()
+                .total(),
+            0
+        );
+
+        // LC39B-002: validate_session_context returns membership_revoked on remote_peer
+        // and journal_error when querying memberships fails with a SQLite error.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running' WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        let grant = crate::session::Grant {
+            session_id: Uuid::new_v4().to_string(),
+            instance_id: Uuid::new_v4().to_string(),
+            binding_id,
+            channel_id: channel_id.clone(),
+            channel: "ops".to_owned(),
+            generation: 1,
+            agent_id: agent_id.clone(),
+            agent: "infra".to_owned(),
+            account_id: "local".to_owned(),
+            username: "local".to_owned(),
+            hostname: "local".to_owned(),
+            device_id: "local".to_owned(),
+            root: canonical,
+            actions: vec!["context".to_owned()],
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            issued_at_millis: 0,
+            expires_at_epoch: 0,
+            revoked_at: None,
+        };
+        assert!(validate_session_context(journal.connection(), &grant, "context").is_ok());
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET origin = 'remote_peer' WHERE channel_id = ?1 AND agent_id = ?2",
+                params![&channel_id, &agent_id],
+            )
+            .unwrap();
+        let revoked_err = match validate_session_context(journal.connection(), &grant, "context") {
+            Ok(_) => panic!("expected membership_revoked"),
+            Err(err) => err,
+        };
+        assert_eq!(revoked_err.code, "membership_revoked");
+
+        journal
+            .connection()
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE memberships;")
+            .unwrap();
+        let journal_err = match validate_session_context(journal.connection(), &grant, "context") {
+            Ok(_) => panic!("expected journal_error"),
+            Err(err) => err,
+        };
+        assert_eq!(journal_err.code, "journal_error");
     }
 }

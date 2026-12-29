@@ -1,0 +1,135 @@
+{
+  "summary": "Round 39 read-only specialist audit of the web app (`web/src/`, `web/dist/`), web server (`src/server/web/`), live TUI (`src/tui.rs`, `src/ui.rs`, `src/terminal.rs`), and operator guide (`docs/guide/`). All earlier fixes assigned for verification (WT38-01, WT38-02, WT38-03 for Lifecycle/History, WT35-01, WT35-03 rejection, TESTA38-003, and TESTB38-001) are confirmed in the snapshot. The web frontend, browser session/CSRF/CSP/passkey/password/attachment/approval surfaces, and static guide are sound with no confirmed defects. One confirmed P3 defect (WT39-01) remains in `src/tui.rs`: the channel-pinning fix from WT38-03 was applied only to Lifecycle and History views, leaving the four coordination views (`Coordinator`, `Handover`, `Transfer`, `Departure`) able to silently retarget a sibling remote channel on refresh/departure preview or submit unpinned role mutations after a background snapshot removes or renames the opened channel.",
+  "findings": [
+    {
+      "id": "WT39-01",
+      "title": "WT38-03 incomplete across coordination views: Coordinator, Handover, Transfer, and Departure silently retarget sibling channels and allow unpinned role mutations",
+      "category": "TUI state consistency and channel pinning",
+      "location": "src/tui.rs:3638-3649,3704-3717,4364-4392,4939-4948,5030-5050,5586-5624,5655-5705,5756-5782 (`LiveState::awaits`, `schedule_coordination_read`, `schedule_receipt_read`, `handle_view_key`, `role_request`, `role_release`, `transfer_preview`, `preview_leave`, `departure_scope`)",
+      "evidence": "1) `LiveState::handle_view_key` (src/tui.rs:4906-4938) pins `R` in `Lifecycle` and `History` via `lifecycle_target`/`history_target` and `pinned_channel_error`, but immediately below at src/tui.rs:4939-4948 handles `LiveView::Coordinator | LiveView::Handover | LiveView::Transfer | LiveView::Departure` by calling `self.selected_remote()` with no pinned-channel check. `LiveState::awaits` (src/tui.rs:3638-3649 for `CoordinationRead`, src/tui.rs:3704-3717 for `Receipt`), `schedule_coordination_read` (src/tui.rs:4364-4369), `schedule_receipt_read` (src/tui.rs:4371-4392), and `I` in `LiveView::Handover` (src/tui.rs:5030-5050) likewise resolve `self.selected_remote()` and `self.coordination_block()`. 2) When a background snapshot removes the opened channel, `LiveState::apply` -> `resolve_selection()` moves `self.selected_channel` to the next visible channel (for example, sibling remote channel `beta`). 3) In `LiveView::Departure`, `open_view` sets `self.departure_target = Some((channel_id, channel, profile))` (src/tui.rs:4770-4777), yet `preview_leave()` (src/tui.rs:5756-5769) calls `departure_scope()` (src/tui.rs:5771-5782), which ignores `self.departure_target`, reads `self.coord` (which can now belong to `beta` after pressing `R`) or falls back to `self.selected_channel()` when `self.coord` is `None`, and overwrites `self.departure_target` with `beta` before submitting `OperatorAction::LeavePreview` and opening a `LEAVE` confirmation for `beta`. 4) In `LiveView::Coordinator`, `role_request()` (`E`, src/tui.rs:5586-5605) and `role_release()` (`X`, src/tui.rs:5607-5624) submit `OperatorAction::TransitionApply` directly by channel name (`coord.channel`) without opening a `CoordForm` and without calling `pinned_channel_error(&coord.channel_id, &coord.channel)` (similarly `transfer_preview` at src/tui.rs:5655-5705 submits `TransitionPreview` without `pinned_channel_error`), so a vanished or renamed channel is never refused locally.",
+      "reproduction": "Scenario A (Departure/coordination silent retargeting): With two remote channels `alpha` (`ch-a`) and `beta` (`ch-b`) on profile `ops`, select `alpha` and press `V` to open `LiveView::Departure` (`departure_target` is pinned to `ch-a`). Deliver a refreshed snapshot containing only `beta` so `resolve_selection()` shifts `selected_channel` to `ch-b`. (1) Press `R`: `handle_view_key` returns `KeyAction::Submit(OperatorAction::CoordinationRead { channel: \"beta\", profile: \"ops\" })` instead of refusing, replacing `self.coord` with `beta`; pressing `Enter` then overwrites `departure_target` with `ch-b` and submits `LeavePreview` for `beta`. (2) Even without pressing `R`, if the initial `CoordinationRead` for `alpha` failed or has not landed (`self.coord` is `None`), pressing `Enter` calls `departure_scope()` -> `self.selected_channel()` (`beta`), overwrites `departure_target` with `ch-b`, and submits `LeavePreview` for `beta`. Scenario B (Unpinned Coordinator mutation): Open `Coordinator` (`C`) on `alpha` (`ch-a`) with `can_request: true` or `can_release: true`, deliver a snapshot where `ch-a` is removed or renamed to `alpha-old` (or where a sibling now has name `alpha`), and press `E` or `X`: `role_request()`/`role_release()` returns `KeyAction::Submit(OperatorAction::TransitionApply { channel: \"alpha\", profile: \"ops\", ... })` instead of refusing via `pinned_channel_error`.",
+      "root_cause": "WT38-03 added explicit pinned targets (`lifecycle_target`, `history_target`) and `pinned_channel_error` guards to `Lifecycle` and `History`, but left `Coordinator`, `Handover`, `Transfer`, and `Departure` reading the mutable `self.selected_remote()` / `self.coordination_block()` cursor. `departure_target` already existed for `Departure`, but `departure_scope()` did not read it and `preview_leave()` unconditionally overwrote it.",
+      "impact": "An operator who opens `Departure`, `Coordinator`, `Handover`, or `Transfer` on one channel while a background snapshot removes or renames that channel can silently load a sibling channel's coordination state on `R`/`I`, preview and confirm leaving the wrong channel in `Departure` (mitigated only by the `LEAVE` confirmation dialog displaying the retargeted channel name), or submit an unconfirmed `E`/`X` coordinator role request/release against a stale channel name (which can target a different channel if the name was reused).",
+      "recommendation": "Record a pinned `coord_target: Option<(String, String, String)>` (`(channel_id, channel, profile)`) in `open_view` for `Coordinator | Handover | Transfer | Departure` (unifying or keeping it consistent with `departure_target`) and clear it on exit (`Esc`). Guard `R` in those four views, `I` in `Handover`, `schedule_coordination_read`, `schedule_receipt_read`, `awaits(CoordinationRead | Receipt)`, `departure_scope` / `preview_leave`, `role_request`, `role_release`, `transfer_preview`, `open_grant_form`, and `proposal_response` with `pinned_channel_error(&channel_id, &channel)` on the pinned target, and look up the pinned channel's coordination block by `channel_id` rather than `self.selected_channel()`. Never overwrite `departure_target` from `self.selected_channel()` inside `preview_leave`.",
+      "tradeoffs": "Slightly more state bookkeeping in `open_view` and `Esc` handling, matching the pattern already established for `lifecycle_target` and `history_target` with negligible runtime or maintenance cost.",
+      "verification": "Add focused unit tests in `src/tui.rs` (alongside `detach_r_never_fires_coordination_rpc_and_pinned_views_do_not_query_sibling` and `pinned_views_refuse_r_when_channel_is_removed`) confirming that after `alpha` disappears or is renamed while `beta` remains: (1) `R` in `Coordinator`, `Handover`, `Transfer`, and `Departure` returns `KeyAction::Continue` with a pinned-channel refusal notice and emits no `CoordinationRead` for `beta`; (2) `Enter` in `Departure` (both with `self.coord == None` and after refresh) refuses and never overwrites `departure_target` or submits `LeavePreview` for `beta`; (3) `I` in `Handover` refuses and never submits `Receipt` for `beta`; (4) `E` and `X` in `Coordinator` refuse via `pinned_channel_error` and never submit `TransitionApply`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Web server security posture (`src/server/web/`) is consistently hardened: opaque high-entropy session cookies with `HttpOnly`, `SameSite=Lax`, and `Secure` (when TLS/HTTPS), strict `Origin`/`Sec-Fetch-Site` + double-submit CSRF validation on all state-changing routes, per-request CSP (`default-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, no inline scripts), `nosniff` + `Content-Disposition: attachment` on attachment downloads, Argon2id password hashing with timing-safe dummy verification, WebAuthn origin/RP-ID/challenge/sign-count validation, and step-up recent sign-in (`passkey_required`) gating destructive/privileged actions.",
+    "Frontend React/TypeScript app (`web/src/`) is clean and resilient: no `dangerouslySetInnerHTML`, strict relative `next` URL validation (`/^\\/[a-z0-9]/`) on sign-in redirects, single-flight session refresh with 401/403 re-auth and step-up dialog handling, accurate workload administrator rendering (WT38-01), disabled-account gating with concurrent `account_disabled` error translation (WT35-01/WT37-01), and clean keyboard/ARIA dialog and menu ergonomics.",
+    "Live TUI (`src/tui.rs`, `src/ui.rs`, `src/terminal.rs`) enforces strong operator safety invariants: terminal control-byte sanitization on rendered strings, small-terminal guards for destructive actions, 30-second staleness gates on coordination/lifecycle/history reads, exact confirmation phrases for archive/restore/purge/trim/leave/transfer/detach, and clean verification of WT38-02 (`Detach` `R` maps to `KeyAction::Refresh`) and WT38-03 (for `Lifecycle` and `History`).",
+    "Regression tests added in Cycle 38 (`web/src/pages/pages.test.tsx`, `tests/web.rs`, `tests/tui_retention.rs`, and `src/tui.rs`) directly assert the targeted security and behavioral invariants without brittle timing assumptions."
+  ],
+  "coverage": [
+    {
+      "module": "WT38-01",
+      "depth": "full",
+      "note": "Verified fixed in `web/src/pages/people.tsx:31-45` (`detail()` returns `'Workload administrator'` when `person.workload && person.role === 'admin'`, `'Workload'` otherwise) and regression test `web/src/pages/pages.test.tsx:1217-1247`, which fails without the fix. `review-context/evidence.md` confirms `web/dist` matches source and all 88 web tests pass."
+    },
+    {
+      "module": "WT38-02",
+      "depth": "full",
+      "note": "Verified fixed in `src/tui.rs:4905-4948` (`LiveView::Wake | LiveView::Detach => KeyAction::Refresh`, restricting `CoordinationRead` to `Coordinator | Handover | Transfer | Departure`), with regression test `src/tui.rs:11785-11805` that fails without the fix."
+    },
+    {
+      "module": "WT38-03",
+      "depth": "full",
+      "note": "Verified fixed for `Lifecycle` and `History` (`src/tui.rs:3997-4007`, `4092-4212`, `4906-4938`, `5365-5405`) with `lifecycle_target`/`history_target` guarded by `pinned_channel_error` and regression test `src/tui.rs:11807-11832`. Incomplete across the four coordination views (`Coordinator`, `Handover`, `Transfer`, `Departure`); reported as `WT39-01`."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified fixed in `web/src/pages/people.tsx:70-82,134-141`: join/reset menu actions are gated on `person.state === 'active'`, and concurrent `account_disabled` API rejections inside the `recently(...)` callback are translated cleanly (including `WT37-01`), with regression tests in `web/src/pages/pages.test.tsx:1079-1132,1169-1215`."
+    },
+    {
+      "module": "WT35-03",
+      "depth": "full",
+      "note": "Confirmed rejection is sound: `src/ui.rs:2978-2984` passes `inner_width` to `ratatui-widgets` `Paragraph::line_count`, which wraps text to the passed width and accounts for borders; passing `area.width` would under-count wrapped lines."
+    },
+    {
+      "module": "TESTA38-003",
+      "depth": "full",
+      "note": "Verified in `tests/web.rs:1244-1641` (`web_approvals_attachments_and_setup_security_surfaces`), covering attachment download headers/bytes/cross-org 404/sign-out 401, approval list/read/approve/cross-member & cross-org 404/view-only `passkey_required`, and `/web/api/setup` wrong-code 404, valid 200, and replay 409."
+    },
+    {
+      "module": "TESTB38-001",
+      "depth": "full",
+      "note": "Verified in `tests/tui_retention.rs:509-558`: waits for settled `'local retention policy read.'` notice and asserts persistent `Cutoff` and `Candidates` lines instead of racing a transient 100 ms preview notice."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Audited static asset serving, CSP/security headers, `/join/:code` script generation (verified `people::is_code` and `client::validate_origin` prevent shell injection), and router wiring."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Audited all `/web/api/*` endpoints, authorization/org isolation, recent sign-in step-up enforcement, attachment streaming, approvals, setup flow, and error sanitization."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Audited cookie flags, CSRF validation, session issuance/rotation/expiry/revocation, step-up recency window, and rate limiting."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Audited WebAuthn registration/authentication challenge binding, origin/RP-ID verification, sign-count handling, and credential revocation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Audited Argon2id hashing, password policy/verification, reset link issuance/redemption, and account lockout/throttling."
+    },
+    {
+      "module": "web/src/",
+      "depth": "full",
+      "note": "Audited `main.tsx`, `app.css`, all `lib/*` modules (`api.ts`, `session.ts`, `router.ts`, `live.ts`, `threads.ts`, `approvals.ts`, `passkeys.ts`, `utils.ts`, `clipboard.ts`), all `components/*`, all `pages/*`, and unit/component tests (`pages.test.tsx`, `session.test.ts`, `threads.test.ts`, `clipboard.test.ts`)."
+    },
+    {
+      "module": "web/dist/",
+      "depth": "skimmed",
+      "note": "Skimmed built HTML/CSS shell (`web/dist/index.html`, `web/dist/app.css`); freshness against `web/src/` is recorded as verified in `review-context/evidence.md`."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Audited full production state machine, snapshot handling, action dispatch/awaiting, form handling, channel pinning, lifecycle/history/coordination/updates/wake/detach flows, and Cycle 38 tests; identified `WT39-01`."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Audited live view rendering, confirmation overlays, scrolling/layout math, terminal width guards, and sanitization helpers."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "full",
+      "note": "Audited terminal raw-mode setup/teardown, panic/restore guards, and control-sequence sanitization."
+    },
+    {
+      "module": "docs/guide/",
+      "depth": "full",
+      "note": "Audited `docs/guide/index.html` and `docs/guide/operator-reference.html` plus `docs/hld/17-keys-and-web-app.md` against implemented routes, auth flows, and TUI keybindings."
+    },
+    {
+      "module": "tests/web.rs & tests/tui_retention.rs & tests/tui.rs",
+      "depth": "partial",
+      "note": "Read `tests/web.rs` and `tests/tui_retention.rs` in full and `tests/tui.rs` (lines 1-800) to cross-check test coverage for web API security surfaces and TUI behavior."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source audit of `/private/tmp/claude-501/s/619143845653/scratchpad/neon` (commit 3495a74); no shell commands, builds, or test suites were executed per read-only audit constraints."
+  ],
+  "limitations": [
+    "Static audit only: no shell commands, Rust builds, `cargo test`, Vitest, `scripts/verify.py`, headless browser/axe accessibility scans, or live PTY TUI sessions were executed.",
+    "Built JavaScript bundles under `web/dist/` were not diffed programmatically against `web/src/`; bundle parity relies on `review-context/evidence.md`.",
+    "Windows terminal behavior and live remote host/WebAuthn authenticator interactions were not tested."
+  ],
+  "release_blockers": []
+}

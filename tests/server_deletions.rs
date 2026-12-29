@@ -193,7 +193,7 @@ fn stop_edit_deadline(server: TestServer, channel_id: &str) -> TestServer {
     let (_, _, directory) = server.stop_keep_directory();
     let database = directory.path().join("server.sqlite3");
     {
-        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let connection = support::server::open_db(&database);
         connection
             .execute(
                 "UPDATE channel_lifecycle
@@ -259,7 +259,7 @@ fn created_set(output: &Output) -> PathBuf {
 }
 
 fn count(database: &Path, sql: &str) -> i64 {
-    let connection = rusqlite::Connection::open(database).expect("open database");
+    let connection = support::server::open_db(database);
     connection
         .query_row(sql, [], |row| row.get(0))
         .expect("count")
@@ -716,7 +716,7 @@ fn the_retirement_feed_is_member_only_and_restore_reconciles_it_before_serving()
         "the synthetic restore job leaves no trace"
     );
     let revision: i64 = {
-        let connection = rusqlite::Connection::open(&database).expect("open restored database");
+        let connection = support::server::open_db(&database);
         connection
             .query_row(
                 "SELECT revision FROM channel_retention WHERE channel_id = ?1",

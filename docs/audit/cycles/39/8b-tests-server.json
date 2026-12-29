@@ -1,0 +1,299 @@
+{
+  "summary": "Independent read-only audit of all 42 scoped server, web, sync, backup, operational drill, exit, test-support, and frontend test files in snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (36,683 lines). All prior findings in this area (TESTA38-001 / TESTA36-03 / TESTB37-003, TESTA38-002 / TESTA36-02 / TESTA37-01, TESTA38-003, WT38-01, 3SM38-02, PQ-074) are verified fixed in code. The suite is broadly disciplined: tests isolate state via temp dirs and disposable Secret Service sessions, use independent SQLite and HTTP oracles, avoid fixed port reservations via ephemeral bind + origin pinning or TcpListener::from_listener, and guard spawned daemons/servers with drop handlers. One minor systemic reliability defect remains: 20 direct SQLite write/lock sites across 9 scoped integration test files still open a live server.sqlite3 or live journal.sqlite with rusqlite's default 0 ms busy_timeout, racing with the server's immediate startup upload-maintenance sweep or the local daemon's background writers (the same underlying race class fixed in tests/support/server.rs for TESTA38-001). No release blockers were identified.",
+  "findings": [
+    {
+      "id": "TESTA39-001",
+      "title": "Live-server and live-daemon SQLite writes omit busy_timeout across nine integration test files",
+      "category": "testing",
+      "location": "tests/web.rs:1146,1212; tests/sync.rs:773,1191; tests/server_uploads.rs:1537; tests/server_messages.rs:702,724,746; tests/server_claims.rs:782,1003; tests/server_account_leave.rs:632,881; tests/server_leave.rs:1186; tests/server_transitions.rs:586,661,746,880; tests/server_transfers.rs:1255,1554,1970",
+      "evidence": "postquay serve launches its upload-maintenance sweep immediately at startup (src/server/mod.rs:654-687), sending try_sweep_uploads to the server writer which acquires a SQLite write lock on server.sqlite3, and the local daemon runs periodic background writers against journal.sqlite. While TESTA38-001 fixed pin_origin_as in tests/support/server.rs:140 (and tests/exit_s07.rs:450, tests/exit_s08.rs:717, tests/exit_s09.rs:726, tests/operational_drills.rs:709) to call busy_timeout(Duration::from_secs(5)) and other helpers in tests/web.rs:514,743,801, tests/server_uploads.rs:362,783,832, tests/server_sync.rs:230, tests/server_trim.rs:138, tests/server_lifecycle.rs:634, tests/server_purge.rs:758,1096, tests/exit_s11.rs:275, and tests/operational_drills.rs:437,1083 do the same, 20 direct write/lock sites across 9 scoped files still open rusqlite::Connection::open(...) with SQLite's default 0 ms busy timeout while the server or daemon is running: (1) tests/web.rs:1146-1147 (a_made_up_secret_never_reaches_the_writer: BEGIN IMMEDIATE immediately after start(), directly overlapping the startup sweep) and tests/web.rs:1212,1217-1222 (a_secret_that_is_over_never_reaches_the_writer: UPDATE script_keys/invites and BEGIN IMMEDIATE); (2) tests/sync.rs:773-788 (evict_message: UPDATE messages / DELETE message_attachments on live journal.sqlite, invoked at lines 1024 and 1204 while the local daemon is running) and tests/sync.rs:1191-1197 (repair_rebuilds_a_multipage_snapshot_across_a_restart: UPDATE channels on live server.sqlite3); (3) tests/server_uploads.rs:1537-1549 (an_upload_survives_a_failure_while_it_is_being_completed: CREATE/DROP TRIGGER on live server.sqlite3); (4) tests/server_messages.rs:702,724,746 (refusals_are_specific_and_write_nothing: 3 UPDATE channels writes); (5) tests/server_claims.rs:782 (UPDATE channel_memberships) and 1003 (INSERT INTO mutation_receipts); (6) tests/server_account_leave.rs:632 (execute_batch inserting 99 agents/memberships) and 881 (UPDATE work_assignments); (7) tests/server_leave.rs:1186 (UPDATE transfer_proposals); (8) tests/server_transitions.rs:586,661,746,880 (4 UPDATEs on work_assignments, channel_memberships, channel_coordinators); (9) tests/server_transfers.rs:1255,1554,1970 (3 UPDATEs on work_assignments, claims, transfer_proposals).",
+      "reproduction": "Run cargo test --test web a_made_up_secret_never_reaches_the_writer (or any of the listed tests, e.g. tests/sync.rs or tests/server_account_leave.rs) under CPU/I/O load so the server's startup upload-maintenance sweep (src/server/mod.rs:654-687) or the local daemon's background sync/heartbeat writer holds SQLite's write lock when the test executes BEGIN IMMEDIATE / UPDATE / INSERT / CREATE TRIGGER with 0 ms busy_timeout. rusqlite immediately fails with Error::SqliteFailure(ErrorCode::DatabaseBusy) and panics on .expect(...).",
+      "root_cause": "Each test calls rusqlite::Connection::open(...) directly rather than going through a shared test helper that configures busy_timeout(Duration::from_secs(5)). The TESTA38-001 remediation added busy_timeout only to pin_origin_as and the four exit/drill files rather than auditing the remaining live-DB write sites in the integration test suite.",
+      "impact": "Intermittent SQLITE_BUSY test flakiness in CI and local verification runs, especially in tests/web.rs:1146 where BEGIN IMMEDIATE runs immediately after server readiness during the startup sweep window, and in tests/sync.rs:773 where evict_message writes to journal.sqlite concurrently with an active daemon. No production data-integrity or security impact (test-only code).",
+      "recommendation": "Add a small helper in tests/support/server.rs (e.g., TestServer::open_db(&self) -> rusqlite::Connection, or open_db(path: &Path) -> rusqlite::Connection) that opens the SQLite database and sets busy_timeout(Duration::from_secs(5)), and use it at all 20 live-DB write/lock sites across the 9 files (as well as future test writes).",
+      "tradeoffs": "Minimal: waiting up to 5 seconds on a contended test DB lock instead of failing immediately adds zero latency in the uncontended case and eliminates transient lock-contention flakes without masking real deadlocks (which still fail after 5 s).",
+      "verification": "Update the 20 sites to configure busy_timeout(Duration::from_secs(5)) (or call a shared helper), confirm with rg that no live-server/live-daemon write site opens SQLite without busy_timeout, and stress-run the affected integration test binaries (especially web::a_made_up_secret_never_reaches_the_writer and sync) in parallel under load.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All previous round findings in this scope (TESTA38-001/TESTA36-03/TESTB37-003, TESTA38-002/TESTA36-02/TESTA37-01, TESTA38-003, WT38-01, 3SM38-02, PQ-074) are cleanly and thoroughly addressed with deterministic mechanics and non-tautological assertions.",
+    "Zero free_port() port-reservation races remain in the scoped test suite: harnesses consistently bind 127.0.0.1:0 and either pin public_origin post-start (pin_origin_as) or pass the live TcpListener directly to DroppingProxy::from_listener.",
+    "tests/exit_s11.rs crash-recovery drills now use deterministic synchronization (SIGSTOP + ResumeOnDrop for Kill Point 1; a gated replacement wrapper with KillChildOnDrop releasing the gate for Kill Point 2) and assert the exact post-kill pending.json phase ('verified' and 'replaced') before recovery.",
+    "tests/web.rs (web_approvals_attachments_and_setup_security_surfaces) now exercises real HTTP behavior for web attachment streaming, approval listing/detail/view-only rejection/password-backed approval, and PTY-announced /web/api/setup including wrong code, success, and 409 already_set_up replay.",
+    "Strong test isolation and leak discipline: every daemon/client test isolates POSTQUAY_HOME (and HOME/XDG_* inside dbus-run-session for Secret Service drills), tests/support/leak.rs checks captured transcripts against leaked tokens/secrets/paths, and tests/support/skip.rs turns missing Secret Service tools into hard failures when POSTQUAY_REQUIRE_SECRET_SERVICE is set.",
+    "Frontend tests (web/src/**/*.test.*) cover multi-tab CSRF identity changes, thread folding, clipboard fallbacks, approvals, and full-page rendering with axe-core accessibility assertions and honest workload administrator/member role labels."
+  ],
+  "coverage": [
+    {
+      "module": "TESTA38-001",
+      "depth": "full",
+      "note": "Verified fixed (along with predecessors TESTA36-03 and TESTB37-003): tests/support/server.rs::pin_origin_as (lines 106-144) sets db.busy_timeout(Duration::from_secs(5)), checks file/DB writes with expect, and replaces existing public_origin lines; tests/exit_s07.rs:435-456, tests/exit_s08.rs:699-720, tests/exit_s09.rs:714-730, and tests/operational_drills.rs:699-720 all set busy_timeout(5s) and bind 127.0.0.1:0 with zero free_port() helpers left in scope. A separate parallel issue in 9 other test files is reported as TESTA39-001."
+    },
+    {
+      "module": "TESTA38-002",
+      "depth": "full",
+      "note": "Verified fixed (along with predecessors TESTA36-02 and TESTA37-01): tests/exit_s11.rs:554-775 uses deterministic SIGSTOP + ResumeOnDrop + KillChildOnDrop for Kill Point 1 and a shell gate script with KillChildOnDrop releasing gate_go on drop for Kill Point 2, asserting exact post-kill pending.json phase ('verified' and 'replaced') and recovery branches."
+    },
+    {
+      "module": "TESTA38-003",
+      "depth": "full",
+      "note": "Verified fixed: tests/web.rs:1259-1641 (web_approvals_attachments_and_setup_security_surfaces) tests /web/api/channels/.../attachments/1 (200, headers, exact bytes, cross-org 404, sign-out 401), /web/api/approvals* (list, detail, cross-member/cross-org 404, view-only 403 passkey_required, password approval enabling channel archive), and /web/api/setup via PTY stderr capture (wrong code 404 invite_not_found, valid 200 join link, replay 409 already_set_up) with a StopChild drop guard."
+    },
+    {
+      "module": "WT38-01",
+      "depth": "full",
+      "note": "Verified test coverage: web/src/pages/pages.test.tsx:1217-1247 renders <People /> with administrator and member workload accounts and asserts both 'Workload administrator' and 'Workload' badges."
+    },
+    {
+      "module": "3SM38-02",
+      "depth": "full",
+      "note": "Verified test coverage: tests/server_uploads.rs:1558-1672 (oversized_or_eof_chunk_does_not_corrupt_stage_before_complete) exercises oversized chunk at offset 0 (400 upload_size_mismatch), stray chunk at offset == size_bytes (400), open chunked stream at offset == size_bytes leaving stage file length unchanged, and clean completion afterward."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "partial",
+      "note": "Verified regression test in src/server/web/passwords.rs:605-641 (hanging_up_does_not_start_more_slow_work_than_allowed): uses deterministic mpsc channel barrier instead of fixed sleep, asserts zero available permits after aborting waiting tasks, and confirms permits return after releasing the barrier."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read all 11 lines."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read all 220 lines; verified ServiceGuard kill-on-drop, POSTQUAY_HOME isolation, and wait_ready/wait_exit deadlines."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read all 191 lines; verified five-host driver abstractions and process spawning."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read all 14 lines; verified secret/token/path redaction assertions."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read all 443 lines; verified DroppingProxy::from_listener, fault-injection modes, and Connection: close framing."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read all 30 lines; verified scratch directory isolation."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read all 524 lines; verified TestServer lifecycle, pin_origin_as busy_timeout and origin replacement, and HTTP helpers."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read all 15 lines; verified POSTQUAY_REQUIRE_SECRET_SERVICE enforcement."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read all 54 lines; verified openpty terminal wrapper and 20 s kill timeout."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read all 1074 lines."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read all 1222 lines."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read all 1874 lines."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 572 lines."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 851 lines."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read all 1641 lines; identified 2 live-DB write/lock sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read all 1383 lines."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read all 1472 lines; identified 2 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read all 1342 lines."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read all 905 lines."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read all 968 lines; identified 2 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read all 1035 lines; identified 2 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read all 1126 lines."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "Read all 736 lines."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read all 1617 lines; identified 1 live-DB write site missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 1812 lines."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read all 972 lines."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read all 1687 lines; identified 3 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read all 2093 lines; verified restore_and_purge_cannot_both_win and stop_edit_deadline stop the server before writing."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read all 737 lines."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read all 494 lines."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read all 415 lines."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read all 766 lines."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read all 2802 lines; identified 3 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read all 1373 lines; identified 4 live-DB write sites missing busy_timeout (TESTA39-001)."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read all 989 lines."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read all 1672 lines; identified 1 live-DB write site missing busy_timeout (TESTA39-001) and verified 3SM38-02 coverage."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read all 33 lines."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read all 17 lines."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read all 156 lines."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read all 85 lines."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read all 13 lines."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read all 1247 lines."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/http.rs, src/server/web/api.rs, src/server/web/passwords.rs, src/supervisor.rs, src/service.rs",
+      "depth": "partial",
+      "note": "Followed execution paths for startup upload-maintenance sweep, HTTP/web route coverage, passkey unit tests, password rate-limit test, and supervisor/service update recovery."
+    },
+    {
+      "module": "review-context/findings.md, review-context/evidence.md, review-context/coverage.md, docs/hld/17-keys-and-web-app.md, docs/system.md, web/vite.config.ts, web/package.json",
+      "depth": "partial",
+      "note": "Read prior finding records, evidence/coverage summaries, documented limits, and frontend test runner configuration."
+    },
+    {
+      "module": "Other tests/* files outside assigned prefix scope (e.g., cli.rs, tui.rs, onboard.rs, agent_contract.rs, auth.rs, wake.rs)",
+      "depth": "not_read",
+      "note": "Assigned to sibling test audit passes per brief; only searched for cross-references to shared helpers or routes."
+    }
+  ],
+  "checks_run": [
+    "Read-only full inspection of all 42 assigned test files (36,683 lines) under /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Static ripgrep and Python audits over scoped test files for SQLite Connection::open write/lock sites vs busy_timeout, HTTP/web route coverage, conditional assertions, sleeps/skips, spawned child guards, and command environment isolation.",
+    "JSON schema validation of /private/tmp/claude-501/s/619143845653/scratchpad/rev/claude/c39-8b-tests-server.json against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only static audit per review rules: did not build Postquay or execute cargo test, vitest, Secret Service/dbus-run-session drills, or live browser/TUI checks; runtime behavior and flaky-reproduction rates were inferred from source code rather than executed.",
+    "Did not read tests/* files outside this pass's assigned filename prefixes (server*, exit_*, web, sync, operational, backup, support/, web/src/**/*.test.*) except targeted ripgrep lookups to confirm shared helper callers or route coverage.",
+    "Platform-specific test execution on macOS Keychain, Linux Secret Service, and unsupported Windows targets could not be exercised."
+  ],
+  "release_blockers": []
+}

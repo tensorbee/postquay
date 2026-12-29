@@ -1776,6 +1776,17 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
     expire_queued_at(connection, &now)
 }
 
+/// Like `expire_queued`, while skipping any operation currently tracked in
+/// `being_sent` (including in-doubt `MarkUncertain` and committed
+/// `MarkAccepted` uploads awaiting SQLite recovery — LC39C-02, LC39C-03).
+pub fn expire_queued_excluding(
+    connection: &Connection,
+    being_sent: &std::collections::HashSet<String>,
+) -> Result<usize, ErrorBody> {
+    let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+    expire_queued_with_timestamps_excluding(connection, &now, &now, being_sent)
+}
+
 fn expire_queued_at(connection: &Connection, now: &str) -> Result<usize, ErrorBody> {
     expire_queued_with_timestamps(connection, now, now)
 }
@@ -1785,45 +1796,76 @@ fn expire_queued_with_timestamps(
     uncertain_now: &str,
     fail_now: &str,
 ) -> Result<usize, ErrorBody> {
+    expire_queued_with_timestamps_excluding(
+        connection,
+        uncertain_now,
+        fail_now,
+        &std::collections::HashSet::new(),
+    )
+}
+
+fn expire_queued_with_timestamps_excluding(
+    connection: &Connection,
+    uncertain_now: &str,
+    fail_now: &str,
+    being_sent: &std::collections::HashSet<String>,
+) -> Result<usize, ErrorBody> {
+    let excluded: Vec<&str> = being_sent.iter().map(String::as_str).collect();
+    let exclusion_clause = if excluded.is_empty() {
+        String::new()
+    } else {
+        let placeholders = (0..excluded.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" AND operation_id NOT IN ({placeholders})")
+    };
+    let mut uncertain_params: Vec<&str> = Vec::with_capacity(1 + excluded.len());
+    uncertain_params.push(uncertain_now);
+    uncertain_params.extend_from_slice(&excluded);
+    let mut fail_params: Vec<&str> = Vec::with_capacity(1 + excluded.len());
+    fail_params.push(fail_now);
+    fail_params.extend_from_slice(&excluded);
+
     // Capture a single UTC timestamp and guard the failing UPDATE against
     // `may_have_arrived = 1` rows with complete/absent uploads so a clock tick
     // between the two statements can never fail a row that may have arrived
     // (LC38-02).
+    let uncertain_sql = format!(
+        "UPDATE outbox
+         SET state = 'uncertain', result = 'uncertain_outcome',
+             uncertain_since = ?1,
+             updated_at = ?1
+         WHERE state = 'queued' AND may_have_arrived = 1
+           AND expires_at <= ?1{exclusion_clause}
+           AND NOT EXISTS(
+               SELECT 1 FROM upload_progress up
+               WHERE up.channel_id = outbox.channel_id
+                 AND up.sender_agent_id = outbox.sender_agent_id
+                 AND up.operation_id = outbox.operation_id
+                 AND (up.state <> 'complete' OR up.upload_id IS NULL))"
+    );
     connection
-        .execute(
-            "UPDATE outbox
-             SET state = 'uncertain', result = 'uncertain_outcome',
-                 uncertain_since = ?1,
-                 updated_at = ?1
-             WHERE state = 'queued' AND may_have_arrived = 1
-               AND expires_at <= ?1
-               AND NOT EXISTS(
-                   SELECT 1 FROM upload_progress up
-                   WHERE up.channel_id = outbox.channel_id
-                     AND up.sender_agent_id = outbox.sender_agent_id
-                     AND up.operation_id = outbox.operation_id
-                     AND (up.state <> 'complete' OR up.upload_id IS NULL))",
-            params![uncertain_now],
-        )
+        .execute(&uncertain_sql, rusqlite::params_from_iter(uncertain_params))
         .map_err(|_| journal_error())?;
+    let fail_sql = format!(
+        "UPDATE outbox
+         SET state = 'failed', result = 'queue_expired', uncertain_since = NULL,
+             payload = NULL, staged_files = '[]',
+             updated_at = ?1
+         WHERE state = 'queued'
+           AND expires_at IS NOT NULL
+           AND expires_at <= ?1{exclusion_clause}
+           AND (may_have_arrived = 0
+                OR EXISTS(
+                    SELECT 1 FROM upload_progress up
+                    WHERE up.channel_id = outbox.channel_id
+                      AND up.sender_agent_id = outbox.sender_agent_id
+                      AND up.operation_id = outbox.operation_id
+                      AND (up.state <> 'complete' OR up.upload_id IS NULL)))"
+    );
     connection
-        .execute(
-            "UPDATE outbox
-             SET state = 'failed', result = 'queue_expired', uncertain_since = NULL,
-                 payload = NULL, staged_files = '[]',
-                 updated_at = ?1
-             WHERE state = 'queued'
-               AND expires_at IS NOT NULL
-               AND expires_at <= ?1
-               AND (may_have_arrived = 0
-                    OR EXISTS(
-                        SELECT 1 FROM upload_progress up
-                        WHERE up.channel_id = outbox.channel_id
-                          AND up.sender_agent_id = outbox.sender_agent_id
-                          AND up.operation_id = outbox.operation_id
-                          AND (up.state <> 'complete' OR up.upload_id IS NULL)))",
-            params![fail_now],
-        )
+        .execute(&fail_sql, rusqlite::params_from_iter(fail_params))
         .map_err(|_| journal_error())
 }
 

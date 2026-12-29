@@ -1855,16 +1855,17 @@ pub struct PurgeJobSummary {
 }
 
 /// The honest residual-retention report (F-041). Snapshots and off-host backups
-/// stay `unknown`; they are never claimed as erased.
+/// stay `unknown`; unobserved numeric counts stay `None` rather than `0`
+/// (3SM39-02).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResidualView {
-    pub live_rows: i64,
-    pub staged_bytes: i64,
-    pub payload_files: i64,
-    pub open_file_handles: i64,
-    pub held_backups: i64,
-    pub sqlite_free_pages: i64,
-    pub wal_bytes: i64,
+    pub live_rows: Option<i64>,
+    pub staged_bytes: Option<i64>,
+    pub payload_files: Option<i64>,
+    pub open_file_handles: Option<i64>,
+    pub held_backups: Option<i64>,
+    pub sqlite_free_pages: Option<i64>,
+    pub wal_bytes: Option<i64>,
     pub snapshots: String,
     pub off_host_backups: String,
 }
@@ -1874,21 +1875,19 @@ impl ResidualView {
         let Some(value) = value else {
             return Self::default();
         };
+        let opt_int = |key: &str| value.get(key).and_then(Value::as_i64);
         Self {
-            live_rows: int(value, "live_rows"),
-            staged_bytes: int(value, "staged_bytes"),
-            payload_files: int(value, "payload_files"),
-            open_file_handles: int(value, "open_file_handles"),
-            held_backups: value
-                .get("held_backups")
-                .and_then(|held| {
-                    held.get("count")
-                        .and_then(Value::as_i64)
-                        .or_else(|| held.as_i64())
-                })
-                .unwrap_or(0),
-            sqlite_free_pages: int(value, "sqlite_free_pages"),
-            wal_bytes: int(value, "wal_bytes"),
+            live_rows: opt_int("live_rows"),
+            staged_bytes: opt_int("staged_bytes"),
+            payload_files: opt_int("payload_files"),
+            open_file_handles: opt_int("open_file_handles"),
+            held_backups: value.get("held_backups").and_then(|held| {
+                held.get("count")
+                    .and_then(Value::as_i64)
+                    .or_else(|| held.as_i64())
+            }),
+            sqlite_free_pages: opt_int("sqlite_free_pages"),
+            wal_bytes: opt_int("wal_bytes"),
             snapshots: sanitize(
                 value
                     .get("snapshots")
@@ -2988,6 +2987,10 @@ pub struct LiveState {
     pub pending_join: Option<(String, String)>,
     /// The channel a departure preview and its confirmation are pinned to.
     pub departure_target: Option<(String, String, String)>,
+    /// The channel a coordination view (`Coordinator`, `Handover`, `Transfer`,
+    /// `Departure`) is pinned to so background snapshot shifts never retarget
+    /// reads or mutations to a sibling channel (WT39-01).
+    pub coord_target: Option<(String, String, String)>,
     /// The exact transfer scope sent for a preview, reused for the apply.
     pub pending_transfer: Option<PendingTransfer>,
     /// The successor the latest departure preview was asked for.
@@ -3635,15 +3638,17 @@ impl LiveState {
                 self.view == LiveView::Updates
             }
             OperatorAction::CoordinationRead { channel, profile } => {
+                let target = self.pinned_coord_target().or_else(|| {
+                    self.selected_remote()
+                        .map(|(ch, pr)| (String::new(), ch, pr))
+                });
                 matches!(
                     self.view,
                     LiveView::Coordinator
                         | LiveView::Handover
                         | LiveView::Transfer
                         | LiveView::Departure
-                ) && self
-                    .selected_remote()
-                    .is_some_and(|(name, owner)| name == *channel && owner == *profile)
+                ) && is_target(&target, channel, profile)
             }
             // Only the preview of what is asked for now, so the confirmation
             // cannot name one recipient and send to another.
@@ -3706,11 +3711,9 @@ impl LiveState {
                 operation_id,
             } => {
                 self.view == LiveView::Handover
+                    && is_target(&self.pinned_coord_target(), channel, profile)
                     && self
-                        .selected_remote()
-                        .is_some_and(|(name, owner)| name == *channel && owner == *profile)
-                    && self
-                        .coordination_block()
+                        .pinned_coordination_block()
                         .and_then(|block| block.last_transition.as_ref())
                         .is_some_and(|(operation, _)| operation == operation_id)
             }
@@ -4362,15 +4365,23 @@ impl LiveState {
     }
 
     fn schedule_coordination_read(&mut self) {
-        if let Some((channel, profile)) = self.selected_remote() {
+        if let Some((channel_id, channel, profile)) = self.pinned_coord_target()
+            && self.pinned_channel_error(&channel_id, &channel).is_none()
+        {
             self.coord_loading = true;
             self.pending_action = Some(OperatorAction::CoordinationRead { channel, profile });
         }
     }
 
     fn schedule_receipt_read(&mut self) {
+        let Some((channel_id, channel, profile)) = self.pinned_coord_target() else {
+            return;
+        };
+        if self.pinned_channel_error(&channel_id, &channel).is_some() {
+            return;
+        }
         let Some((operation_id, _)) = self
-            .coordination_block()
+            .pinned_coordination_block()
             .and_then(|block| block.last_transition.clone())
         else {
             return;
@@ -4382,9 +4393,6 @@ impl LiveState {
         {
             return;
         }
-        let Some((channel, profile)) = self.selected_remote() else {
-            return;
-        };
         self.pending_action = Some(OperatorAction::Receipt {
             channel,
             profile,
@@ -4447,6 +4455,41 @@ impl LiveState {
         self.selected_channel()?.coordination.as_ref()
     }
 
+    /// The pinned `(channel_id, channel_name, profile)` for coordination views
+    /// (`Coordinator`, `Handover`, `Transfer`, `Departure`), falling back to
+    /// `departure_target` or `self.coord` only when opened directly in tests
+    /// (WT39-01).
+    fn pinned_coord_target(&self) -> Option<(String, String, String)> {
+        if let Some(target) = self.coord_target.clone() {
+            return Some(target);
+        }
+        if self.view == LiveView::Departure
+            && let Some(target) = self.departure_target.clone()
+        {
+            return Some(target);
+        }
+        self.coord.as_ref().map(|coord| {
+            (
+                coord.channel_id.clone(),
+                coord.channel.clone(),
+                coord.profile.clone(),
+            )
+        })
+    }
+
+    /// Look up the snapshot coordination block for the pinned coordination view
+    /// channel rather than the mutable `selected_channel()` cursor (WT39-01).
+    fn pinned_coordination_block(&self) -> Option<&CoordBlockView> {
+        let (channel_id, _, _) = self.pinned_coord_target()?;
+        self.snapshot
+            .as_ref()?
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)?
+            .coordination
+            .as_ref()
+    }
+
     /// True when the view's coordination read is missing or older than 30 s.
     /// The daemon invalidates its cache on a catch-up change and the server
     /// refuses a superseded preview, so the operator must re-read before acting.
@@ -4457,13 +4500,23 @@ impl LiveState {
     }
 
     /// The mutation gate for a coordination action: the snapshot gate plus a
-    /// fresh coordination read for the selected channel.
+    /// fresh, pinned coordination read for the opened channel (WT39-01).
     pub fn coord_mutation_block(&self) -> Option<&'static str> {
         if let Some(reason) = self.mutation_block() {
             return Some(reason);
         }
+        if let Some((channel_id, channel, _)) = self.pinned_coord_target()
+            && let Some(reason) = self.pinned_channel_error(&channel_id, &channel)
+        {
+            return Some(reason);
+        }
         if self.coord_is_stale() {
             return Some("Coordination is stale · press R in the view to re-read before changing.");
+        }
+        if let Some(coord) = self.coord.as_ref()
+            && let Some(reason) = self.pinned_channel_error(&coord.channel_id, &coord.channel)
+        {
+            return Some(reason);
         }
         None
     }
@@ -4769,12 +4822,14 @@ impl LiveState {
                 self.transfer_target = 0;
                 self.coord_loading = true;
                 self.action_notice = None;
+                let channel_id = self
+                    .selected_channel()
+                    .map(|channel| channel.id.clone())
+                    .unwrap_or_default();
+                let target = (channel_id, channel.clone(), profile.clone());
+                self.coord_target = Some(target.clone());
                 if view == LiveView::Departure {
-                    let channel_id = self
-                        .selected_channel()
-                        .map(|channel| channel.id.clone())
-                        .unwrap_or_default();
-                    self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
+                    self.departure_target = Some(target);
                 }
                 // Departure needs this too: it lists who can take over.
                 KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
@@ -4801,6 +4856,7 @@ impl LiveState {
                 self.preview = None;
                 self.departure = None;
                 self.departure_target = None;
+                self.coord_target = None;
                 self.pending_transfer = None;
                 self.detach = None;
                 self.coord = None;
@@ -4943,9 +4999,13 @@ impl LiveState {
                 | LiveView::Handover
                 | LiveView::Transfer
                 | LiveView::Departure => {
-                    let Some((channel, profile)) = self.selected_remote() else {
+                    let Some((channel_id, channel, profile)) = self.pinned_coord_target() else {
                         return KeyAction::Continue;
                     };
+                    if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+                        self.set_action_notice(reason, true, false);
+                        return KeyAction::Continue;
+                    }
                     self.coord_loading = true;
                     KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
                 }
@@ -5030,19 +5090,29 @@ impl LiveState {
                 self.proposal_response("cancel")
             }
             KeyCode::Char('i') | KeyCode::Char('I') if self.view == LiveView::Handover => {
+                let Some((channel_id, channel, profile)) = self.pinned_coord_target() else {
+                    self.set_action_notice(
+                        "No transfer or departure receipt to read yet.",
+                        true,
+                        false,
+                    );
+                    return KeyAction::Continue;
+                };
+                if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+                    self.set_action_notice(reason, true, false);
+                    return KeyAction::Continue;
+                }
                 let operation = self
-                    .coordination_block()
+                    .pinned_coordination_block()
                     .and_then(|block| block.last_transition.clone())
                     .map(|(operation_id, _)| operation_id);
-                match (operation, self.selected_remote()) {
-                    (Some(operation_id), Some((channel, profile))) => {
-                        KeyAction::Submit(OperatorAction::Receipt {
-                            channel,
-                            profile,
-                            operation_id,
-                        })
-                    }
-                    _ => {
+                match operation {
+                    Some(operation_id) => KeyAction::Submit(OperatorAction::Receipt {
+                        channel,
+                        profile,
+                        operation_id,
+                    }),
+                    None => {
                         self.set_action_notice(
                             "No transfer or departure receipt to read yet.",
                             true,
@@ -5757,7 +5827,13 @@ impl LiveState {
         let Some((channel_id, channel, profile)) = self.departure_scope() else {
             return KeyAction::Continue;
         };
-        self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
+        if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
+        if self.departure_target.is_none() {
+            self.departure_target = Some((channel_id, channel.clone(), profile.clone()));
+        }
         let successor = self.selected_successor();
         self.departure_successor = successor.clone();
         self.coord_loading = true;
@@ -5769,16 +5845,10 @@ impl LiveState {
     }
 
     fn departure_scope(&self) -> Option<(String, String, String)> {
-        if let Some(coord) = self.coord.as_ref() {
-            return Some((
-                coord.channel_id.clone(),
-                coord.channel.clone(),
-                coord.profile.clone(),
-            ));
+        if let Some(target) = self.departure_target.clone() {
+            return Some(target);
         }
-        let channel = self.selected_channel()?;
-        let profile = channel.profile.clone()?;
-        Some((channel.id.clone(), channel.name.clone(), profile))
+        self.pinned_coord_target()
     }
 
     fn open_leave_confirm(&mut self, proposal_id: Option<String>) {
@@ -6061,13 +6131,25 @@ impl LiveState {
             .find(|channel| channel.id == channel_id)
         {
             None => Some("The selected channel is no longer available · reopen the view."),
-            Some(channel)
-                if channel.name != channel_name
-                    && !self.coord.as_ref().is_some_and(|coord| {
+            Some(channel) if channel.name != channel_name => {
+                // A confirmation opened from a server-returned coordination
+                // block may carry the server's channel name while the local
+                // binding uses a different local name. Allow that only when
+                // `coord_target` does not prove the local channel itself was
+                // renamed since the view opened (WT39-01).
+                let local_renamed = self
+                    .coord_target
+                    .as_ref()
+                    .is_some_and(|(id, local, _)| id == channel_id && channel.name != *local);
+                let same_coord = !local_renamed
+                    && self.coord.as_ref().is_some_and(|coord| {
                         coord.channel_id == channel_id && coord.channel == channel_name
-                    }) =>
-            {
-                Some("Channel identity changed · reopen the view.")
+                    });
+                if same_coord {
+                    None
+                } else {
+                    Some("Channel identity changed · reopen the view.")
+                }
             }
             Some(_) => None,
         }
@@ -11818,16 +11900,107 @@ mod tests {
         assert!(!lc_state.lifecycle_loading);
 
         let mut h_state = LiveState::default();
-        h_state.apply(snap_ab);
+        h_state.apply(snap_ab.clone());
         let _ = h_state.open_view(LiveView::History);
         h_state.history_loading = false;
         h_state.history_policy_loading = false;
-        h_state.apply(snap_b);
+        h_state.apply(snap_b.clone());
         let act_hr = h_state.handle_key(KeyCode::Char('r'));
         assert!(matches!(act_hr, KeyAction::Continue));
         assert!(!h_state.history_loading);
         let act_hs = h_state.handle_key(KeyCode::Char('s'));
         assert!(matches!(act_hs, KeyAction::Continue));
         assert!(!h_state.history_loading);
+
+        // WT39-01: Coordinator, Handover, Transfer, and Departure must stay
+        // pinned to the opened channel and refuse R, I, Enter (Departure), and
+        // E/X (Coordinator) when the pinned channel disappears or is renamed.
+        for view in [
+            LiveView::Coordinator,
+            LiveView::Handover,
+            LiveView::Transfer,
+            LiveView::Departure,
+        ] {
+            let mut c_state = LiveState::default();
+            c_state.apply(snap_ab.clone());
+            let _ = c_state.open_view(view);
+            c_state.coord_loading = false;
+            c_state.apply(snap_b.clone());
+            let act = c_state.handle_key(KeyCode::Char('r'));
+            assert_eq!(act, KeyAction::Continue, "R must refuse in {view:?}");
+            assert!(!c_state.coord_loading);
+        }
+
+        // Departure Enter with self.coord == None must never retarget beta or
+        // overwrite departure_target.
+        let mut dep_state = LiveState::default();
+        dep_state.apply(snap_ab.clone());
+        let _ = dep_state.open_view(LiveView::Departure);
+        dep_state.coord_loading = false;
+        dep_state.apply(snap_b.clone());
+        assert_eq!(dep_state.handle_key(KeyCode::Enter), KeyAction::Continue);
+        assert_eq!(
+            dep_state
+                .departure_target
+                .as_ref()
+                .map(|(id, name, _)| (id.as_str(), name.as_str())),
+            Some(("ch-a", "alpha"))
+        );
+
+        // Handover I must refuse when alpha disappeared (even if beta has a last_transition).
+        let mut ho_state = LiveState::default();
+        ho_state.apply(snap_ab.clone());
+        let _ = ho_state.open_view(LiveView::Handover);
+        ho_state.coord_loading = false;
+        ho_state.apply(snap_b);
+        assert_eq!(ho_state.handle_key(KeyCode::Char('i')), KeyAction::Continue);
+
+        // Coordinator E and X must refuse when alpha is renamed to alpha-old.
+        let snap_renamed = Snapshot::from_value(&json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "profiles": [{"profile_id": "p1", "name": "ops", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [make_channel("ch-a", "alpha-old")],
+            }
+        }))
+        .unwrap();
+        let mut coord_state = LiveState::default();
+        coord_state.apply(snap_ab);
+        let _ = coord_state.open_view(LiveView::Coordinator);
+        coord_state.coord_loading = false;
+        coord_state.coord = Some(CoordinationView {
+            channel_id: "ch-a".to_owned(),
+            channel: "alpha".to_owned(),
+            profile: "ops".to_owned(),
+            self_agent_id: None,
+            holder_agent_id: None,
+            holder_agent_name: None,
+            revision: 1,
+            self_request: 0,
+            lease_fencing: None,
+            lease_expires_at: None,
+            eligible: Vec::new(),
+            assignments: Vec::new(),
+            duties: Vec::new(),
+            proposals: Vec::new(),
+            receipts: Vec::new(),
+            uncertain_effects: Vec::new(),
+            omitted: OmittedView::default(),
+            can_request: true,
+            can_release: true,
+            can_grant: true,
+            can_accept: false,
+            fetched_at: Instant::now(),
+        });
+        coord_state.apply(snap_renamed);
+        assert_eq!(
+            coord_state.handle_key(KeyCode::Char('e')),
+            KeyAction::Continue
+        );
+        assert_eq!(
+            coord_state.handle_key(KeyCode::Char('x')),
+            KeyAction::Continue
+        );
     }
 }

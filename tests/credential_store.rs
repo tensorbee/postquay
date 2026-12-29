@@ -220,8 +220,7 @@ fn run_disposable_flow() {
         assert!(!text.contains("pqr_"));
         assert!(!text.contains("pqa_"));
     }
-    let refused_journal =
-        rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+    let refused_journal = support::server::open_db(home.path().join("journal.sqlite"));
     let stored: i64 = refused_journal
         .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))
         .expect("profile count");
@@ -270,7 +269,7 @@ fn run_disposable_flow() {
     );
     assert!(!secret.is_empty());
 
-    let journal = rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+    let journal = support::server::open_db(home.path().join("journal.sqlite"));
     let first_device_id: String = journal
         .query_row(
             "SELECT device_id FROM profiles WHERE name = 'engineering'",
@@ -379,7 +378,7 @@ fn run_disposable_flow() {
         "the refresh secret is deleted from the credential store"
     );
 
-    let journal = rusqlite::Connection::open(home.path().join("journal.sqlite")).expect("journal");
+    let journal = support::server::open_db(home.path().join("journal.sqlite"));
     let observed: String = journal
         .query_row(
             "SELECT observed_state FROM profiles WHERE name = 'engineering'",

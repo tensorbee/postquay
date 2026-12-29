@@ -289,7 +289,7 @@ fn cutover_export(node: &Node, channel: &str, out: &Path) -> (Value, Option<i32>
 }
 
 fn journal(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 /// A shared channel with the name of a local one, as when a team moves over.

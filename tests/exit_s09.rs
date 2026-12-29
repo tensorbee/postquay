@@ -170,7 +170,7 @@ fn home(name: &str) -> PathBuf {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -1291,8 +1291,7 @@ mod acceptance {
 
             // One `work_transferred` event for this work item; the channel
             // generation did not move.
-            let transferred: i64 = rusqlite::Connection::open(server.database())
-                .expect("server database")
+            let transferred: i64 = support::server::open_db(server.database())
                 .query_row(
                     "SELECT COUNT(*) FROM events
                      WHERE channel_id = ?1 AND kind = 'work_transferred'
@@ -1834,7 +1833,7 @@ mod acceptance {
                 );
             }
         }
-        let connection = rusqlite::Connection::open(server.database()).expect("server database");
+        let connection = support::server::open_db(server.database());
         let mut statement = connection
             .prepare("SELECT subject, body FROM messages")
             .expect("messages");

@@ -336,8 +336,7 @@ fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
     // The restored server serves no retired content and publishes the exact
     // retirement records to a reconnecting device.
     let database = restored_data.join("server.sqlite3");
-    let messages: i64 = rusqlite::Connection::open(&database)
-        .expect("open restored database")
+    let messages: i64 = support::server::open_db(&database)
         .query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
             rusqlite::params![channel_id],
@@ -345,8 +344,7 @@ fn a_restored_server_reports_a_lower_head_and_replays_reused_sequences_once() {
         )
         .expect("message count");
     assert_eq!(messages, 0, "the retired threads are gone");
-    let retirements: i64 = rusqlite::Connection::open(&database)
-        .expect("open restored database")
+    let retirements: i64 = support::server::open_db(&database)
         .query_row(
             "SELECT COUNT(*) FROM message_retirements WHERE channel_id = ?1",
             rusqlite::params![channel_id],

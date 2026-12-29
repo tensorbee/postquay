@@ -626,8 +626,7 @@ fn update_is_a_no_op_when_current_and_rollback_refuses_newer_writes() {
     );
 
     // Simulate a newer write after the update commit.
-    let connection =
-        rusqlite::Connection::open(state_dir(&directory).join("journal.sqlite")).expect("journal");
+    let connection = open_db(state_dir(&directory).join("journal.sqlite"));
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS update_write_probe (id INTEGER PRIMARY KEY, updated_at TEXT);
@@ -937,6 +936,47 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     stop_service(&directory, guard);
 }
 
+/// Kills and reaps a spawned child if a test unwinds before explicit cleanup.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child still present")
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0
+            .take()
+            .expect("child still present")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+struct SentinelFile(PathBuf);
+
+impl Drop for SentinelFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// `service start` can finish an interrupted update. The program that did so is
 /// the old one, and must hand over to the new one instead of serving.
 #[test]
@@ -949,6 +989,8 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     let pending = root.join("updates/pending.json");
     // Hold service.lock deterministically so the updater blocks in
     // stop_service_and_hold right after writing `verified` (TESTB37-004).
+    // `updater` is declared after `lock` so unwinding kills and reaps it
+    // before `service.lock` is released.
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -957,14 +999,16 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
         .open(state_dir(&directory).join("service.lock"))
         .expect("open service.lock");
     lock.try_lock().expect("hold service.lock");
-    let mut updater = Command::new(root.join("current/postquay"))
-        .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(&directory))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the updater");
+    let mut updater = ChildGuard::new(
+        Command::new(root.join("current/postquay"))
+            .args(["self", "update", "--yes", "--json"])
+            .env("POSTQUAY_HOME", state_dir(&directory))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the updater"),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let phase = fs::read(&pending)
@@ -975,14 +1019,13 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
             break;
         }
         assert!(
-            updater.try_wait().expect("try_wait").is_none(),
+            updater.as_mut().try_wait().expect("try_wait").is_none(),
             "updater exited before verified"
         );
         assert!(Instant::now() < deadline, "the update was never verified");
         sleep(Duration::from_millis(10));
     }
-    let _ = updater.kill();
-    let _ = updater.wait();
+    updater.kill_and_wait();
     drop(lock);
     let current = || fs::read_link(root.join("current")).expect("current link");
     assert_eq!(current(), PathBuf::from("releases/0.1.0"));
@@ -1127,22 +1170,23 @@ fn interrupt_an_update(directory: &Path) {
     fs::write(&slow, script).expect("write the slow release");
     set_executable(&slow);
     promote_011(&mirror, &key, &slow);
-    let mut updater = Command::new(root.join("current/postquay"))
-        .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(directory))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the updater");
+    let mut updater = ChildGuard::new(
+        Command::new(root.join("current/postquay"))
+            .args(["self", "update", "--yes", "--json"])
+            .env("POSTQUAY_HOME", state_dir(directory))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the updater"),
+    );
     let pending = root.join("updates/pending.json");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !fs::read_to_string(&pending).is_ok_and(|text| text.contains("\"phase\":\"replaced\"")) {
         assert!(Instant::now() < deadline, "the program was never replaced");
         sleep(Duration::from_millis(5));
     }
-    let _ = updater.kill();
-    let _ = updater.wait();
+    updater.kill_and_wait();
     // A process it was just starting has the lock until it runs its program.
     let lock = fs::File::open(root.join("updates/update.lock")).expect("lock");
     while lock.try_lock().is_err() {
@@ -1444,6 +1488,9 @@ fn a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback() {
     ensure_journal(&directory);
     let doctor_started = directory.join("doctor-started");
     let doctor_go = directory.join("doctor-go");
+    let doctor_alive = directory.join("doctor-alive");
+    fs::write(&doctor_alive, "alive").expect("write doctor sentinel");
+    let _sentinel = SentinelFile(doctor_alive.clone());
     let broken = directory.join("broken-postquay");
     let script = format!(
         "#!/bin/sh\n\
@@ -1453,29 +1500,34 @@ fn a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback() {
          fi\n\
          if [ \"$1\" = \"doctor\" ]; then\n\
            touch '{started}'\n\
-           while [ ! -f '{go}' ]; do\n\
+           i=0\n\
+           while [ ! -f '{go}' ] && [ -f '{alive}' ] && [ \"$i\" -lt 1500 ]; do\n\
              sleep 0.02\n\
+             i=$((i + 1))\n\
            done\n\
            exit 1\n\
          fi\n\
          exit 1\n",
         started = doctor_started.display(),
         go = doctor_go.display(),
+        alive = doctor_alive.display(),
     );
     fs::write(&broken, script).expect("write broken release");
     set_executable(&broken);
     promote_011(&mirror, &key, &broken);
 
-    let child = Command::new(install_root(&directory).join("current/postquay"))
-        .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(&directory))
-        .env("HOME", &*directory)
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn self update");
+    let child = ChildGuard::new(
+        Command::new(install_root(&directory).join("current/postquay"))
+            .args(["self", "update", "--yes", "--json"])
+            .env("POSTQUAY_HOME", state_dir(&directory))
+            .env("HOME", &*directory)
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn self update"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while !doctor_started.exists() {
@@ -1583,4 +1635,13 @@ fn non_tty_self_update_and_rollback_emit_clean_json_and_check_sanitizes_notes() 
             )
         });
     assert_eq!(rollback_json["error"]["code"], "confirmation_required");
+}
+
+#[allow(dead_code)]
+fn open_db(path: impl AsRef<std::path::Path>) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(path).expect("open database");
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .expect("set busy timeout");
+    connection
 }

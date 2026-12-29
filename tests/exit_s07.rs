@@ -122,7 +122,7 @@ fn private_dir(path: &Path) {
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
-    rusqlite::Connection::open(home.join("journal.sqlite")).expect("journal")
+    support::server::open_db(home.join("journal.sqlite"))
 }
 
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
@@ -372,8 +372,7 @@ mod acceptance {
         let (status, _stderr, directory) = server.stop_keep_directory();
         assert_eq!(status.and_then(|status| status.code()), Some(0));
         {
-            let connection = rusqlite::Connection::open(directory.path().join("server.sqlite3"))
-                .expect("database");
+            let connection = support::server::open_db(directory.path().join("server.sqlite3"));
             edit(&connection);
         }
         let config = directory.path().join("server.toml");
@@ -695,7 +694,7 @@ mod acceptance {
             restored_server.readiness
         );
         let database = restored_data.join("server.sqlite3");
-        let connection = rusqlite::Connection::open(&database).expect("restored database");
+        let connection = support::server::open_db(&database);
         let count = |sql: &str| -> i64 {
             connection
                 .query_row(sql, [], |row| row.get(0))
@@ -1046,7 +1045,7 @@ mod acceptance {
         );
 
         // The live server has no stale content and no old channel.
-        let live = rusqlite::Connection::open(server.database()).expect("live database");
+        let live = support::server::open_db(server.database());
         let stale_rows: i64 = live
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE body = ?1",

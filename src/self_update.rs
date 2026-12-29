@@ -2236,9 +2236,15 @@ fn abort_rollback(
 ) -> Result<(), ErrorBody> {
     let record = read_install_record(root)?;
     let state = read_update_state(root, &record)?;
-    if active_release(root).as_deref() != Some(pending.from_version.as_str()) {
-        let held =
-            stop_service_and_hold(state_dir).map_err(|_| still_running(&pending.to_version))?;
+    if active_release(root).as_deref() == Some(pending.to_version.as_str()) {
+        // When `spawn_service` is false, `service::run_foreground` already
+        // exclusively holds `service.lock`; calling `stop_service_and_hold`
+        // would self-deadlock for STOP_TIMEOUT (C39-OPS-001).
+        let held = if spawn_service {
+            stop_service_and_hold(state_dir).map_err(|_| still_running(&pending.to_version))?
+        } else {
+            None
+        };
         let restored = restore_current(root, &pending.from_version);
         drop(held);
         restored?;
@@ -2335,6 +2341,24 @@ fn record_release(root: &Path, state: &UpdateState) -> Result<(), ErrorBody> {
 /// Why an interrupted update must not go on, if there is a reason. The release
 /// in use stays then, and the service starts with it.
 fn cannot_resume(root: &Path, pending: &PendingUpdate) -> Option<&'static str> {
+    if pending.phase == PHASE_ROLLBACK_ABORTING
+        || (pending.phase == PHASE_REQUESTED && pending.prior_service_state != "unknown")
+    {
+        let active = active_release(root)?;
+        if active != pending.from_version && active != pending.to_version {
+            return Some("another release is in use now");
+        }
+        if pending.phase == PHASE_ROLLBACK_ABORTING
+            && !root
+                .join("releases")
+                .join(&pending.from_version)
+                .join(BIN_NAME)
+                .is_file()
+        {
+            return Some("another release is in use now");
+        }
+        return None;
+    }
     let replaced = match pending.phase.as_str() {
         PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN => false,
         PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED => true,
@@ -3176,13 +3200,10 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             pending.phase = PHASE_ROLLBACK_ABORTING.to_owned();
             pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
             let _ = write_pending(&root, &pending);
-            // Best effort: keep the current release active again.
-            let held = stop_service_and_hold(&state_dir).map_err(|_| {
-                if prior_state == "running" {
-                    let _ = service::resume();
-                }
-                still_running(&previous)
-            })?;
+            // Best effort: keep the current release active again. Never call
+            // `service::resume()` on the unhealthy rollback target if it fails
+            // to stop (C39-OPS-003, matching C37-OPS-003).
+            let held = stop_service_and_hold(&state_dir).map_err(|_| still_running(&previous))?;
             if let Err(restore_err) = restore_current(&root, &state.current_version) {
                 drop(held);
                 return Err(ErrorBody::rollback_failed().with_details(json!({
@@ -5274,8 +5295,12 @@ mod tests {
         };
         write_update_state(&root, &state).unwrap();
 
-        // Case 1 (C38-OPS-001): pending.json is PHASE_ROLLBACK_ABORTING with
-        // `current -> releases/0.1.0` (e.g. restore_current failed during rollback).
+        // Case 1 (C38-OPS-001 + C39-OPS-001): pending.json is PHASE_ROLLBACK_ABORTING
+        // with `current -> releases/0.1.0` while `service.lock` is ALREADY held
+        // (matching `service::run_foreground` -> `recover_pending_before_start`
+        // with `spawn_service = false`). Must restore 0.1.1 immediately without
+        // self-deadlocking for 30 s against `service.lock`.
+        let _service_lock = crate::ipc::acquire_lock(&state_dir).expect("hold service.lock");
         std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).unwrap();
         let pending = PendingUpdate {
             phase: PHASE_ROLLBACK_ABORTING.to_owned(),
@@ -5300,15 +5325,20 @@ mod tests {
         write_pending(&root, &pending).unwrap();
         // cut_off_rollback must NOT treat an aborting rollback as completed.
         assert_eq!(cut_off_rollback(&root).unwrap(), None);
+        let started = std::time::Instant::now();
         recover_pending_steps(&root, &state_dir, false).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "abort_rollback must not wait on service.lock when spawn_service=false"
+        );
         assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
         assert!(records_match_version(&root, "0.1.1"));
         assert!(!root.join(UPDATE_PENDING).exists());
 
-        // Case 2 (C38-OPS-001): even if write_pending(PHASE_ROLLBACK_ABORTING)
+        // Case 2 (C38-OPS-001 + C39-OPS-001): even if write_pending(PHASE_ROLLBACK_ABORTING)
         // also failed (leaving PHASE_REQUESTED) with `current -> releases/0.1.0`
         // (unhealthy), finish_rollback checks health before blessing 0.1.0 and
-        // restores 0.1.1 instead.
+        // restores 0.1.1 instead without self-deadlocking on `service.lock`.
         fs::remove_file(root.join("current")).unwrap();
         std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).unwrap();
         let mut requested = pending;
@@ -5327,7 +5357,7 @@ mod tests {
         // Case 3 (C38-OPS-001): if install.json and updates/state.json were
         // inverted while `current -> releases/0.1.1`, records_match_version
         // returns false and abort_rollback reconciles both records to 0.1.1.
-        let mut inverted = state;
+        let mut inverted = state.clone();
         inverted.current_version = "0.1.0".to_owned();
         inverted.previous_version = Some("0.1.1".to_owned());
         record_release(&root, &inverted).unwrap();
@@ -5338,6 +5368,32 @@ mod tests {
         recover_pending_steps(&root, &state_dir, false).unwrap();
         assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
         assert!(records_match_version(&root, "0.1.1"));
+
+        // Case 4 (C39-OPS-002): if `install.sh` installed a newer release 0.1.2
+        // while a stale PHASE_ROLLBACK_ABORTING (0.1.1 -> 0.1.0) remained,
+        // `cannot_resume` abandons the stale journal and preserves 0.1.2.
+        fs::create_dir_all(root.join("releases/0.1.2")).unwrap();
+        let bin_012 = root.join("releases/0.1.2").join(BIN_NAME);
+        fs::write(&bin_012, "#!/bin/sh\necho postquay 0.1.2\n").unwrap();
+        fs::set_permissions(&bin_012, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(root.join("current")).unwrap();
+        std::os::unix::fs::symlink("releases/0.1.2", root.join("current")).unwrap();
+        let mut installed_012 = state;
+        installed_012.current_version = "0.1.2".to_owned();
+        installed_012.current_seq = 3;
+        installed_012.last_release_seq = 3;
+        installed_012.previous_version = Some("0.1.1".to_owned());
+        installed_012.previous_seq = 2;
+        record_release(&root, &installed_012).unwrap();
+        write_pending(&root, &aborting).unwrap();
+        assert!(cannot_resume(&root, &aborting).is_some());
+        recover_pending_steps(&root, &state_dir, false).unwrap();
+        assert_eq!(active_release(&root).as_deref(), Some("0.1.2"));
+        assert!(records_match_version(&root, "0.1.2"));
+        assert_eq!(
+            read_pending(&root).unwrap().map(|p| p.phase),
+            Some(PHASE_FAILED.to_owned())
+        );
     }
 
     #[cfg(unix)]
