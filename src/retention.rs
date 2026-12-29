@@ -24,7 +24,7 @@
 
 use crate::domain::ErrorBody;
 use crate::threads::{self, QUESTION, ThreadMessage, ThreadState};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -775,11 +775,11 @@ fn local_preview_inner(
         Ok(())
     };
     collect_parent(
-        "SELECT payload FROM outbox WHERE channel_id = ?1 AND state = 'queued'",
+        "SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
         &mut facts.queued_work,
     )?;
     collect_parent(
-        "SELECT payload FROM outbox WHERE channel_id = ?1 AND state = 'uncertain'",
+        "SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'uncertain'",
         &mut facts.uncertain_work,
     )?;
     collect_parent(
@@ -1206,16 +1206,18 @@ pub fn local_policy_set(
     let next_due_at = crate::server::events::rfc3339_utc(
         now + Duration::from_secs(if enabled { interval_seconds } else { 0 }),
     );
-    let existing: Option<i64> = connection
+    // The existence check, upsert, and audit record share one transaction, and
+    // any SQLite read error fails closed as `journal_error` (LC38B-001).
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| journal_error())?;
+    let existing: Option<i64> = transaction
         .query_row(
             "SELECT enabled FROM retention_policies WHERE channel_id = ?1",
             params![channel_id],
             |row| row.get(0),
         )
-        .ok();
-    // The change and its record are stored together or not at all.
-    let transaction = connection
-        .unchecked_transaction()
+        .optional()
         .map_err(|_| journal_error())?;
     transaction
         .execute(
@@ -1318,7 +1320,8 @@ pub fn local_policy_status(
                 ))
             },
         )
-        .ok();
+        .optional()
+        .map_err(|_| journal_error())?;
     let (
         enabled,
         older_than,
@@ -3576,6 +3579,61 @@ mod tests {
             reasons.get("recent_activity").copied(),
             Some(1),
             "fractional-second message after whole-second cutoff must be excluded: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn local_policy_status_and_set_fail_closed_on_sqlite_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = crate::journal::Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        let connection = journal.connection();
+        let ch = uuid::Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, name, created_at, updated_at)
+                 VALUES (?1, 'pol', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&ch],
+            )
+            .unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+        // Enable then update: verifies `policy_enable` then `policy_update` audit classification.
+        local_policy_set(connection, &ch, true, 86_400, 3_600, 100, 1_000_000, now).unwrap();
+        local_policy_set(connection, &ch, true, 172_800, 3_600, 100, 1_000_000, now).unwrap();
+        let actions: Vec<String> = connection
+            .prepare("SELECT action FROM retention_policy_audit ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(actions, vec!["policy_enable", "policy_update"]);
+
+        // Drop retention_policies to force a SQLite read error: both status and
+        // set must fail closed with `journal_error` rather than returning
+        // fabricated defaults (LC38B-001).
+        connection
+            .execute_batch("DROP TABLE retention_policies;")
+            .unwrap();
+        let status_err = local_policy_status(connection, &ch, now).unwrap_err();
+        assert_eq!(status_err.code, "journal_error");
+        let set_err = local_policy_set(connection, &ch, true, 86_400, 3_600, 100, 1_000_000, now)
+            .unwrap_err();
+        assert_eq!(set_err.code, "journal_error");
+
+        // ARCH38-002: local_preview_inner's outbox queries use outbox_due via +channel_id.
+        let plan: Vec<String> = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT payload FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
+            )
+            .unwrap()
+            .query_map(params![&ch], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.join(" | ").contains("USING INDEX outbox_due"),
+            "expected outbox_due index: {plan:?}"
         );
     }
 }

@@ -40,10 +40,11 @@ fn parse_preview(value: &Value, channel_id: String) -> Result<HistoryPreviewInpu
     if scope != "server" {
         return Err(AuthError::InvalidPayload);
     }
-    let before = object
-        .get("before")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let before = match object.get("before") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(AuthError::InvalidPayload),
+    };
     let older_than_seconds = object
         .get("older_than_seconds")
         .map(|value| value.as_u64().ok_or(AuthError::InvalidPayload))
@@ -434,5 +435,31 @@ pub async fn cancel(
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => AuthError::Internal.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_preview_rejects_non_string_before_values() {
+        let ch = uuid::Uuid::new_v4().to_string();
+        for body in [
+            json!({"scope": "server", "before": 123, "older_than_seconds": 86400}),
+            json!({"scope": "server", "before": true, "older_than_seconds": 86400}),
+            json!({"scope": "server", "before": null, "older_than_seconds": 86400}),
+        ] {
+            assert_eq!(
+                parse_preview(&body, ch.clone()).unwrap_err(),
+                AuthError::InvalidPayload,
+                "{body}"
+            );
+        }
+        let ok = parse_preview(&json!({"scope": "server", "older_than_seconds": 86400}), ch)
+            .expect("valid preview");
+        assert_eq!(ok.before, None);
+        assert_eq!(ok.older_than_seconds, Some(86400));
     }
 }

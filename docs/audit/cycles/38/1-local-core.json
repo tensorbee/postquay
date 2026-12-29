@@ -1,0 +1,143 @@
+{
+  "summary": "Independent read-only audit of src/messages.rs (non-test code, lines 1-4605, plus cycle 36-37 regression tests at lines 7560-7701) and src/service.rs (lines 1-4225) at snapshot commit b439a02. Earlier fixes LC37-01, LC36D-03, LC37-04, LC37-05, LC37B-001 (startup orphan cache sweep), and ARCH37-005 (count_may_have_arrived) are verified sound. Three genuine issues remain: an incomplete fix of LC37-03 where three fallible local SQLite startup reads (start_legacy_adapters, claims::active_leases, claims::uncertain_effects) still run after readiness, manual_stop clearing, and worker launches (P3); a whole-second boundary race in messages::expire_queued that can mark a may_have_arrived = 1 queued row as failed/queue_expired instead of uncertain (P3); and silent journal error swallowing plus stale Context retention in PendingAttach::poll when retrying a settled remote attachment send (P4). No P0-P2 release blockers were found in this slice.",
+  "findings": [
+    {
+      "id": "LC38-01",
+      "title": "LC37-03 incomplete: run_daemon and daemon_loop still run three fallible SQLite startup reads after IPC bind, manual_stop clear, print_ready, and worker launch",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:591 (run_daemon), src/service.rs:747-748 (daemon_loop)",
+      "evidence": "LC37-03 moved several at_start(...) crash-recovery checks ahead of AcceptLoop::start (src/service.rs:478), lifecycle.set_manual_stop(false) (src/service.rs:479), print_ready(...) (src/service.rs:483), and background worker job submissions (src/service.rs:497-578). However, three fallible local SQLite startup reads wrapped in at_start(...)? still execute afterward: (1) src/service.rs:591 runs at_start(start_legacy_adapters(&journal, &legacy_runtime, &spool))? — which calls legacy::adapter::all_attachments and StartRequest::if_running (pure SQLite reads on legacy_attachments/channels/memberships) — and early-returns with ?, bypassing lines 614-620 (calls_not_begun(&connection_rx) and ANSWERING.finish(LAST_ANSWERS)); (2) src/service.rs:747 runs let mut renewals_due = at_start(crate::claims::active_leases(journal.connection()))?; and (3) src/service.rs:748 runs let mut effects_due = at_start(crate::claims::uncertain_effects(journal.connection()))?; at the top of daemon_loop after legacy adapters and workers are already active. No regression test for LC37-03 covers run_daemon startup failure ordering.",
+      "reproduction": "1. Persist manual_stop = true in the state directory and create a journal where the legacy_attachments, leases, or effect_intents table is unreadable or dropped (or returns a SQLite error during startup). 2. Call run_daemon(..., explicit_start = true, ..., announce = true). 3. Observe that AcceptLoop::start binds the IPC socket, lifecycle.set_manual_stop(false) clears manual_stop on disk, print_ready writes the {\"state\":\"running\"} envelope to stdout, and background worker jobs are submitted before line 591 or lines 747-748 fail with ServiceError::Protocol(\"start failed: journal_error\"). If a client connects immediately after seeing the ready line and line 591 fails, its connection is dropped without a structured service_unavailable response.",
+      "root_cause": "The LC37-03 refactor relocated startup queries inside run_daemon lines 418-460 ahead of AcceptLoop::start, but left start_legacy_adapters (line 591) and the two claims queries at the top of daemon_loop (lines 747-748) after readiness and worker startup.",
+      "impact": "On a corrupt/unreadable legacy_attachments, leases, or effect_intents table or transient startup SQLite failure, an explicit start clears the operator's durable manual_stop preference on disk, advertises readiness to supervisors/callers, launches background network workers, and then aborts startup. A failure at line 591 additionally skips calls_not_begun/ANSWERING.finish, abruptly closing any newly accepted IPC calls instead of returning service_unavailable.",
+      "recommendation": "Move claims::active_leases and claims::uncertain_effects into run_daemon ahead of AcceptLoop::start (lines 418-460) and pass renewals_due and effects_due into daemon_loop. Split start_legacy_adapters so its fallible SQLite read (collecting running StartRequests via all_attachments and StartRequest::if_running) executes via at_start(...) before AcceptLoop::start, and only dispatch the already-collected requests to legacy_runtime once readiness/runtime startup proceeds (or ensure any post-AcceptLoop failure routes through the shared shutdown block at lines 614-621).",
+      "tradeoffs": "Minimal: adds two Vec parameters to daemon_loop and separates pure SQLite collection from legacy_runtime.start_channel dispatch, preserving non-blocking startup while guaranteeing atomic pre-readiness validation.",
+      "verification": "Add a unit test invoking run_daemon with manual_stop = true and an unreadable/dropped leases, effect_intents, or legacy_attachments table; assert run_daemon returns Err, manual_stop remains true on disk, and no worker job is submitted.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38-02",
+      "title": "messages::expire_queued evaluates SQLite 'now' separately across two UPDATE statements, allowing a may_have_arrived row to be failed as queue_expired at a second boundary",
+      "category": "Messaging integrity and durability",
+      "location": "src/messages.rs:1774-1804 (expire_queued)",
+      "evidence": "expire_queued executes two separate UPDATE statements without a shared timestamp or complementary guard. Statement 1 (src/messages.rs:1777-1790) promotes rows with state = 'queued' AND may_have_arrived = 1 AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AND NOT EXISTS(<incomplete upload_progress>) to state = 'uncertain'. Statement 2 (src/messages.rs:1794-1802) independently calls strftime('%Y-%m-%dT%H:%M:%SZ', 'now') and executes WHERE state = 'queued' AND expires_at IS NOT NULL AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now') with no may_have_arrived = 0 guard, setting state = 'failed', result = 'queue_expired', payload = NULL, staged_files = '[]'.",
+      "reproduction": "1. Stage a consented remote send (allow_queue = 1) with expires_at = T (e.g., 2026-12-29T15:00:00Z) and no incomplete upload_progress rows. 2. Restart the daemon (doubt_queued sets may_have_arrived = 1) or hit an unanswered queue pass (doubt_operation sets may_have_arrived = 1). 3. Invoke messages::expire_queued just before second T (e.g., T - 0.1 ms) so Statement 1 evaluates strftime(..., 'now') as T - 1s (expires_at <= T - 1s is false; row remains 'queued') while Statement 2 runs after the clock ticks to T (expires_at <= T is true). 4. Statement 2 overwrites the row to state = 'failed', result = 'queue_expired', payload = NULL, staged_files = '[]' instead of 'uncertain'.",
+      "root_cause": "Statement 2 relies on Statement 1 having already promoted all eligible may_have_arrived = 1 rows, but both statements independently sample SQLite's whole-second wall clock ('now') and Statement 2 omits the negated may_have_arrived/upload_progress predicate.",
+      "impact": "Directly violates the documented contract of expire_queued ('One that may have arrived becomes uncertain instead: the next queue pass asks for its receipt and does not send it again'). Once falsely marked state = 'failed', reconciliation_entries skips the row permanently and settled_upload_operations reclaims its upload_progress and spool files; if the server actually committed the message, the sender's local receipt permanently reports failed/queue_expired for a delivered message.",
+      "recommendation": "Capture a single UTC timestamp once (e.g. let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now()); or SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) and bind it as ?1 in both statements, and add the complementary guard AND (may_have_arrived = 0 OR EXISTS(<incomplete upload_progress>)) to Statement 2 (or express both transitions in a single UPDATE statement).",
+      "tradeoffs": "None. Binding a single timestamp and guarding Statement 2 is strictly safer, avoids a redundant clock call, and keeps the exact same schema and return value.",
+      "verification": "Extract expire_queued_at(connection, now) (or test with a single shared timestamp helper) and add a unit test proving that an expired row with may_have_arrived = 1 and complete/absent upload_progress always transitions to state = 'uncertain' and can never be failed by the second statement even if a different timestamp is passed.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38-03",
+      "title": "PendingAttach::poll swallows journal errors on retried settled remote sends, reporting state='uploading' with 0/0 bytes, and discards refreshed Context",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:4047-4052, src/service.rs:4103-4165 (PendingAttach::poll)",
+      "evidence": "After messages::send_remote_with_attachments / reply_remote_with_attachments succeeds in PendingAttach::poll (src/service.rs:4061-4076), lines 4103-4125 query SELECT state FROM outbox with .ok() (collapsing Err into None) and check if matches!(settled.as_deref(), Some(\"accepted\" | \"failed\" | \"uncertain\")) && let Ok(receipt) = receipt_of_send(...). If SELECT state fails or if settled is accepted/failed/uncertain and receipt_of_send returns Err(error) (for example, a transient SQLite failure or unreadable messages table during receipt_for_owner's LEFT JOIN messages), execution falls through to lines 4134-4165, reads upload_progress_rows (which returns Ok(vec![]) for an already-settled operation whose progress was cleared), returns Envelope::success with uploading_json ({\"state\":\"uploading\",\"upload\":{\"offset\":0,\"size\":0}}), and enqueues a PendingUpload with empty entries. Separately, lines 4047-4052 call bindings::validate_session_context(journal.connection(), &self.grant, action) and discard the returned Ok(Context), continuing to pass the pre-copy self.context (which can have a stale agent name, channel name, or connection state if renamed during the async FilePool copy).",
+      "reproduction": "1. Stage and settle a remote attachment send with operation_id O (outbox.state = 'accepted', upload_progress rows cleared). 2. Replay the same send --attach with operation_id O while receipt_of_send fails on the messages table (or SELECT state FROM outbox fails with a transient journal error) while upload_progress remains readable. 3. PendingAttach::poll returns ok: true with state: \"uploading\" and upload: {offset: 0, size: 0} instead of journal_error. For the stale context path: rename the sending agent while FilePool is copying attachments; PendingAttach::poll checks recipient == self.context.agent and builds the response context from the pre-rename Context.",
+      "root_cause": "Using .ok() on SELECT state FROM outbox and && let Ok(receipt) on receipt_of_send treats journal read failures identically to 'row is still queued', and ignoring the Ok(context) return value of validate_session_context leaves self.context unrefreshed.",
+      "impact": "On a journal error during receipt lookup of a replayed settled attachment send, the daemon returns a false-positive ok: true uploading response with 0/0 bytes and schedules an empty PendingUpload instead of failing closed with journal_error. During a concurrent rename while copying, the response context and self-send check use stale pre-copy names.",
+      "recommendation": "Propagate journal errors from SELECT state FROM outbox and from receipt_of_send via self.fail(journal, files, spool_dir, error); return true (matching lines 4141-4144 for upload_progress_rows). Assign self.context = fresh_context from bindings::validate_session_context at line 4047 (preserving self.attribution as the grant-time snapshot).",
+      "tradeoffs": "None; fail-closed error handling is strictly clearer and matches the adjacent upload_progress_rows error branch.",
+      "verification": "Add a unit test in service::tests where a settled remote attachment send is replayed while receipt_for_owner fails (e.g., messages table unreadable) and assert PendingAttach::poll fails with journal_error rather than returning state='uploading' with 0/0 bytes; also assert self.context reflects a rename performed between inspect and commit.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-transaction local publishing (messages::publish) and remote staging (messages::stage_remote) preserve strict idempotency via cryptographic payload/manifest/lease/evidence digests and global operation_id uniqueness across outbox, held_drafts, and sync_quarantine.",
+    "messages::inbox and messages::thread implement cursor validation bound to (channel_id, agent_id), regression detection via cursor_of_a_lost_time, and deterministic ONLY_HERE ordering for unsequenced rows.",
+    "PendingAttach carefully bounds concurrent inspection/copy work on FilePool, waits for in-flight copies before releasing spool reservations on partial submission failures, and re-validates session, binding, and pause state before committing.",
+    "IPC concurrency isolation (AcceptLoop + Attendants + Seat + Room::left) cleanly separates slow client I/O from the single journal-writer daemon loop and reserves interactive command slots away from background profile work.",
+    "Cycle 36-37 fixes in messages.rs (LC37-01, LC36D-03, LC37-04, LC37-05, ARCH37-005) and run_daemon startup orphan cache cleanup (LC37B-001) are cleanly implemented."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "full",
+      "note": "Read non-test code in full (lines 1-4605) plus regression tests at lines 7560-7701. Remaining unit test lines 4606-7559 were not read."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned slice lines 1-4225 in full. Followed specific calls outside 1-4225 only to verify callers/callees: lines 4742-4865 (PendingUpload::from_operation/poll), 5620-5660 (PendingUpload::hold/fail), 5827-5871 (add_upload/note_upload_end), 6635-6715 (may_be_deferred/needs_a_remote_slot), 7092-7114 (queue_discard), 9625-9680 (start_legacy_adapters), 14015-14045 (queue_resubmit), 17371-17420 (Resubmit resolve_deferred), 19837-19881 (receipt_of_send), 22015-22120 (apply_queue_outcomes/hold_refused/barrier_body), 22495-22539 (uploading_json). Rest of src/service.rs (4226-37997) left to other passes."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "skimmed",
+      "note": "Followed calls only: lines 895-955 (mark_purged), 1136-1200 (Context), and 1264-1328 (validate_session_context)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "skimmed",
+      "note": "Followed Drop/shutdown behavior only: lines 1075-1095 (WorkerHandle::drop) and 1345-1370 (WorkerRegistry::stop/stop_all)."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "skimmed",
+      "note": "Followed start_legacy_adapters call only: lines 342-381 (StartRequest::if_running) and 2677-2716 (all_attachments)."
+    },
+    {
+      "module": "LC37-01",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2080-2106 (mark_archived_in_transaction preserves purged, detached, and membership_revoked observed_state and last_error). Regression test mark_archived_in_transaction_preserves_purged_detached_and_revoked (src/messages.rs:7618-7658) exercises all three states and would fail without the fix."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:2342-2359 (mark_membership_revoked excludes observed_state = 'purged' and preserves 'detached' when detached_at IS NOT NULL). Regression test mark_membership_revoked_preserves_detached_and_purged_observed_state (src/messages.rs:7565-7615) tests both states and would fail without the fix. (bindings::set_observed_lifecycle is outside this pass's assigned files.)"
+    },
+    {
+      "module": "LC37-03",
+      "depth": "full",
+      "note": "Incomplete fix — reported as LC38-01. Most startup crash-recovery queries moved to src/service.rs:418-460 before AcceptLoop::start/set_manual_stop(false)/print_ready, but at_start(start_legacy_adapters(...))? (src/service.rs:591) and at_start(claims::active_leases/uncertain_effects)? (src/service.rs:747-748) still run after readiness and worker launch, and line 591 bypasses calls_not_begun/ANSWERING.finish. No regression test covers run_daemon startup failure ordering."
+    },
+    {
+      "module": "LC37-04",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:116 (prepare_send), 226 (prepare_reply), 324 (resolve), 466/473 (send_remote_with_attachments), 572 (reply_remote_with_attachments), and 614/621 (resolve_remote): all validate allow_queue via optional_bool and reject non-boolean values with invalid_payload. Regression test at src/messages.rs:7661-7677 verifies rejection of \"yes\"."
+    },
+    {
+      "module": "LC37-05",
+      "depth": "full",
+      "note": "Verified fixed in src/messages.rs:4165-4169 (THREAD_MESSAGES ORDER BY m.event_sequence IS NULL, m.event_sequence, m.rowid), matching thread() ordering. Regression test at src/messages.rs:7698-7699 checks THREAD_MESSAGES.contains(\"m.rowid\")."
+    },
+    {
+      "module": "LC37B-001",
+      "depth": "partial",
+      "note": "Verified fixed for our slice in src/service.rs:402-404: run_daemon unlinks orphan_cache_files synchronously with std::fs::remove_file(&path) before AcceptLoop::start and before any request is served, preventing async FilePool::remove races on deterministic cache paths. (bindings::detach is outside this pass's assigned files.)"
+    },
+    {
+      "module": "SC37-002",
+      "depth": "partial",
+      "note": "Duplicate of LC37B-001; startup orphan_cache_files synchronous unlink verified in src/service.rs:402-404."
+    },
+    {
+      "module": "ARCH37-005",
+      "depth": "partial",
+      "note": "Verified fixed for our slice in src/messages.rs:2829-2839: count_may_have_arrived uses WHERE +channel_id = ?1 AND state IN ('queued','uncertain'), and regression test at src/messages.rs:7679-7696 verifies EXPLAIN QUERY PLAN selects USING INDEX outbox_due. (bindings::discard_pending_rows and export_pending are outside this pass's assigned files.)"
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/messages.rs (lines 1-4605, 7560-7701) and src/service.rs (lines 1-4225 plus cross-module call targets).",
+    "Read-only cross-reference against review-context/findings.md, review-context/evidence.md, and targeted searches in review-context/changes.diff.",
+    "JSON syntax and schema validation of /private/tmp/claude-501/s/619143845653/scratchpad/rev/claude/c38-1-local-core.json against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit boundaries, no builds, unit/integration tests, cargo clippy, runtime benchmarks, or live process/IPC/SQLite executions were run; all findings are from static source inspection of snapshot b439a02.",
+    "Scope was restricted to src/messages.rs (non-test code) and src/service.rs lines 1-4225; remaining local-core files and src/service.rs lines 4226-37997 are reviewed by sibling passes."
+  ],
+  "release_blockers": []
+}

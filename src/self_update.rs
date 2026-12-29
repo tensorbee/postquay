@@ -1190,6 +1190,7 @@ pub const PHASE_SERVICE_STARTED: &str = "service_started";
 pub const PHASE_HEALTH_CHECKED: &str = "health_checked";
 pub const PHASE_COMMITTED: &str = "committed";
 pub const PHASE_ROLLED_BACK: &str = "rolled_back";
+pub const PHASE_ROLLBACK_ABORTING: &str = "rollback_aborting";
 pub const PHASE_FAILED: &str = "failed";
 
 #[derive(Debug, Clone, Default)]
@@ -1593,6 +1594,7 @@ impl PendingUpdate {
                 | PHASE_HEALTH_CHECKED
                 | PHASE_COMMITTED
                 | PHASE_ROLLED_BACK
+                | PHASE_ROLLBACK_ABORTING
                 | PHASE_FAILED
         ) {
             return Err(invalid_record());
@@ -2063,6 +2065,15 @@ fn recover_pending_steps(
                 "discarded an update interrupted before staging".to_owned(),
             ))
         }
+        PHASE_ROLLBACK_ABORTING => {
+            abort_rollback(root, state_dir, &pending, spawn_service)?;
+            let _ = fs::remove_file(root.join(UPDATE_PENDING));
+            cleanup_staging(root)?;
+            Ok(Some(format!(
+                "restored {} after a failed rollback to {}",
+                pending.from_version, pending.to_version
+            )))
+        }
         PHASE_STAGED | PHASE_VERIFIED | PHASE_SNAPSHOT_TAKEN => {
             let record = read_install_record(root)?;
             let state = state_before(root, state_dir, &record, &pending)?;
@@ -2145,7 +2156,9 @@ fn recover_pending_steps(
 
 /// A rollback was cut off. Its journal has the phase `requested`, which every
 /// release drops without harm, and unlike an update it knows by then what the
-/// service was doing. Whatever program is in use now is written down as such.
+/// service was doing. Verify the rollback target is healthy before blessing it;
+/// if it fails health checks, restore `from_version` instead of launching an
+/// unhealthy binary (C38-OPS-001).
 fn finish_rollback(
     root: &Path,
     state_dir: &Path,
@@ -2156,9 +2169,31 @@ fn finish_rollback(
     let state = read_update_state(root, &record)?;
     if let Some(active) = active_release(root)
         && active != state.current_version
-        && (active == pending.from_version || active == pending.to_version)
+        && active == pending.to_version
         && state.previous_version.as_ref() == Some(&active)
     {
+        let prior = &pending.prior_service_state;
+        let health = (|| -> Result<(), ErrorBody> {
+            run_version(&root.join("current").join(BIN_NAME))?;
+            check_schema_bounds(
+                state_dir,
+                state.previous_schema_min,
+                state.previous_schema_max,
+            )?;
+            if spawn_service && (prior == "running" || prior == "paused") {
+                spawn_daemon(&root.join("current").join(BIN_NAME))?;
+                wait_service_running()?;
+            }
+            doctor_check_bounds(
+                &root.join("current").join(BIN_NAME),
+                state.previous_schema_min,
+                state.previous_schema_max,
+            )?;
+            Ok(())
+        })();
+        if health.is_err() {
+            return abort_rollback(root, state_dir, pending, spawn_service);
+        }
         record_rollback(
             root,
             state_dir,
@@ -2167,7 +2202,19 @@ fn finish_rollback(
             &active,
             &pending.prior_service_state,
         )?;
-    } else if active_release(root).as_ref() == Some(&state.current_version)
+        if spawn_service && prior == "running" {
+            let _ = service::resume();
+        }
+        return Ok(());
+    }
+    if let Some(active) = active_release(root)
+        && active != state.current_version
+        && active == pending.from_version
+        && state.previous_version.as_ref() == Some(&active)
+    {
+        return abort_rollback(root, state_dir, pending, spawn_service);
+    }
+    if active_release(root).as_ref() == Some(&state.current_version)
         && record.release_version != state.current_version
     {
         // It was cut off between the two records.
@@ -2176,6 +2223,64 @@ fn finish_rollback(
     let prior = &pending.prior_service_state;
     let _ = restart_prior_service(prior, prior == "paused", spawn_service);
     Ok(())
+}
+
+/// Complete an aborted rollback by restoring `pending.from_version` and
+/// reconciling `updates/state.json` and `install.json` before restarting the
+/// prior service (C38-OPS-001).
+fn abort_rollback(
+    root: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+    spawn_service: bool,
+) -> Result<(), ErrorBody> {
+    let record = read_install_record(root)?;
+    let state = read_update_state(root, &record)?;
+    if active_release(root).as_deref() != Some(pending.from_version.as_str()) {
+        let held =
+            stop_service_and_hold(state_dir).map_err(|_| still_running(&pending.to_version))?;
+        let restored = restore_current(root, &pending.from_version);
+        drop(held);
+        restored?;
+    }
+    if state.current_version != pending.from_version {
+        if state.previous_version.as_deref() == Some(pending.from_version.as_str()) {
+            let mut restored = state.clone();
+            restored.current_version = pending.from_version.clone();
+            restored.current_seq = state.previous_seq;
+            restored.current_schema_min = state.previous_schema_min;
+            restored.current_schema_max = state.previous_schema_max;
+            restored.current_protocol_major = state.previous_protocol_major;
+            restored.previous_version = Some(state.current_version.clone());
+            restored.previous_seq = state.current_seq;
+            restored.previous_schema_min = state.current_schema_min;
+            restored.previous_schema_max = state.current_schema_max;
+            restored.previous_protocol_major = state.current_protocol_major;
+            restored.previous_archive_sha256 = owned_digest(
+                &record,
+                &format!("releases/{}/{BIN_NAME}", state.current_version),
+            );
+            restored.last_service_state = pending.prior_service_state.clone();
+            restored.last_outcome = "rollback_failed".to_owned();
+            record_release(root, &restored)?;
+        }
+    } else if record.release_version != state.current_version {
+        record_release(root, &state)?;
+    }
+    let prior = &pending.prior_service_state;
+    let _ = restart_prior_service(prior, prior == "paused", spawn_service);
+    Ok(())
+}
+
+/// Whether both `install.json` and `updates/state.json` record `version` as the
+/// active release.
+fn records_match_version(root: &Path, version: &str) -> bool {
+    read_install_record(root)
+        .and_then(|record| {
+            let state = read_update_state(root, &record)?;
+            Ok(record.release_version == version && state.current_version == version)
+        })
+        .unwrap_or(false)
 }
 
 /// Write down that the previous release is the current one, and the other way
@@ -3041,10 +3146,11 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             })));
         }
 
-        let mut next = state.clone();
         let health = (|| -> Result<(), ErrorBody> {
-            // At once, because from here on this is the program that starts.
-            next = record_rollback(&root, &state_dir, &record, &state, &previous, &prior_state)?;
+            // Verify the rollback target BEFORE mutating `updates/state.json`
+            // or `install.json` so a failed health check or recovery fault can
+            // never leave metadata inverted or restart an unhealthy binary
+            // (C38-OPS-001).
             run_version(&root.join("current").join(BIN_NAME))?;
             check_schema_bounds(
                 &state_dir,
@@ -3063,9 +3169,14 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             Ok(())
         })();
         if let Err(error) = health {
+            // Mark the rollback as aborting before attempting recovery so that
+            // if stopping the service, restoring `current`, or reconciling
+            // records fails, subsequent recovery restores `from_version` rather
+            // than blessing the unhealthy target (C38-OPS-001).
+            pending.phase = PHASE_ROLLBACK_ABORTING.to_owned();
+            pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+            let _ = write_pending(&root, &pending);
             // Best effort: keep the current release active again.
-            // While its service may still run, the release that was put in place
-            // stays. It is written down as the current one already.
             let held = stop_service_and_hold(&state_dir).map_err(|_| {
                 if prior_state == "running" {
                     let _ = service::resume();
@@ -3083,7 +3194,19 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                     "active_release": previous,
                 })));
             }
-            let _ = record_release(&root, &state);
+            if !records_match_version(&root, &state.current_version)
+                && let Err(record_err) = record_release(&root, &state)
+            {
+                drop(held);
+                return Err(ErrorBody::rollback_failed().with_details(json!({
+                    "reason": format!(
+                        "{}; could not reconcile install records for {}: {}",
+                        error.description, state.current_version, record_err.description
+                    ),
+                    "previous_release": previous,
+                    "restored_current": state.current_version,
+                })));
+            }
             drop(held);
             let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
             return Err(ErrorBody::rollback_failed().with_details(json!({
@@ -3092,6 +3215,8 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 "restored_current": state.current_version,
             })));
         }
+        let mut next =
+            record_rollback(&root, &state_dir, &record, &state, &previous, &prior_state)?;
         // Once more, now that the service wrote to the journal, and before any
         // message is accepted.
         next.journal_fingerprint = Some(journal_fingerprint(&state_dir).unwrap_or_default());
@@ -3104,7 +3229,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     let snapshot_restored = match switched {
         Ok(restored) => restored,
         Err(error) => {
-            if active_release(&root).as_deref() == Some(state.current_version.as_str()) {
+            if active_release(&root).as_deref() == Some(state.current_version.as_str())
+                && records_match_version(&root, &state.current_version)
+            {
                 end_pending(&root, &mut pending);
             }
             return Err(error);
@@ -5074,6 +5201,191 @@ mod tests {
             fail_pending(&root, &mut pending);
             assert_eq!(pending.phase, PHASE_VERIFIED);
             assert!(staging_dir.join("manifest.json").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_aborting_and_unhealthy_recovery_restore_from_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().join("install");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(root.join("releases/0.1.0")).unwrap();
+        fs::create_dir_all(root.join("releases/0.1.1")).unwrap();
+        fs::create_dir_all(root.join(UPDATE_DIR)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let _j = crate::journal::Journal::open(state_dir.join(crate::ipc::JOURNAL_FILE)).unwrap();
+
+        // 0.1.0 fails `--version` / doctor; 0.1.1 succeeds.
+        let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
+        let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
+        fs::write(&bin_010, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(&bin_011, "#!/bin/sh\necho postquay 0.1.1\n").unwrap();
+        fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_011, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let digest_010 = release::sha256_file(&bin_010).unwrap();
+        let digest_011 = release::sha256_file(&bin_011).unwrap();
+        let target = env!("POSTQUAY_TARGET");
+        let install_json = json!({
+            "format_version": 1,
+            "install_id": "00000000-0000-4000-8000-000000000099",
+            "version": env!("CARGO_PKG_VERSION"),
+            "release_version": "0.1.1",
+            "release_seq": 2,
+            "previous_release": "0.1.0",
+            "target": target,
+            "channel": "stable",
+            "install_root": root.display().to_string(),
+            "base_url": "https://example.invalid/releases",
+            "trust_store": {
+                "path": root.join("trust/keys.json").display().to_string(),
+                "expires_at": "2099-01-01T00:00:00Z"
+            },
+            "owned_files": [
+                {"path": format!("releases/0.1.0/{BIN_NAME}"), "sha256": digest_010},
+                {"path": format!("releases/0.1.1/{BIN_NAME}"), "sha256": digest_011}
+            ]
+        });
+        fs::write(
+            root.join(INSTALL_RECORD),
+            serde_json::to_vec_pretty(&install_json).unwrap(),
+        )
+        .unwrap();
+        let state = UpdateState {
+            current_version: "0.1.1".to_owned(),
+            current_seq: 2,
+            last_release_seq: 2,
+            current_schema_min: 1,
+            current_schema_max: 20,
+            current_protocol_major: 1,
+            previous_version: Some("0.1.0".to_owned()),
+            previous_seq: 1,
+            previous_schema_min: 1,
+            previous_schema_max: 20,
+            previous_protocol_major: 1,
+            previous_archive_sha256: Some(digest_010.clone()),
+            snapshot_id: None,
+            journal_fingerprint: None,
+            last_service_state: "stopped".to_owned(),
+            last_outcome: "committed".to_owned(),
+            trust_rotation_seq: 1,
+        };
+        write_update_state(&root, &state).unwrap();
+
+        // Case 1 (C38-OPS-001): pending.json is PHASE_ROLLBACK_ABORTING with
+        // `current -> releases/0.1.0` (e.g. restore_current failed during rollback).
+        std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).unwrap();
+        let pending = PendingUpdate {
+            phase: PHASE_ROLLBACK_ABORTING.to_owned(),
+            from_version: "0.1.1".to_owned(),
+            to_version: "0.1.0".to_owned(),
+            target: target.to_owned(),
+            archive_sha256: digest_010,
+            archive_size: 0,
+            local_schema_min: 1,
+            local_schema_max: 20,
+            protocol_major: 1,
+            snapshot_id: None,
+            from_limits: None,
+            prior_service_state: "stopped".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: None,
+            trust_rotation_seq: Some(1),
+            new_journal: None,
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        write_pending(&root, &pending).unwrap();
+        // cut_off_rollback must NOT treat an aborting rollback as completed.
+        assert_eq!(cut_off_rollback(&root).unwrap(), None);
+        recover_pending_steps(&root, &state_dir, false).unwrap();
+        assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
+        assert!(records_match_version(&root, "0.1.1"));
+        assert!(!root.join(UPDATE_PENDING).exists());
+
+        // Case 2 (C38-OPS-001): even if write_pending(PHASE_ROLLBACK_ABORTING)
+        // also failed (leaving PHASE_REQUESTED) with `current -> releases/0.1.0`
+        // (unhealthy), finish_rollback checks health before blessing 0.1.0 and
+        // restores 0.1.1 instead.
+        fs::remove_file(root.join("current")).unwrap();
+        std::os::unix::fs::symlink("releases/0.1.0", root.join("current")).unwrap();
+        let mut requested = pending;
+        requested.phase = PHASE_REQUESTED.to_owned();
+        write_pending(&root, &requested).unwrap();
+        recover_pending_steps(&root, &state_dir, false).unwrap();
+        assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
+        assert!(records_match_version(&root, "0.1.1"));
+        assert_eq!(
+            read_update_state(&root, &read_install_record(&root).unwrap())
+                .unwrap()
+                .current_version,
+            "0.1.1"
+        );
+
+        // Case 3 (C38-OPS-001): if install.json and updates/state.json were
+        // inverted while `current -> releases/0.1.1`, records_match_version
+        // returns false and abort_rollback reconciles both records to 0.1.1.
+        let mut inverted = state;
+        inverted.current_version = "0.1.0".to_owned();
+        inverted.previous_version = Some("0.1.1".to_owned());
+        record_release(&root, &inverted).unwrap();
+        assert!(!records_match_version(&root, "0.1.1"));
+        let mut aborting = requested;
+        aborting.phase = PHASE_ROLLBACK_ABORTING.to_owned();
+        write_pending(&root, &aborting).unwrap();
+        recover_pending_steps(&root, &state_dir, false).unwrap();
+        assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
+        assert!(records_match_version(&root, "0.1.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_previous_back_returns_error_when_current_cannot_be_restored() {
+        // C37-OPS-003 regression test: when `restore_current` fails because the
+        // install root is read-only, `put_previous_back` returns Err rather than
+        // reporting `restored_previous` while the new release stays active.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().join("install");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(root.join("releases/0.1.0")).unwrap();
+        fs::create_dir_all(root.join("releases/0.1.1")).unwrap();
+        fs::create_dir_all(root.join(UPDATE_DIR)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        std::os::unix::fs::symlink("releases/0.1.1", root.join("current")).unwrap();
+        let mut pending = PendingUpdate {
+            phase: PHASE_REPLACED.to_owned(),
+            from_version: "0.1.0".to_owned(),
+            to_version: "0.1.1".to_owned(),
+            target: env!("POSTQUAY_TARGET").to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 1,
+            local_schema_min: 1,
+            local_schema_max: 20,
+            protocol_major: 1,
+            snapshot_id: None,
+            from_limits: None,
+            prior_service_state: "stopped".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: None,
+            trust_rotation_seq: Some(1),
+            new_journal: None,
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let _j = crate::journal::Journal::open(state_dir.join(crate::ipc::JOURNAL_FILE)).unwrap();
+        // Make install root read-only so restore_current fails (unless root user).
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+        let res = put_previous_back(&root, &state_dir, 20, &mut pending, Ok(None), false);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                res.is_err(),
+                "put_previous_back must report error when restore_current fails"
+            );
+            assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
         }
     }
 }

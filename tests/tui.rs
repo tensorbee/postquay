@@ -2135,11 +2135,16 @@ fn history_f_previews_and_applies_a_local_trim_without_rendering_content() {
         }
     };
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(30)),
-        "the preview did not load: {:?}",
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
+        "the preview and policy read did not settle: {:?}",
         tui.text()
     );
-    without_content(&tui.text());
+    let settled = tui.text();
+    assert!(
+        settled.contains("Cutoff") && settled.contains("Candidates"),
+        "expected persistent History preview fields: {settled}"
+    );
+    without_content(&settled);
     tui.send(b"f");
     assert!(
         tui.wait_text("Applied", Duration::from_secs(10)),

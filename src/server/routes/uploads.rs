@@ -125,6 +125,8 @@ fn takes_chunk(status: &uploads::UploadStatus, offset: u64) -> Result<(), AuthEr
         _ if offset != status.offset => Err(AuthError::UploadOffsetMismatch {
             offset: status.offset,
         }),
+        // Reject chunks once all declared bytes are already durable (3SM38-02).
+        _ if status.offset >= status.size_bytes => Err(AuthError::UploadSizeMismatch),
         _ => Ok(()),
     }
 }
@@ -155,11 +157,12 @@ pub async fn upload_chunk(
     };
     // Refuse a declared body over the route's own 1 MiB cap before any stage
     // write. The per-route tower limit is a backstop for an undeclared body.
-    if let Some(length) = request
+    let declared_length = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(length) = declared_length
         && length > uploads::MAX_CHUNK_BYTES as u64
     {
         return AuthError::RequestTooLarge.into_response();
@@ -173,6 +176,11 @@ pub async fn upload_chunk(
         };
     if let Err(error) = takes_chunk(&status, offset) {
         return error.into_response();
+    }
+    if let Some(length) = declared_length
+        && status.offset.saturating_add(length) > status.size_bytes
+    {
+        return AuthError::UploadSizeMismatch.into_response();
     }
     if let Err(error) = prepare_channel_dirs(&data_dir, &status.channel_id).await {
         tracing::error!(error = %error, "attachment directory could not be prepared");
@@ -191,6 +199,11 @@ pub async fn upload_chunk(
         };
     if let Err(error) = takes_chunk(&status, offset) {
         return error.into_response();
+    }
+    if let Some(length) = declared_length
+        && status.offset.saturating_add(length) > status.size_bytes
+    {
+        return AuthError::UploadSizeMismatch.into_response();
     }
 
     let stage = uploads::stage_path(&data_dir, &status.channel_id, &upload_id);
@@ -221,6 +234,7 @@ pub async fn upload_chunk(
     let mut body = request.into_body();
     let mut written = 0u64;
     let mut too_large = false;
+    let mut size_mismatch = false;
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             let _ = file.set_len(status.offset).await;
@@ -234,6 +248,12 @@ pub async fn upload_chunk(
             too_large = true;
             break;
         }
+        // Never write past `status.size_bytes`, so a cancelled/oversized chunk
+        // can never corrupt the stage file past the declared length (3SM38-02).
+        if status.offset.saturating_add(written) > status.size_bytes {
+            size_mismatch = true;
+            break;
+        }
         if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &data).await {
             tracing::error!(error = %error, "upload stage could not be written");
             let _ = file.set_len(status.offset).await;
@@ -243,6 +263,10 @@ pub async fn upload_chunk(
     if too_large {
         let _ = file.set_len(status.offset).await;
         return AuthError::RequestTooLarge.into_response();
+    }
+    if size_mismatch {
+        let _ = file.set_len(status.offset).await;
+        return AuthError::UploadSizeMismatch.into_response();
     }
     if written == 0 {
         return AuthError::InvalidPayload.into_response();
@@ -531,6 +555,14 @@ pub async fn download_attachment(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if !crate::server::is_uuid(&channel_id) {
+        return AuthError::NotFound.into_response();
+    }
+    // Register the purge drain guard BEFORE authorizing against SQLite or
+    // opening the blob file so a concurrent purge cannot pass `draining`
+    // while this handler already holds or is opening an unlinked inode
+    // (3SM38-01).
+    let download_guard = state.downloads().begin(&channel_id);
     let readers = runtime.readers.clone();
     let record = {
         let context = context.clone();
@@ -603,7 +635,7 @@ pub async fn download_attachment(
         record.channel_id.clone(),
         record.agent_id,
         state.clock(),
-        state.downloads().begin(&record.channel_id),
+        download_guard,
     );
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -1013,8 +1045,14 @@ fn parse_reservation(value: &Value) -> Result<ReservationInput, AuthError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bytes, PATIENCE, disposition, finish_writes, hand_over, settle};
-    use crate::server::uploads::UploadLocks;
+    #[cfg(unix)]
+    use super::{AuthContext, Extension, HeaderMap, Path, State, download_attachment};
+    use super::{
+        AuthError, Bytes, PATIENCE, disposition, finish_writes, hand_over, settle, takes_chunk,
+    };
+    use crate::server::uploads::{self, UploadLocks};
+    #[cfg(unix)]
+    use crate::server::{AppState, AuthRuntime, SystemClock};
     use axum::response::IntoResponse;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1113,5 +1151,230 @@ mod tests {
         );
         let hidden = "report\u{202e}fdp.sh\u{202c}";
         assert_eq!(value(hidden), "attachment; filename=\"reportfdp.sh\"");
+    }
+
+    #[test]
+    fn takes_chunk_rejects_offset_at_or_past_size_bytes() {
+        let status = uploads::UploadStatus {
+            upload_id: uuid::Uuid::new_v4().to_string(),
+            channel_id: uuid::Uuid::new_v4().to_string(),
+            state: "uploading".to_owned(),
+            offset: 10,
+            size_bytes: 10,
+            sha256: "0".repeat(64),
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+        assert_eq!(
+            takes_chunk(&status, 10).unwrap_err(),
+            AuthError::UploadSizeMismatch
+        );
+        let zero = uploads::UploadStatus {
+            state: "reserved".to_owned(),
+            offset: 0,
+            size_bytes: 0,
+            ..status
+        };
+        assert_eq!(
+            takes_chunk(&zero, 0).unwrap_err(),
+            AuthError::UploadSizeMismatch
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_attachment_registers_download_guard_before_file_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db_path = dir.path().join(crate::server::fs::DATABASE_FILE);
+        let mut conn = crate::server::db::open_plain(&db_path).expect("db");
+        crate::server::migrate::run(&mut conn).expect("migrate");
+
+        let org_id = uuid::Uuid::new_v4().to_string();
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let device_id = uuid::Uuid::new_v4().to_string();
+        let channel_id = uuid::Uuid::new_v4().to_string();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let blob_id = uuid::Uuid::new_v4().to_string();
+        let now = "2026-01-01T00:00:00Z";
+
+        conn.execute(
+            "INSERT INTO organisations (org_id, name, created_at)
+             VALUES (?1, 'org', ?2)",
+            rusqlite::params![&org_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+             VALUES (?1, 'local', 'alice', 'alice', ?2, ?2)",
+            rusqlite::params![&account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO devices (device_id, account_id, hostname_label, created_at, updated_at, last_seen_at)
+             VALUES (?1, ?2, 'host', ?3, ?3, ?3)",
+            rusqlite::params![&device_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+             VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+            rusqlite::params![&org_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels
+             (channel_id, org_id, name, display_name, head_seq, generation, created_at)
+             VALUES (?1, ?2, 'c', 'C', 1, 1, ?3)",
+            rusqlite::params![&channel_id, &org_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            rusqlite::params![&agent_id, &channel_id, &account_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_memberships
+             (channel_id, agent_id, account_id, device_id, role, visible_from_seq, state, joined_at)
+             VALUES (?1, ?2, ?3, ?4, 'admin', 1, 'active', ?5)",
+            rusqlite::params![&channel_id, &agent_id, &account_id, &device_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+              recipient_agent_id, kind, requires_response, subject, body, created_at)
+             VALUES (?1, ?2, ?2, NULL, ?3, NULL, 'status', 0, '', 'hi', ?4)",
+            rusqlite::params![&channel_id, &msg_id, &agent_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_receipts
+             (channel_id, sender_agent_id, operation_id, message_id, seq, digest, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+            rusqlite::params![
+                &channel_id,
+                &agent_id,
+                uuid::Uuid::new_v4().to_string(),
+                &msg_id,
+                "0".repeat(64),
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+             VALUES (?1, ?2, 4, ?3, ?4)",
+            rusqlite::params![&blob_id, &channel_id, "0".repeat(64), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_attachments
+             (channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+             VALUES (?1, ?2, 1, ?3, 'a.txt', 4, ?4, ?5)",
+            rusqlite::params![&channel_id, &msg_id, &blob_id, "0".repeat(64), now],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Place a FIFO at the blob path so `File::open` blocks deterministically
+        // after `download_record` succeeds and before `download_stream` is built.
+        let blob = uploads::blob_path(dir.path(), &channel_id, &blob_id);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let c_blob = std::ffi::CString::new(blob.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_blob.as_ptr(), 0o600) }, 0);
+
+        let clock = Arc::new(SystemClock);
+        let writer_conn = crate::server::db::open_writer(&db_path).expect("writer db");
+        let writer = crate::server::db::Writer::start(
+            writer_conn,
+            16,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            clock.clone(),
+            crate::server::config::LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let readers = crate::server::db::Readers::new(db_path.clone());
+        let state = AppState::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::server::migrate::SCHEMA_VERSION,
+            clock,
+        );
+        state.set_auth(AuthRuntime {
+            config: crate::server::AuthConfig::default(),
+            writer: writer.client(),
+            reader: Arc::new(crate::server::auth::DbAccessTokenReader::new(
+                readers.clone(),
+            )),
+            database: db_path,
+            readers,
+            lifecycle: crate::server::config::LifecycleConfig::default(),
+            public_origin: None,
+        });
+        let auth = AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "org".into(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id,
+            device_id,
+            credential_id: uuid::Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+
+        let task_state = state.clone();
+        let task_channel = channel_id.clone();
+        let handle = tokio::spawn(async move {
+            download_attachment(
+                State(task_state),
+                Extension(auth),
+                None,
+                Path((task_channel, msg_id, 1)),
+                HeaderMap::new(),
+            )
+            .await
+        });
+
+        // 3SM38-01: While `download_attachment` is in `download_record` /
+        // blocked in `File::open` on the FIFO, `state.downloads().count(&channel_id)`
+        // MUST already be 1 so a concurrent purge cannot pass `draining`.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while state.downloads().count(&channel_id) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let observed_during_open = state.downloads().count(&channel_id);
+
+        // Retry `O_WRONLY | O_NONBLOCK` until the handler enters `File::open`
+        // (and unblocks it) or finishes, so Tokio's blocking pool can never
+        // stay wedged in `open(2)` regardless of scheduling order or assertion
+        // outcome.
+        let unblock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut _unblock = None;
+        while !handle.is_finished() && tokio::time::Instant::now() < unblock_deadline {
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&blob)
+            {
+                Ok(file) => {
+                    _unblock = Some(file);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        let _ = writer.shutdown(std::time::Duration::from_secs(2));
+        assert_eq!(
+            observed_during_open, 1,
+            "download guard must be registered before download_record and File::open"
+        );
+        assert_eq!(state.downloads().count(&channel_id), 0);
     }
 }

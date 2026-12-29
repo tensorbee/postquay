@@ -1214,3 +1214,34 @@ test('passkey re-authentication account_disabled is not misattributed to active 
   await screen.findByText(/Your access is turned off\. Ask an administrator\./)
   expect(screen.queryByText(/CI runner is turned off/)).toBeNull()
 })
+
+test('people page shows administrator privilege for workload accounts (WT38-01)', async () => {
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'w-admin',
+        handle: 'ci-admin',
+        name: 'CI admin',
+        role: 'admin',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: false,
+        workload: true,
+      },
+      {
+        account_id: 'w-member',
+        handle: 'ci-bot',
+        name: 'CI bot',
+        role: 'member',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: false,
+        workload: true,
+      },
+    ],
+  })
+  render(<People me={me} onChanged={async () => {}} />)
+  await screen.findByText('CI admin')
+  expect(screen.getByText('Workload administrator')).toBeTruthy()
+  expect(screen.getByText('Workload')).toBeTruthy()
+})

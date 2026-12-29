@@ -174,6 +174,9 @@ pub enum IngestResult {
         /// Newly stored addressed items, as IDs only, for the wake stage hooks.
         /// A duplicate page or a message whose parent is absent adds nothing.
         addressed: Vec<AddressedItem>,
+        /// Binding IDs whose agent departed or was reassigned to another account
+        /// on this page so the wake supervisor can stop their launchers (SC38-003).
+        cancelled_bindings: Vec<String>,
     },
     Duplicate,
     Gap {
@@ -205,9 +208,11 @@ pub enum SnapshotResult {
     Advanced {
         has_more: bool,
         addressed: Vec<AddressedItem>,
+        cancelled_bindings: Vec<String>,
     },
     Complete {
         addressed: Vec<AddressedItem>,
+        cancelled_bindings: Vec<String>,
     },
     /// The channel was detached while this page was in flight (F-039). Nothing
     /// was stored and the cursor was not touched.
@@ -1440,6 +1445,28 @@ fn follow_owners(
     Ok(())
 }
 
+/// Cancel pending wake records for any agent that was demoted from `remote_self`
+/// to `remote_peer`, and return the affected binding IDs so running launchers
+/// can be stopped (SC38-003).
+fn cancel_demoted_wakes(
+    connection: &Connection,
+    channel_id: &str,
+    previous_own: &[String],
+    current_own: &[String],
+    cancelled_bindings: &mut Vec<String>,
+) {
+    for agent_id in previous_own {
+        if !current_own.contains(agent_id) {
+            cancelled_bindings.extend(crate::wake::cancel_agent(
+                connection,
+                channel_id,
+                agent_id,
+                crate::wake::CLASS_MEMBERSHIP_REVOKED,
+            ));
+        }
+    }
+}
+
 /// Somebody gave an agent another name. Messages keep the name they were written
 /// under; only who can be addressed under which name changes.
 fn follow_rename(
@@ -1813,6 +1840,7 @@ pub fn ingest_events_notifying(
     }
     let mut own = own_agents(connection, channel_id)?;
     let mut addressed: Vec<AddressedItem> = Vec::new();
+    let mut cancelled_bindings: Vec<String> = Vec::new();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     // Recheck inside the applying transaction so a detach cannot land between
     // the check above and the first write (F-039).
@@ -1852,13 +1880,29 @@ pub fn ingest_events_notifying(
             .map_err(|_| journal_error())?;
         match event.kind.as_str() {
             "agent_assigned" | "member_joined" => {
-                follow_assignment(&transaction, channel_id, &own, &event.payload)?;
+                let previous_own = own;
+                follow_assignment(&transaction, channel_id, &previous_own, &event.payload)?;
                 own = own_agents(&transaction, channel_id)?;
+                cancel_demoted_wakes(
+                    &transaction,
+                    channel_id,
+                    &previous_own,
+                    &own,
+                    &mut cancelled_bindings,
+                );
             }
             "agent_renamed" => follow_rename(&transaction, channel_id, &event.payload)?,
             "member_left" | "account_left" => {
+                let previous_own = own;
                 follow_departure(&transaction, channel_id, &event.payload)?;
                 own = own_agents(&transaction, channel_id)?;
+                cancel_demoted_wakes(
+                    &transaction,
+                    channel_id,
+                    &previous_own,
+                    &own,
+                    &mut cancelled_bindings,
+                );
             }
             _ => {}
         }
@@ -1937,8 +1981,21 @@ pub fn ingest_events_notifying(
             transaction
                 .execute(
                     "UPDATE channels
-                     SET desired_state = 'stopped', observed_state = 'archived',
-                         last_error = NULL, updated_at = ?2
+                     SET desired_state = 'stopped',
+                         observed_state = CASE
+                             WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                                  THEN observed_state
+                             WHEN detached_at IS NOT NULL THEN 'detached'
+                             ELSE 'archived'
+                         END,
+                         last_error = CASE
+                             WHEN observed_state = 'purged' OR last_error = 'channel_purged'
+                                  THEN last_error
+                             WHEN 'membership_revoked' IN (observed_state, last_error)
+                                  THEN 'membership_revoked'
+                             ELSE NULL
+                         END,
+                         updated_at = ?2
                      WHERE channel_id = ?1",
                     params![channel_id, now_text()],
                 )
@@ -1955,8 +2012,21 @@ pub fn ingest_events_notifying(
             transaction
                 .execute(
                     "UPDATE channels
-                     SET desired_state = 'stopped', observed_state = 'stopped',
-                         last_error = NULL, updated_at = ?2
+                     SET desired_state = 'stopped',
+                         observed_state = CASE
+                             WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                                  THEN observed_state
+                             WHEN detached_at IS NOT NULL THEN 'detached'
+                             ELSE 'stopped'
+                         END,
+                         last_error = CASE
+                             WHEN observed_state = 'purged' OR last_error = 'channel_purged'
+                                  THEN last_error
+                             WHEN 'membership_revoked' IN (observed_state, last_error)
+                                  THEN 'membership_revoked'
+                             ELSE NULL
+                         END,
+                         updated_at = ?2
                      WHERE channel_id = ?1
                        AND (?3 < ?4 OR observed_state = 'archived')",
                     params![channel_id, now_text(), known_generation, page.generation],
@@ -1970,6 +2040,7 @@ pub fn ingest_events_notifying(
         }
         None => {}
     }
+    addressed.retain(|item| own.contains(&item.agent_id));
     transaction
         .execute(
             "UPDATE channels SET generation = MAX(generation, ?2) WHERE channel_id = ?1",
@@ -1987,6 +2058,7 @@ pub fn ingest_events_notifying(
     Ok(IngestResult::Advanced {
         has_more: page.has_more,
         addressed,
+        cancelled_bindings,
     })
 }
 
@@ -2026,10 +2098,19 @@ pub fn ingest_snapshot(
     if bindings::channel_detached(&transaction, channel_id)? {
         return Ok(SnapshotResult::Detached);
     }
+    let previous_own = own_agents(&transaction, channel_id)?;
+    let mut cancelled_bindings = Vec::new();
     if let Some(owned) = &page.own_agents {
         follow_owners(&transaction, channel_id, owned)?;
     }
     let own = own_agents(&transaction, channel_id)?;
+    cancel_demoted_wakes(
+        &transaction,
+        channel_id,
+        &previous_own,
+        &own,
+        &mut cancelled_bindings,
+    );
     let mut addressed = Vec::new();
     for message in &page.messages {
         let inserted = insert_message(
@@ -2091,8 +2172,21 @@ pub fn ingest_snapshot(
     let raised = transaction
         .execute(
             "UPDATE channels
-             SET desired_state = 'stopped', observed_state = 'stopped',
-                 last_error = NULL, updated_at = ?2
+             SET desired_state = 'stopped',
+                 observed_state = CASE
+                     WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                          THEN observed_state
+                     WHEN detached_at IS NOT NULL THEN 'detached'
+                     ELSE 'stopped'
+                 END,
+                 last_error = CASE
+                     WHEN observed_state = 'purged' OR last_error = 'channel_purged'
+                          THEN last_error
+                     WHEN 'membership_revoked' IN (observed_state, last_error)
+                          THEN 'membership_revoked'
+                     ELSE NULL
+                 END,
+                 updated_at = ?2
              WHERE channel_id = ?1 AND generation < ?3",
             params![channel_id, now_text(), page.generation],
         )
@@ -2110,8 +2204,21 @@ pub fn ingest_snapshot(
         transaction
             .execute(
                 "UPDATE channels
-                 SET desired_state = 'stopped', observed_state = 'archived',
-                     last_error = NULL, updated_at = ?2
+                 SET desired_state = 'stopped',
+                     observed_state = CASE
+                         WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                              THEN observed_state
+                         WHEN detached_at IS NOT NULL THEN 'detached'
+                         ELSE 'archived'
+                     END,
+                     last_error = CASE
+                         WHEN observed_state = 'purged' OR last_error = 'channel_purged'
+                              THEN last_error
+                         WHEN 'membership_revoked' IN (observed_state, last_error)
+                              THEN 'membership_revoked'
+                         ELSE NULL
+                     END,
+                     updated_at = ?2
                  WHERE channel_id = ?1",
                 params![channel_id, now_text()],
             )
@@ -2128,8 +2235,21 @@ pub fn ingest_snapshot(
             transaction
                 .execute(
                     "UPDATE channels
-                     SET desired_state = 'stopped', observed_state = 'stopped',
-                         last_error = NULL, updated_at = ?2
+                     SET desired_state = 'stopped',
+                         observed_state = CASE
+                             WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                                  THEN observed_state
+                             WHEN detached_at IS NOT NULL THEN 'detached'
+                             ELSE 'stopped'
+                         END,
+                         last_error = CASE
+                             WHEN observed_state = 'purged' OR last_error = 'channel_purged'
+                                  THEN last_error
+                             WHEN 'membership_revoked' IN (observed_state, last_error)
+                                  THEN 'membership_revoked'
+                             ELSE NULL
+                         END,
+                         updated_at = ?2
                      WHERE channel_id = ?1 AND observed_state = 'archived'",
                     params![channel_id, now_text()],
                 )
@@ -2159,9 +2279,13 @@ pub fn ingest_snapshot(
         Ok(SnapshotResult::Advanced {
             has_more: true,
             addressed,
+            cancelled_bindings,
         })
     } else {
-        Ok(SnapshotResult::Complete { addressed })
+        Ok(SnapshotResult::Complete {
+            addressed,
+            cancelled_bindings,
+        })
     }
 }
 
@@ -2198,6 +2322,9 @@ fn record_arrival(
     let Some(recipient) = &message.recipient_agent_id else {
         return;
     };
+    if !own.contains(recipient) {
+        return;
+    }
     crate::wake::record_delivery(
         connection,
         channel_id,
@@ -2205,12 +2332,10 @@ fn record_arrival(
         Some(recipient),
         notify && crate::wake::channel_running(connection, channel_id).unwrap_or(false),
     );
-    if own.contains(recipient) {
-        addressed.push(AddressedItem {
-            message_id: message.message_id.clone(),
-            agent_id: recipient.clone(),
-        });
-    }
+    addressed.push(AddressedItem {
+        message_id: message.message_id.clone(),
+        agent_id: recipient.clone(),
+    });
 }
 
 /// Note that an agent of this computer answered in a thread.
@@ -3884,7 +4009,8 @@ mod tests {
             again,
             SnapshotResult::Advanced {
                 has_more: true,
-                addressed: Vec::new()
+                addressed: Vec::new(),
+                cancelled_bindings: Vec::new(),
             }
         );
         let inbox: i64 = journal
@@ -4502,7 +4628,7 @@ mod tests {
         };
         let mut read =
             || ingest_snapshot(journal.connection_mut(), &channel_id, DEVICE, &page, true).unwrap();
-        let SnapshotResult::Complete { addressed } = read() else {
+        let SnapshotResult::Complete { addressed, .. } = read() else {
             panic!("one page is all");
         };
         let ids: Vec<_> = addressed.iter().map(|item| &item.message_id).collect();
@@ -4511,7 +4637,8 @@ mod tests {
         assert_eq!(
             again,
             SnapshotResult::Complete {
-                addressed: Vec::new()
+                addressed: Vec::new(),
+                cancelled_bindings: Vec::new(),
             }
         );
         let recorded: i64 = journal
@@ -6154,5 +6281,233 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ingest_preserves_membership_revoked_and_cancels_departed_agent_wakes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let agent_a: String = journal
+            .connection()
+            .query_row(
+                "SELECT agent_id FROM memberships WHERE channel_id = ?1 LIMIT 1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let agent_b = Uuid::new_v4().to_string();
+        let binding_a = Uuid::new_v4().to_string();
+        let binding_b = Uuid::new_v4().to_string();
+        let peer_msg = Uuid::new_v4().to_string();
+        let conn = journal.connection();
+        conn.execute(
+            "INSERT INTO agents (agent_id, display_name, created_at)
+             VALUES (?1, 'agent-b', '2026-01-01T00:00:00Z')",
+            params![&agent_b],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+             VALUES (?1, ?2, 'agent-b', 'remote_self', '2026-01-01T00:00:00Z')",
+            params![&channel_id, &agent_b],
+        )
+        .unwrap();
+        for (bid, aid, root) in [
+            (&binding_a, &agent_a, "/tmp/root-a"),
+            (&binding_b, &agent_b, "/tmp/root-b"),
+        ] {
+            conn.execute(
+                "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, '2026-01-01T00:00:00Z')",
+                params![bid, &channel_id, aid, root],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO wake_records
+                 (channel_id, binding_id, agent_id, message_id, received_at, notified_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', 'launched', '2026-01-01T00:00:00Z')",
+                params![&channel_id, bid, aid, Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        }
+        // SC38-003: member_left for agent_a cancels agent_a's pending wake while
+        // keeping agent_b's wake intact, and a subsequent message addressed to
+        // demoted agent_a writes no wake_records row.
+        let attr = Attribution {
+            account_id: Uuid::new_v4().to_string(),
+            device_id: DEVICE.to_owned(),
+            agent_id: agent_b.clone(),
+            agent_name: "agent-b".to_owned(),
+            username: "u".to_owned(),
+            hostname: "h".to_owned(),
+            session_id: Uuid::new_v4().to_string(),
+        };
+        let leave_page = EventsPage {
+            head_seq: 2,
+            generation: 1,
+            visible_from_seq: 1,
+            events: vec![
+                RemoteEvent {
+                    seq: 1,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "member_left".to_owned(),
+                    payload: json!({"agent_id": agent_a}).to_string(),
+                    created_at: "2026-01-01T00:00:01Z".to_owned(),
+                    attribution: attr.clone(),
+                    message: None,
+                },
+                RemoteEvent {
+                    seq: 2,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "message_published".to_owned(),
+                    payload: "{}".to_owned(),
+                    created_at: "2026-01-01T00:00:02Z".to_owned(),
+                    attribution: attr.clone(),
+                    message: Some(RemoteMessage {
+                        message_id: peer_msg.clone(),
+                        thread_id: peer_msg.clone(),
+                        parent_id: None,
+                        sender_agent_id: agent_b.clone(),
+                        sender: "agent-b".to_owned(),
+                        recipient_agent_id: Some(agent_a.clone()),
+                        recipient: Some("infra".to_owned()),
+                        kind: "question".to_owned(),
+                        subject: "s".to_owned(),
+                        body: "b".to_owned(),
+                        requires_response: true,
+                        created_at: "2026-01-01T00:00:02Z".to_owned(),
+                        seq: 2,
+                        attribution: Some(attr.clone()),
+                        attachments: Vec::new(),
+                        retired: false,
+                    }),
+                },
+            ],
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 0,
+        };
+        let res =
+            ingest_events(journal.connection_mut(), &channel_id, DEVICE, &leave_page).unwrap();
+        let IngestResult::Advanced {
+            cancelled_bindings,
+            addressed,
+            ..
+        } = res
+        else {
+            panic!("expected Advanced");
+        };
+        assert_eq!(cancelled_bindings, vec![binding_a.clone()]);
+        assert!(addressed.is_empty());
+        let (a_outcome, a_class): (Option<String>, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT wake_outcome, failure_class FROM wake_records WHERE binding_id = ?1",
+                params![&binding_a],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a_outcome.as_deref(), Some(crate::wake::OUTCOME_CANCELLED));
+        assert_eq!(
+            a_class.as_deref(),
+            Some(crate::wake::CLASS_MEMBERSHIP_REVOKED)
+        );
+        let b_outcome: Option<String> = journal
+            .connection()
+            .query_row(
+                "SELECT wake_outcome FROM wake_records WHERE binding_id = ?1",
+                params![&binding_b],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_outcome.as_deref(), Some("launched"));
+        let peer_wakes: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM wake_records WHERE message_id = ?1",
+                params![&peer_msg],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            peer_wakes, 0,
+            "demoted remote_peer must not record wake_records"
+        );
+
+        // SC38-001: ingest_events and ingest_snapshot must preserve
+        // observed_state = 'membership_revoked' and last_error = 'membership_revoked'.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels
+                 SET desired_state = 'stopped', observed_state = 'membership_revoked',
+                     last_error = 'membership_revoked'
+                 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        let archive_page = EventsPage {
+            head_seq: 3,
+            generation: 2,
+            visible_from_seq: 1,
+            events: vec![RemoteEvent {
+                seq: 3,
+                event_id: Uuid::new_v4().to_string(),
+                kind: "channel_archived".to_owned(),
+                payload: "{}".to_owned(),
+                created_at: "2026-01-01T00:00:03Z".to_owned(),
+                attribution: attr.clone(),
+                message: None,
+            }],
+            next_after_seq: 3,
+            has_more: false,
+            retention_revision: 0,
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &archive_page).unwrap();
+        let (obs, err): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(obs, "membership_revoked");
+        assert_eq!(err.as_deref(), Some("membership_revoked"));
+
+        // Snapshot page with generation bump and phase='archived' also preserves it.
+        let snap_page = SnapshotPage {
+            channel_id: channel_id.clone(),
+            snapshot_head: 5,
+            generation: 3,
+            visible_from_seq: 1,
+            messages: Vec::new(),
+            next_after_seq: 5,
+            has_more: false,
+            phase: "archived".to_owned(),
+            retention_revision: 0,
+            own_agents: None,
+        };
+        ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &snap_page,
+            true,
+        )
+        .unwrap();
+        let (obs, err): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(obs, "membership_revoked");
+        assert_eq!(err.as_deref(), Some("membership_revoked"));
     }
 }

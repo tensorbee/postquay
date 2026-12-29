@@ -6,6 +6,8 @@
 mod support;
 
 use serde_json::{Value, json};
+#[cfg(unix)]
+use support::server::post_once;
 use support::server::{
     OrganisationSeed, TestServer, agent, config_text, get, invite, operator, post, private_tempdir,
     wait_until_ready,
@@ -1242,4 +1244,398 @@ fn a_secret_that_is_over_never_reaches_the_writer() {
         assert_eq!(status, 401, "{body}");
         assert_eq!(body["error"]["code"], "grant_revoked", "{body}");
     }
+}
+
+/// TESTA38-003: HTTP integration coverage for `/web/api/approvals*`,
+/// `/web/api/channels/.../attachments/...`, and `/web/api/setup`.
+#[cfg(unix)]
+#[test]
+fn web_approvals_attachments_and_setup_security_surfaces() {
+    let org_b = "00000000-0000-4000-8000-0000000000b2";
+    let server = start_with(&[
+        OrganisationSeed {
+            id: ORG,
+            name: "Synthetic",
+            admin: "sam",
+        },
+        OrganisationSeed {
+            id: org_b,
+            name: "Other",
+            admin: "alex",
+        },
+    ]);
+
+    // 1. Sign in Sam (admin, org A) with password AND via view-only `postquay web` link,
+    //    plus Ravi (member, org A) and Alex (admin, org B).
+    let sam_pw = "a synthetic admin phrase";
+    let sam_code = invite(server.address, "sam", Some(ORG));
+    let sam_joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": sam_code, "password": sam_pw}),
+    );
+    assert_eq!(sam_joined.status, 204, "{}", sam_joined.body);
+    let sam_browser = password_browser(&server, &sam_joined);
+    let (status, sam_ex) = post(
+        server.address,
+        "/v1/auth/exchange",
+        &json!({
+            "invite": invite(server.address, "sam", Some(ORG)),
+            "device": {"hostname_label": "laptop"},
+        }),
+        None,
+    );
+    assert_eq!(status, 200, "{sam_ex}");
+    let sam_token = sam_ex["access_token"].as_str().expect("token").to_owned();
+    let sam_view_only = Browser::open(&server, &link_code(&server, &sam_token))
+        .ok()
+        .expect("view-only");
+
+    operator(
+        server.address,
+        &["invite", "ravi", "--organisation", "Synthetic"],
+    );
+    let ravi_code = invite(server.address, "ravi", Some(ORG));
+    let ravi_joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": ravi_code, "password": "a synthetic member phrase"}),
+    );
+    assert_eq!(ravi_joined.status, 204, "{}", ravi_joined.body);
+    let ravi_browser = password_browser(&server, &ravi_joined);
+
+    let alex_code = invite(server.address, "alex", Some(org_b));
+    let alex_joined = open_post(
+        &server,
+        "/join/password",
+        json!({"code": alex_code, "password": "a synthetic other org phrase"}),
+    );
+    assert_eq!(alex_joined.status, 204, "{}", alex_joined.body);
+    let alex_browser = password_browser(&server, &alex_joined);
+
+    // Create a channel, upload + commit an attachment, then test browser attachment download.
+    let (status, ch) = post(
+        server.address,
+        "/v1/channels",
+        &json!({"name": "web-sec", "agent": "lead"}),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 201, "{ch}");
+    let channel_id = ch["channel_id"].as_str().expect("channel_id").to_owned();
+    let agent_id = ch["agent_id"].as_str().expect("agent_id").to_owned();
+    let (status, sess) = post(
+        server.address,
+        "/v1/sessions",
+        &json!({"channel_id": channel_id, "agent_id": agent_id, "tool_label": "postquay"}),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 201, "{sess}");
+    let session_id = sess["session_id"].as_str().expect("session_id").to_owned();
+
+    let bytes = b"synthetic web attachment bytes";
+    let sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    };
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let op_id = uuid::Uuid::new_v4().to_string();
+    let (status, res) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/uploads"),
+        &json!({
+            "session_id": session_id,
+            "operation_id": op_id,
+            "message_id": msg_id,
+            "generation": 1,
+            "manifest_index": 1,
+            "name": "report.txt",
+            "size_bytes": bytes.len(),
+            "sha256": sha,
+        }),
+        Some(&sam_token),
+    );
+    assert!(matches!(status, 200 | 201), "{res}");
+    let upload_id = res["upload_id"].as_str().expect("upload_id");
+    let patch_resp = agent()
+        .request(
+            "PATCH",
+            &format!("http://{}/v1/uploads/{upload_id}?offset=0", server.address),
+        )
+        .set("authorization", &format!("Bearer {sam_token}"))
+        .set("content-type", "application/octet-stream")
+        .send_bytes(bytes)
+        .expect("patch");
+    assert_eq!(patch_resp.status(), 200);
+    let (status, comp) = post(
+        server.address,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        &json!({}),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 200, "{comp}");
+    let (status, pub_msg) = post(
+        server.address,
+        &format!("/v1/channels/{channel_id}/messages"),
+        &json!({
+            "message_id": msg_id,
+            "operation_id": op_id,
+            "generation": 1,
+            "session_id": session_id,
+            "kind": "status",
+            "body": "attached",
+            "attachments": [{
+                "upload_id": upload_id,
+                "manifest_index": 1,
+                "name": "report.txt",
+                "size_bytes": bytes.len(),
+                "sha256": sha,
+            }],
+        }),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 201, "{pub_msg}");
+
+    // 2. Browser attachment download route: headers, bytes, cross-org 404, sign-out 401.
+    let dl_path = format!("/web/api/channels/{channel_id}/messages/{msg_id}/attachments/1");
+    let dl_resp = agent()
+        .get(&format!("{}{dl_path}", sam_browser.origin))
+        .set("cookie", &sam_browser.cookies())
+        .call()
+        .expect("download");
+    assert_eq!(dl_resp.status(), 200);
+    assert!(
+        dl_resp
+            .header("content-disposition")
+            .unwrap_or_default()
+            .starts_with("attachment;"),
+        "expected attachment Content-Disposition"
+    );
+    assert_eq!(dl_resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(dl_resp.header("cache-control"), Some("no-store"));
+    let mut downloaded = Vec::new();
+    std::io::Read::read_to_end(&mut dl_resp.into_reader(), &mut downloaded).expect("read");
+    assert_eq!(downloaded, bytes);
+
+    // Cross-org download must return uniform 404.
+    assert_eq!(alex_browser.get(&dl_path).status, 404);
+
+    // Browser sign-out invalidates attachment download (401).
+    let sign_out_browser = Browser::open(&server, &link_code(&server, &sam_token))
+        .ok()
+        .expect("b2");
+    assert_eq!(
+        sign_out_browser.post("/web/api/sign-out", json!({})).status,
+        204
+    );
+    assert_eq!(sign_out_browser.get(&dl_path).status, 401);
+
+    // 3. Approvals HTTP surface: trigger pending archive approval, list/read/approve,
+    //    reject view-only session (403 passkey_required), uniform 404 for other member/org.
+    let (status, preview) = post(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/preview"),
+        &json!({"action": "archive"}),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 200, "{preview}");
+    let ticket = preview["ticket_id"].as_str().expect("ticket");
+    let phrase = preview["phrase"].as_str().expect("phrase");
+    let (status, pending_archive) = post_once(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/archive"),
+        &json!({
+            "ticket_id": ticket,
+            "confirm": phrase,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        }),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 403, "{pending_archive}");
+    assert_eq!(pending_archive["error"]["code"], "approval_required");
+    let approval_id = pending_archive["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_owned();
+
+    let listed = sam_browser.get("/web/api/approvals");
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert!(
+        listed.body["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["approval_id"] == approval_id),
+        "{}",
+        listed.body
+    );
+    let single = sam_browser.get(&format!("/web/api/approvals/{approval_id}"));
+    assert_eq!(single.status, 200, "{}", single.body);
+    assert_eq!(single.body["approved"], false);
+
+    // Other member (same org) and admin in another org get uniform 404.
+    assert_eq!(
+        ravi_browser
+            .get(&format!("/web/api/approvals/{approval_id}"))
+            .status,
+        404
+    );
+    assert_eq!(
+        alex_browser
+            .get(&format!("/web/api/approvals/{approval_id}"))
+            .status,
+        404
+    );
+
+    // View-only `postquay web` session cannot approve or start approval (403 passkey_required).
+    let vo_approve = sam_view_only.post(
+        &format!("/web/api/approvals/{approval_id}"),
+        json!({"password": sam_pw}),
+    );
+    assert_eq!(vo_approve.status, 403, "{}", vo_approve.body);
+    assert_eq!(code_of(&vo_approve), Some("passkey_required"));
+    let vo_start = sam_view_only.post(
+        &format!("/web/api/approvals/{approval_id}/start"),
+        json!({}),
+    );
+    assert_eq!(vo_start.status, 403, "{}", vo_start.body);
+    assert_eq!(code_of(&vo_start), Some("passkey_required"));
+
+    // Password-authenticated requester approves it and completes the archive.
+    let approved = sam_browser.post(
+        &format!("/web/api/approvals/{approval_id}"),
+        json!({"password": sam_pw}),
+    );
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_eq!(approved.body["approved"], true);
+    let (status, archived) = post_once(
+        server.address,
+        &format!("/v1/admin/channels/{channel_id}/archive"),
+        &json!({
+            "ticket_id": ticket,
+            "confirm": phrase,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+        }),
+        Some(&sam_token),
+    );
+    assert_eq!(status, 200, "{archived}");
+
+    // 4. First-run `/web/api/setup` on an unconfigured server with a terminal stderr.
+    let setup_dir = private_tempdir();
+    let setup_config = setup_dir.path().join("server.toml");
+    let setup_text: String = config_text(setup_dir.path(), "127.0.0.1:0", &[])
+        .lines()
+        .filter(|line| !line.starts_with("public_origin"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&setup_config, setup_text).expect("write setup config");
+    let (mut master, mut slave) = (0, 0);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(master) };
+    let slave: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(slave) };
+    let setup_child = std::process::Command::new(env!("CARGO_BIN_EXE_postquay"))
+        .args(["serve", "--config", setup_config.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(slave)
+        .spawn()
+        .expect("spawn unconfigured server");
+    struct StopChild(Option<std::process::Child>);
+    impl Drop for StopChild {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let _setup_guard = StopChild(Some(setup_child));
+    // Read setup link from PTY master.
+    let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&master), libc::F_GETFL) };
+    unsafe {
+        libc::fcntl(
+            std::os::fd::AsRawFd::as_raw_fd(&master),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut pty_out = String::new();
+    let (setup_origin, setup_code) = loop {
+        let mut buf = [0u8; 1024];
+        match std::io::Read::read(&mut master, &mut buf) {
+            Ok(n) if n > 0 => pty_out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => {}
+        }
+        if let Some(idx) = pty_out.find("http://") {
+            let tail = &pty_out[idx..];
+            if let Some(end) = tail.find(['\r', '\n', ' ']) {
+                let url = &tail[..end];
+                if let Some((origin, code)) = url.split_once("/setup#")
+                    && !code.is_empty()
+                {
+                    break (origin.to_owned(), code.to_owned());
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never saw setup link on PTY: {pty_out:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let setup_post = |body: Value| {
+        send(
+            agent()
+                .post(&format!("{setup_origin}/web/api/setup"))
+                .set("origin", &setup_origin),
+            Some(body),
+        )
+    };
+    // Wrong setup code -> 404 invite_not_found.
+    let bad_setup = setup_post(json!({
+        "code": "wrongcode123",
+        "organisation": "Fresh Org",
+        "name": "Pat",
+        "address": setup_origin,
+    }));
+    assert_eq!(bad_setup.status, 404, "{}", bad_setup.body);
+    assert_eq!(code_of(&bad_setup), Some("invite_not_found"));
+
+    // Valid setup code -> 200 with join link.
+    let ok_setup = setup_post(json!({
+        "code": setup_code,
+        "organisation": "Fresh Org",
+        "name": "Pat",
+        "address": setup_origin,
+    }));
+    assert_eq!(ok_setup.status, 200, "{}", ok_setup.body);
+    assert!(
+        ok_setup.body["link"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&format!("{setup_origin}/join/")),
+        "{}",
+        ok_setup.body
+    );
+
+    // Replay of the setup code after setup completes -> 409 already_set_up.
+    let replay = setup_post(json!({
+        "code": setup_code,
+        "organisation": "Fresh Org",
+        "name": "Pat",
+        "address": setup_origin,
+    }));
+    assert_eq!(replay.status, 409, "{}", replay.body);
+    assert_eq!(code_of(&replay), Some("already_set_up"));
 }

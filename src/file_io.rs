@@ -175,7 +175,8 @@ impl FileOps for RealFs {
         if before.len() != expected.size || before.modified().ok() != expected.mtime {
             return Err(FileFailure::Changed);
         }
-        let mut input = File::open(source).map_err(|_| FileFailure::Io)?;
+        let mut input = open_source_regular(source, &before, expected)?;
+        let opened = input.metadata().map_err(|_| FileFailure::Io)?;
         let mut buffer = vec![0u8; COPY_CHUNK];
 
         // First read: hash the source exactly as it is now.
@@ -243,6 +244,7 @@ impl FileOps for RealFs {
         // being snapshotted must never leave a committed reference.
         let after = std::fs::symlink_metadata(source).map_err(|_| FileFailure::Io)?;
         if !after.file_type().is_file()
+            || !same_file_identity(&opened, &after)
             || after.len() != expected.size
             || after.modified().ok() != expected.mtime
             || total != expected.size
@@ -379,6 +381,53 @@ impl FileOps for RealFs {
         }
         Ok(paths)
     }
+}
+
+/// Open an attachment source without following symlinks or blocking on a FIFO
+/// and verify via `fstat` that the opened descriptor matches the pre-open stat
+/// (LC38B-002).
+fn open_source_regular(
+    source: &Path,
+    before: &std::fs::Metadata,
+    expected: &SourceInfo,
+) -> Result<File, FileFailure> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let input = options.open(source).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return FileFailure::Unsupported;
+        }
+        let _ = error;
+        FileFailure::Io
+    })?;
+    let opened = input.metadata().map_err(|_| FileFailure::Io)?;
+    if !opened.file_type().is_file() {
+        return Err(FileFailure::Unsupported);
+    }
+    if !same_file_identity(before, &opened)
+        || opened.len() != expected.size
+        || opened.modified().ok() != expected.mtime
+    {
+        return Err(FileFailure::Changed);
+    }
+    Ok(input)
+}
+
+#[cfg(unix)]
+fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Create the temp file with mode 0600 on Unix and no execute bit. On Windows
@@ -1648,5 +1697,40 @@ mod tests {
         // A folder can be opened and not read, like a file on a bad disk.
         let unread = pool.hash_file(directory.path()).expect("hash job");
         assert_eq!(unread.recv().expect("hash"), Err(FileFailure::Io));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_regular_rejects_symlink_and_fifo_without_blocking() {
+        let dir = tempdir().expect("tempdir");
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"hello").expect("write");
+        let real_meta = std::fs::symlink_metadata(&real).expect("meta");
+        let expected = SourceInfo {
+            canonical: real.clone(),
+            size: real_meta.len(),
+            mtime: real_meta.modified().ok(),
+        };
+
+        // Symlink directly passed to open_source_regular (simulating an
+        // lstat-to-open race swap) must fail immediately with Unsupported via
+        // O_NOFOLLOW (LC38B-002).
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            open_source_regular(&link, &real_meta, &expected).unwrap_err(),
+            FileFailure::Unsupported
+        );
+
+        // FIFO passed to open_source_regular must fail immediately via
+        // O_NONBLOCK + fstat rather than blocking forever (LC38B-002).
+        let fifo = dir.path().join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert_eq!(
+            open_source_regular(&fifo, &real_meta, &expected).unwrap_err(),
+            FileFailure::Unsupported
+        );
     }
 }

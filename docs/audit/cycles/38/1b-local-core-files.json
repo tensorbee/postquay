@@ -1,0 +1,198 @@
+{
+  "summary": "Read-only Cycle 38 specialist audit (1b-local-core-files) of src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/mod.rs, src/ipc/unix.rs, and src/ipc/windows.rs in full, plus targeted call-path verification in src/service.rs, src/messages.rs, src/sync.rs, src/sync_quarantine.rs, src/schema_012.sql, src/schema_013.sql, src/schema_015.sql, src/schema_020.sql, src/server/messages.rs, src/server/transitions.rs, and docs/system.md. All prior Cycle 37 and earlier fixes in scope (LC37B-001/SC37-002, LC37B-002, ARCH37-004, LC36C-01, LC36B-001, LC36B-002, LC36D-03, LC35D-04, LC-002, LC-007, LC-009, SYNC-011) are verified in place. Two defects were found: one P3 error-swallowing defect in src/retention.rs (local_policy_status and local_policy_set use .ok() on SQLite reads instead of OptionalExtension::optional()), and one P4 defense-in-depth TOCTOU hardening issue in src/file_io.rs (RealFs::copy opens the source path without O_NOFOLLOW | O_NONBLOCK or fstat inode verification). No release blockers were found in this scope.",
+  "findings": [
+    {
+      "id": "LC38B-001",
+      "title": "retention::local_policy_status and local_policy_set swallow SQLite read errors via .ok(), fabricating disabled defaults or misclassifying audit actions",
+      "category": "reliability_and_recovery",
+      "location": "src/retention.rs:1209-1215 (local_policy_set) and src/retention.rs:1296-1321 (local_policy_status)",
+      "evidence": "src/retention.rs does not import rusqlite::OptionalExtension. In local_policy_set (lines 1209-1215), `let existing: Option<i64> = connection.query_row(\"SELECT enabled FROM retention_policies WHERE channel_id = ?1\", params![channel_id], |row| row.get(0)).ok();` runs outside the write transaction and converts every rusqlite::Error into None. In local_policy_status (lines 1296-1321), `let row: Option<LocalPolicyRow> = connection.query_row(\"SELECT enabled, older_than_seconds, ... FROM retention_policies WHERE channel_id = ?1\", params![channel_id], ...).ok();` collapses any SQLite error (e.g. SQLITE_BUSY, I/O error, schema/table corruption, or unexpected column type) into None, which lines 1359-1373 then map to a synthetic disabled default policy (`enabled: false`, `older_than_seconds: 7_776_000`, `interval_seconds: 604_800`, `pause_reason: null`, `last_outcome: null`).",
+      "reproduction": "1. Open a migrated journal, insert a remote channel, and enable a local retention policy via `retention::local_policy_set` (for example `older_than_seconds = 86400`, `interval_seconds = 3600`, `enabled = true`).\n2. Induce a SQLite read failure on `retention_policies` (for example, drop `retention_policies` in a unit test or trigger a transient `SQLITE_BUSY` / I/O error while `channels`, `messages`, and `events` remain readable).\n3. Call `retention::local_policy_status(connection, &channel_id, now)`.\n4. Instead of returning `Err(journal_error())`, `local_policy_status` returns `Ok(...)` with `enabled: false`, `older_than_seconds: 7776000`, `pause_reason: null`, and `last_outcome: null`. Similarly, if the existence query in `local_policy_set` encounters a transient read error before the write transaction succeeds, `existing` becomes `None` and the update is audited as `policy_enable` instead of `policy_update`.",
+      "root_cause": "Using `Result::ok()` instead of `rusqlite::OptionalExtension::optional().map_err(|_| journal_error())?` discards the distinction between `rusqlite::Error::QueryReturnedNoRows` (legitimately absent policy row) and real database errors; in `local_policy_set`, the existence query also executes before starting `unchecked_transaction()`.",
+      "impact": "On a transient `SQLITE_BUSY` or partial database corruption affecting `retention_policies`, `history policy status` silently reports an enabled or paused retention policy as disabled with factory defaults rather than surfacing `journal_error`, misleading operators and automation; `local_policy_set` can also misclassify an update audit entry as `policy_enable`.",
+      "recommendation": "Import `rusqlite::OptionalExtension` in `src/retention.rs`. Replace `.ok()` with `.optional().map_err(|_| journal_error())?` in both `local_policy_status` (line 1321) and `local_policy_set` (line 1215), and move the `existing` query inside `local_policy_set`'s `unchecked_transaction()` so the read, upsert, and audit insert share one transaction.",
+      "tradeoffs": "None; aligns `src/retention.rs` with the fail-closed `OptionalExtension::optional()` pattern used across `src/bindings.rs` and `src/messages.rs`.",
+      "verification": "Add a unit test in `src/retention.rs` that creates a channel, drops or corrupts `retention_policies` (or causes a column-type/schema error on `retention_policies`), and asserts that `local_policy_status` returns `Err(error)` with `error.code == \"journal_error\"` rather than `Ok` with `enabled: false`, and verifies `local_policy_set` fails closed and audits updates as `policy_update`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC38B-002",
+      "title": "RealFs::copy opens attachment sources without O_NOFOLLOW | O_NONBLOCK or fstat verification, leaving a symlink/FIFO TOCTOU window",
+      "category": "resource_lifecycle_and_concurrency",
+      "location": "src/file_io.rs:164-178 (RealFs::copy)",
+      "evidence": "In `RealFs::copy` (lines 171-178), the function calls `let before = std::fs::symlink_metadata(source)...`, checks `if !before.file_type().is_file() { return Err(FileFailure::Unsupported); }`, and then opens the path with plain `let mut input = File::open(source).map_err(|_| FileFailure::Io)?;` (line 178) without `O_NOFOLLOW` or `O_NONBLOCK` on Unix and without checking `input.metadata()` (fstat) against `before` (`dev`/`ino` and `is_file()`). Compare with `src/ipc/unix.rs:437` (`acquire_lock`), which passes `.custom_flags(libc::O_NOFOLLOW)`. While blocked in `open(2)` on a swapped FIFO, the `FilePool` worker thread never reaches `is_stopping()` (line 190), and `FilePool::drop` (lines 740-747) joins every worker thread synchronously.",
+      "reproduction": "1. Stage an attachment from a workspace directory where a concurrent process races the window between `RealFs::copy`'s `symlink_metadata(source)` (line 171) and `File::open(source)` (line 178).\n2. Replace `source` with a named FIFO (`mkfifo`) with no writer during that window.\n3. `File::open(source)` blocks indefinitely in `open(2)` inside a `FilePool` worker thread, permanently consuming one of the four `FILE_THREADS` and causing `FilePool::drop` during daemon shutdown to hang indefinitely on `handle.join()`.\n4. Alternatively, replacing `source` with a symlink to a same-size file during that window causes `File::open` to follow the symlink despite `RealFs::inspect` and `RealFs::copy`'s explicit symlink checks (and if swapped back before `after`, the copied bytes pass the post-copy check).",
+      "root_cause": "Path-based `symlink_metadata` followed by a plain `File::open(source)` without `O_NOFOLLOW | O_NONBLOCK` and descriptor-based `fstat` identity verification creates a classic `lstat`-to-`open` TOCTOU window.",
+      "impact": "Under a concurrent workspace swap, a FIFO can permanently wedge a `FilePool` thread and hang daemon shutdown (`FilePool::drop`), and a symlink swap can bypass the per-file symlink refusal on attachment staging. Impact is bounded by Postquay's documented same-OS-user trust model (`docs/system.md` notes mutually untrusted agents require separate OS accounts), making this a defense-in-depth hardening defect rather than a cross-user privilege escalation.",
+      "recommendation": "On Unix, open `source` in `RealFs::copy` using `OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)`, map `ELOOP` to `FileFailure::Unsupported`, immediately call `input.metadata()` (`fstat`) to verify `file_type().is_file()` and matching `(dev(), ino())` with `before`, and compare `after` against `input.metadata()` as well. (`O_NONBLOCK` has no effect on regular file reads on Linux/macOS, while preventing a FIFO open from blocking.)",
+      "tradeoffs": "Adds ~15 lines of `#[cfg(unix)]` code in `src/file_io.rs`; regular-file behavior is completely unchanged.",
+      "verification": "Add a Unix unit test in `src/file_io.rs` verifying that opening a symlink or FIFO directly through the `RealFs::copy` helper fails immediately with `FileFailure::Unsupported` without blocking.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Zero unwrap() calls in non-test code across all ten reviewed modules; errors propagate cleanly through typed domain envelopes (ErrorBody, JournalError, ipc::Error, FileFailure).",
+    "src/journal.rs validates schema versions, non-empty unversioned databases, future versions, and per-version object completeness BEFORE calling configure() (WAL mode) or migrate(), ensuring foreign or corrupt databases are never modified; every migration runs in its own atomic transaction.",
+    "src/ipc/unix.rs enforces kernel-verified peer UIDs (SO_PEERCRED / getpeereid), owner-only 0700 state and fallback directories, O_NOFOLLOW on service.lock, total-message read budgets for accepted requests to prevent slowloris, and a non-blocking self-pipe Waker so shutdown cannot hang even if the socket file is removed.",
+    "src/file_io.rs strictly isolates disk hashing/copying/cache streaming from SQLite by design (FilePool holds no journal handle), caps concurrent import copies (IMPORT_COPIES = 2) so interactive requests retain file threads, checks is_stopping() during long reads, and synchronously falls back on remove() if the queue is full.",
+    "src/spool.rs enforces per-file, per-message, and per-scope quotas inside BEGIN IMMEDIATE transactions before copying, protects staged files referenced by message_attachments, outbox, held_drafts, upload_progress, and sync_quarantine, and uses O(1) HashSet lookups during startup sweep (ARCH37-004).",
+    "src/retention.rs keeps one pure eligibility engine shared by local and server scopes, compares exact UTC (unix_seconds, nanos) timestamps failing closed on unparseable values, preserves blocked status threads, batches local trims in 500-thread transactions with per-thread savepoints, and fails safe (cached_somewhere defaults true) on partial trim stops.",
+    "src/contract.rs and src/domain.rs centralize protocol constants, stdin allowlists, capability discovery, error descriptions, and exit-code mappings with self-checking unit tests against src/server/error.rs."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all 3,581 lines in full. Found LC38B-001 (error-swallowing .ok() in local_policy_set and local_policy_status). Verified pure evaluate() engine, parse_utc_nanos, local_preview_inner, HistoryPreviewStore, apply_local_rows, trim_thread, and local policy helpers."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all 3,935 lines in full. Verified Journal::open, diagnose, secure_journal_file, validate across schemas 1..=20, transactional migrate, and unit tests. Also read src/schema_012.sql, src/schema_013.sql, src/schema_015.sql, and src/schema_020.sql to cross-check constraints and triggers."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 2,803 lines in full. Verified channel creation, resolution, state transitions, detach/reattach, apply_purged, set_observed_lifecycle, bind_resolved, for_folder, validate_session_context, adopt_remote_channel, channel_list, roster, and remote targets."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1,165 lines in full. Verified Spool::open, reserve, stage_rows, unreferenced_staged, release, reclaim, sweep, and manifest helpers."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all 1,652 lines in full. Found LC38B-002 (O_NOFOLLOW/O_NONBLOCK/fstat TOCTOU in RealFs::copy). Verified RealFs operations, FilePool concurrency, ImportPlace accounting, stopping checks, and synchronous removal fallback."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines in full. Verified SERVER_ERRORS, ErrorBody constructors, remote_pending read-only classification against src/service.rs command names, exit_code_for, and Envelope serialization."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines in full. Verified limits, COMMANDS, capability_block, stdin allowlists, unknown_field sanitization, and cross-references across src/."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines in full. Verified timeout constants, Error enum, is_timeout, and platform re-exports."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1,067 lines in full. Verified read_message, Connection, peer UID/PID checks, Waker self-pipe, Listener::accept, bind/connect, bind_run/remove_ended_runs, ensure_state_dir, acquire_lock, and fallback directory verification."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines in full. Verified named pipe ACLs, peer SID checks, overlapped I/O draining, path validation, and lock handling. Windows is unsupported in this release per brief."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed calls only: run_daemon startup sweep (lines 375-415), PendingHydration/start_hydration/apply_retirements FilePool::remove sites (lines 4355-4390, 6495-6530, 20515-20545), channel_detach handler (lines 8257-8302), history_apply_command/finish_local_trim/run_local_policy_due_at (lines 12450-12770, 13040-13170), and purge check (lines 20630-20660)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed calls only: mark_membership_revoked (lines 2340-2365), may_have_arrived (lines 2855-2876), local resolution event payload (lines 3875-3915), and outbox payload reply_to field verification."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Followed calls only: local events ingestion (lines 1837-1855, 2359-2377), channel lifecycle updates (lines 1930-1968), and cursor error updates (lines 2705-2750)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "Followed calls only: apply_regression (lines 80-115) to confirm channel last_error updates."
+    },
+    {
+      "module": "LC37B-001",
+      "depth": "full",
+      "note": "Verified fixed (including duplicate SC37-002): src/bindings.rs:525-539 unlinks deterministic cache paths synchronously via std::fs::remove_file(&path) in bindings::detach, and src/service.rs:402-404 unlinks orphan_cache_files synchronously at startup in run_daemon. Audited all remaining FilePool::remove callers across src/spool.rs, src/bindings.rs, src/service.rs, and src/workers.rs; remaining async removals target unique UUID/nonce files or permanently server-retired files."
+    },
+    {
+      "module": "LC37B-002",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs:270-277 checks channel_purged(connection, &resolved.channel_id)? before resolved.detached_at.is_some() in bindings::set_resolved_state, returning channel_purged (exit 3) ahead of channel_detached (exit 2). Regression test set_resolved_state_returns_channel_purged_before_channel_detached (src/bindings.rs:2777-2802) directly covers a purged-and-detached channel and would fail if the checks were swapped."
+    },
+    {
+      "module": "ARCH37-004",
+      "depth": "full",
+      "note": "Verified fixed: src/spool.rs:374-396 collects known spool_id values into std::collections::HashSet<String> and checks !known.contains(name), replacing the O(N^2) Vec::contains scan."
+    },
+    {
+      "module": "ARCH37-003",
+      "depth": "skimmed",
+      "note": "Confirmed ARCH37-003 targeted server-side src/server/retention.rs and src/server/purge.rs (db::Readers pool), not client-side src/retention.rs; src/retention.rs operates solely on the caller's passed Connection."
+    },
+    {
+      "module": "LC36C-01",
+      "depth": "full",
+      "note": "Verified fixed together with LC37B-001: src/service.rs:6512-6515 (start_hydration) and src/service.rs:12692-12695 (finish_local_trim) unlink deterministic cache paths synchronously via std::fs::remove_file."
+    },
+    {
+      "module": "LC36B-001",
+      "depth": "full",
+      "note": "Verified fixed: src/retention.rs:86, 182-187, and 655 populate RetentionMessage.status_blocked via `kind = 'status' AND subject = 'blocked'` and map it to threads::STATUS_BLOCKED, verified by blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict (src/retention.rs:3489-3580)."
+    },
+    {
+      "module": "LC36B-002",
+      "depth": "full",
+      "note": "Verified fixed: src/retention.rs:325-353 implements parse_utc_nanos and is_at_or_after_cutoff comparing exact (unix_seconds, nanos) tuples and failing closed on unparseable timestamps, verified by blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified fixed together with LC36D-03: src/bindings.rs:976-994 (set_observed_lifecycle) preserves observed_state = 'purged' and its last_error, preserves observed_state = 'detached' when detached_at IS NOT NULL, and preserves last_error = 'membership_revoked', covered by an_archive_does_not_forget_that_the_person_left (src/bindings.rs:2441-2506)."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in scope: src/bindings.rs:976-994 (set_observed_lifecycle) preserves purged observed_state and last_error, and src/messages.rs:2342-2360 (mark_membership_revoked) excludes observed_state = 'purged' and preserves 'detached' when detached_at IS NOT NULL."
+    },
+    {
+      "module": "LC-002",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs:533-539 unlinks channel_cache_files only inside `if cache_cleared` (when options.remove_cache is true); without --remove-cache verified cache files remain on disk."
+    },
+    {
+      "module": "LC-007",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs:2038-2050 maps \"origin\": origin and \"binding_count\": binding_count in bindings::roster, tested by only_this_computers_agent_stands_for_a_remote_channel (src/bindings.rs:2681-2716)."
+    },
+    {
+      "module": "LC-009",
+      "depth": "full",
+      "note": "Verified fixed: src/bindings.rs:382-402 (pending_counts), 579-601 (discard_pending_rows), and 669-695 (export_pending) all include sync_quarantine rows, tested by a_quarantined_send_is_exported_and_discarded_with_the_channel (src/bindings.rs:2734-2775)."
+    },
+    {
+      "module": "SYNC-011",
+      "depth": "full",
+      "note": "Verified fixed in scope: src/spool.rs:285-290 protects staged spool rows referenced by sync_quarantine.staged_files in unreferenced_staged, and src/schema_012.sql confirms sync_quarantine rows have no settled_at column (discard deletes them)."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code audit of all ten assigned files in /private/tmp/claude-501/s/619143845653/scratchpad/neon (17,839 lines total).",
+    "Read-only cross-file call-path and pattern searches via grep and python3 inside the snapshot for FilePool::remove callers, SQLite .ok()/unwrap_or error handling, unsafe/unwrap/expect usage, outbox/event payload schemas, and channels.last_error writers.",
+    "Schema validation of this JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit rules, Postquay was not built, executed, or tested (no cargo test, clippy, or runtime fault injection was run); verification is static code and test inspection only.",
+    "Files outside the ten assigned modules (such as src/service.rs, src/messages.rs, src/sync.rs, src/profiles.rs, and src/server/*) were inspected only along call paths originating from the assigned modules.",
+    "Windows is unsupported in this release per the brief; src/ipc/windows.rs was read in full for completeness without reporting unsupported-platform-only limitations."
+  ],
+  "release_blockers": []
+}

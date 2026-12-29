@@ -706,6 +706,8 @@ fn run_drill() {
     let database = data_dir.join("server.sqlite3");
     {
         let db = rusqlite::Connection::open(&database).expect("server db");
+        db.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
         db.execute(
             "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
              VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",

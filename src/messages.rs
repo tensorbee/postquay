@@ -1772,21 +1772,38 @@ pub fn replay_fields(entry: &QueueEntry) -> Option<ReplayFields> {
 /// for its receipt and does not send it again. Without all of its files it cannot
 /// have arrived. Returns the number of rows that expired.
 pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
+    let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+    expire_queued_at(connection, &now)
+}
+
+fn expire_queued_at(connection: &Connection, now: &str) -> Result<usize, ErrorBody> {
+    expire_queued_with_timestamps(connection, now, now)
+}
+
+fn expire_queued_with_timestamps(
+    connection: &Connection,
+    uncertain_now: &str,
+    fail_now: &str,
+) -> Result<usize, ErrorBody> {
+    // Capture a single UTC timestamp and guard the failing UPDATE against
+    // `may_have_arrived = 1` rows with complete/absent uploads so a clock tick
+    // between the two statements can never fail a row that may have arrived
+    // (LC38-02).
     connection
         .execute(
             "UPDATE outbox
              SET state = 'uncertain', result = 'uncertain_outcome',
-                 uncertain_since = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 uncertain_since = ?1,
+                 updated_at = ?1
              WHERE state = 'queued' AND may_have_arrived = 1
-               AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+               AND expires_at <= ?1
                AND NOT EXISTS(
                    SELECT 1 FROM upload_progress up
                    WHERE up.channel_id = outbox.channel_id
                      AND up.sender_agent_id = outbox.sender_agent_id
                      AND up.operation_id = outbox.operation_id
                      AND (up.state <> 'complete' OR up.upload_id IS NULL))",
-            [],
+            params![uncertain_now],
         )
         .map_err(|_| journal_error())?;
     connection
@@ -1794,11 +1811,18 @@ pub fn expire_queued(connection: &Connection) -> Result<usize, ErrorBody> {
             "UPDATE outbox
              SET state = 'failed', result = 'queue_expired', uncertain_since = NULL,
                  payload = NULL, staged_files = '[]',
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 updated_at = ?1
              WHERE state = 'queued'
                AND expires_at IS NOT NULL
-               AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
-            [],
+               AND expires_at <= ?1
+               AND (may_have_arrived = 0
+                    OR EXISTS(
+                        SELECT 1 FROM upload_progress up
+                        WHERE up.channel_id = outbox.channel_id
+                          AND up.sender_agent_id = outbox.sender_agent_id
+                          AND up.operation_id = outbox.operation_id
+                          AND (up.state <> 'complete' OR up.upload_id IS NULL)))",
+            params![fail_now],
         )
         .map_err(|_| journal_error())
 }
@@ -7697,5 +7721,99 @@ mod tests {
 
         // LC37-05: load_thread orders event_sequence IS NULL rows by rowid.
         assert!(THREAD_MESSAGES.contains("m.rowid"));
+    }
+
+    #[test]
+    fn expire_queued_at_never_fails_may_have_arrived_row_across_statements() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let op_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, may_have_arrived,
+                  expires_at, queued_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', '{\"body\":\"hi\"}', '[]',
+                         'queued', 1, 1, '2026-06-01T00:00:00Z',
+                         '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z')",
+                params![&context.channel_id, &context.agent_id, &op_id, &msg_id],
+            )
+            .unwrap();
+        // Calling expire_queued_at at T transitions the may_have_arrived=1 row
+        // to `uncertain` and never `failed/queue_expired` (LC38-02).
+        let expired = expire_queued_at(journal.connection(), "2026-06-01T00:00:00Z").unwrap();
+        assert_eq!(expired, 0);
+        let (state, result): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT state, result FROM outbox WHERE operation_id = ?1",
+                params![&op_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "uncertain");
+        assert_eq!(result.as_deref(), Some("uncertain_outcome"));
+
+        // Even if the row is reset to `queued` with `may_have_arrived = 1` and
+        // Statement 1 is simulated as having missed it (e.g., via a future
+        // expires_at before a tick), the complementary guard on Statement 2
+        // prevents failing a `may_have_arrived = 1` row with no incomplete
+        // uploads, while a `may_have_arrived = 0` row expires normally.
+        let op_safe = Uuid::new_v4().to_string();
+        let msg_safe = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, may_have_arrived,
+                  expires_at, queued_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', '{\"body\":\"hi\"}', '[]',
+                         'queued', 1, 0, '2026-06-01T00:00:00Z',
+                         '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z')",
+                params![&context.channel_id, &context.agent_id, &op_safe, &msg_safe],
+            )
+            .unwrap();
+        // Reset first row back to queued at T and simulate a 1-second wall-clock
+        // tick between Statement 1 (T-1s) and Statement 2 (T): Statement 2's
+        // complementary guard must refuse to fail the `may_have_arrived = 1` row
+        // while still failing the `may_have_arrived = 0` row.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET state = 'queued', result = NULL,
+                                   expires_at = '2026-06-01T00:00:00Z'
+                 WHERE operation_id = ?1",
+                params![&op_id],
+            )
+            .unwrap();
+        let expired2 = expire_queued_with_timestamps(
+            journal.connection(),
+            "2026-05-31T23:59:59Z",
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(expired2, 1);
+        let state_safe: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM outbox WHERE operation_id = ?1",
+                params![&op_safe],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_safe, "failed");
+        let state_doubt: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM outbox WHERE operation_id = ?1",
+                params![&op_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_doubt, "queued");
     }
 }

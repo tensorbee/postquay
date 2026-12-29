@@ -114,25 +114,37 @@ impl TestServer {
 
     /// Like `pin_origin`, when clients reach the server through a proxy origin.
     pub fn pin_origin_as(&self, config: &Path, origin: &str) {
-        if let Ok(text) = std::fs::read_to_string(config) {
-            let updated = text.replace(
-                "listen = \"127.0.0.1:0\"",
-                &format!("listen = \"{}\"", self.address),
-            );
-            let with_origin = if updated.contains("public_origin") {
-                updated
-            } else {
-                format!("public_origin = \"{origin}\"\n{updated}")
-            };
-            let _ = std::fs::write(config, with_origin);
+        let text = std::fs::read_to_string(config).expect("read server.toml");
+        let mut saw_origin = false;
+        let mut lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let replaced = line.replace(
+                    "listen = \"127.0.0.1:0\"",
+                    &format!("listen = \"{}\"", self.address),
+                );
+                if replaced.trim_start().starts_with("public_origin") {
+                    saw_origin = true;
+                    format!("public_origin = \"{origin}\"")
+                } else {
+                    replaced
+                }
+            })
+            .collect();
+        if !saw_origin {
+            lines.insert(0, format!("public_origin = \"{origin}\""));
         }
-        if let Ok(db) = rusqlite::Connection::open(self.database()) {
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
-                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
-                rusqlite::params![origin],
-            );
-        }
+        let with_origin = format!("{}\n", lines.join("\n"));
+        std::fs::write(config, with_origin).expect("write server.toml");
+        let db = rusqlite::Connection::open(self.database()).expect("open server db");
+        db.busy_timeout(Duration::from_secs(5))
+            .expect("set busy timeout");
+        db.execute(
+            "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+             VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+            rusqlite::params![origin],
+        )
+        .expect("update server_settings public_origin");
     }
 
     fn stop_process(&mut self) -> (Option<ExitStatus>, String) {

@@ -1,0 +1,226 @@
+{
+  "summary": "Read-only Cycle 38 audit of Postquay architecture, module boundaries, concurrency/resource bounds, and query/runtime performance (the non-test half of 8-architecture-performance-tests). Verified all pending architecture/performance fixes from Cycles 36-37 and audited core server, daemon, IPC, worker, file pool, HTTP/WS client, web frontend, and CI/build files afresh. ARCH36-001, ARCH37-001, ARCH37-003, and ARCH37-004 are cleanly fixed, and the deferrals of ARCH-01 and PQ-079 remain justified. Three substantiated P3 performance/scalability defects remain: two incomplete Cycle 37 fixes on the 2-second local TUI snapshot path (ARCH37-002 missed wake::channel_summary's per-channel full table scan of bindings, and ARCH37-005 missed four un-hinted outbox queries in snapshot::queue_summary plus four other call sites), and one unbounded hourly server writer scan in uploads::sweep_plan. No P0/P1/P2 release blockers were found.",
+  "findings": [
+    {
+      "id": "ARCH38-001",
+      "title": "ARCH37-002 incomplete: snapshot::snapshot still executes N per-channel full table scans of bindings via wake::channel_summary",
+      "category": "performance",
+      "location": "src/snapshot.rs:395-455 (snapshot), src/wake.rs:345-366 (channel_summary), src/schema.sql:52-63 (bindings)",
+      "evidence": "ARCH37-002 replaced per-channel spool_files and bindings scans in snapshot::snapshot() with all_spool_bytes() and all_channel_bindings() before the channel loop (src/snapshot.rs:395-396). However, inside the same per-channel loop (up to MAX_CHANNELS = 100), src/snapshot.rs:455 still calls crate::wake::channel_summary(connection, &channel_id). wake::channel_summary (src/wake.rs:345-350) runs `SELECT binding_id FROM bindings WHERE channel_id = ?1 ORDER BY agent_id, binding_id LIMIT 11`. The bindings table (src/schema.sql:52-63) defines only PRIMARY KEY (binding_id) and bindings_by_root ON bindings(canonical_root), with no index on channel_id; SQLite therefore performs a full table scan of bindings plus a temporary B-tree sort for every channel on every snapshot.",
+      "reproduction": "1. Populate a local journal with 50-100 channels and multiple bindings across them. 2. Run `EXPLAIN QUERY PLAN SELECT binding_id FROM bindings WHERE channel_id = ?1 ORDER BY agent_id, binding_id LIMIT 11` (produces SCAN bindings + USE TEMP B-TREE FOR ORDER BY). 3. Open the TUI (or call snapshot::snapshot() on the 2-second refresh cadence) and observe wake::channel_summary executing up to 100 full table scans of bindings per refresh on the single local daemon thread.",
+      "root_cause": "ARCH37-002 lifted snapshot::bindings into a single all_channel_bindings() scan before the per-channel loop, but overlooked that wake::channel_summary() inside the same loop queries bindings by channel_id independently.",
+      "impact": "Every 2-second TUI refresh still performs up to MAX_CHANNELS (100) redundant full table scans and temporary sorts of bindings on the single local daemon thread, increasing IPC latency for concurrent agent commands as channel and binding counts grow.",
+      "recommendation": "Pre-group per-channel binding IDs ordered by (channel_id, agent_id, binding_id) in a single bindings scan before the channel loop (e.g., pass the channel's slice of binding IDs to a wake::channel_summary_for_bindings helper or precompute all wake summaries in one pass) so bindings is scanned at most once per snapshot.",
+      "tradeoffs": "Slightly more helper plumbing between snapshot.rs and wake.rs; keeps the exact existing wire schema and requires no SQLite schema migration.",
+      "verification": "Add a unit test in src/snapshot.rs or src/wake.rs that verifies snapshot::snapshot() builds wake blocks from pre-loaded binding IDs with identical output and truncation semantics (including >10 bindings per channel), and assert via SQLite authorizer/profile or statement step counting that snapshot() does not scan bindings per channel.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH38-002",
+      "title": "ARCH37-005 / ARCH31-001 incomplete: snapshot::queue_summary and four other channel-scoped outbox queries omit +channel_id and scan historical accepted/failed rows",
+      "category": "performance",
+      "location": "src/snapshot.rs:552-573 (queue_summary), src/snapshot.rs:601-611 (leave_local), src/service.rs:9421-9431 (legacy_pending_counts), src/retention.rs:777-784 (local_preview_inner), src/sync_quarantine.rs:155-183 (quarantine_rows)",
+      "evidence": "outbox (src/schema.sql:112-132, src/schema_020.sql:79) retains accepted and failed rows indefinitely for idempotency and indexes (channel_id, sender_agent_id, operation_id) via its PRIMARY KEY alongside outbox_due(state, retry_at). Without ANALYZE statistics, SQLite prefers the PK prefix (channel_id=?) over outbox_due(state=?) when both predicates are bare, scanning all historical sends in the channel—the exact defect fixed by +channel_id in ARCH31-001 (src/messages.rs:2370) and ARCH37-005 (src/messages.rs:2836, src/bindings.rs:585, 628). Yet src/snapshot.rs:556-569 (queue_summary, invoked per channel on every 2-second TUI snapshot) executes four un-hinted `WHERE channel_id = ?1 AND state = 'queued'` / `'uncertain'` subqueries. The same un-hinted pattern remains in snapshot::leave_local (src/snapshot.rs:603-606), service::legacy_pending_counts (src/service.rs:9423-9426), retention::local_preview_inner (src/retention.rs:778, 782), and sync_quarantine::quarantine_rows (src/sync_quarantine.rs:159, 173, 180).",
+      "reproduction": "1. Open a migrated local journal with thousands of historical state = 'accepted' rows in outbox across channels and zero queued/uncertain rows. 2. Run EXPLAIN QUERY PLAN on the queue_summary query in src/snapshot.rs:555-571 (and on leave_local, legacy_pending_counts, local_preview_inner, quarantine_rows). 3. Observe SQLite selecting sqlite_autoindex_outbox_1 (channel_id=?) instead of outbox_due (state=?), scanning every historical accepted/failed outbox row four times per channel on every 2-second snapshot.",
+      "root_cause": "The +channel_id planner hint from ARCH31-001 and ARCH37-005 was applied only to WAITING_OF_CHANNEL and three detach helpers rather than audited across all channel-and-state outbox queries, and snapshot::snapshot() still queries outbox per channel instead of aggregating active rows once.",
+      "impact": "On long-lived remote channels with thousands of completed sends, every 2-second TUI snapshot stalls the single-threaded local daemon linearly with total send history (4x per channel), and leave previews, local trims, legacy attaches, and quarantine operations incur unnecessary O(history) outbox scans.",
+      "recommendation": "Pre-aggregate active outbox counts and oldest timestamps once per snapshot via `SELECT channel_id, state, COUNT(*), MIN(CASE WHEN state = 'queued' THEN queued_at ELSE uncertain_since END) FROM outbox WHERE state IN ('queued','uncertain') GROUP BY channel_id, state` (mirroring all_spool_bytes from ARCH37-002), and add `+channel_id = ?1` to leave_local, legacy_pending_counts, local_preview_inner, and quarantine_rows.",
+      "tradeoffs": "Minimal code change with no schema migration. Assumes queued+uncertain rows remain small relative to accepted+failed rows (which is enforced by queue expiry and is the same assumption already made by ARCH31-001 and ARCH37-005).",
+      "verification": "Add EXPLAIN QUERY PLAN unit tests for each updated query asserting `USING INDEX outbox_due`, and a regression test in src/snapshot.rs verifying snapshot::snapshot() SQLite step count stays bounded as accepted outbox rows grow from 100 to 5,000.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH38-003",
+      "title": "Hourly server upload sweep scans all blobs and all historical expired/trimmed uploads inside the single writer IMMEDIATE transaction and permanently re-scans reclaimed blobs",
+      "category": "scalability",
+      "location": "src/server/uploads.rs:1363-1467 (sweep_plan), src/server/uploads.rs:1485-1530 (apply_sweep), src/server/schema/007_uploads.sql:56-63 (blobs)",
+      "evidence": "Every hour (SWEEP_INTERVAL_SECONDS = 3600, src/server/mod.rs:688-731), uploads::sweep_plan runs inside the single server Writer BEGIN IMMEDIATE transaction: (1) lines 1383-1399 fetch every upload row with `state IN ('expired','cancelled','failed')` across all non-purging channels into Vec<(String, String)> with no limit or cleanup state; because uploads rows are never deleted outside full channel purge and every server history trim moves trimmed attachments to `state = 'expired'` (src/server/retention.rs:2461, 2481), this query and apply_sweep's per-row `path.exists()` loop (lines 1494-1511) grow monotonically forever. (2) lines 1401-1431 scan `FROM blobs b ... WHERE b.created_at <= ?1` with four correlated NOT EXISTS subqueries; blobs has no index on created_at (007_uploads.sql:56-63 only has PRIMARY KEY (blob_id) and UNIQUE (channel_id, blob_id)), forcing a full table scan of all blobs inside the single writer transaction. (3) Because blobs rows are immutable and never deleted by sweep_plan (only by trim/purge), any abandoned completed upload or lease-deferred trim blob (retention.rs:2481) whose file was already unlinked stays in blob_candidates on every subsequent hourly sweep forever—causing lines 1441-1449 to re-execute per-blob UPDATEs, lines 1450-1460 to permanently re-run the full expired-uploads redaction UPDATE (`WHERE state = 'expired' AND name <> 'deleted' ...`) inside the writer transaction, and apply_sweep (lines 1515-1522) to call fs::remove_file on every already-deleted blob forever.",
+      "reproduction": "1. Run a server with growing attachment history, periodic history trims (which set uploads.state = 'expired'), and at least one abandoned completed upload (or maintenance-lease-deferred trim blob) older than 24 hours. 2. Run uploads::sweep_plan twice after the 24-hour grace period. 3. On the second and every subsequent hourly sweep, observe that stage_files still returns every historical expired/trimmed upload, blob_candidates still full-scans blobs and re-returns the already-reclaimed blob, the writer transaction still executes the per-blob UPDATE loop and the expired-uploads redaction UPDATE, and apply_sweep still stats every historical upload and calls remove_file on every already-reclaimed blob.",
+      "root_cause": "sweep_plan derives disk cleanup work from ever-growing immutable/retained DB history inside the single writer IMMEDIATE transaction rather than discovering existing on-disk stage/blob files off the writer or tracking already-reclaimed blobs.",
+      "impact": "On a long-running server with tens of thousands of attachments and trims, hourly maintenance sweeps hold the single writer IMMEDIATE lock for linearly growing durations (risking 5 s busy timeouts and 10 s HTTP timeouts on concurrent publishes, auth refreshes, and uploads), allocate unbounded Vecs, and perform O(total historical uploads + blobs) redundant filesystem syscalls every hour.",
+      "recommendation": "Move orphan stage-file discovery out of sweep_plan into apply_sweep by walking data_dir/stage/<channel_id>/<upload_id> on disk and checking stage_is_over via the pooled db::Readers only for files that actually exist on disk. For blob reclamation, narrow the writer query to blobs that still have a state='complete' upload (or discover existing on-disk files outside the writer before verifying in the writer) and run the retired-upload redaction UPDATE only when rows were actually transitioned in that tick.",
+      "tradeoffs": "Walking stage/ on disk shifts stage cleanup work off the writer and scales with active/orphaned files on disk rather than lifetime DB rows; requires care to keep the lease recheck and upload-lock ordering intact so concurrent restarts of an upload remain safe.",
+      "verification": "Add a unit test in src/server/uploads.rs that runs a trim and an abandoned-blob sweep, then runs a second sweep and asserts that (a) stage_files does not grow with historical expired uploads lacking stage files, (b) already-reclaimed blobs are not re-selected or re-updated on subsequent sweeps, and (c) SQLite statement steps inside sweep_plan stay bounded when expired uploads and reclaimed blobs grow.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Clear single-writer ownership across both local daemon (single service thread owning journal.sqlite) and remote server (dedicated Writer thread with bounded WRITER_QUEUE_CAPACITY = 64 and pooled db::Readers of up to 8 idle read-only connections).",
+    "Well-bounded concurrency and backpressure across IPC (MAX_SLOW_CLIENTS = 32, MAX_CALLS = 128), local deferred remote work (MAX_PENDING_REMOTE = 64, MAX_BACKGROUND_REMOTE = 48, MAX_PROFILE_BACKGROUND = 16), file I/O (FILE_THREADS = 4, FILE_QUEUE = 16, IMPORT_COPIES = 2), per-account live streams (MAX_STREAMS_PER_ACCOUNT = 100, HINT_CAPACITY = 64), and Argon2id password verification (semaphore AT_ONCE = 2).",
+    "Clean separation of streaming/blocking I/O off Tokio async threads on the server (verify_and_rename in spawn_blocking, bounded mpsc channels for SSE and downloads, OnceLock-cached ETag for embedded web assets, and streaming HTTP client agents with distinct 30 s / 605 s timeouts).",
+    "Compact web bundle (406 KiB JS, 16 KiB CSS, 45 KiB font) with visibility-aware SSE lifecycle and coalesced paginated message loading.",
+    "Reproducible CI and release pipelines with pinned Rust toolchain (1.98.1), locked Cargo/npm dependencies, cargo-deny advisory/license gates, and deterministic manylinux/macOS release builds."
+  ],
+  "coverage": [
+    {
+      "module": "ARCH36-001",
+      "depth": "full",
+      "note": "Verified fixed: src/server/schema/019_upload_published.sql adds uploads.published_at, backfills from message_attachments and message_retirements, and creates partial index uploads_in_flight; src/server/uploads.rs::insert_published_attachments updates published_at atomically on publish; check_quota uses the matching predicate (and its per-operation query uses UNIQUE(channel_id, sender_agent_id, operation_id, manifest_index)); src/server/migrate.rs validates version 19 column and index; regression test check_quota_uses_uploads_in_flight_partial_index checks EXPLAIN QUERY PLAN."
+    },
+    {
+      "module": "ARCH37-001",
+      "depth": "full",
+      "note": "Verified fixed: deploy/pilot-check.sh defaults EXPECTED_SCHEMA=19, docs/system.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/guide/operator-reference.html all reflect server schema 19, and tests/deploy.rs asserts parity with src/server/migrate.rs::SCHEMA_VERSION."
+    },
+    {
+      "module": "ARCH37-002",
+      "depth": "full",
+      "note": "Verified incomplete (reported as ARCH38-001): src/snapshot.rs now pre-aggregates spool_files via all_spool_bytes and bindings via all_channel_bindings once per snapshot, but src/snapshot.rs:455 still calls wake::channel_summary inside the per-channel loop, which runs an unindexed full table scan of bindings WHERE channel_id = ?1 for every channel."
+    },
+    {
+      "module": "ARCH37-003",
+      "depth": "full",
+      "note": "Verified fixed: purge::list_pending, purge::record_failure, retention::list_pending, retention::record_trim_failure, and retention::policy_tick all route through runtime.read(...) (db::Readers pool) when state.auth() is present, leaving open_reader only as a no-auth fallback or test helper."
+    },
+    {
+      "module": "ARCH37-004",
+      "depth": "full",
+      "note": "Verified fixed: src/spool.rs::sweep (lines 374-392) collects known spool_ids into std::collections::HashSet<String> and performs O(1) !known.contains(name) membership checks."
+    },
+    {
+      "module": "ARCH37-005",
+      "depth": "full",
+      "note": "Verified incomplete (reported as ARCH38-002): +channel_id was added to messages::count_may_have_arrived (src/messages.rs:2836) and bindings::discard_pending_rows/export_pending (src/bindings.rs:585, 628), but missed four hot per-channel outbox queries in snapshot::queue_summary (src/snapshot.rs:556-569) plus leave_local, service::legacy_pending_counts, retention::local_preview_inner, and sync_quarantine::quarantine_rows."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "skimmed",
+      "note": "Deferred item verified: src/service.rs remains monolithic (~38k lines including tests); splitting it remains a large refactor appropriately deferred to its own story."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "skimmed",
+      "note": "Deferred item verified: Cargo.toml still pins keyring 3 (which pulls zbus on Linux); deferral rationale in review-context/findings.md still holds."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1050 and 2250-2358 (CoordinationCache, snapshot(), all_spool_bytes, queue_summary, leave_local, held_drafts, roster, latest_attribution, all_channel_bindings, threads, and tests). Found ARCH38-001 and ARCH38-002."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 85-440 and 960-1030 (status_block, read_settings, status_value, channel_summary, configure, WakeSupervisor). Found unindexed bindings scan in channel_summary (ARCH38-001)."
+    },
+    {
+      "module": "src/schema.sql and src/schema_020.sql",
+      "depth": "full",
+      "note": "Read src/schema.sql lines 40-132, src/schema_020.sql lines 60-174, and grepped all CREATE INDEX definitions across src/schema*.sql."
+    },
+    {
+      "module": "src/server/uploads.rs and src/server/schema/007_uploads.sql, 018_transfer_index.sql, 019_upload_published.sql",
+      "depth": "partial",
+      "note": "Read 007_uploads.sql, 018_transfer_index.sql, 019_upload_published.sql in full, and src/server/uploads.rs lines 385-460, 830-955, 1350-1660 (check_quota, insert_published_attachments, sweep_plan, apply_sweep, stage_is_over, remove_unrecorded_blobs). Verified ARCH36-001 and found ARCH38-003."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read lines 1-330 and 480-750 (SCHEMA_VERSION, MIGRATIONS, run, validate_objects through version 19)."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-250 and 450-650 (WriteRequest, open_plain, open_reader, Readers pool, Writer thread)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 400-820 (serve_result, serve_async, background tasks, sweep scheduler, graceful shutdown)."
+    },
+    {
+      "module": "src/server/http.rs and src/server/limiter.rs",
+      "depth": "partial",
+      "note": "Read src/server/http.rs lines 1-250 (body limits, route timeouts, ROUTES) and src/server/limiter.rs lines 1-200 (bounded IP/key rate limiter)."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 (StreamHub, OpenStream, HINT_CAPACITY, MAX_STREAMS_PER_ACCOUNT, READY_CHUNK, reauth)."
+    },
+    {
+      "module": "src/server/web/api.rs and src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Read src/server/web/api.rs lines 1-1677 (all web API routes and SSE live handler) and src/server/web/passwords.rs lines 1-150 (Argon2id concurrency gate)."
+    },
+    {
+      "module": "src/server/sync.rs, src/server/membership.rs, src/server/coordination.rs, src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Read src/server/sync.rs lines 1-300 (events_page, serialized page budget), src/server/membership.rs lines 1220-1285 (list_channels), src/server/coordination.rs lines 1697-1800 (coordination_view_with), and src/server/auth/tokens.rs lines 780-870 (bounded expired token pruning)."
+    },
+    {
+      "module": "src/server/purge.rs and src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read src/server/purge.rs lines 2455-2595 and src/server/retention.rs lines 2450-2495, 2735-2870, 4285-4315 (verified ARCH37-003 and trim upload expiration behavior)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 275-315, 705-745, 830-905 (settle, streaming download task, verify_and_rename blocking helper)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 620-1750 (Room, daemon_loop, Attendants, Seat, AcceptLoop), lines 5705-5805 (release_settled_uploads, resume_uploads), lines 7995-8045, 9410-9460 (legacy_pending_counts), 10140-10190 (start_scan), 11040-11090, and 21770-21850 (background_queue_reconcile). Found un-hinted outbox query in legacy_pending_counts (ARCH38-002)."
+    },
+    {
+      "module": "src/ipc/mod.rs and src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read src/ipc/mod.rs in full and src/ipc/unix.rs lines 1-300 (timeouts, framing limits, self-pipe Waker, macOS non-blocking restore)."
+    },
+    {
+      "module": "src/workers.rs and src/file_io.rs",
+      "depth": "partial",
+      "note": "Read src/workers.rs lines 1-300 and 1150-1360 (WorkerPool, transfer threads, session cache) and src/file_io.rs lines 1-250 (FilePool bounds, RealFs streaming copy)."
+    },
+    {
+      "module": "src/client/http.rs and src/client/ws.rs",
+      "depth": "partial",
+      "note": "Read src/client/http.rs lines 1-250 (ureq agent reuse, timeouts including 605 s completion agent, response caps) and src/client/ws.rs lines 1-250 (connect/handshake/poll/write timeouts, backoff, max frame bytes)."
+    },
+    {
+      "module": "src/messages.rs, src/retention.rs, src/sync.rs, src/sync_quarantine.rs, src/spool.rs",
+      "depth": "partial",
+      "note": "Audited all production outbox queries across src/messages.rs, src/retention.rs (lines 745-800), src/sync_quarantine.rs (lines 140-195), src/sync.rs (lines 2750-2880), and src/spool.rs (lines 347-395). Verified ARCH37-004 and found ARCH38-002."
+    },
+    {
+      "module": "web/src/lib/live.ts, web/src/pages/channels.tsx, web/vite.config.ts, web/package.json, web/dist",
+      "depth": "partial",
+      "note": "Read web/src/lib/live.ts, web/src/pages/channels.tsx (lines 1-300), web/vite.config.ts, web/package.json, and inspected web/dist asset sizes."
+    },
+    {
+      "module": "Cargo.toml, build.rs, docs/audit/bench.py, deploy/pilot-check.sh, .github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read dependency manifests, build script, benchmark harness, pilot-check script, and CI/release workflows."
+    },
+    {
+      "module": "tests/",
+      "depth": "not_read",
+      "note": "Per pass scope, tests/ is audited by the companion reviewer pass; only targeted references (tests/deploy.rs schema parity check and inline regression tests for verified ARCH findings) were inspected."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-module code/SQL query plan tracing in /private/tmp/claude-501/s/619143845653/scratchpad/neon (no builds, tests, git, docker, or benchmarks executed per audit rules).",
+    "Schema inventory audit across all local (src/schema*.sql) and server (src/server/schema/*.sql) migrations against production SQL queries.",
+    "Thread and Tokio task spawn audit across all files in src/.",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json via python3."
+  ],
+  "limitations": [
+    "Read-only audit: could not build Postquay, execute cargo test, run EXPLAIN QUERY PLAN against a live SQLite instance, or execute docs/audit/bench.py to collect fresh latency/CPU/RSS measurements on this commit.",
+    "As noted in review-context/evidence.md, benchmark numbers in review-context/baseline.md are from earlier commits (cycle 7 / cycle 10) and have not been re-measured on this commit.",
+    "Windows execution paths (src/ipc/windows.rs and Windows service/test runs) were not executed and remain outside this release's supported targets.",
+    "Test suite quality and coverage in tests/ are audited separately by the companion reviewer pass."
+  ],
+  "release_blockers": []
+}

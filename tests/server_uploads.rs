@@ -1561,3 +1561,112 @@ fn an_upload_survives_a_failure_while_it_is_being_completed() {
     let (status, completed) = complete();
     assert_eq!(status, 200, "{completed}");
 }
+
+#[test]
+fn oversized_or_eof_chunk_does_not_corrupt_stage_before_complete() {
+    let server = start();
+    let admin = exchange(&server, "subject-a", "host-a");
+    let token = access(&admin);
+    let channel = create_channel(&server, &admin_token_of(&admin));
+    let channel_id = channel["channel_id"].as_str().expect("channel").to_owned();
+    let agent_id = channel["agent_id"].as_str().expect("agent").to_owned();
+    let session = create_session(&server, &token, &channel_id, &agent_id);
+    let session_id = session["session_id"].as_str().expect("session").to_owned();
+
+    let payload = b"hello world!";
+    let payload_sha = format!("{:x}", sha2::Sha256::digest(payload));
+    let body = json!({
+        "session_id": session_id,
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "generation": 1,
+        "manifest_index": 1,
+        "name": "exact.txt",
+        "size_bytes": payload.len(),
+        "sha256": payload_sha,
+    });
+    let (status, reserved) = reserve(&server, &token, &channel_id, &body);
+    assert!(matches!(status, 200 | 201), "{reserved}");
+    let upload_id = reserved["upload_id"].as_str().expect("upload").to_owned();
+
+    // Oversized chunk at offset 0 (longer than size_bytes) must be rejected
+    // with 400 upload_size_mismatch without writing past size_bytes (3SM38-02).
+    let (status, err) =
+        patch_chunk(server.address, &token, &upload_id, 0, &[b'x'; 32]).expect("patch");
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["code"], "upload_size_mismatch");
+
+    // Upload the exact bytes cleanly.
+    let (status, ok) = patch_chunk(server.address, &token, &upload_id, 0, payload).expect("patch");
+    assert_eq!(status, 200, "{ok}");
+
+    // Stray chunk at offset == size_bytes must be rejected immediately without
+    // growing the stage file (3SM38-02).
+    let (status, err) = patch_chunk(
+        server.address,
+        &token,
+        &upload_id,
+        payload.len() as u64,
+        b"extra",
+    )
+    .expect("patch");
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["code"], "upload_size_mismatch");
+
+    let stage = server
+        .directory
+        .as_ref()
+        .expect("directory")
+        .path()
+        .join("stage")
+        .join(&channel_id)
+        .join(&upload_id);
+
+    // Stray chunk at offset == size_bytes using an open chunked stream (no
+    // terminating 0-length chunk yet) must NOT grow the stage file past
+    // size_bytes even while the request body remains open (3SM38-02).
+    {
+        use std::io::Write;
+        let mut stream = std::net::TcpStream::connect(server.address).expect("connect");
+        let req = format!(
+            "PATCH /v1/uploads/{upload_id}?offset={} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n\
+             5\r\nextra\r\n",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).expect("write chunk");
+        stream.flush().expect("flush chunk");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            assert_eq!(
+                std::fs::metadata(&stage).expect("stage meta").len(),
+                payload.len() as u64,
+                "stage file must never grow past size_bytes while an EOF chunk streams"
+            );
+        }
+        drop(stream);
+    }
+
+    assert_eq!(
+        std::fs::metadata(&stage).expect("stage meta").len(),
+        payload.len() as u64,
+        "stage file must not grow past size_bytes"
+    );
+
+    // Complete must still succeed with the intact stage file.
+    let (status, completed) = post(
+        server.address,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        &json!({}),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{completed}");
+}
+
+fn admin_token_of(value: &Value) -> String {
+    access(value)
+}

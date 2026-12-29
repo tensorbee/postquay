@@ -455,6 +455,11 @@ fn run_daemon(
     at_start(crate::legacy::cutover::reconcile_startup(
         journal.connection(),
     ))?;
+    // Read remaining startup tables before IPC bind, manual_stop clearing,
+    // readiness announcement, or worker/adapter launch (LC38-01).
+    let legacy_start_requests = at_start(collect_legacy_adapters(journal.connection()))?;
+    let renewals_due = at_start(crate::claims::active_leases(journal.connection()))?;
+    let effects_due = at_start(crate::claims::uncertain_effects(journal.connection()))?;
 
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
     let mut workers = WorkerRegistry::new(
@@ -588,7 +593,7 @@ fn run_daemon(
     // A channel that was running before a restart resumes its adapter here. A
     // held lock or a missing share leaves the channel running but frozen with a
     // content-free last error; the next `channel start` retries.
-    at_start(start_legacy_adapters(&journal, &legacy_runtime, &spool))?;
+    launch_legacy_adapters(&journal, &legacy_runtime, &spool, legacy_start_requests);
 
     let result = daemon_loop(
         &mut journal,
@@ -608,6 +613,8 @@ fn run_daemon(
         &mut coordination,
         &wake_supervisor,
         &legacy_runtime,
+        renewals_due,
+        effects_due,
     );
     // Take no more calls before the threads are awaited. Who called since the loop
     // ended gets an answer too.
@@ -739,13 +746,11 @@ fn daemon_loop(
     coordination: &mut snapshot::CoordinationCache,
     wake: &crate::wake::WakeSupervisor,
     legacy: &crate::legacy::LegacyRuntime,
+    mut renewals_due: Vec<crate::claims::LeaseRow>,
+    mut effects_due: Vec<crate::claims::EffectRow>,
 ) -> Result<(), ServiceError> {
     let mut last_heartbeat = Instant::now();
     let mut heartbeats_due: Vec<(String, String, String)> = Vec::new();
-    // What was open when the service started. It takes its places like any other
-    // work of the service, so a silent server leaves some for the others.
-    let mut renewals_due = at_start(crate::claims::active_leases(journal.connection()))?;
-    let mut effects_due = at_start(crate::claims::uncertain_effects(journal.connection()))?;
     let mut last_policy_tick = Instant::now();
     let mut last_wake_tick = Instant::now();
     let mut last_wake_check = Instant::now();
@@ -3544,6 +3549,10 @@ enum DeferredKind {
         message_id: String,
         operation_id: String,
         allow_queue: bool,
+        /// The sign-in epoch when this publish started, used to hold a
+        /// pre-revocation draft even if re-login finished while the request was
+        /// in flight (LC38D-01).
+        sign_in: u64,
         /// The thread the committed message belongs to, used to write the
         /// content-free `handled` stage for a remote reply (F-051).
         thread_id: String,
@@ -4044,11 +4053,13 @@ impl PendingAttach {
                     AttachCommand::Send => "send",
                     AttachCommand::Reply => "reply",
                 };
-                if let Err(error) =
-                    bindings::validate_session_context(journal.connection(), &self.grant, action)
+                match bindings::validate_session_context(journal.connection(), &self.grant, action)
                 {
-                    self.fail(journal, files, spool_dir, error);
-                    return true;
+                    Ok(fresh_context) => self.context = fresh_context,
+                    Err(error) => {
+                        self.fail(journal, files, spool_dir, error);
+                        return true;
+                    }
                 }
                 if lifecycle.preferences().paused {
                     self.fail(journal, files, spool_dir, service_paused());
@@ -4099,8 +4110,10 @@ impl PendingAttach {
                             // A repeated operation that already settled, or
                             // whose receipt decides its outcome, returns
                             // its receipt; it must not report `uploading` or
-                            // publish an empty manifest.
-                            let settled: Option<String> = journal
+                            // publish an empty manifest. Journal errors fail
+                            // closed instead of fabricating an empty upload
+                            // (LC38-03).
+                            let settled: Option<String> = match journal
                                 .connection()
                                 .query_row(
                                     "SELECT state FROM outbox
@@ -4113,23 +4126,42 @@ impl PendingAttach {
                                     ],
                                     |row| row.get(0),
                                 )
-                                .ok();
+                                .optional()
+                            {
+                                Ok(settled) => settled,
+                                Err(_) => {
+                                    self.fail(journal, files, spool_dir, bindings::journal_error());
+                                    return true;
+                                }
+                            };
                             if matches!(
                                 settled.as_deref(),
                                 Some("accepted" | "failed" | "uncertain")
-                            ) && let Ok(receipt) = receipt_of_send(
-                                journal.connection(),
-                                &self.context.channel_id,
-                                &self.context.agent_id,
-                                &staged_remote.operation_id,
                             ) {
-                                self.outcome = Some(Envelope::success(
-                                    self.request_id.clone(),
-                                    context_with_session(&self.context, &self.grant, journal),
-                                    receipt,
-                                ));
-                                self.phase = AttachPhase::Done;
-                                return true;
+                                match receipt_of_send(
+                                    journal.connection(),
+                                    &self.context.channel_id,
+                                    &self.context.agent_id,
+                                    &staged_remote.operation_id,
+                                ) {
+                                    Ok(receipt) => {
+                                        self.outcome = Some(Envelope::success(
+                                            self.request_id.clone(),
+                                            context_with_session(
+                                                &self.context,
+                                                &self.grant,
+                                                journal,
+                                            ),
+                                            receipt,
+                                        ));
+                                        self.phase = AttachPhase::Done;
+                                        return true;
+                                    }
+                                    Err(error) => {
+                                        self.fail(journal, files, spool_dir, error);
+                                        return true;
+                                    }
+                                }
                             }
                             let progress = match messages::upload_progress_rows(
                                 journal.connection(),
@@ -4690,6 +4722,9 @@ enum UploadPhase {
     Status,
     Complete,
     Publish,
+    /// Retrying the durable `uncertain` transition after a transient journal
+    /// write error on an unanswered/uncertain publish (LC38C-01).
+    MarkUncertain,
     Done,
 }
 
@@ -4809,8 +4844,10 @@ impl PendingUpload {
                     // channel. Nothing was refused, so this is a broken link:
                     // resume from the server offset and keep the spool copy.
                     self.receiver = None;
-                    return self.stop_unanswered(journal)
-                        || self.resume_after_break(journal, files, spool_dir);
+                    if matches!(self.phase, UploadPhase::Publish) {
+                        return self.stop_unanswered(journal);
+                    }
+                    return self.resume_after_break(journal, files, spool_dir);
                 }
             }
         }
@@ -4866,6 +4903,9 @@ impl PendingUpload {
         }
         if Instant::now() < self.next_attempt {
             return false;
+        }
+        if matches!(self.phase, UploadPhase::MarkUncertain) {
+            return self.commit_uncertain(journal);
         }
         if lifecycle.preferences().paused {
             // Rest meanwhile, or the loop would spin for the whole pause.
@@ -5116,7 +5156,10 @@ impl PendingUpload {
                 self.next_attempt = Instant::now() + WORKER_RETRY_BACKOFF;
                 false
             }
-            UploadPhase::Publish | UploadPhase::Chunk | UploadPhase::Done => false,
+            UploadPhase::Publish
+            | UploadPhase::Chunk
+            | UploadPhase::MarkUncertain
+            | UploadPhase::Done => false,
         }
     }
 
@@ -5339,7 +5382,11 @@ impl PendingUpload {
                 self.handle_failure(journal, files, spool_dir, failure)
             }
             WorkerOutcome::Panicked => {
-                self.stop_unanswered(journal) || self.resume_after_break(journal, files, spool_dir)
+                if matches!(self.phase, UploadPhase::Publish) {
+                    self.stop_unanswered(journal)
+                } else {
+                    self.resume_after_break(journal, files, spool_dir)
+                }
             }
             _ => {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
@@ -5422,18 +5469,11 @@ impl PendingUpload {
             }
             WorkerFailure::Uncertain => {
                 // The publish may have committed; the receipt reconciliation
-                // settles it and keeps the spool copy (S5-R4).
-                let _ = messages::mark_state(
-                    journal.connection(),
-                    &self.channel_id,
-                    &self.agent_id,
-                    &self.operation_id,
-                    "uncertain",
-                    None,
-                );
-                self.end = UploadEnd::Uncertain;
-                self.phase = UploadPhase::Done;
-                true
+                // settles it and keeps the spool copy (S5-R4). If the journal
+                // write fails, stay in `MarkUncertain` with backoff rather than
+                // dropping into `UploadEnd::Uncertain` while `outbox` is still
+                // `queued` (LC38C-01).
+                self.commit_uncertain(journal)
             }
             // Nothing can be sent until someone signs in again. The stored
             // progress stays, and `resume_uploads` starts from it after that.
@@ -5451,21 +5491,38 @@ impl PendingUpload {
         }
     }
 
-    /// Nobody will answer any more. When the message itself was on its way it
-    /// may have arrived, so only its receipt may settle it (S4-R1).
-    fn stop_unanswered(&mut self, journal: &Journal) -> bool {
-        if !matches!(self.phase, UploadPhase::Publish) {
-            return false;
-        }
-        let _ = messages::mark_unanswered(
+    /// Persist `state = 'uncertain'` before finishing; on a transient journal
+    /// write failure, hold this upload in `UploadPhase::MarkUncertain` with
+    /// `UPLOAD_COOLDOWN` backoff so `resume_uploads` cannot immediately spin
+    /// or fail an already-published `allow_queue = false` message (LC38C-01).
+    fn commit_uncertain(&mut self, journal: &Journal) -> bool {
+        if messages::mark_unanswered(
             journal.connection(),
             &self.channel_id,
             &self.agent_id,
             &self.operation_id,
-        );
-        self.end = UploadEnd::Uncertain;
-        self.phase = UploadPhase::Done;
-        true
+        )
+        .is_ok()
+        {
+            self.end = UploadEnd::Uncertain;
+            self.phase = UploadPhase::Done;
+            true
+        } else {
+            self.phase = UploadPhase::MarkUncertain;
+            self.next_attempt = Instant::now() + UPLOAD_COOLDOWN;
+            false
+        }
+    }
+
+    /// Nobody will answer any more. When the message itself was on its way it
+    /// may have arrived, so only its receipt may settle it (S4-R1). Returns
+    /// `true` once this upload has been handled (either finished or parked in
+    /// `MarkUncertain` awaiting journal recovery).
+    fn stop_unanswered(&mut self, journal: &Journal) -> bool {
+        if !matches!(self.phase, UploadPhase::Publish) {
+            return false;
+        }
+        self.commit_uncertain(journal)
     }
 
     fn resume_after_break(
@@ -5491,14 +5548,15 @@ impl PendingUpload {
             };
             if waiting.is_some_and(|waiting| waiting.allow_queue) {
                 self.end = UploadEnd::Waiting;
+                return true;
             } else if waiting.is_some_and(|waiting| waiting.may_have_arrived) {
                 // The last run may have sent it. Only its receipt tells.
                 self.phase = UploadPhase::Publish;
-                self.stop_unanswered(journal);
+                return self.commit_uncertain(journal);
             } else {
                 self.fail(journal, files, spool_dir, "remote_unavailable");
+                return true;
             }
-            return true;
         }
         self.phase = UploadPhase::Status;
         // About three minutes in all, so a server restart costs no message.
@@ -7310,7 +7368,7 @@ fn dispatch_async(
                     &["version", "request_id", "command", "session_id", "ended"],
                 )?;
                 let session_id = &*standard_id(field(value, "session_id")?);
-                let ended = value.get("ended").and_then(Value::as_bool) == Some(true);
+                let ended = optional_switch(value, "ended")?;
                 let binding = sessions.binding_for(session_id);
                 let changed = sessions.revoke(session_id)?;
                 // F-051: a revoke cancels pending wakes of that binding and
@@ -8795,7 +8853,7 @@ fn dispatch_async(
                     // Attaching files is consent for the transfer to run past the
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
-                    let allow_queue = may_wait(journal, &context, &fields);
+                    let allow_queue = may_wait(journal, &context, &fields)?;
                     if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
                     {
                         return Err(ErrorBody::remote_unavailable());
@@ -8846,32 +8904,46 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id), _, _)) => {
-                    let allow_queue = may_wait(journal, &context, &fields);
-                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
-                    if !allow_queue && !sendable {
-                        pending_result = Some(DispatchResult::Reply(
-                            failure(request_id, send_unavailable_without_consent()),
-                            false,
-                        ));
-                    } else {
-                        match messages::send_remote(journal.connection_mut(), &context, &fields) {
-                            Ok(staged) => {
-                                pending_result = Some(deliver_staged(
-                                    journal,
-                                    profiles,
-                                    workers,
-                                    request_id,
-                                    &profile_id,
-                                    &context,
-                                    &grant,
-                                    &staged,
-                                    sendable,
-                                    sync_runtime,
+                    match may_wait(journal, &context, &fields) {
+                        Err(error) => {
+                            pending_result =
+                                Some(DispatchResult::Reply(failure(request_id, error), false));
+                        }
+                        Ok(allow_queue) => {
+                            let sendable =
+                                profile_sendable(journal.connection(), profiles, &profile_id);
+                            if !allow_queue && !sendable {
+                                pending_result = Some(DispatchResult::Reply(
+                                    failure(request_id, send_unavailable_without_consent()),
+                                    false,
                                 ));
-                            }
-                            Err(error) => {
-                                pending_result =
-                                    Some(DispatchResult::Reply(failure(request_id, error), false));
+                            } else {
+                                match messages::send_remote(
+                                    journal.connection_mut(),
+                                    &context,
+                                    &fields,
+                                ) {
+                                    Ok(staged) => {
+                                        pending_result = Some(deliver_staged(
+                                            journal,
+                                            profiles,
+                                            workers,
+                                            request_id,
+                                            &profile_id,
+                                            &context,
+                                            &grant,
+                                            &staged,
+                                            sendable,
+                                            sync_runtime,
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        pending_result = Some(DispatchResult::Reply(
+                                            failure(request_id, error),
+                                            false,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -8914,7 +8986,7 @@ fn dispatch_async(
                     // Attaching files is consent for the transfer to run past the
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
-                    let allow_queue = may_wait(journal, &context, &fields);
+                    let allow_queue = may_wait(journal, &context, &fields)?;
                     if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
                     {
                         return Err(ErrorBody::remote_unavailable());
@@ -9421,9 +9493,9 @@ fn legacy_pending_counts(
         .query_row(
             "SELECT
                  (SELECT count(*) FROM outbox
-                  WHERE channel_id = ?1 AND state = 'queued'),
+                  WHERE +channel_id = ?1 AND state = 'queued'),
                  (SELECT count(*) FROM outbox
-                  WHERE channel_id = ?1 AND state = 'uncertain'),
+                  WHERE +channel_id = ?1 AND state = 'uncertain'),
                  (SELECT count(*) FROM held_drafts
                   WHERE channel_id = ?1)",
             rusqlite::params![channel_id],
@@ -9503,7 +9575,9 @@ fn legacy_operator_refusal(
             // A purge/trim/history job is a server object. When no profile is
             // named, no profile is signed in and this device has a legacy
             // attachment, the command can only be an unsupported legacy read.
-            if value.get("profile").and_then(Value::as_str).is_some() {
+            // Let non-string `profile` values fall through to the command
+            // handler so LC37D-03 rejects them as `invalid_request` (LC38C-03).
+            if !matches!(value.get("profile"), None | Some(Value::Null)) {
                 return None;
             }
             let signed_in = connection
@@ -9623,21 +9697,32 @@ fn stop_legacy_share<T>(
     written
 }
 
+/// Collect the running legacy adapter start requests from SQLite before the
+/// daemon announces readiness or binds IPC (LC38-01).
+fn collect_legacy_adapters(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<(String, crate::legacy::adapter::StartRequest)>, ErrorBody> {
+    let mut requests = Vec::new();
+    for row in crate::legacy::adapter::all_attachments(connection)? {
+        if let Some(request) = crate::legacy::adapter::StartRequest::if_running(connection, &row)? {
+            requests.push((row.channel_id, request));
+        }
+    }
+    Ok(requests)
+}
+
 /// Resume the adapters of channels that were running before a restart (F-054).
 /// A held role lock or a missing share leaves the channel running but frozen
 /// with a content-free `last_error`; it is tried again until it works, as after
 /// a share that went away. A retired attachment starts as a plain local channel and is
 /// skipped.
-fn start_legacy_adapters(
+fn launch_legacy_adapters(
     journal: &Journal,
     legacy: &crate::legacy::LegacyRuntime,
     spool: &Spool,
-) -> Result<(), ErrorBody> {
-    for row in crate::legacy::adapter::all_attachments(journal.connection())? {
-        let request = crate::legacy::adapter::StartRequest::if_running(journal.connection(), &row)?;
-        let Some(request) = request else {
-            continue;
-        };
+    requests: Vec<(String, crate::legacy::adapter::StartRequest)>,
+) {
+    for (channel_id, request) in requests {
         match legacy.start_channel(request.clone()) {
             Ok(()) => {
                 let _ = journal.connection().execute(
@@ -9645,9 +9730,9 @@ fn start_legacy_adapters(
                      SET state = 'running', freeze_reason = NULL, last_error = NULL,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1",
-                    rusqlite::params![row.channel_id],
+                    rusqlite::params![channel_id],
                 );
-                hand_over(journal, legacy, spool, &row.channel_id, None);
+                hand_over(journal, legacy, spool, &channel_id, None);
             }
             Err(error) => {
                 let _ = journal.connection().execute(
@@ -9656,7 +9741,7 @@ fn start_legacy_adapters(
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                      WHERE channel_id = ?1",
                     rusqlite::params![
-                        row.channel_id,
+                        channel_id,
                         error.code,
                         crate::legacy::adapter::freeze_reason(error.code)
                     ],
@@ -9665,7 +9750,6 @@ fn start_legacy_adapters(
             }
         }
     }
-    Ok(())
 }
 
 /// Apply one legacy supervisor event in a short journal transaction. Live
@@ -11419,6 +11503,7 @@ fn remote_command(
             value,
             request_id,
             journal,
+            profiles,
             workers,
             sync_runtime,
         )),
@@ -13957,8 +14042,9 @@ fn profile_logout_command(
     value: &Value,
     request_id: &str,
     journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
-    sync_runtime: &SyncRuntime,
+    sync_runtime: &mut SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "profile"])?;
@@ -13970,6 +14056,10 @@ fn profile_logout_command(
             .map_err(profile_error_body)?
             .ok_or_else(|| ClientError::InvalidProfile.to_error_body())?;
         if row.desired_state != profiles::SIGNED_IN {
+            // Idempotently clear any lingering runtime state on retry (LC38D-02).
+            sync_runtime.stream_started.remove(&row.profile_id);
+            sync_runtime.clear_stream_paused(&row.profile_id);
+            profiles.remove_by_name(&row.name);
             return Ok(DispatchResult::Reply(
                 success(
                     request_id.to_owned(),
@@ -16781,6 +16871,7 @@ fn resolve_deferred(
                     request_id,
                     remote_failure_body(&cause, RemoteFailureClass::Command),
                 ),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16963,21 +17054,12 @@ fn resolve_deferred(
                             }
                         }
                     }
-                    if let Err(error) = profiles::set_observed(
-                        journal.connection(),
+                    if let Err(error) = profiles::set_observed_and_pause_channels(
+                        journal.connection_mut(),
                         &row.profile_id,
                         profiles::SIGNED_OUT,
                         profiles::LOGGED_OUT,
                         None,
-                        SystemTime::now(),
-                    )
-                    .map_err(profile_error_body)
-                    {
-                        return failure(request_id, error);
-                    }
-                    if let Err(error) = profiles::pause_profile_channels(
-                        journal.connection(),
-                        &row.profile_id,
                         profiles::REAUTH_REQUIRED,
                         SystemTime::now(),
                     )
@@ -17041,6 +17123,7 @@ fn resolve_deferred(
             message_id,
             operation_id,
             allow_queue,
+            sign_in,
             thread_id,
             kind,
         } => {
@@ -17113,6 +17196,22 @@ fn resolve_deferred(
                         "uncertain",
                         Some("uncertain_outcome"),
                     );
+                    if allow_queue {
+                        match hold_publish_after_revocation(
+                            journal,
+                            sync_runtime,
+                            &profile_id,
+                            &operation_id,
+                            sign_in,
+                        ) {
+                            Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                sync_runtime.reconcile_due.insert(profile_id.clone());
+                                return failure(request_id, error);
+                            }
+                        }
+                    }
                     sync_runtime.reconcile_due.insert(profile_id.clone());
                     failure(
                         request_id,
@@ -17124,6 +17223,20 @@ fn resolve_deferred(
                         && (crate::workers::is_passing(&passing)
                             || crate::workers::needs_a_sign_in(&passing)) =>
                 {
+                    match hold_publish_after_revocation(
+                        journal,
+                        sync_runtime,
+                        &profile_id,
+                        &operation_id,
+                        sign_in,
+                    ) {
+                        Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            sync_runtime.reconcile_due.insert(profile_id.clone());
+                            return failure(request_id, error);
+                        }
+                    }
                     // The server did not take the message. The consented row
                     // stays queued and expires on its own deadline. Without a
                     // sign-in it waits for the next one, like a message with
@@ -17146,6 +17259,9 @@ fn resolve_deferred(
                             // What could not be written is looked at again.
                             sync_runtime.reconcile_due.insert(profile_id.clone());
                             return failure(request_id, error);
+                        }
+                        if reason == "membership_revoked" {
+                            sync_runtime.bump_epoch(&channel_id);
                         }
                         return failure(request_id, barrier_body(reason));
                     }
@@ -17191,6 +17307,22 @@ fn resolve_deferred(
                         "uncertain",
                         Some("uncertain_outcome"),
                     );
+                    if allow_queue {
+                        match hold_publish_after_revocation(
+                            journal,
+                            sync_runtime,
+                            &profile_id,
+                            &operation_id,
+                            sign_in,
+                        ) {
+                            Ok(true) => return failure(request_id, ErrorBody::grant_revoked()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                sync_runtime.reconcile_due.insert(profile_id.clone());
+                                return failure(request_id, error);
+                            }
+                        }
+                    }
                     sync_runtime.reconcile_due.insert(profile_id.clone());
                     failure(
                         request_id,
@@ -17292,6 +17424,7 @@ fn resolve_deferred(
                                 messages::queue_entry(journal.connection(), operation_id)
                         {
                             sync_runtime.require_purge_check(&entry.channel_id);
+                            sync_runtime.bump_epoch(&entry.channel_id);
                         }
                     }
                     let applied = apply_queue_outcomes(journal, &outcomes);
@@ -17428,6 +17561,9 @@ fn resolve_deferred(
                                 hold_refused(journal, &source.operation_id, reason, archived)
                         {
                             return failure(request_id, error);
+                        }
+                        if reason == "membership_revoked" {
+                            sync_runtime.bump_epoch(&source.channel_id);
                         }
                         return failure(request_id, barrier_body(reason));
                     }
@@ -19350,9 +19486,8 @@ fn reopen_profile(
         return Ok(());
     };
     let purge_channels = collect_purge_checks(journal, Some(profile_id))?;
-    let connection = journal.connection();
-    profiles::set_observed(
-        connection,
+    profiles::set_observed_and_reopen_channels(
+        journal.connection_mut(),
         profile_id,
         profiles::SIGNED_IN,
         profiles::OFFLINE,
@@ -19360,7 +19495,6 @@ fn reopen_profile(
         now,
     )
     .map_err(profile_error_body)?;
-    profiles::reopen_profile_channels(connection, profile_id, now).map_err(profile_error_body)?;
     if let Some(entry) = profiles.by_id_mut(profile_id) {
         entry.status = profiles::OFFLINE.to_owned();
         entry.last_error = None;
@@ -19386,18 +19520,12 @@ fn mark_profile_reauth(
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
     let now = SystemTime::now();
-    profiles::set_observed(
-        journal.connection(),
+    profiles::set_observed_and_pause_channels(
+        journal.connection_mut(),
         profile_id,
         profiles::SIGNED_IN,
         profiles::REAUTH_REQUIRED,
         Some(error),
-        now,
-    )
-    .map_err(profile_error_body)?;
-    profiles::pause_profile_channels(
-        journal.connection(),
-        profile_id,
         profiles::REAUTH_REQUIRED,
         now,
     )
@@ -19428,17 +19556,16 @@ fn mark_profile_locked(
     profile_id: &str,
 ) -> Result<(), ErrorBody> {
     let now = SystemTime::now();
-    profiles::set_observed(
-        journal.connection(),
+    profiles::set_observed_and_pause_channels(
+        journal.connection_mut(),
         profile_id,
         profiles::SIGNED_IN,
         profiles::LOCKED,
         Some("credential_store_unavailable"),
+        profiles::LOCKED,
         now,
     )
     .map_err(profile_error_body)?;
-    profiles::pause_profile_channels(journal.connection(), profile_id, profiles::LOCKED, now)
-        .map_err(profile_error_body)?;
     if let Some(entry) = profiles.by_id_mut(profile_id) {
         entry.status = profiles::LOCKED.to_owned();
         entry.last_error = Some("credential_store_unavailable".to_owned());
@@ -19696,20 +19823,23 @@ fn channel_running(connection: &rusqlite::Connection, channel_id: &str) -> Resul
 
 /// Whether a message may be left for later when the server cannot be reached:
 /// the sender agreed to that, or it is stored already and only its receipt is
-/// asked for again.
+/// asked for again. Rejects non-boolean `allow_queue` values before offline or
+/// ordering checks (LC38C-02).
 fn may_wait(
     journal: &Journal,
     context: &bindings::Context,
     fields: &serde_json::Map<String, Value>,
-) -> bool {
-    if fields.get("allow_queue").and_then(Value::as_bool) == Some(true) {
-        return true;
+) -> Result<bool, ErrorBody> {
+    match fields.get("allow_queue") {
+        Some(Value::Bool(true)) => return Ok(true),
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => return Err(invalid_payload()),
     }
     let operation_id = fields.get("operation_id").and_then(Value::as_str);
-    operation_id.is_some_and(|id| {
+    Ok(operation_id.is_some_and(|id| {
         let state = messages::outbox_state(journal.connection(), context, &standard_id(id));
         matches!(state, Ok(Some(_)))
-    })
+    }))
 }
 
 fn behind_older(
@@ -19731,8 +19861,10 @@ fn reply_refusal(
     fields: &Map<String, Value>,
     sendable: bool,
 ) -> Option<ErrorBody> {
-    if may_wait(journal, context, fields) {
-        return None;
+    match may_wait(journal, context, fields) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(error) => return Some(error),
     }
     if !sendable {
         return Some(send_unavailable_without_consent());
@@ -19806,6 +19938,7 @@ fn deliver_staged(
             profile_id,
             context,
             staged,
+            sync_runtime.sign_in(profile_id),
         ),
         Ok(Some("uncertain")) if sendable => submit_receipt(
             journal,
@@ -19894,6 +20027,7 @@ fn submit_publish(
     profile_id: &str,
     context: &bindings::Context,
     staged: &messages::RemoteMessage,
+    sign_in: u64,
 ) -> Result<DeferredRemote, ErrorBody> {
     worker_profile(journal, profiles, workers, profile_id)?;
     let request = PublishRequest {
@@ -19925,6 +20059,7 @@ fn submit_publish(
             message_id: staged.message_id.clone(),
             operation_id: staged.operation_id.clone(),
             allow_queue: staged.allow_queue,
+            sign_in,
             thread_id: reply_thread(journal, staged),
             kind: staged.kind.clone(),
         },
@@ -20644,6 +20779,7 @@ fn apply_tombstone(
                 rusqlite::params![channel_id, device_id],
             );
             sync_runtime.mark_purge_held(channel_id);
+            sync_runtime.bump_epoch(channel_id);
             Ok("membership_revoked")
         }
         _ => {
@@ -20718,7 +20854,13 @@ fn apply_events_page(
                 sync::IngestResult::Advanced {
                     has_more,
                     addressed,
+                    cancelled_bindings,
                 } => {
+                    if let Some(supervisor) = wake
+                        && !cancelled_bindings.is_empty()
+                    {
+                        supervisor.cancel(&cancelled_bindings);
+                    }
                     sync_runtime.clear_gap(channel_id);
                     if has_more {
                         sync_runtime.continue_with(channel_id);
@@ -20878,14 +21020,28 @@ fn apply_snapshot_page(
                 sync::SnapshotResult::Advanced {
                     has_more,
                     addressed,
+                    cancelled_bindings,
                 } => {
+                    if let Some(supervisor) = wake
+                        && !cancelled_bindings.is_empty()
+                    {
+                        supervisor.cancel(&cancelled_bindings);
+                    }
                     wake_once_each(journal, wake, channel_id, addressed, paused);
                     sync_runtime.clear_gap(channel_id);
                     if has_more {
                         sync_runtime.continue_with(channel_id);
                     }
                 }
-                sync::SnapshotResult::Complete { addressed } => {
+                sync::SnapshotResult::Complete {
+                    addressed,
+                    cancelled_bindings,
+                } => {
+                    if let Some(supervisor) = wake
+                        && !cancelled_bindings.is_empty()
+                    {
+                        supervisor.cancel(&cancelled_bindings);
+                    }
                     wake_once_each(journal, wake, channel_id, addressed, paused);
                     sync_runtime.clear_gap(channel_id);
                     // Replay the tail from the pinned head through the events
@@ -21576,6 +21732,7 @@ fn stop_departed_channel(
         rusqlite::params![channel_id],
     );
     sync_runtime.mark_purge_held(channel_id);
+    sync_runtime.bump_epoch(channel_id);
 }
 
 /// Submit one purge tombstone probe per due channel. A probe is single-flight
@@ -21958,6 +22115,37 @@ fn hold_after_revocation(
         messages::hold_profile_drafts(journal.connection_mut(), profile_id, &being_sent)?;
     }
     Ok(())
+}
+
+/// If a profile was revoked (or re-logged-in after revocation) while a
+/// consented publish was in flight, hold that publish as `grant_revoked` so it
+/// can never remain queued or silently replay under a new sign-in (LC38D-01).
+fn hold_publish_after_revocation(
+    journal: &mut Journal,
+    sync_runtime: &SyncRuntime,
+    profile_id: &str,
+    operation_id: &str,
+    sign_in: u64,
+) -> Result<bool, ErrorBody> {
+    if sign_in != sync_runtime.sign_in(profile_id) {
+        hold_refused(journal, operation_id, "grant_revoked", false)?;
+        return Ok(true);
+    }
+    let row = profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?;
+    let revoked = row.is_some_and(|row| {
+        row.observed_state == profiles::REAUTH_REQUIRED
+            && profiles::is_revoked(row.last_error.as_deref())
+    });
+    if revoked {
+        hold_after_revocation(
+            journal,
+            sync_runtime,
+            profile_id,
+            std::slice::from_ref(&operation_id.to_owned()),
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The rest before the next pass when the result of this one could not be written.
@@ -25229,7 +25417,7 @@ mod tests {
 
         // A service that cannot read what it has to go on with does not start.
         rename(&harness, "legacy_attachments", "unreadable");
-        assert!(start_legacy_adapters(&harness.journal, &legacy, &harness.spool_dir).is_err());
+        assert!(collect_legacy_adapters(harness.journal.connection()).is_err());
     }
 
     /// A local channel with an old share and a cutover in this state.
@@ -33041,6 +33229,7 @@ mod tests {
                     message_id: Uuid::new_v4().to_string(),
                     operation_id,
                     allow_queue: false,
+                    sign_in: 0,
                     thread_id: Uuid::new_v4().to_string(),
                     kind: "question".into(),
                 },
@@ -34144,6 +34333,7 @@ mod tests {
                     message_id: Uuid::new_v4().to_string(),
                     operation_id: operation_id.clone(),
                     allow_queue: false,
+                    sign_in: 0,
                     thread_id: Uuid::new_v4().to_string(),
                     kind: "question".into(),
                 },
@@ -34197,6 +34387,7 @@ mod tests {
                 message_id: Uuid::new_v4().to_string(),
                 operation_id,
                 allow_queue,
+                sign_in: 0,
                 thread_id: Uuid::new_v4().to_string(),
                 kind: "question".into(),
             };
@@ -34374,6 +34565,7 @@ mod tests {
                 message_id: Uuid::new_v4().to_string(),
                 operation_id: operation_id.clone(),
                 allow_queue: true,
+                sign_in: 0,
                 thread_id: Uuid::new_v4().to_string(),
                 kind: "answer".into(),
             };
@@ -34447,6 +34639,7 @@ mod tests {
             message_id: Uuid::new_v4().to_string(),
             operation_id: operation_id.clone(),
             allow_queue: true,
+            sign_in: 0,
             thread_id: Uuid::new_v4().to_string(),
             kind: "question".into(),
         };
@@ -37993,5 +38186,553 @@ mod tests {
             Some(true),
             "CoordinatorTransition must invalidate coordination cache"
         );
+    }
+
+    #[test]
+    fn cycle38_local_service_regressions() {
+        // LC38D-03: DeferredKind::WebLink reports reauth_required on worker panic.
+        {
+            let mut harness = Harness::new();
+            let (journal, profile_id, _, _) = queue_environment();
+            harness.journal = journal;
+            let answer = harness.finish(
+                DeferredKind::WebLink,
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::Panicked,
+                    status: WorkerStatus::ReauthRequired {
+                        error: "reauth_required".into(),
+                    },
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(
+                answer.error.as_ref().map(|e| e.code),
+                Some("reauth_required")
+            );
+        }
+
+        // LC38C-03: session_revoke rejects non-boolean `ended` with invalid_request.
+        {
+            let mut harness = Harness::new();
+            let mut revoke = request("session_revoke");
+            revoke["session_id"] = json!(Uuid::new_v4().to_string());
+            revoke["ended"] = json!("true");
+            let err = harness.dispatch(&revoke).error.expect("invalid_request");
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // LC38C-03: legacy_operator_refusal lets non-string `profile` fall
+        // through to job_status/history_cancel for invalid_request.
+        {
+            let mut harness = Harness::new();
+            let ws = tempfile::tempdir().unwrap();
+            let _ = attached(&mut harness, ws.path(), "planned");
+            for cmd in ["job_status", "history_cancel"] {
+                let mut req = request(cmd);
+                req["profile"] = json!(123);
+                req["job_id"] = json!(Uuid::new_v4().to_string());
+                let err = harness.dispatch(&req).error.expect("invalid_request");
+                assert_eq!(err.code, "invalid_request", "{cmd}");
+            }
+        }
+
+        // LC38C-02: may_wait / reply_refusal reject non-boolean allow_queue
+        // with invalid_payload before offline/order checks.
+        {
+            let mut harness = Harness::new();
+            let (journal, _profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let context = bindings::Context {
+                channel_id: channel_id.clone(),
+                channel: "remote".into(),
+                agent_id: agent_id.clone(),
+                agent: "infra".into(),
+                binding: Uuid::new_v4().to_string(),
+                desired: "running".into(),
+                root: "/tmp/root".into(),
+                profile: Some("eng".into()),
+                profile_id: None,
+                remote_channel_id: None,
+                organisation_id: None,
+                connection: Some("offline".into()),
+                generation: 1,
+            };
+            let mut fields = serde_json::Map::new();
+            fields.insert("allow_queue".into(), json!("yes"));
+            assert_eq!(
+                may_wait(&harness.journal, &context, &fields)
+                    .unwrap_err()
+                    .code,
+                "invalid_payload"
+            );
+            assert_eq!(
+                reply_refusal(&harness.journal, &context, &fields, false)
+                    .expect("error")
+                    .code,
+                "invalid_payload"
+            );
+        }
+
+        // LC38D-01: DeferredKind::Publish holds in-flight consented send after
+        // concurrent grant_revoked AND after re-login (sign_in epoch mismatch).
+        for (relogged, outcome) in [
+            (false, WorkerOutcome::Failed(WorkerFailure::Unavailable)),
+            (false, WorkerOutcome::Failed(WorkerFailure::Uncertain)),
+            (false, WorkerOutcome::Panicked),
+            (true, WorkerOutcome::Failed(WorkerFailure::Unavailable)),
+        ] {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let op_id = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+            harness.journal = journal;
+            harness.sync_runtime.being_sent.insert(op_id.clone());
+            if relogged {
+                // Re-login bumped the sign_in epoch and cleared last_error.
+                let next = harness.sync_runtime.sign_in(&profile_id) + 1;
+                harness
+                    .sync_runtime
+                    .sign_ins
+                    .insert(profile_id.clone(), next);
+            } else {
+                // Profile is currently revoked while op_id was in being_sent.
+                profiles::set_observed(
+                    harness.journal.connection(),
+                    &profile_id,
+                    profiles::SIGNED_IN,
+                    profiles::REAUTH_REQUIRED,
+                    Some("grant_revoked"),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            }
+            let answer = harness.finish(
+                DeferredKind::Publish {
+                    channel_id,
+                    agent_id,
+                    message_id: Uuid::new_v4().to_string(),
+                    operation_id: op_id.clone(),
+                    allow_queue: true,
+                    sign_in: 0,
+                    thread_id: Uuid::new_v4().to_string(),
+                    kind: "question".into(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome,
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(
+                answer.error.as_ref().map(|e| e.code),
+                Some("grant_revoked"),
+                "relogged={relogged}"
+            );
+            let reason: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .expect("moved to held_drafts");
+            assert_eq!(reason, "grant_revoked");
+            assert_eq!(harness.count("outbox"), 0);
+        }
+
+        // LC38D-02: DeferredKind::Logout and mark_profile_reauth roll back
+        // profile state atomically when pause_profile_channels fails.
+        {
+            let mut harness = Harness::new();
+            let (journal, profile_id, _, _) = queue_environment();
+            harness.journal = journal;
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            harness.runtime.insert(profiles::RuntimeProfile {
+                profile_id: row.profile_id.clone(),
+                name: row.name.clone(),
+                origin: row.origin.clone(),
+                organisation_id: row.organisation_id.clone(),
+                organisation_name: row.organisation_name.clone(),
+                subject: row.subject.clone(),
+                account_id: row.account_id.clone(),
+                device_id: row.device_id.clone(),
+                credential_ref: row.credential_ref.clone(),
+                status: profiles::CONNECTED.into(),
+                last_sync: None,
+                last_error: None,
+            });
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_channel_pause BEFORE UPDATE ON channels
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+            let err = mark_profile_reauth(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &profile_id,
+                "grant_revoked",
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "journal_error");
+            let after_reauth = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                after_reauth.observed_state,
+                profiles::REAUTH_REQUIRED,
+                "profile update must roll back when pause_profile_channels fails"
+            );
+
+            let logout_answer = harness.finish(
+                DeferredKind::Logout {
+                    sign_in: 0,
+                    row: row.clone(),
+                },
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::LoggedOut,
+                    status: WorkerStatus::Connected,
+                    last_sync: None,
+                },
+                None,
+            );
+            assert_eq!(
+                logout_answer.error.as_ref().map(|e| e.code),
+                Some("journal_error")
+            );
+            let after_logout = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after_logout.desired_state,
+                profiles::SIGNED_IN,
+                "logout profile update must roll back when pause_profile_channels fails"
+            );
+        }
+
+        // LC38C-01: PendingUpload::handle_failure(Uncertain) and stop_unanswered
+        // do not drop to UploadEnd::Uncertain when the journal write fails; they
+        // stay in MarkUncertain and succeed once SQLite recovers.
+        {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let op_id = queue_row(&journal, &channel_id, &agent_id, false, "queued");
+            harness.journal = journal;
+            let mut upload = PendingUpload::from_operation(
+                messages::PendingUploadOperation {
+                    channel_id: channel_id.clone(),
+                    sender_agent_id: agent_id.clone(),
+                    operation_id: op_id.clone(),
+                    message_id: Uuid::new_v4().to_string(),
+                    generation: 1,
+                    profile_id: profile_id.clone(),
+                    remote_channel_id: Uuid::new_v4().to_string(),
+                },
+                Vec::new(),
+            );
+            upload.phase = UploadPhase::Publish;
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_outbox_uncertain BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let done = upload.handle_failure(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                WorkerFailure::Uncertain,
+            );
+            assert!(
+                !done,
+                "upload must not finish while outbox failed to transition to uncertain"
+            );
+            assert!(matches!(upload.phase, UploadPhase::MarkUncertain));
+            assert_ne!(upload.end, UploadEnd::Uncertain);
+
+            // Drop trigger and advance next_attempt: poll commits uncertain and finishes.
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER block_outbox_uncertain;")
+                .unwrap();
+            upload.next_attempt = Instant::now() - Duration::from_secs(1);
+            let finished = upload.poll(
+                &mut harness.journal,
+                &harness.runtime,
+                &mut harness.workers,
+                &harness.sync_runtime,
+                &harness.lifecycle,
+                &harness.files,
+                &harness.spool_dir,
+            );
+            assert!(finished);
+            assert_eq!(upload.end, UploadEnd::Uncertain);
+            let state: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "uncertain");
+        }
+
+        // SC38-001: stop_departed_channel and apply_tombstone(404) bump epoch.
+        {
+            let mut harness = Harness::new();
+            let (journal, _profile_id, channel_id, _) = queue_environment();
+            harness.journal = journal;
+            let e0 = harness.sync_runtime.epoch(&channel_id);
+            stop_departed_channel(
+                &harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                None,
+            );
+            let e1 = harness.sync_runtime.epoch(&channel_id);
+            assert!(e1 > e0, "stop_departed_channel must bump epoch");
+            apply_tombstone(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                "dev-1",
+                &crate::workers::RemotePage {
+                    status: 404,
+                    body: "{}".into(),
+                    retry_after: None,
+                },
+                None,
+            )
+            .unwrap();
+            let e2 = harness.sync_runtime.epoch(&channel_id);
+            assert!(e2 > e1, "apply_tombstone 404 must bump epoch");
+        }
+
+        // LC38-01: collect_legacy_adapters, active_leases, and uncertain_effects
+        // fail before readiness when their tables are unreadable.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = dir.path().to_path_buf();
+            let mut lifecycle = Lifecycle::load(&state_dir).unwrap();
+            lifecycle.set_manual_stop(true).unwrap();
+            let journal = Journal::open(state_dir.join(JOURNAL_FILE)).unwrap();
+            journal
+                .connection()
+                .execute_batch("DROP TABLE claim_leases;")
+                .unwrap();
+            drop(journal);
+            let err = run_daemon(
+                state_dir.clone(),
+                lifecycle,
+                true,
+                Arc::new(crate::client::credential::MemoryStore::default()),
+                Arc::new(RecordingAuthHttp::default()),
+                Arc::new(UnusedRemote),
+                Arc::new(NoStream),
+                DaemonTuning::default(),
+                false,
+            );
+            assert!(
+                err.is_err(),
+                "run_daemon must fail when leases table is missing"
+            );
+            let reloaded = Lifecycle::load(&state_dir).unwrap();
+            assert!(
+                reloaded.preferences().manual_stop,
+                "manual_stop must remain true when startup fails before readiness"
+            );
+        }
+
+        // ARCH38-002: legacy_pending_counts uses outbox_due via +channel_id.
+        {
+            let harness = Harness::new();
+            let plan: Vec<String> = harness
+                .journal
+                .connection()
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT count(*) FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
+                )
+                .unwrap()
+                .query_map(rusqlite::params!["ch-1"], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                plan.join(" | ").contains("USING INDEX outbox_due"),
+                "legacy_pending_counts must use outbox_due: {plan:?}"
+            );
+        }
+
+        // LC38-03: PendingAttach::poll fails closed on journal errors when
+        // replaying a settled remote attachment send, and refreshes self.context
+        // after an agent rename during FilePool copy.
+        {
+            let mut harness = Harness::new();
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            harness.journal = journal;
+            let root = tempfile::tempdir().unwrap();
+            let root_str = std::fs::canonicalize(root.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let binding_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO bindings
+                     (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&binding_id, &channel_id, &agent_id, &root_str],
+                )
+                .unwrap();
+            let staged_ctx = bindings::Context {
+                channel_id: channel_id.clone(),
+                channel: "remote".into(),
+                agent_id: agent_id.clone(),
+                agent: "infra".into(),
+                binding: binding_id.clone(),
+                desired: "running".into(),
+                root: root_str.clone(),
+                profile: Some("eng".into()),
+                profile_id: Some(profile_id.clone()),
+                remote_channel_id: Some(Uuid::new_v4().to_string()),
+                organisation_id: None,
+                connection: Some("online".into()),
+                generation: 1,
+            };
+            let (grant, _) = harness
+                .sessions
+                .create(
+                    &staged_ctx,
+                    &crate::session::Identity::local(root.path()),
+                    300,
+                )
+                .unwrap();
+            // Stage and accept an existing remote send with operation_id `op_id`.
+            let op_id = Uuid::new_v4().to_string();
+            let mut fields = serde_json::Map::new();
+            fields.insert("operation_id".into(), json!(op_id));
+            fields.insert("kind".into(), json!("status"));
+            fields.insert("body".into(), json!("hi"));
+            let spool_ids = spool::reserve(
+                harness.journal.connection_mut(),
+                &channel_id,
+                Some(&profile_id),
+                &[spool::Candidate {
+                    name: "f.txt".into(),
+                    size_bytes: 2,
+                }],
+            )
+            .unwrap();
+            let staged_entry = crate::attachments::ManifestEntry {
+                index: 1,
+                spool_id: spool_ids[0].clone(),
+                name: "f.txt".into(),
+                size_bytes: 2,
+                sha256: "0".repeat(64),
+            };
+            let _ = messages::send_remote_with_attachments(
+                harness.journal.connection_mut(),
+                &staged_ctx,
+                &fields,
+                std::slice::from_ref(&staged_entry),
+            )
+            .unwrap();
+            messages::mark_accepted(
+                harness.journal.connection(),
+                &channel_id,
+                &agent_id,
+                &op_id,
+                1,
+            )
+            .unwrap();
+            messages::clear_progress(harness.journal.connection(), &channel_id, &agent_id, &op_id)
+                .unwrap();
+            // Rename the agent before PendingAttach::poll finishes its copy,
+            // and make `messages` unreadable so `receipt_of_send` fails.
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE memberships SET display_name = 'renamed-agent'
+                     WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![&channel_id, &agent_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TABLE messages;")
+                .unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(crate::file_io::CopyResult {
+                size: 2,
+                sha256: "0".repeat(64),
+            }))
+            .unwrap();
+            let mut attach = PendingAttach {
+                request_id: Uuid::new_v4().to_string(),
+                connection: None,
+                deadline: Instant::now() + Duration::from_secs(10),
+                timed_out: false,
+                context: staged_ctx,
+                attribution: message_attribution(&grant),
+                grant,
+                command: AttachCommand::Send,
+                fields,
+                names: vec!["f.txt".into()],
+                candidates: vec![spool::Candidate {
+                    name: "f.txt".into(),
+                    size_bytes: 2,
+                }],
+                profile_id: Some(profile_id),
+                phase: AttachPhase::Copy {
+                    receivers: vec![Some(rx)],
+                    results: vec![None],
+                    submit_failed: false,
+                },
+                spool_ids: vec![staged_entry.spool_id],
+                outcome: None,
+                upload: None,
+            };
+            assert!(attach.poll(
+                &mut harness.journal,
+                &harness.files,
+                &harness.spool_dir,
+                &mut harness.sessions,
+                &harness.lifecycle,
+            ));
+            // Context must have been refreshed to the renamed agent.
+            assert_eq!(attach.context.agent, "renamed-agent");
+            // Outcome must fail closed with journal_error, never ok:true uploading.
+            let outcome = attach.outcome.expect("outcome");
+            assert!(
+                outcome.error.is_some(),
+                "must fail closed on receipt_of_send error"
+            );
+            assert_eq!(
+                outcome.error.as_ref().map(|e| e.code),
+                Some("journal_error")
+            );
+            assert!(attach.upload.is_none());
+        }
     }
 }

@@ -198,12 +198,17 @@ fn parse_add_member(value: &Value) -> Result<AddMemberInput, AuthError> {
         .and_then(OrgKind::parse)
         .ok_or(AuthError::InvalidPayload)?;
 
-    let account_id = object.get("account_id").and_then(Value::as_str);
-    let name = object.get("name").and_then(Value::as_str);
+    let optional_str = |key: &str| match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(AuthError::InvalidPayload),
+    };
+    let account_id = optional_str("account_id")?;
+    let name = optional_str("name")?;
 
     let target = match (account_id, name) {
         (Some(account_id), None) => {
-            if uuid::Uuid::parse_str(account_id).is_err() {
+            if object.contains_key("returning") || uuid::Uuid::parse_str(account_id).is_err() {
                 return Err(AuthError::InvalidPayload);
             }
             AddMemberTarget::AccountId(account_id.to_owned())
@@ -349,5 +354,22 @@ mod tests {
         query.clear();
         query.insert("page".to_owned(), "1".to_owned());
         assert_eq!(parse_limit(&query).unwrap_err(), AuthError::InvalidRequest);
+    }
+
+    #[test]
+    fn parse_add_member_rejects_non_string_targets_and_returning_with_account_id() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for body in [
+            json!({"role": "member", "kind": "human", "account_id": 123, "name": "Maya"}),
+            json!({"role": "member", "kind": "human", "account_id": id, "name": 123}),
+            json!({"role": "member", "kind": "human", "account_id": id, "returning": "invalid"}),
+            json!({"role": "member", "kind": "human", "account_id": id, "returning": "new"}),
+        ] {
+            assert_eq!(
+                parse_add_member(&body).unwrap_err(),
+                AuthError::InvalidPayload,
+                "{body}"
+            );
+        }
     }
 }

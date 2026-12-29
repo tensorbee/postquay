@@ -157,7 +157,7 @@ fn quarantine_rows(
                     digest, payload, staged_files, 'uncertain', state, ?2,
                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 1
              FROM outbox
-             WHERE channel_id = ?1 AND state = 'uncertain' ORDER BY rowid",
+             WHERE +channel_id = ?1 AND state = 'uncertain' ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;
@@ -171,13 +171,13 @@ fn quarantine_rows(
                     digest, payload, staged_files, 'queued', state, ?2,
                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), may_have_arrived
              FROM outbox
-             WHERE channel_id = ?1 AND state = 'queued' ORDER BY rowid",
+             WHERE +channel_id = ?1 AND state = 'queued' ORDER BY rowid",
             params![channel_id, reason],
         )
         .map_err(|_| journal_error())?;
     transaction
         .execute(
-            "DELETE FROM outbox WHERE channel_id = ?1 AND state IN ('queued','uncertain')",
+            "DELETE FROM outbox WHERE +channel_id = ?1 AND state IN ('queued','uncertain')",
             params![channel_id],
         )
         .map_err(|_| journal_error())?;

@@ -1837,6 +1837,19 @@ fn json_output_never_waits_for_somebody_at_a_terminal() {
         let answer: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("one JSON answer");
         assert_eq!(answer["error"]["code"], code, "{line}");
+        if line.starts_with("channel archive") {
+            let desc = answer["error"]["description"]
+                .as_str()
+                .expect("description");
+            assert!(
+                desc.contains("--confirm"),
+                "channel archive confirmation_required must name --confirm: {desc}"
+            );
+            assert!(
+                !desc.contains("--yes"),
+                "channel archive confirmation_required must not suggest --yes: {desc}"
+            );
+        }
     }
 }
 

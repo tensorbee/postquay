@@ -30,7 +30,13 @@ type Open =
 
 function detail(person: Person): string {
   const parts = [
-    person.workload ? 'Workload' : person.role === 'admin' ? 'Administrator' : 'Member',
+    person.workload
+      ? person.role === 'admin'
+        ? 'Workload administrator'
+        : 'Workload'
+      : person.role === 'admin'
+        ? 'Administrator'
+        : 'Member',
   ]
   if (person.state === 'disabled') parts.push('turned off')
   else if (!person.has_computer && !person.can_sign_in) parts.push('has not joined yet')

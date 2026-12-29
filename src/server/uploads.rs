@@ -1281,7 +1281,6 @@ pub const SWEEP_CHECKPOINT: &str = "sweep.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepPlan {
     pub expired_uploads: usize,
-    pub stage_files: Vec<(String, String)>,
     pub blob_candidates: Vec<(String, String)>,
     pub ran_at: String,
 }
@@ -1379,53 +1378,42 @@ pub fn sweep_plan(
         )
         .map_err(|_| AuthError::Internal)?;
 
-    let stage_files: Vec<(String, String)> = {
+    // Scan only unpublished completed uploads via the `uploads_in_flight`
+    // partial index inside the writer transaction rather than scanning all
+    // historical expired uploads or all historical blobs (ARCH38-003).
+    // Orphan stage files and already-expired/deferred on-disk blobs are
+    // discovered from disk off the writer in `apply_sweep`.
+    let abandoned: Vec<(String, String, String)> = {
         let mut statement = transaction
             .prepare(
-                "SELECT channel_id, upload_id FROM uploads
-                 WHERE state IN ('expired','cancelled','failed')
-                   -- A purge removes them itself, unless a legal hold stops it.
-                   AND NOT EXISTS (
-                       SELECT 1 FROM purge_jobs j
-                       WHERE j.channel_id = uploads.channel_id AND j.phase <> 'completed')",
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
-
-    let blob_candidates: Vec<(String, String)> = {
-        let mut statement = transaction
-            .prepare(
-                "SELECT b.channel_id, b.blob_id FROM blobs b
-                 JOIN channels c ON c.channel_id = b.channel_id
-                 WHERE b.created_at <= ?1
+                "SELECT u.channel_id, u.blob_id, u.upload_id
+                 FROM uploads u INDEXED BY uploads_in_flight
+                 JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+                 JOIN channels c ON c.channel_id = u.channel_id
+                 WHERE (u.state IN ('reserved', 'uploading')
+                        OR (u.state = 'complete' AND u.published_at IS NULL))
+                   AND +u.state = 'complete'
+                   AND u.blob_id IS NOT NULL
+                   AND b.created_at <= ?1
+                   AND COALESCE(u.completed_at, b.created_at) <= ?1
                    -- In an archive only what a trim left behind goes.
-                   AND (c.state = 'open' OR c.state = 'archived' AND NOT EXISTS (
-                       SELECT 1 FROM uploads u
-                       WHERE u.blob_id = b.blob_id AND u.channel_id = b.channel_id
-                         AND NOT EXISTS (
-                             SELECT 1 FROM message_retirements r
-                             WHERE r.channel_id = u.channel_id
-                               AND r.message_id = u.message_id)))
+                   AND (c.state = 'open' OR (c.state = 'archived' AND EXISTS (
+                       SELECT 1 FROM message_retirements r
+                       WHERE r.channel_id = u.channel_id
+                         AND r.message_id = u.message_id)))
                    -- A purge counts and removes its files itself.
                    AND NOT EXISTS (
                        SELECT 1 FROM channel_lifecycle l
-                       WHERE l.channel_id = b.channel_id AND l.phase = 'purging')
+                       WHERE l.channel_id = u.channel_id AND l.phase = 'purging')
                    AND NOT EXISTS (
                        SELECT 1 FROM message_attachments a
-                       WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM uploads u
-                       WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id
-                         AND u.state = 'complete' AND u.completed_at > ?1)",
+                       WHERE a.channel_id = u.channel_id AND a.blob_id = u.blob_id)",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![grace_cutoff], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(params![grace_cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(|_| AuthError::Internal)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|_| AuthError::Internal)?
@@ -1434,54 +1422,57 @@ pub fn sweep_plan(
     // A reclaimed blob must not stay referenceable. Move its completed uploads
     // to `expired` in the same writer transaction, so a publish either commits a
     // reference before this plan (and the blob is not selected) or is refused
-    // 410 afterwards. The `blobs` row is immutable and stays: only a trim or a
-    // purge may delete one. It has no name, only a checksum and a size.
-    if !block_blobs {
-        for (channel_id, blob_id) in &blob_candidates {
+    // 410 afterwards. Redact the filename and digest in the same row update
+    // when its message was already retired by a trim.
+    let mut blob_candidates = Vec::with_capacity(abandoned.len());
+    let mut seen_blobs = std::collections::HashSet::with_capacity(abandoned.len());
+    for (channel_id, blob_id, upload_id) in &abandoned {
+        if !block_blobs {
             transaction
                 .execute(
-                    "UPDATE uploads SET state = 'expired', blob_id = NULL
-                     WHERE channel_id = ?1 AND blob_id = ?2 AND state = 'complete'",
-                    params![channel_id, blob_id],
+                    "UPDATE uploads
+                     SET state = 'expired',
+                         blob_id = NULL,
+                         name = CASE WHEN EXISTS (
+                             SELECT 1 FROM message_retirements r
+                             WHERE r.channel_id = uploads.channel_id
+                               AND r.message_id = uploads.message_id
+                         ) THEN 'deleted' ELSE name END,
+                         sha256 = CASE WHEN EXISTS (
+                             SELECT 1 FROM message_retirements r
+                             WHERE r.channel_id = uploads.channel_id
+                               AND r.message_id = uploads.message_id
+                         ) THEN printf('%064d', 0) ELSE sha256 END
+                     WHERE upload_id = ?1 AND state = 'complete'",
+                    params![upload_id],
                 )
                 .map_err(|_| AuthError::Internal)?;
         }
-        if !blob_candidates.is_empty() {
-            // A trim that ended early left these files of deleted messages.
-            transaction
-                .execute(
-                    "UPDATE uploads SET name = 'deleted', sha256 = printf('%064d', 0)
-                     WHERE state = 'expired' AND name <> 'deleted' AND EXISTS(
-                         SELECT 1 FROM message_retirements r
-                         WHERE r.channel_id = uploads.channel_id
-                           AND r.message_id = uploads.message_id)",
-                    [],
-                )
-                .map_err(|_| AuthError::Internal)?;
+        if seen_blobs.insert((channel_id.clone(), blob_id.clone())) {
+            blob_candidates.push((channel_id.clone(), blob_id.clone()));
         }
     }
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(SweepPlan {
         expired_uploads,
-        stage_files,
         blob_candidates,
         ran_at: now_text,
     })
 }
 
-/// Apply a writer selection outside the writer: delete the selected stage files
-/// and, unless an unexpired maintenance lease exists, the unreferenced blob
-/// files. A failed deletion is left for the next sweep. Only lease IDs are
-/// logged (S5-R6).
+/// Apply a writer selection outside the writer: delete orphaned stage files
+/// discovered on disk and, unless an unexpired maintenance lease exists,
+/// reclaim unreferenced blob files. A failed deletion is left for the next
+/// sweep. Only lease IDs are logged (S5-R6).
 ///
 /// `block_blobs` is the lease decision taken before the plan, so the reclaim
 /// state change and the deletion agree. The leases are re-read immediately
 /// before any blob is unlinked: a backup can acquire its lease after this sweep
 /// selected the plan, and its online snapshot may still reference a blob the
-/// plan chose to reclaim. Skipping the deletion is safe because the candidates
-/// are re-selected from the immutable `blobs` rows on every sweep, so a skipped
-/// file is reclaimed by a later sweep.
+/// plan chose to reclaim. Skipping the deletion is safe because the file
+/// remains on disk under `files/` and is reclaimed by a later sweep once the
+/// lease expires.
 pub fn apply_sweep(
     plan: SweepPlan,
     data_dir: &Path,
@@ -1490,24 +1481,7 @@ pub fn apply_sweep(
     locks: &UploadLocks,
 ) -> Result<SweepReport, AuthError> {
     let database = data_dir.join(crate::server::fs::DATABASE_FILE);
-    let mut removed_stage_files = 0;
-    for (channel_id, upload_id) in &plan.stage_files {
-        let path = stage_path(data_dir, channel_id, upload_id);
-        if !path.exists() {
-            continue;
-        }
-        // The same upload may have been started again since the plan was made.
-        // Its routes hold this lock while they write, so look again under it.
-        let _guard = locks.lock_blocking(upload_id);
-        if !stage_is_over(&database, upload_id) {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed_stage_files += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {} // Leave it for the next sweep.
-        }
-    }
+    let removed_stage_files = remove_expired_stage_files(data_dir, &database, locks);
 
     // Re-read the leases at the plan's own timestamp, so a lease acquired after
     // the plan is still unexpired here. An unparseable plan timestamp fails
@@ -1517,7 +1491,14 @@ pub fn apply_sweep(
         .map(lease_ids_of);
     let blocked = block_blobs || !matches!(&rechecked, Some(ids) if ids.is_empty());
 
+    let planned: std::collections::HashSet<(String, String)> =
+        plan.blob_candidates.iter().cloned().collect();
     let mut reclaimed_blobs = 0;
+    let mut skipped_blobs = if blocked {
+        plan.blob_candidates.len()
+    } else {
+        0
+    };
     if !blocked {
         for (channel_id, blob_id) in &plan.blob_candidates {
             let path = blob_path(data_dir, channel_id, blob_id);
@@ -1527,8 +1508,11 @@ pub fn apply_sweep(
                 Err(_) => {}
             }
         }
-        reclaimed_blobs += remove_unrecorded_blobs(data_dir, &database, &plan.ran_at);
     }
+    let (disk_reclaimed, disk_skipped) =
+        reclaim_disk_blobs(data_dir, &database, &plan.ran_at, blocked, &planned);
+    reclaimed_blobs += disk_reclaimed;
+    skipped_blobs += disk_skipped;
     if blocked {
         let mut logged = lease_ids.to_vec();
         if let Some(ids) = &rechecked {
@@ -1549,50 +1533,108 @@ pub fn apply_sweep(
         expired_uploads: plan.expired_uploads,
         removed_stage_files,
         reclaimed_blobs,
-        skipped_blobs: if blocked {
-            plan.blob_candidates.len()
-        } else {
-            0
-        },
+        skipped_blobs,
         ran_at: plan.ran_at,
     };
     write_sweep_checkpoint(data_dir, &report)?;
     Ok(report)
 }
 
-/// Whether an upload has ended for good. Unknown counts as still going.
-fn stage_is_over(database: &Path, upload_id: &str) -> bool {
-    let Ok(connection) = crate::server::db::open_reader(database) else {
-        return false;
-    };
-    connection
-        .query_row(
-            "SELECT state IN ('expired','cancelled','failed') FROM uploads WHERE upload_id = ?1",
-            params![upload_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(false)
-}
-
-/// Remove files that no database row names. A crash after a finished upload was
-/// moved into place and before it was recorded leaves one behind. Only files
-/// past the grace period go, and only when the database says it has no record.
-/// A purge deletes the records before the files, and a legal hold may stop it in
-/// between, so its files are left to it.
-fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> usize {
-    let cutoff = crate::server::sessions::parse_rfc3339_seconds(ran_at)
-        .and_then(|seconds| u64::try_from(seconds).ok())
-        .and_then(|seconds| seconds.checked_sub(BLOB_GRACE_SECONDS))
-        .map(|seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds));
-    let (Some(cutoff), Ok(connection)) = (cutoff, crate::server::db::open_reader(database)) else {
-        return 0;
-    };
+/// Walk `data_dir/stage/<channel_id>/<upload_id>` off the writer and remove
+/// stage files whose upload has ended and whose channel is not purging
+/// (ARCH38-003).
+fn remove_expired_stage_files(data_dir: &Path, database: &Path, locks: &UploadLocks) -> usize {
     let is_id = |name: &std::ffi::OsStr| {
         name.to_str()
             .filter(|name| Uuid::parse_str(name).is_ok())
             .map(str::to_owned)
     };
     let mut removed = 0;
+    let channels = std::fs::read_dir(data_dir.join(STAGE_DIR));
+    for channel in channels.into_iter().flatten().flatten() {
+        let Some(channel_id) = is_id(&channel.file_name()) else {
+            continue;
+        };
+        if !channel.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        for file in std::fs::read_dir(channel.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Some(upload_id) = is_id(&file.file_name()) else {
+                continue;
+            };
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            // The same upload may have been started again since the plan was
+            // made. Its routes hold this lock while they write, so look again
+            // under it.
+            let _guard = locks.lock_blocking(&upload_id);
+            if !stage_is_over(database, &channel_id, &upload_id) {
+                continue;
+            }
+            match std::fs::remove_file(file.path()) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {} // Leave it for the next sweep.
+            }
+        }
+    }
+    removed
+}
+
+/// Whether an upload has ended for good and is not owned by an active purge.
+/// Unknown counts as still going.
+fn stage_is_over(database: &Path, channel_id: &str, upload_id: &str) -> bool {
+    let Ok(connection) = crate::server::db::open_reader(database) else {
+        return false;
+    };
+    connection
+        .query_row(
+            "SELECT state IN ('expired','cancelled','failed')
+                AND NOT EXISTS (
+                    SELECT 1 FROM purge_jobs j
+                    WHERE j.channel_id = uploads.channel_id AND j.phase <> 'completed')
+             FROM uploads WHERE upload_id = ?1 AND channel_id = ?2",
+            params![upload_id, channel_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+}
+
+/// Walk `data_dir/files/<channel_id>/<blob_id>` off the writer to reclaim:
+/// 1. Recorded blobs past the grace period whose owning upload was already
+///    expired/trimmed or skipped under an earlier maintenance lease (ARCH38-003).
+/// 2. Unrecorded files left behind by a crash after rename before DB commit.
+///
+/// Returns `(reclaimed, skipped)`.
+fn reclaim_disk_blobs(
+    data_dir: &Path,
+    database: &Path,
+    ran_at: &str,
+    blocked: bool,
+    planned: &std::collections::HashSet<(String, String)>,
+) -> (usize, usize) {
+    let cutoff_seconds = crate::server::sessions::parse_rfc3339_seconds(ran_at)
+        .and_then(|seconds| u64::try_from(seconds).ok())
+        .and_then(|seconds| seconds.checked_sub(BLOB_GRACE_SECONDS));
+    let (Some(cutoff_seconds), Ok(connection)) =
+        (cutoff_seconds, crate::server::db::open_reader(database))
+    else {
+        return (0, 0);
+    };
+    let cutoff_time = std::time::UNIX_EPOCH + Duration::from_secs(cutoff_seconds);
+    let grace_cutoff = rfc3339_utc(cutoff_time);
+    let is_id = |name: &std::ffi::OsStr| {
+        name.to_str()
+            .filter(|name| Uuid::parse_str(name).is_ok())
+            .map(str::to_owned)
+    };
+    let mut reclaimed = 0;
+    let mut skipped = 0;
     let channels = std::fs::read_dir(data_dir.join(FILES_DIR));
     for channel in channels.into_iter().flatten().flatten() {
         let Some(channel_id) = is_id(&channel.file_name()) else {
@@ -1603,7 +1645,9 @@ fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> us
         }
         let purging = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM purge_jobs
-             WHERE channel_id = ?1 AND phase <> 'completed')",
+                           WHERE channel_id = ?1 AND phase <> 'completed')
+                 OR EXISTS(SELECT 1 FROM channel_lifecycle
+                           WHERE channel_id = ?1 AND phase = 'purging')",
             params![channel_id],
             |row| row.get::<_, bool>(0),
         );
@@ -1618,20 +1662,69 @@ fn remove_unrecorded_blobs(data_dir: &Path, database: &Path, ran_at: &str) -> us
             let Some(blob_id) = is_id(&file.file_name()) else {
                 continue;
             };
-            let old = file.metadata().is_ok_and(|meta| {
-                meta.is_file() && meta.modified().is_ok_and(|changed| changed <= cutoff)
-            });
-            let recorded = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_id = ?1)",
-                params![blob_id],
-                |row| row.get::<_, bool>(0),
-            );
-            if old && matches!(recorded, Ok(false)) && std::fs::remove_file(file.path()).is_ok() {
-                removed += 1;
+            if planned.contains(&(channel_id.clone(), blob_id.clone())) {
+                continue;
+            }
+            let recorded: Result<Option<(String, String)>, _> = connection
+                .query_row(
+                    "SELECT b.created_at, c.state
+                     FROM blobs b
+                     JOIN channels c ON c.channel_id = b.channel_id
+                     WHERE b.channel_id = ?1 AND b.blob_id = ?2",
+                    params![&channel_id, &blob_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional();
+            match recorded {
+                Ok(None) => {
+                    if blocked {
+                        continue;
+                    }
+                    let old = file.metadata().is_ok_and(|meta| {
+                        meta.is_file()
+                            && meta.modified().is_ok_and(|changed| changed <= cutoff_time)
+                    });
+                    if old && std::fs::remove_file(file.path()).is_ok() {
+                        reclaimed += 1;
+                    }
+                }
+                Ok(Some((created_at, channel_state))) => {
+                    if created_at > grace_cutoff {
+                        continue;
+                    }
+                    let reclaimable: Result<bool, _> = connection.query_row(
+                        "SELECT
+                             (?3 = 'open' OR (?3 = 'archived' AND NOT EXISTS (
+                                 SELECT 1 FROM uploads u
+                                 WHERE u.blob_id = ?2 AND u.channel_id = ?1
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM message_retirements r
+                                       WHERE r.channel_id = u.channel_id
+                                         AND r.message_id = u.message_id))))
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM message_attachments a
+                                 WHERE a.channel_id = ?1 AND a.blob_id = ?2)
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM uploads u
+                                 WHERE u.channel_id = ?1 AND u.blob_id = ?2
+                                   AND u.state = 'complete')",
+                        params![&channel_id, &blob_id, &channel_state],
+                        |row| row.get(0),
+                    );
+                    if !matches!(reclaimable, Ok(true)) {
+                        continue;
+                    }
+                    if blocked {
+                        skipped += 1;
+                    } else if std::fs::remove_file(file.path()).is_ok() {
+                        reclaimed += 1;
+                    }
+                }
+                Err(_) => continue,
             }
         }
     }
-    removed
+    (reclaimed, skipped)
 }
 
 /// One synchronous sweep for unit tests and direct callers: read the leases,
@@ -3682,9 +3775,10 @@ mod tests {
         std::fs::write(&blob, b"abcd").unwrap();
         let now = FixedClock::at(1_800_000_000).now();
         let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
-        assert_eq!(plan.blob_candidates.len(), 1);
         save_for_readers(&fixture.connection, data_dir);
-        apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("sweep");
+        let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).expect("sweep");
+        assert_eq!(report.reclaimed_blobs, 0);
+        assert_eq!(report.skipped_blobs, 1);
         assert!(blob.exists());
     }
 
@@ -3703,7 +3797,7 @@ mod tests {
 
         let now = FixedClock::at(1_800_000_000).now();
         let plan = sweep_plan(&mut fixture.connection, now, false).expect("sweep plan");
-        assert_eq!(plan.blob_candidates.len(), 1);
+        save_for_readers(&fixture.connection, data_dir);
 
         // A backup acquires its lease after the plan was selected. Its snapshot
         // may already reference the blob the plan chose, so the apply step must
@@ -3721,8 +3815,8 @@ mod tests {
         assert_eq!(report.skipped_blobs, 1);
         assert!(blob.exists(), "the blob file survives the late lease");
 
-        // Candidates are re-selected from the immutable blob rows on every
-        // sweep, so the next sweep without a lease reclaims the skipped file.
+        // The file remains under `files/` so the next sweep without a lease
+        // reclaims the skipped file.
         std::fs::remove_file(maintenance.join("lease-late.json")).unwrap();
         let report = sweep(&mut fixture.connection, data_dir, now).expect("sweep");
         assert_eq!(report.reclaimed_blobs, 1);
@@ -3814,13 +3908,14 @@ mod tests {
         let mut input = reservation(1, "again.txt", 4);
         let upload_id = reserve_for(&mut fixture, &mut input).upload_id;
         set_expiry(&fixture, &upload_id, "1970-01-01T00:00:00Z");
+        let stage = stage_path(data_dir, &fixture.channel_id, &upload_id);
+        std::fs::write(&stage, b"old!").unwrap();
         let now = FixedClock::at(1_800_000_000).now();
         let plan = sweep_plan(&mut fixture.connection, now, false).expect("plan");
-        assert_eq!(plan.stage_files.len(), 1);
+        assert_eq!(plan.expired_uploads, 1);
 
         // Between the plan and its deletions the same file is sent again.
         assert!(reserve_for(&mut fixture, &mut input).reset_stage);
-        let stage = stage_path(data_dir, &fixture.channel_id, &upload_id);
         std::fs::write(&stage, b"new!").unwrap();
         save_for_readers(&fixture.connection, data_dir);
         let report = apply_sweep(plan, data_dir, false, &[], &UploadLocks::new()).unwrap();
@@ -3912,6 +4007,90 @@ mod tests {
         assert!(
             joined.contains("uploads_in_flight"),
             "check_quota must use partial index uploads_in_flight: {joined}"
+        );
+    }
+
+    #[test]
+    fn repeated_sweeps_do_not_rescan_historical_expired_uploads_or_reclaimed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let mut fixture = fixture();
+        prepare_channel_dirs(data_dir, &fixture.channel_id).unwrap();
+
+        // Create one abandoned completed upload and 50 historical expired uploads
+        // without stage files on disk.
+        let mut abandoned = reservation(1, "abandoned.bin", 4);
+        let reserved = reserve_for(&mut fixture, &mut abandoned);
+        fixture
+            .connection
+            .execute(
+                "UPDATE uploads SET durable_offset = size_bytes, state = 'uploading'
+                 WHERE upload_id = ?1",
+                params![&reserved.upload_id],
+            )
+            .unwrap();
+        let finished = finish(&mut fixture, &reserved.upload_id);
+        let blob_file = blob_path(data_dir, &fixture.channel_id, &finished.blob_id);
+        std::fs::write(&blob_file, b"abcd").unwrap();
+
+        for i in 2..=51 {
+            let mut input = reservation(1, &format!("old-{i}.bin"), 4);
+            input.operation_id = Uuid::new_v4().to_string();
+            input.message_id = Uuid::new_v4().to_string();
+            let res = reserve_for(&mut fixture, &mut input);
+            fixture
+                .connection
+                .execute(
+                    "UPDATE uploads SET state = 'expired' WHERE upload_id = ?1",
+                    params![&res.upload_id],
+                )
+                .unwrap();
+        }
+
+        // First sweep reclaims the abandoned blob and expires its upload.
+        let now = FixedClock::at(1_800_000_000).now();
+        let first_plan = sweep_plan(&mut fixture.connection, now, false).expect("first plan");
+        assert_eq!(first_plan.blob_candidates.len(), 1);
+        save_for_readers(&fixture.connection, data_dir);
+        let first_report =
+            apply_sweep(first_plan, data_dir, false, &[], &UploadLocks::new()).expect("first");
+        assert_eq!(first_report.reclaimed_blobs, 1);
+        assert!(!blob_file.exists());
+
+        // ARCH38-003: second sweep must NOT re-select the already-reclaimed blob
+        // and must do zero writer work on the 51 historical expired uploads.
+        let second_plan = sweep_plan(&mut fixture.connection, now, false).expect("second plan");
+        assert!(second_plan.blob_candidates.is_empty());
+        assert_eq!(second_plan.expired_uploads, 0);
+        save_for_readers(&fixture.connection, data_dir);
+        let second_report =
+            apply_sweep(second_plan, data_dir, false, &[], &UploadLocks::new()).expect("second");
+        assert_eq!(second_report.reclaimed_blobs, 0);
+        assert_eq!(second_report.removed_stage_files, 0);
+
+        // Verify the writer's abandoned-blob query uses the uploads_in_flight partial index.
+        let plan: Vec<String> = fixture
+            .connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT u.channel_id, u.blob_id, u.upload_id
+                 FROM uploads u INDEXED BY uploads_in_flight
+                 JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+                 JOIN channels c ON c.channel_id = u.channel_id
+                 WHERE (u.state IN ('reserved', 'uploading')
+                        OR (u.state = 'complete' AND u.published_at IS NULL))
+                   AND +u.state = 'complete'
+                   AND u.blob_id IS NOT NULL
+                   AND b.created_at <= ?1",
+            )
+            .unwrap()
+            .query_map(params!["2026-01-01T00:00:00Z"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.join(" | ").contains("uploads_in_flight"),
+            "sweep_plan must use uploads_in_flight partial index: {plan:?}"
         );
     }
 }

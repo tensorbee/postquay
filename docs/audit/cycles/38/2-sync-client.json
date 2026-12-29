@@ -1,0 +1,218 @@
+{
+  "summary": "Independent read-only audit pass 2-sync-client (Cycle 38) covering src/sync.rs, src/sync_quarantine.rs, src/workers.rs, src/client/, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their integration in src/service.rs. Verified all Cycle 37 fixes in scope: SC37-001/LC37D-01, SC37-002/LC37B-001, SC37-003, SC37-004/LC37-02/LC37C-001, LC37C-002, and CLI37-002 are properly implemented with meaningful regression tests. Found three confirmed P3 defects: (1) LC37-01/LC36D-03 incomplete in src/sync.rs where ingest_events_notifying and ingest_snapshot still overwrite observed_state = 'membership_revoked' and clear last_error = 'membership_revoked' to NULL; (2) ARCH37-002 incomplete in src/snapshot.rs where snapshot() still triggers per-channel full table scans of the unindexed bindings.channel_id column via wake::channel_summary(); and (3) LC37D-02 parallel gap in remote departure/reassignment handling where sync.rs (follow_departure/follow_assignment/follow_owners + record_arrival) and wake.rs (WakeSupervisor::stop_closed) leave wake launchers running, leave pending wakes uncancelled, and keep writing wake_records for bindings demoted to remote_peer.",
+  "findings": [
+    {
+      "id": "SC38-001",
+      "title": "LC37-01/LC36D-03 incomplete: sync::ingest_events_notifying and sync::ingest_snapshot overwrite membership_revoked observed_state and clear last_error to NULL",
+      "category": "Messaging integrity and durability",
+      "location": "src/sync.rs:1831-1834, 1945-1968, 2046-2050, 2115-2153 (sync::ingest_events_notifying, sync::ingest_snapshot); src/service.rs:20612-20653, 20677-20681, 20851-20855, 21551-21580",
+      "evidence": "Both sync::ingest_events_notifying (lines 1831-1834) and sync::ingest_snapshot (lines 2046-2050) guard only against bindings::channel_detached and bindings::channel_purged, not membership_revoked. All five lifecycle UPDATE channels statements in those functions (src/sync.rs:1945-1951, 1962-1968, 2115-2120, 2130-2136, 2147-2153) unconditionally set observed_state = 'archived' or 'stopped' and last_error = NULL, unlike messages::mark_archived_in_transaction (src/messages.rs:2084-2103) and bindings::set_observed_lifecycle (src/bindings.rs:978-994) which preserve membership_revoked. Meanwhile, stop_departed_channel (src/service.rs:21551-21580), apply_tombstone 404 (src/service.rs:20612-20653), and hold_refused (src/service.rs:22085-22098) never call sync_runtime.bump_epoch(channel_id), and apply_events_page/apply_snapshot_page check only bindings::channel_detached.",
+      "reproduction": "1. Start a remote channel at generation 1 and have a background FetchEvents or FetchSnapshot in flight carrying a generation bump (generation = 2 with has_more = true or a channel_archived/channel_restored event, or a snapshot page at generation 2 / phase = 'archived'). 2. Before that worker reply resolves, revoke membership locally (e.g., DeferredKind::AccountLeave, last-agent DeferredKind::TransitionApply leave, DeferredKind::Tombstone returning 404, or a publish refusal calling messages::mark_membership_revoked), writing channels.observed_state = 'membership_revoked' and last_error = 'membership_revoked'. 3. Resolve the in-flight DeferredKind::Sync reply: epoch still matches, channel_detached and channel_purged are false, and ingest_events_notifying/ingest_snapshot executes UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped'|'archived', last_error = NULL. 4. Query channels and messages::barrier_for: both observed_state = 'membership_revoked' and last_error = 'membership_revoked' are erased. Independently (without any race), if an admin archives a channel they left (bindings::set_observed_lifecycle stores observed_state = 'archived', last_error = 'membership_revoked') and an ingest_snapshot final page with phase = 'open' is applied, line 2147 matches observed_state = 'archived' and clears last_error = NULL.",
+      "root_cause": "LC35D-04, LC36D-03, and LC37-01 hardened bindings::set_observed_lifecycle, messages::mark_membership_revoked, and messages::mark_archived_in_transaction to preserve purged, detached, and membership_revoked states and last_error markers, but the five lifecycle UPDATE channels queries in src/sync.rs were not given the same CASE guards, nor do membership-revocation paths bump sync_runtime.epochs to discard in-flight sync pages.",
+      "impact": "Erases the durable membership_revoked state and last_error = 'membership_revoked' barrier marker read by messages::barrier_for (src/messages.rs:1918), profiles::pause_profile_channels/resume_profile_channels, and operator status/snapshot views. Subsequent local decisions treat the channel as merely stopped or archived rather than membership-revoked.",
+      "recommendation": "1. Apply the same CASE guards used in messages::mark_archived_in_transaction to all five lifecycle UPDATE channels statements in sync::ingest_events_notifying and sync::ingest_snapshot so observed_state preserves ('purged', 'detached', 'membership_revoked') and last_error preserves 'channel_purged' and 'membership_revoked'. 2. Bump sync_runtime.bump_epoch(channel_id) in stop_departed_channel and apply_tombstone (404 arm) so in-flight sync pages fetched prior to revocation are discarded cleanly.",
+      "tradeoffs": "Minimal SQL complexity; keeps channel lifecycle invariants consistent across sync.rs, messages.rs, and bindings.rs with zero schema changes.",
+      "verification": "Add unit tests in src/sync.rs and src/service.rs covering (a) ingest_events_notifying and ingest_snapshot with channel_archived, channel_restored, generation bump, and phase = 'open'/'archived' against a channel in observed_state = 'membership_revoked' / last_error = 'membership_revoked' and (b) an in-flight DeferredKind::Sync resolving after AccountLeave or Tombstone 404, asserting observed_state and last_error preserve 'membership_revoked'.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC38-002",
+      "title": "ARCH37-002 incomplete: snapshot::snapshot() still runs per-channel full table scans of bindings via wake::channel_summary()",
+      "category": "Performance and resource efficiency",
+      "location": "src/snapshot.rs:384-387, 437 (snapshot::snapshot); src/wake.rs:309-329 (wake::channel_summary); src/schema.sql:52-63",
+      "evidence": "ARCH37-002 added all_spool_bytes() and all_channel_bindings() in src/snapshot.rs:385-387 to remove per-channel full table scans of spool_files and bindings. However, inside the same per-channel loop (up to MAX_CHANNELS = 100 channels), src/snapshot.rs:437 still calls crate::wake::channel_summary(connection, &channel_id). That function (src/wake.rs:310-313) executes `SELECT binding_id FROM bindings WHERE channel_id = ?1 ORDER BY agent_id, binding_id LIMIT 11`. In src/schema.sql:52-63 (and across schema_002..schema_020.sql), the bindings table has only PRIMARY KEY(binding_id) and bindings_by_root(canonical_root), with no index on channel_id, so SQLite performs a full SCAN bindings plus TEMP B-TREE sort for every channel on every 2-second TUI snapshot refresh.",
+      "reproduction": "1. Open a journal with N channels (up to 100) and M bindings. 2. Run EXPLAIN QUERY PLAN on `SELECT binding_id FROM bindings WHERE channel_id = ?1 ORDER BY agent_id, binding_id LIMIT 11` (src/wake.rs:311-312): SQLite plans `SCAN bindings` + `USE TEMP B-TREE FOR ORDER BY`. 3. Invoke snapshot::snapshot() (called every 2 s by the TUI on the single local daemon thread): wake::channel_summary executes that full table scan once per included channel (O(N * M) rows scanned per snapshot).",
+      "root_cause": "When ARCH37-002 refactored snapshot::snapshot() to pre-load bindings via all_channel_bindings(), the second per-channel bindings query hidden inside wake::channel_summary(connection, &channel_id) was overlooked.",
+      "impact": "Every 2-second TUI snapshot refresh continues to perform N full table scans and temp sorts of bindings on the single-threaded local daemon loop, partially negating the ARCH37-002 fix as channel and binding counts grow.",
+      "recommendation": "Pre-load all `(channel_id, binding_id)` rows ordered by `(channel_id, agent_id, binding_id)` in a single scan (e.g., wake::all_channel_binding_ids(connection) or returning wake binding IDs alongside all_channel_bindings), and pass the channel's pre-sliced binding IDs into a wake::channel_summary_for_bindings(connection, ids) helper so snapshot::snapshot() scans bindings only once.",
+      "tradeoffs": "No schema migration required; tiny temporary HashMap allocation bounded by total bindings in the journal.",
+      "verification": "Verify in a unit test (or EXPLAIN QUERY PLAN check) that snapshot::snapshot() executes at most one bindings scan regardless of channel count, and that wake summary ordering (agent_id, binding_id) and 10-binding truncation flag match wake::channel_summary().",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC38-003",
+      "title": "LC37D-02 parallel gap: remote agent departure/reassignment leaves wake launchers running, leaves pending wakes uncancelled, and keeps writing wake delivery records for remote_peer bindings",
+      "category": "Functional correctness and contracts",
+      "location": "src/wake.rs:1022-1055 (WakeSupervisor::stop_closed); src/sync.rs:1463-1488, 1553-1599, 2174-2197 (follow_owners, follow_departure, follow_assignment, record_arrival)",
+      "evidence": "When an agent leaves or is reassigned to another account on another computer in a multi-agent channel (so another remote_self agent remains and channels.desired_state stays 'running'), sync::follow_departure (src/sync.rs:1553-1565), sync::follow_assignment (src/sync.rs:1569-1599), and sync::follow_owners (src/sync.rs:1463-1488) demote the departing agent's memberships.origin from 'remote_self' to 'remote_peer' while leaving its bindings row enabled. Neither ingest nor apply_events_page/apply_snapshot_page cancels that agent's pending wakes or launchers. WakeSupervisor::stop_closed (src/wake.rs:1022-1055) checks only channels.desired_state, channels.observed_state, and bindings.enabled without joining memberships to check m.origin <> 'remote_peer', so a running launcher for the demoted agent runs until max_runtime_seconds and pending wake_records stay uncancelled (awaiting_session = true). Furthermore, sync::record_arrival (src/sync.rs:2188-2196) calls wake::record_delivery() before checking `if own.contains(recipient)`, so future messages addressed to the reassigned peer agent continue inserting wake_records (received_at, notified_at) against the stale local binding.",
+      "reproduction": "1. Create a running remote channel with two remote_self agents A and B, and bind A with host wake enabled and a pending/running wake. 2. On another device (or via admin assign), remove or reassign agent A to another account while B remains in the channel. 3. Ingest the resulting member_left or agent_assigned event (or snapshot own_agents) on this device: memberships.origin for A becomes 'remote_peer', while channels.desired_state remains 'running' and bindings.enabled remains 1. 4. Run WakeSupervisor::stop_closed(connection): A's binding still satisfies the query, so its launcher is not stopped and its pending wake_records are not cancelled. 5. Ingest a new message addressed to A: sync::record_arrival calls wake::record_delivery() before checking own.contains(recipient), inserting a new wake_records row with received_at and notified_at for A's binding even though A is now remote_peer.",
+      "root_cause": "LC37D-02 added agent-scoped wake cancellation only to the local DeferredKind::TransitionApply leave handler, leaving the server-driven departure/reassignment paths (sync::follow_departure, sync::follow_assignment, sync::follow_owners) and the 1-second catch-all WakeSupervisor::stop_closed check unaware of memberships.origin = 'remote_peer'; simultaneously, sync::record_arrival gated wake::request_wake on own.contains(recipient) but did not gate wake::record_delivery.",
+      "impact": "An in-flight host wake launcher for a departed or reassigned agent keeps running in the user's folder until max_runtime_seconds (even though session authorization fails with unknown_agent), pending wake records remain permanently awaiting_session instead of cancelled with membership_revoked, and subsequent messages sent to the reassigned peer continue polluting local wake_records and wake status counts.",
+      "recommendation": "1. In WakeSupervisor::stop_closed (src/wake.rs:1025-1035), join memberships on (b.channel_id, b.agent_id) and require `m.origin <> 'remote_peer'`, cancelling the binding with CLASS_MEMBERSHIP_REVOKED and stopping its launcher when origin is 'remote_peer'. 2. When sync::follow_departure, sync::follow_assignment, or sync::follow_owners demotes a remote_self agent to remote_peer, cancel its binding wakes with CLASS_MEMBERSHIP_REVOKED (and pass the affected binding IDs to wake.cancel() in apply_events_page/apply_snapshot_page). 3. In sync::record_arrival (src/sync.rs:2188), guard wake::record_delivery() with `if own.contains(recipient)`.",
+      "tradeoffs": "Adds a primary-key join on memberships(channel_id, agent_id) inside stop_closed (which runs only for currently busy bindings) and a small check in sync ingest; preserves all existing wake semantics for local and remote_self bindings.",
+      "verification": "Add unit tests verifying: (a) WakeSupervisor::stop_closed cancels pending wake_records with CLASS_MEMBERSHIP_REVOKED and stops a busy binding whose memberships.origin was demoted to 'remote_peer' while the channel stays running; (b) ingesting member_left or agent_assigned for one agent in a multi-agent channel cancels that agent's pending wakes without affecting the remaining agent; (c) ingesting a subsequent message addressed to the demoted remote_peer agent writes no wake_records row for its stale binding.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict single-writer journal architecture: profile workers, transfer threads, file pool, and wake supervisor never open SQLite and communicate only via bounded channels/reports, keeping all journal mutations serialized on the service thread.",
+    "Strong fail-closed credential and token handling: SignIn::while_current prevents stopped workers from touching the OS credential store after re-login/logout; TokenCache shares refresh serialization under SignIn::token so rotating refresh secrets are never reused concurrently; no secrets appear in ClientError descriptions or IssuedCredentials Debug output.",
+    "Careful retry/idempotency discipline in remote messaging: S4-R1 receipt-first reconciliation (reconcile_publish, queue_pass, settle_mutation) avoids duplicate commits and never falsely reports success or clean failure on ambiguous transport errors; outbox/held_drafts/sync_quarantine preserve payloads and spool copies across server regressions and purges.",
+    "Solid Cycle 37 fix hygiene across deferred panic outcomes (LC37D-01/SC37-001), deterministic cache path synchronous unlinking (LC37B-001/SC37-002), coordination cache invalidation (SC37-003), login_complete pre-mutation checks (LC37-02/LC37C-001/SC37-004), and PendingUpload journal-error backoff (LC37C-002)."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines including ClientError, validate_profile_name, validate_origin, is_web_page, open_browser/wait_for_opener, parse_invitation, host_is_loopback, hostname_label, and unit tests."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read all 274 lines including CredentialStore, KeyringStore, MemoryStore, credential_ref, and unit tests."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all 2181 lines including KeptAgent, streaming/completion agents, refusal/decided_elsewhere proxy handling, bearer_download_with streaming, parse_credentials, RemoteApi/UreqRemoteApi, and unit tests."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 of 842 covering TungsteniteStreamClient, TungsteniteTransport, close_failure, parse_frame, StreamBackoff, timeouts, and unit tests."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all 1097 lines including upsert_signed_in (transactional resume_profile_channels), ProfileRuntime::restore, ended_by_server, pause/resume/reopen_profile_channels, profile_values, and unit tests."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all 1338 lines including verification state transitions, cache/quarantine/temp path layout, orphan_cache_files, clear_channel_cache_rows, portable_name/validate_relative_path, manifest/evidence digests, and unit tests."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all 2358 lines including CoordinationCache, snapshot(), all_spool_bytes, all_channel_bindings, queue_summary, threads, enforce_wire_budget, and unit tests. Found SC38-002."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read production code lines 1-1700 and tests 1701-2000 covering status_block, channel_summary, configure, cancel_*, record_delivery/claimed/session_started/handled, apply_report, WakeSupervisor/supervise/stop_closed, request_wake, and sweep. Found SC38-002 and SC38-003."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines including quarantine_regression, quarantine_purged, quarantine_rows, discard, count, and unit tests."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3200 of 6158) covering SyncRuntime, parse_events_page/snapshot_page/retirement_feed, apply_retirements, follow_owners/rename/departure/assignment, ingest_events_notifying, ingest_snapshot, insert_message, rehydrate_thread, running_targets/follow_up_target/snapshot_targets_in_progress, plan, status, and repair. Found SC38-001 and SC38-003."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5256 of 9801) covering WorkerRegistry, transfer threads, run_worker, try_open_stream/open_stream, run_job, acquire_token/refresh/call_with_token, reconcile, with_session_retry, coordination/transition/account_leave helpers, ensure_session/renew_session/end_session, publish_message/reconcile_publish, upload/download_attachment, read_thread, and queue_pass."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all sync-client integration paths in full: run_daemon, daemon_loop, give_up, PendingHydration, UnsettledHydrations, settle_hydration, PendingUpload, resume_uploads, release_settled_uploads, start_hydration, changes_the_server, keep_for_a_late_result, settle_unanswered, channel_start/stop/detach/reattach/sync_repair, login_complete, send/reply/resolve/attachment/receipt, finish_local_trim, profile_logout/queue_resubmit/coordination/transition/duty/override/rename/assign/web_link/roster command builders, background_reconcile, apply_worker_status_guarded, apply_reconcile, resolve_deferred, operation_of, StoreCheck, reopen_profile, set_profile_connected, deliver_staged, background_lease_renewals/effect_reports/heartbeats, apply_regression, apply_retirements_page, apply_tombstone, apply_events_page, apply_snapshot_page, drain_worker_events, start_streams, poll_sync, submit_sync, follow_up_sync, prepare_queue_entries, collect_purge_checks, stop_departed_channel, background_purge/retirement/queue_reconcile, apply_queue_outcomes, and Cycle 36-37 regression tests (lines 37194-37993). Did not read legacy import/cutover command handlers."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Targeted inspection of detach file removal (lines 495-550), set_observed_lifecycle (lines 960-1001), and remote_self/remote_peer guards."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Targeted inspection of barrier_for, has_another_agent, hold_agent_drafts, give_up_agent, mark_archived_in_transaction, hold_channel_drafts, and LC37-01 test."
+    },
+    {
+      "module": "src/schema.sql",
+      "depth": "partial",
+      "note": "Inspected table and index definitions across schema.sql and schema_002..020.sql to verify bindings, outbox, and spool_files indexes."
+    },
+    {
+      "module": "SC37-001",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of LC37D-01): src/service.rs:16655 returns uncertain_outcome on DeferredKind::Create panic, src/service.rs:16695 returns reauth_required on DeferredKind::JoinPreview panic, and remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic (lines 37621-37698) asserts both."
+    },
+    {
+      "module": "LC37D-01",
+      "depth": "full",
+      "note": "Verified fixed: all mutating DeferredKind arms in resolve_deferred return uncertain_outcome (with operation_id when applicable) on WorkerOutcome::Panicked, while read-only JoinPreview returns reauth_required; regression test covers Rename, Assign, Create, and JoinPreview."
+    },
+    {
+      "module": "SC37-002",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of LC37B-001): bindings::detach (src/bindings.rs:527-538) and run_daemon startup orphan_cache_files sweep (src/service.rs:402-404) unlink deterministic cache paths synchronously via std::fs::remove_file, matching start_hydration (6379, 6512), PendingHydration::apply (4340), and finish_local_trim (12694)."
+    },
+    {
+      "module": "LC37B-001",
+      "depth": "full",
+      "note": "Verified fixed: audited all FilePool::remove call sites across src/. Deterministic attachment cache paths are unlinked synchronously in detach, startup orphan sweep, start_hydration, PendingHydration::apply, and finish_local_trim; remaining files.remove calls target nonce-qualified temp/quarantine paths or permanently server-retired attachments."
+    },
+    {
+      "module": "SC37-003",
+      "depth": "full",
+      "note": "Verified fixed: CoordinationCache::note_transition (src/snapshot.rs:248-285) preserves last_transition (creating a stale placeholder if absent) and sets invalidated = true; CoordinatorTransition (17985), AccountLeave (18068), DutyCreate (18757), and CoordinatorOverride (18802) call coordination.invalidate(&channel_id); verified regression tests in snapshot.rs and service.rs."
+    },
+    {
+      "module": "SC37-004",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of LC37-02/LC37C-001): login_complete (src/service.rs:8647-8687) calls collect_purge_checks before workers.stop and store.store, and profiles::upsert_signed_in (src/profiles.rs:163-233) calls resume_profile_channels inside its IMMEDIATE transaction; verified login_complete_leaves_credential_store_untouched_when_purge_check_read_fails."
+    },
+    {
+      "module": "LC37-02",
+      "depth": "full",
+      "note": "Verified fixed alongside LC37C-001/SC37-004: collect_purge_checks precedes worker stop and credential-store write in login_complete, and set_profile_connected/reopen_profile also collect purge checks before mutating profile state."
+    },
+    {
+      "module": "LC37C-001",
+      "depth": "full",
+      "note": "Verified fixed: profiles::upsert_signed_in calls resume_profile_channels inside its IMMEDIATE transaction before commit, preventing split DB/runtime state on DB error."
+    },
+    {
+      "module": "LC37-01",
+      "depth": "full",
+      "note": "Verified messages::mark_archived_in_transaction (src/messages.rs:2080-2106) and its regression test preserve purged, detached, and membership_revoked. However, incomplete across the codebase: sync::ingest_events_notifying and sync::ingest_snapshot still overwrite observed_state = 'membership_revoked' and clear last_error = 'membership_revoked' to NULL (reported as SC38-001)."
+    },
+    {
+      "module": "LC37C-002",
+      "depth": "full",
+      "note": "Verified fixed: PendingUpload::fail (src/service.rs:5667-5682) and PendingUpload::poll (4870-4952) explicitly match Err(_) from waiting_upload and other journal reads and call self.wait_for_journal() to back off with UploadEnd::Waiting; verified both regression tests."
+    },
+    {
+      "module": "LC37D-02",
+      "depth": "full",
+      "note": "Verified local TransitionApply multi-agent leave propagates has_another_agent errors and cancels departing agent wakes/launchers via wake::bindings_of_agent + wake::cancel_binding (src/service.rs:18641-18680) with regression test. However, remote departures/reassignments via sync.rs and WakeSupervisor::stop_closed still miss remote_peer bindings (reported as SC38-003)."
+    },
+    {
+      "module": "ARCH37-002",
+      "depth": "full",
+      "note": "Incomplete fix: snapshot::snapshot() pre-aggregates spool_files via all_spool_bytes() and bindings via all_channel_bindings(), but line 437 still calls wake::channel_summary(connection, &channel_id) per channel, which scans the unindexed bindings.channel_id column on every channel (reported as SC38-002)."
+    },
+    {
+      "module": "CLI37-002",
+      "depth": "full",
+      "note": "Verified fixed: ClientError::ConfirmationRequired in src/client/mod.rs:76-78 returns 'This action requires confirmation on a terminal or --yes.' and channel_lifecycle_action in src/cli.rs:5067-5071 names '--confirm PHRASE'."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and cross-module path tracing across src/client/, src/profiles.rs, src/attachments.rs, src/snapshot.rs, src/wake.rs, src/sync_quarantine.rs, src/sync.rs, src/workers.rs, src/service.rs, src/bindings.rs, src/messages.rs, src/cli.rs, src/schema*.sql, and targeted server event/sync serialization in src/server/.",
+    "Read-only grep and Python static queries over the snapshot to audit FilePool::remove sites, server event kinds, journal indexes, and review-context/findings.md + review-context/evidence.md.",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Read-only audit of the exported snapshot only: per review rules, did not compile, run cargo test, run clippy, run integration/E2E tests, inspect live processes, or execute against a live Postquay server or OS keychain.",
+    "Did not run performance benchmarks or SQLite EXPLAIN QUERY PLAN dynamically; query plans for SC38-002 were verified statically from the schema index definitions in src/schema.sql and src/schema_002..020.sql.",
+    "Did not inspect legacy import/cutover handlers in src/service.rs or domains owned by other specialist passes (server internals, web frontend, TUI rendering, packaging/deployment)."
+  ],
+  "release_blockers": []
+}

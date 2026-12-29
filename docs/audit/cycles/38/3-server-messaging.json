@@ -1,0 +1,228 @@
+{
+  "summary": "Independent read-only audit of Postquay server messaging, synchronization, sessions, agents, claims, coordination, transitions, duties, uploads, roster, database writer/reader architecture, migrations, live streams, and related lifecycle/retention paths on snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (commit b439a02). All Cycle 37 and pending Cycle 36 fixes in this area (3SM37-01, 3SM37-02, ARCH36-001, ARCH37-003, plus prior 3SM36-01, 3SM36-02, 3SM35-01) are confirmed fixed with sound regression tests. Three genuine defects were found in upload/download concurrency and retention route parsing: (1) download_attachment registers its DownloadTracker guard after download_record and File::open, creating a TOCTOU race with purge draining that can stream up to 16 MiB of purged attachment data or break purge verification; (2) upload_chunk permits writing past status.size_bytes before the writer check, so a cancelled or timed-out stray chunk at offset == size_bytes leaves excess bytes in the stage file and causes complete_upload to permanently discard an already-uploaded attachment; and (3) routes::retention::parse_preview silently drops non-string `before` values instead of returning invalid_payload when `older_than_seconds` is also supplied.",
+  "findings": [
+    {
+      "id": "3SM38-01",
+      "title": "download_attachment registers DownloadTracker guard after DB authorization and File::open, racing with purge drain",
+      "category": "Resource lifecycle and concurrency / Messaging integrity and durability",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/server/routes/uploads.rs:524-608 (download_attachment); interacts with src/server/purge.rs:1460-1531 (step, drain_clear) and src/server/purge.rs:2607-2815 (run_job)",
+      "evidence": "In `routes::uploads::download_attachment`, `uploads::download_record` runs on a pooled reader at lines 536-550, `tokio::fs::File::open(&path).await` opens the blob file descriptor at line 559, and `file.metadata().await`, range parsing, and `file.seek(...)` complete at lines 566-596. Only at line 606 — after the DB read and file open — does `download_attachment` call `state.downloads().begin(&record.channel_id)`. In `DownloadState::next` (lines 808-824), the first `recheck()` does not run until `self.read >= uploads::RECHECK_BYTES` (16 MiB) or `RECHECK_INTERVAL` (30 s). Meanwhile `purge::run_job` (src/server/purge.rs:2681-2715) checks `state.downloads().count(&channel_id) == 0` during `draining` to call `drain_clear`, delete DB rows and blob files, and verify `open_file_handles == 0` in `ScanFiles` (line 2806).",
+      "reproduction": "1. Archive a channel containing an attachment (e.g. <= 16 MiB). 2. Start `GET /v1/channels/{id}/messages/{msg}/attachments/1` as an active member; `download_record` succeeds while phase is `archived`, and `tokio::fs::File::open` opens the blob fd before reaching line 606 (`state.downloads().count` is still 0). 3. Concurrently submit `POST /v1/admin/channels/{id}/purge`; `purge::request` transitions the channel to `purging` and wakes `purge::worker`. 4. `purge::worker` runs `requested -> revoking -> draining`, observes `state.downloads().count == 0`, calls `drain_clear`, deletes DB rows and unlinks the blob file in `DeleteFiles`. 5. `download_attachment` now reaches line 606, calls `state.downloads().begin`, and streams up to 16 MiB (the entire file if <= 16 MiB) from the already-opened unlinked inode without running `recheck()`. Depending on timing relative to `ScanFiles`, the purge either falsely completes with `outcome: \"removed\"` and `open_file_handles: 0` while the file is still being streamed, or fails verification with `open_file_handles: 1` after `drain_clear` already cleared.",
+      "root_cause": "The per-channel download tracker guard (`state.downloads().begin`) is acquired at the end of handler setup instead of before the database phase/membership authorization check (`uploads::download_record`), leaving an untracked window across `spawn_blocking`, `File::open`, `metadata`, and `seek` during which a concurrent purge can pass its drain gate.",
+      "impact": "Violates the purge drain invariant (F-041 / S7-R2): purged attachment bytes (up to 16 MiB per stream, covering full small/medium attachments) can be served from an unlinked inode after a purge drains or completes with `open_file_handles: 0`, or a legitimate purge job can fail post-delete verification unexpectedly with `open_file_handles > 0`.",
+      "recommendation": "In `routes::uploads::download_attachment`, validate `crate::server::is_uuid(&channel_id)` and acquire `let download_guard = state.downloads().begin(&channel_id);` BEFORE calling `uploads::download_record(...)`, then move `download_guard` into `download_stream(...)`. Any early error return drops `download_guard` immediately, while any request that observes `phase != 'purging'` in `download_record` is guaranteed by mutex + WAL happens-before to be counted when `purge::worker` checks `downloads().count(&channel_id)` during `draining`.",
+      "tradeoffs": "Slightly earlier mutex acquisition on `DownloadTracker` for rejected download requests (e.g. 404 or 409); gating on `is_uuid(&channel_id)` first prevents arbitrary attacker strings from creating transient map keys and keeps overhead negligible.",
+      "verification": "Add a concurrency regression test (or deterministic pause hook between `download_record` and `File::open`) showing that while a download handler is between `download_record` and stream start, `state.downloads().count(&channel_id) == 1` and `purge::worker` remains in `draining` until the download finishes or aborts, and never deletes files or completes with `open_file_handles == 0` while the handle is open.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM38-02",
+      "title": "upload_chunk writes past status.size_bytes without bounds checking, allowing a cancelled chunk at offset == size_bytes to corrupt the stage file and discard the upload on complete",
+      "category": "Messaging integrity and durability / Reliability and recovery",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/server/routes/uploads.rs:120-260 (takes_chunk, upload_chunk) and lines 375-425 (complete)",
+      "evidence": "`takes_chunk` (lines 121-131) only checks `offset != status.offset` and does not check `status.offset >= status.size_bytes`. Inside `upload_chunk` (lines 193-242), the streaming loop checks only `written > uploads::MAX_CHUNK_BYTES as u64` (line 228) and never checks `status.offset.saturating_add(written) > status.size_bytes` before calling `write_all(&mut file, &data).await` (line 232). Truncation back to `status.offset` on rejection occurs only after `body.frame()` finishes and `commit_chunk` returns `UploadSizeMismatch` (line 272). If the client disconnects or the chunk request times out while awaiting `body.frame()` after at least one frame was written, the handler future is dropped without truncating `stage` back to `status.offset`. On a subsequent `POST /v1/uploads/{upload_id}/complete`, `complete` sees `status.offset == status.size_bytes` (line 378) and calls `verify_and_rename` without truncating `stage` to `status.offset`; `verify_and_rename` (lines 869-872) sees `length != expected_size`, returns `VerifyFailure::Size`, and `complete` calls `remove_stage` and `discard(..., Discard::Failed)` (lines 404-415).",
+      "reproduction": "1. Reserve an upload of size `N` (including `N = 0` or `N = 256 MiB`) and upload all `N` bytes so `durable_offset == size_bytes` and `state` is `'uploading'` (or `'reserved'` for `N = 0`). 2. Send a stray or miscalculated `PATCH /v1/uploads/{upload_id}?offset=N` with a multi-frame chunked body (or slow body), let the first frame write to `stage`, then drop the connection or let the 30 s chunk timeout cancel the handler future before `try_commit_upload_chunk`. 3. The stage file on disk now has length `> N` while `uploads.durable_offset == N`. 4. Send `POST /v1/uploads/{upload_id}/complete`: `verify_and_rename` fails with `VerifyFailure::Size`, deletes the stage file, and transitions the upload to `state = 'failed'`, discarding all `N` previously verified durable bytes.",
+      "root_cause": "`upload_chunk` defers the `offset + written > size_bytes` check to the writer transaction (`uploads::commit_chunk` line 653) instead of enforcing `status.offset < status.size_bytes` and `status.offset.saturating_add(written) <= status.size_bytes` before writing to the stage file, and `complete` does not truncate the stage file to `status.offset` before verifying.",
+      "impact": "An already fully uploaded attachment (up to 256 MiB) can be silently corrupted on disk and permanently discarded (`state = 'failed'`) by a single aborted/timed-out duplicate `PATCH` at `offset == size_bytes`. Even without cancellation, an oversized chunk needlessly writes and fsyncs up to 1 MiB past EOF and consumes a writer turn before failing.",
+      "recommendation": "Reject `status.offset >= status.size_bytes` in `takes_chunk` (returning `AuthError::UploadSizeMismatch`), enforce `status.offset.saturating_add(written) > status.size_bytes` inside the `upload_chunk` body loop BEFORE `write_all` (truncating back to `status.offset` and returning `AuthError::UploadSizeMismatch`), and also reject declared `Content-Length` exceeding `status.size_bytes - status.offset` before writing.",
+      "tradeoffs": "None; `commit_chunk` already rejects `end > row.size_bytes` with `AuthError::UploadSizeMismatch`, so checking it before writing preserves the exact error contract while eliminating unnecessary disk I/O and preventing stage corruption.",
+      "verification": "Add a unit/integration test in `src/server/routes/uploads.rs` or `tests/server_uploads.rs` that: (1) asserts `takes_chunk` rejects `offset == size_bytes` with `AuthError::UploadSizeMismatch`; (2) sends an oversized chunk where `offset + body_len > size_bytes`, verifies `400`/`upload_size_mismatch` is returned without growing the stage file past `offset`; and (3) verifies a subsequent `complete_upload` still succeeds.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM38-03",
+      "title": "routes::retention::parse_preview silently drops non-string `before` values instead of returning invalid_payload",
+      "category": "Functional correctness and contracts",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/src/server/routes/retention.rs:21-56 (parse_preview)",
+      "evidence": "In `routes::retention::parse_preview` (lines 43-50), `older_than_seconds` strictly rejects non-u64 values via `.map(|value| value.as_u64().ok_or(AuthError::InvalidPayload)).transpose()?`, whereas `before` uses `object.get(\"before\").and_then(Value::as_str).map(str::to_owned)`, which silently maps any non-string JSON value (e.g. integer, boolean, array, object) to `None`.",
+      "reproduction": "Send `POST /v1/admin/channels/{channel_id}/history/preview` with JSON body `{\"scope\":\"server\",\"before\":123,\"older_than_seconds\":86400}`. Instead of rejecting the malformed type (and dual selector) with HTTP 400 `invalid_payload`, `parse_preview` silently drops `before: 123` to `None`, passes `before: None, older_than_seconds: Some(86400)` to `retention::preview`, and mints a real server retention preview ticket.",
+      "root_cause": "Using `.and_then(Value::as_str)` without distinguishing absent/null from present non-string JSON values, unlike sibling parsers (`parse_policy`, `routes::messages::parse_publish`, `routes::transitions::optional_text`).",
+      "impact": "Malformed retention preview requests specifying a mistyped `before` selector alongside `older_than_seconds` silently succeed using only `older_than_seconds` instead of failing closed with `invalid_payload`.",
+      "recommendation": "Parse `before` explicitly in `routes::retention::parse_preview`: `match object.get(\"before\") { None | Some(Value::Null) => Ok(None), Some(Value::String(s)) => Ok(Some(s.clone())), Some(_) => Err(AuthError::InvalidPayload) }`, and handle `Some(Value::Null)` consistently for `older_than_seconds` as well.",
+      "tradeoffs": "None; rejects only invalid JSON types while keeping valid payloads unchanged.",
+      "verification": "Add a unit test in `src/server/routes/retention.rs` asserting that `parse_preview` returns `Err(AuthError::InvalidPayload)` for `{\"scope\":\"server\",\"before\":123,\"older_than_seconds\":86400}` and `{\"scope\":\"server\",\"before\":true,\"older_than_seconds\":86400}`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer SQLite architecture (`src/server/db.rs`) with `BEGIN IMMEDIATE`, `synchronous=FULL`, WAL mode, bounded queue (`WRITER_QUEUE_CAPACITY = 64`), pooled read-only `Readers` (`IDLE_READERS = 8`) with autocommit check on return, and clean shutdown ordering (`set_shutting_down -> stream.stop -> server drain -> background.shutdown -> readers.close -> writer.shutdown + wal_checkpoint(TRUNCATE)`).",
+    "Cycle 37 and Cycle 36 server messaging fixes (`3SM37-01`, `3SM37-02`, `ARCH36-001`, `ARCH37-003`) are cleanly implemented with targeted regression tests that fail when the fixes are removed.",
+    "Strong database-level integrity invariants across schemas 001-019: STRICT tables, immutability triggers on `events`, `messages`, `message_attachments`, and `blobs` (narrowly scoped for `purging` and active `trim_items`), partial unique indexes (`claims_one_active`, `coordinator_leases_one_active`, `uploads_in_flight`), and durable monotonic fencing counters that survive retention.",
+    "Consistent snapshot isolation on multi-query reads (`sync::events_page`, `sync::snapshot_page`, `retention::retirements_feed`, `routes::coordination::read` wrapping `coordination_view_with` in `unchecked_transaction`), bounded serialized response budgets (`MAX_PAGE_SERIALIZED_BYTES = 512 KiB`, `MAX_VIEW_BYTES = 60 KiB`), and fail-closed WebSocket/SSE slow-consumer and auth-recheck handling (`CLOSE_LAGGED`, `SEND_TIMEOUT`, `REAUTH_INTERVAL`, `PATIENCE`).",
+    "Thorough multi-agent account support in `membership::channel_membership`, `coordination_view_with`, `claims::resolve_effect`, `membership::join_channel`, and `account_leave`, plus immutable attribution snapshots preserved across agent rename and reassignment."
+  ],
+  "coverage": [
+    {
+      "module": "3SM37-01",
+      "depth": "full",
+      "note": "Verified fixed in src/server/agents.rs:229-239 (rename) and 476-487 (assign). Both committed transactions call `coordination::write_receipt` with `AGENT_RENAMED` / `AGENT_ASSIGNED` and uniform `agent_id` field, matching the no-op arms and `claims::mutation_receipt`. Regression test `committed_rename_and_assign_write_mutation_receipts` (lines 1844-1883) queries `claims::mutation_receipt` for both and would fail without the calls."
+    },
+    {
+      "module": "3SM37-02",
+      "depth": "full",
+      "note": "Verified fixed in src/server/sessions.rs:152-193 (`parse_rfc3339_seconds`, `days_in_month`). Enforces exact 20-byte UTC format, `u8::is_ascii_digit` on every numeric field, and Gregorian leap-year `days_in_month` validation. Also reused by `src/retention.rs::parse_utc_nanos` and `normalize_cutoff`. Regression test `parse_rfc3339_seconds_rejects_impossible_dates_and_signed_fields` (lines 1716-1730) covers leap day, impossible dates, and signed fields."
+    },
+    {
+      "module": "ARCH36-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/schema/019_upload_published.sql, src/server/migrate.rs:13,35,727-732 (`SCHEMA_VERSION = 19` + column/index validation), src/server/uploads.rs:328,417-426,933-936 (`reserve` resets `published_at = NULL`, `insert_published_attachments` sets `published_at`, `check_quota` queries the partial index predicate), and `check_quota_uses_uploads_in_flight_partial_index` (lines 3894-3916) asserting `EXPLAIN QUERY PLAN` uses `uploads_in_flight`."
+    },
+    {
+      "module": "ARCH37-003",
+      "depth": "full",
+      "note": "Verified fixed in src/server/purge.rs:2476-2494 (`list_pending`), 2553-2576 (`record_failure`), and src/server/retention.rs:2808-2826 (`list_pending`), 2828-2852 (`record_trim_failure`), 4285-4307 (`policy_tick`). All five route through `runtime.read(...)` (`db::Readers` pool), retaining `open_reader` only when `state.auth()` is `None` in unit tests."
+    },
+    {
+      "module": "3SM36-01",
+      "depth": "full",
+      "note": "Verified intact in src/server/coordination.rs:1825-1834 and 2005-2013: both `eligible` and `omitted_eligible` join `org_memberships om ON om.org_id = ?2 AND om.account_id = m.account_id AND om.state = 'active'`."
+    },
+    {
+      "module": "3SM36-02",
+      "depth": "full",
+      "note": "Verified intact in src/server/membership.rs:1049-1081: `join_channel` checks active memberships matching `input.agent_name` across all active agents of `(channel_id, account_id)` before refusing a second name."
+    },
+    {
+      "module": "3SM35-01",
+      "depth": "full",
+      "note": "Verified intact in src/threads.rs:226-237: `validate_reply` includes `open_question` in `participant`, permitting non-requester clarification and status replies on open broadcast and returned-to-queue questions."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-917): input validation, `load_thread`, `publish_with_hints`, claim/lease checks, evidence validation, attachment insertion, event append, receipt insert/lookup, request digest."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-88): `insert_root_question`, `is_open_to_others`, `holder`."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-253): `append`, `append_in_transaction`, `rfc3339_utc`, `civil_from_days`."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-675): `events_page`, `snapshot_page`, `own_agents`, `retention_revision`, retired message synthesis, serialized byte budget."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-672): `StreamHub`, per-org broadcast channels, per-account stream caps, `handle_socket`, `socket_state`, `recheck`, `SEND_TIMEOUT`, `CLOSE_LAGGED`, `CLOSE_TOKEN_EXPIRED`, `CLOSE_RESTART`."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-944): `parse_rfc3339_seconds`, `create_session`, `heartbeat`, `close_session`, `end_session`, `attribution_for`/`attribution_as`, `patch_device_label`, `newest_open`."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Read entire file including tests (lines 1-1884): `rename`, `assign`, receipt handling, replay, device grant checks, attribution preservation."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-215): `roster_part`, collision suffixing, status derivation, truncation."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1616): `claim`, `renew`, `release`, `record_effect`, `resolve_effect`, `mutation_receipt`, `promote_effects_on_lease_end`, `supersede_claims_for_work`, `revoke_claims_for_agent`, `end_claims_of_closed_sessions`."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2345): `request`, `release`, `grant`, `policy`, `lease`, `acknowledge`, `has_undelivered_notice`, `mark_notices_delivered`, `coordination_view_with`, `move_role`, `clear_role`, lease lifecycle helpers."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-220): `validate_name`, `folded`, `create`."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Read all core production paths (lines 1-420, 700-1695, 1820-4288): `preview`, `leave_preview`, `apply`, `commit_transfer`, `commit_leave`, `override_proposal`, `whole_result`, `mark_expired`, `close_open_proposals`, `read_state`, `reconcile_required_for_work`."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-468): `account_leave`, last-channel-admin guard, effect checks, work/duty return, coordinator clearing, session/claim revocation, receipt chunking."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1610): `reserve`, `check_quota`, `commit_chunk`, `discard`, `complete`, `cancel`, `insert_published_attachments`, `download_record`, `recheck_stream`, `UploadLocks`, `sweep_plan`, `apply_sweep`, `remove_unrecorded_blobs`."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Read all core production code (lines 1-1600): `WriteRequest`, `open_plain`, `open_reader`, `Readers`/`Reader` pool, `Writer::start`, dispatch loop, WAL checkpoint on shutdown."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1380 and 1460-1800): `create_channel`, `create_invitation`, `preview`, `redeem`, `join_channel`, `list_channels`, `channel_detail`, `list_invitations`, `resolve_channel`, `channel_membership`, `can_take_work`."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1390): `preview`, `archive`, `restore`, `status`, `purged_status`, `computers`."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read `step`, `drain_clear`, `drain_wait`, `list_pending`, `record_failure`, `run_job`, `DrainCache`, `settle_jobs`, `worker` (lines 1400-1555, 2450-2910); did not read all delete/inventory batch helper internals or unit tests."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read `validate`, `load_input`, `retire_thread`, `trim_files_done`, `list_pending`, `record_trim_failure`, `run_trim_job`, `worker`, `retirements_feed`, `policy_tick` (lines 1-200, 1880-1940, 2440-2505, 2730-3260, 4260-4310); did not read full policy-change or unit tests."
+    },
+    {
+      "module": "src/server/routes/*",
+      "depth": "full",
+      "note": "Read `routes/messages.rs`, `routes/sessions.rs`, `routes/claims.rs`, `routes/coordination.rs`, `routes/transitions.rs`, `routes/uploads.rs`, `routes/channels.rs`, `routes/invitations.rs`, `routes/lifecycle.rs`, `routes/retention.rs`, and `routes/admin.rs` (parse helpers); found 3SM38-01, 3SM38-02, and 3SM38-03."
+    },
+    {
+      "module": "src/server/schema/* & src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read schemas 006, 007, 008, 009, 010, 014, 018, 019 and `migrate.rs` validation/v19 checks; skimmed earlier auth/tenancy schemas 001-005 and 016-017."
+    },
+    {
+      "module": "src/server/mod.rs & src/server/http.rs & src/server/web/api.rs",
+      "depth": "partial",
+      "note": "Read `DownloadTracker`, `AppState`, `serve_async` startup/shutdown/sweep in `mod.rs`; router/limits/timeouts/drain in `http.rs`; SSE `live`/`next_event`/`deliver` in `web/api.rs`."
+    },
+    {
+      "module": "src/threads.rs & src/retention.rs",
+      "depth": "partial",
+      "note": "Read `src/threads.rs:1-400` (`derive_state`, `validate_reply`) and `src/retention.rs:335-400` (`parse_utc_nanos`, `normalize_cutoff`) to verify server call paths."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection and cross-module path tracing inside /private/tmp/claude-501/s/619143845653/scratchpad/neon only (no build, no tests, no git, no server execution per audit boundaries).",
+    "Verified review-context/findings.md and review-context/evidence.md claims directly against current source code and regression tests for 3SM37-01, 3SM37-02, ARCH36-001, ARCH37-003, 3SM36-01, 3SM36-02, and 3SM35-01.",
+    "Validated output JSON report syntax and strict schema conformance against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Static audit only: could not compile, run `cargo test`, execute live concurrency/fault-injection drills, or run performance benchmarks under the read-only review rules.",
+    "Purge and retention internals outside the worker/drain/feed/eligibility paths (`purge.rs` inventory/batch deletion details, `retention.rs` policy-change body) and non-messaging server modules (`auth/`, `people.rs`, `tenancy.rs`) were only partially inspected where messaging paths intersected them."
+  ],
+  "release_blockers": []
+}

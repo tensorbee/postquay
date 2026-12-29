@@ -534,14 +534,34 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         assert_eq!(libc::kill(daemon_pid, libc::SIGSTOP), 0, "SIGSTOP daemon");
     }
     let resume_daemon = ResumeOnDrop(daemon_pid);
-    let mut child = Command::new(&active)
-        .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(&home))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the updater");
+    struct KillChildOnDrop {
+        child: Option<std::process::Child>,
+        release_gate: Option<PathBuf>,
+    }
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            if let Some(gate) = self.release_gate.take() {
+                let _ = fs::write(gate, "go");
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut updater = KillChildOnDrop {
+        child: Some(
+            Command::new(&active)
+                .args(["self", "update", "--yes", "--json"])
+                .env("POSTQUAY_HOME", state_dir(&home))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn the updater"),
+        ),
+        release_gate: None,
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if fs::read(&pending)
@@ -554,14 +574,19 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
             break;
         }
         assert!(
-            child.try_wait().expect("try_wait").is_none(),
+            updater
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
             "updater exited before verified"
         );
         assert!(Instant::now() < deadline, "updater never reached verified");
         sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(updater);
     drop(resume_daemon);
     wait_for_update_lock_free(&home);
     let pending_value = read_json(&pending);
@@ -622,7 +647,7 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         "#!/bin/sh\n\
          if [ ! -e '{go}' ]; then\n\
            touch '{hit}'\n\
-           while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+           while [ ! -e '{go}' ] && [ -e '{hit}' ]; do sleep 0.02; done\n\
          fi\n\
          if [ \"$1\" = \"service\" ]; then\n\
            exec '{bin}' \"$@\"\n\
@@ -647,27 +672,40 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         &key,
         "2099-01-01T00:00:00Z",
     );
-    let mut child = Command::new(&active)
-        .args(["self", "update", "--yes", "--json"])
-        .env("POSTQUAY_HOME", state_dir(&home))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the updater");
+    let mut updater = KillChildOnDrop {
+        child: Some(
+            Command::new(&active)
+                .args(["self", "update", "--yes", "--json"])
+                .env("POSTQUAY_HOME", state_dir(&home))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn the updater"),
+        ),
+        release_gate: Some(gate_go.clone()),
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     while !gate_hit.exists() {
         assert!(
-            child.try_wait().expect("try_wait").is_none(),
+            updater
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .expect("try_wait")
+                .is_none(),
             "updater exited before hitting replaced gate"
         );
         assert!(Instant::now() < deadline, "updater never hit replaced gate");
         sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some(mut child) = updater.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     wait_for_update_lock_free(&home);
-    fs::write(&gate_go, "go").expect("release gate");
+    drop(updater);
     let post_kill_replaced = read_json(&pending);
     assert_eq!(
         post_kill_replaced["phase"].as_str(),

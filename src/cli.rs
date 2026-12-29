@@ -1364,126 +1364,73 @@ fn route_override_preview(args: &[String]) -> Route {
 fn route_coordination(args: &[String]) -> Route {
     match args {
         [command, rest @ ..] if command == "override-preview" => route_override_preview(rest),
-        [
-            duty,
-            create,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            name_flag,
-            name,
-            json,
-        ] if duty.as_str() == "duty"
-            && create.as_str() == "create"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && name_flag.as_str() == "--name"
-            && json.as_str() == "--json" =>
-        {
-            Route::CoordinationDutyCreate {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                name: name.clone(),
-                holder: None,
+        [duty, create, rest @ ..] if duty == "duty" && create == "create" => {
+            let flags = ["profile", "channel", "name", "holder"];
+            let switches = ["json"];
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &flags, &switches) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !positionals.is_empty() {
+                return Route::Failure(ErrorBody::unsupported());
             }
-        }
-        [
-            duty,
-            create,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            name_flag,
-            name,
-            holder_flag,
-            holder,
-            json,
-        ] if duty.as_str() == "duty"
-            && create.as_str() == "create"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && name_flag.as_str() == "--name"
-            && holder_flag.as_str() == "--holder"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(holder).is_err() {
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(profile), Some(channel), Some(name)) = (
+                values.remove("profile"),
+                values.remove("channel"),
+                values.remove("name"),
+            ) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            let holder = values.remove("holder");
+            if let Some(holder) = holder.as_deref()
+                && Uuid::parse_str(holder).is_err()
+            {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::CoordinationDutyCreate {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                name: name.clone(),
-                holder: Some(holder.clone()),
+                profile,
+                channel,
+                name,
+                holder,
             }
         }
-        [
-            command,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            preview_flag,
-            preview,
-            reason_flag,
-            reason,
-            confirm_flag,
-            confirm,
-            json,
-        ] if command.as_str() == "override"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && preview_flag.as_str() == "--preview"
-            && reason_flag.as_str() == "--reason"
-            && confirm_flag.as_str() == "--confirm"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(preview).is_err() {
+        [command, rest @ ..] if command == "override" => {
+            let flags = ["profile", "channel", "preview", "reason", "confirm"];
+            let switches = ["reconcile-required", "json"];
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &flags, &switches) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !positionals.is_empty() {
+                return Route::Failure(ErrorBody::unsupported());
+            }
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let (Some(profile), Some(channel), Some(preview), Some(reason), Some(confirm)) = (
+                values.remove("profile"),
+                values.remove("channel"),
+                values.remove("preview"),
+                values.remove("reason"),
+                values.remove("confirm"),
+            ) else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
+            if Uuid::parse_str(&preview).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::CoordinationOverride {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                preview_id: preview.clone(),
-                reason: reason.clone(),
-                confirm: confirm.clone(),
-                reconcile_required: false,
-            }
-        }
-        [
-            command,
-            profile_flag,
-            profile,
-            channel_flag,
-            channel,
-            preview_flag,
-            preview,
-            reason_flag,
-            reason,
-            confirm_flag,
-            confirm,
-            reconcile_flag,
-            json,
-        ] if command.as_str() == "override"
-            && profile_flag.as_str() == "--profile"
-            && channel_flag.as_str() == "--channel"
-            && preview_flag.as_str() == "--preview"
-            && reason_flag.as_str() == "--reason"
-            && confirm_flag.as_str() == "--confirm"
-            && reconcile_flag.as_str() == "--reconcile-required"
-            && json.as_str() == "--json" =>
-        {
-            if Uuid::parse_str(preview).is_err() {
-                return Route::Failure(ErrorBody::invalid_payload());
-            }
-            Route::CoordinationOverride {
-                profile: profile.clone(),
-                channel: channel.clone(),
-                preview_id: preview.clone(),
-                reason: reason.clone(),
-                confirm: confirm.clone(),
-                reconcile_required: true,
+                profile,
+                channel,
+                preview_id: preview,
+                reason,
+                confirm,
+                reconcile_required: switches.contains("reconcile-required"),
             }
         }
         [] => Route::Failure(ErrorBody::missing_command()),
@@ -4456,9 +4403,9 @@ fn self_update_command(
                 }
                 return ExitCode::SUCCESS;
             }
-            Ok(_) if json => return failure(ErrorBody::confirmation_required()),
+            Ok(_) if json || !may_ask() => return failure(ErrorBody::confirmation_required()),
             Ok(report) => {
-                println!(
+                eprintln!(
                     "update preview: {} -> {} for {} (release_seq {})",
                     report.current_release,
                     report.available_version,
@@ -4466,7 +4413,7 @@ fn self_update_command(
                     report.available_seq
                 );
                 if report.downgrade {
-                    println!("warning: this is an older release and needs --allow-downgrade.");
+                    eprintln!("warning: this is an older release and needs --allow-downgrade.");
                 }
                 if typed_confirmation("Type UPDATE to confirm: ", "UPDATE").is_none() {
                     return failure(ErrorBody::confirmation_required());
@@ -4548,8 +4495,11 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
             ],
         })));
     }
-    if !json {
-        println!(
+    if !yes {
+        if json || !may_ask() {
+            return failure(ErrorBody::confirmation_required());
+        }
+        eprintln!(
             "rollback preview: {} -> {}; schema {}; queued {}; held {}; newer writes {}",
             preview.current_version,
             preview.previous_version,
@@ -4558,9 +4508,9 @@ fn self_rollback_command(yes: bool, json: bool) -> ExitCode {
             preview.held,
             preview.newer_writes
         );
-    }
-    if !yes && (json || typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none()) {
-        return failure(ErrorBody::confirmation_required());
+        if typed_confirmation("Type ROLLBACK to confirm: ", "ROLLBACK").is_none() {
+            return failure(ErrorBody::confirmation_required());
+        }
     }
     match self_update::rollback() {
         Ok(report) => {
@@ -8216,5 +8166,119 @@ mod tests {
         let clean = crate::tui::sanitize_lines(dirty, usize::MAX).0;
         assert!(!clean.contains('\r'));
         assert!(!clean.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn route_coordination_accepts_permuted_flags_and_requires_json() {
+        let holder = "00000000-0000-4000-8000-000000000001";
+        let preview = "00000000-0000-4000-8000-000000000002";
+        // CLI38-003: duty create accepts permuted flags and optional --holder.
+        let duty_args: Vec<String> = [
+            "duty",
+            "create",
+            "--channel",
+            "cleanroom",
+            "--name",
+            "review",
+            "--holder",
+            holder,
+            "--profile",
+            "engineering",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&duty_args) {
+            Route::CoordinationDutyCreate {
+                profile,
+                channel,
+                name,
+                holder: got_holder,
+            } => {
+                assert_eq!(profile, "engineering");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(name, "review");
+                assert_eq!(got_holder.as_deref(), Some(holder));
+            }
+            _ => panic!("expected CoordinationDutyCreate"),
+        }
+        // Missing --json returns json_required instead of unsupported_command.
+        let no_json: Vec<String> = [
+            "duty",
+            "create",
+            "--profile",
+            "engineering",
+            "--channel",
+            "cleanroom",
+            "--name",
+            "review",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&no_json) {
+            Route::Failure(err) => assert_eq!(err.code, "json_required"),
+            _ => panic!("expected json_required"),
+        }
+        // CLI38-003: override accepts permuted flags including --reconcile-required anywhere.
+        let ov_args: Vec<String> = [
+            "override",
+            "--reconcile-required",
+            "--confirm",
+            "OVERRIDE cleanroom 00000000",
+            "--reason",
+            "handover",
+            "--preview",
+            preview,
+            "--channel",
+            "cleanroom",
+            "--profile",
+            "engineering",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&ov_args) {
+            Route::CoordinationOverride {
+                profile,
+                channel,
+                preview_id,
+                reason,
+                confirm,
+                reconcile_required,
+            } => {
+                assert_eq!(profile, "engineering");
+                assert_eq!(channel, "cleanroom");
+                assert_eq!(preview_id, preview);
+                assert_eq!(reason, "handover");
+                assert_eq!(confirm, "OVERRIDE cleanroom 00000000");
+                assert!(reconcile_required);
+            }
+            _ => panic!("expected CoordinationOverride"),
+        }
+        // Invalid preview UUID returns invalid_payload.
+        let bad_ov: Vec<String> = [
+            "override",
+            "--profile",
+            "engineering",
+            "--channel",
+            "cleanroom",
+            "--preview",
+            "not-a-uuid",
+            "--reason",
+            "r",
+            "--confirm",
+            "c",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        match route_coordination(&bad_ov) {
+            Route::Failure(err) => assert_eq!(err.code, "invalid_payload"),
+            _ => panic!("expected invalid_payload"),
+        }
     }
 }

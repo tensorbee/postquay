@@ -1,0 +1,203 @@
+{
+  "summary": "Independent read-only audit of Postquay operations and supply chain (Cycle 38, pass 5-operations). Verified all Cycle 37 and recent pending-review operations fixes against the snapshot at commit b439a02 and re-audited backup/restore, self-update, doctor, legacy share adapter/cutover, login supervisors, server check-config, installer, deploy templates/scripts, CI workflows, lockfiles, and release docs. C37-OPS-001 (and ARCH37-001), C37-OPS-002, C37-OPS-003, TESTB37-002, TESTA37-01, TESTA37-02, and TESTB37-004 are verified fixed. One P2 defect was confirmed: C37-OPS-004's fix in src/self_update.rs::rollback is incomplete because record_rollback still rewrites updates/state.json and install.json before health checks, causing subsequent recovery (finish_rollback/cut_off_rollback) to restart the unhealthy release and report rollback success when restore_current fails, and discarding record_release errors after a successful restore_current so end_pending permanently seals inverted install records.",
+  "findings": [
+    {
+      "id": "C38-OPS-001",
+      "title": "Incomplete fix of C37-OPS-004: self_update::rollback writes install records before health checks, letting recovery restart the unhealthy release as succeeded or permanently invert install metadata",
+      "category": "reliability-and-recovery",
+      "location": "src/self_update.rs:3042-3112 (rollback), src/self_update.rs:2149-2179 (finish_rollback), src/self_update.rs:2924-2965 (cut_off_rollback, rollback)",
+      "evidence": "In src/self_update.rs::rollback (lines 3042-3059), the health closure calls `next = record_rollback(&root, &state_dir, &record, &state, &previous, &prior_state)?;` on line 3045 BEFORE running `run_version`, `check_schema_bounds`, `spawn_daemon`, `wait_service_running`, or `doctor_check_bounds`. `record_rollback` (lines 2183-2212) calls `record_release`, atomically rewriting BOTH `updates/state.json` and `install.json` to make `previous` the current release. When a subsequent health check fails (line 3062): (1) If `restore_current(&root, &state.current_version)` fails (lines 3075-3084), `rollback` returns `Err(rollback_failed)` with `current` still pointing at `releases/<previous>` and lines 3106-3109 keep `updates/pending.json` open (`phase = \"requested\"`, `from_version = state.current_version`, `to_version = previous`, `prior_service_state != \"unknown\"`). On the next `postquay self rollback`, `postquay self update`, or `postquay service start`, `recover_pending_steps` (lines 2076-2085) calls `finish_rollback` (lines 2149-2179), which sees `active_release == state.current_version == previous`, performs no health check and no attempt to restore `from_version`, calls `restart_prior_service(prior, prior == \"paused\", spawn_service)` (unpausing and spawning the unhealthy `previous` binary), and then `recover_pending_steps` deletes `updates/pending.json`. Worse, on a retried `postquay self rollback`, `cut_off_rollback(&root)` (line 2948) returned `Some(previous)` which matches `state.current_version` (line 2953), so `rollback()` returns `Ok(RollbackReport { outcome: \"rolled_back\", to_version: previous, ... })`, reporting the failed rollback as successful. (2) If `restore_current(&root, &state.current_version)` succeeds (line 3075) but `let _ = record_release(&root, &state);` (line 3085) fails (e.g., ENOSPC or read-only `updates/`), the write error is silently discarded, `restart_prior_service` restarts `state.current_version`, and line 3106 sees `active_release(&root) == Some(state.current_version)` and calls `end_pending(&root, &mut pending)` (marking `pending.json` as `failed`). Because both `updates/state.json` and `install.json` still record `current_version = previous` and `previous_version = state.current_version` while the `current` symlink points to `state.current_version`, `UpdateState::follow_installer` (lines 1425-1431) is a no-op (`self.current_version == record.release_version`), leaving install metadata permanently inverted.",
+      "reproduction": "Path A: 1. Install release 0.1.0, update to 0.1.1, and make 0.1.0 fail `doctor --json` (or exit non-zero on `--version` / daemon start) while its digest still matches `install.json` (or fails schema/doctor check at runtime). 2. Run `postquay self rollback --yes --json`, and cause `restore_current(&root, \"0.1.1\")` to fail during health-check recovery (e.g., read-only install root or ENOSPC after `record_rollback` wrote `install.json` and `updates/state.json` to `0.1.0`). `rollback` returns `rollback_failed` with `current -> releases/0.1.0` and `updates/pending.json` open at `phase: \"requested\"`. 3. Restore write permission / free space and run `postquay self rollback --yes --json` (or `postquay self update --yes` / `postquay service start`). `finish_rollback` restarts the unhealthy `0.1.0` daemon, deletes `pending.json`, and `self rollback` exits 0 with `outcome: \"rolled_back\"`, `to_version: \"0.1.0\"`. Path B: 1. Repeat step 1-2, allowing `restore_current(&root, \"0.1.1\")` to succeed while `record_release(&root, &state)` fails (e.g., `updates/` unwritable or disk full). 2. `rollback` ignores the `record_release` error, restarts `0.1.1`, and calls `end_pending` (`phase: \"failed\"`). 3. `current` now points to `releases/0.1.1`, while `install.json` and `updates/state.json` permanently record `0.1.0` as current and `0.1.1` as previous.",
+      "root_cause": "Unlike `finish_replacement` (which runs all health checks before writing `updates/state.json` and `install.json`), `rollback()` mutates both persistent release records at the start of its `health` closure (line 3045), reuses `PHASE_REQUESTED` in `pending.json` for both an interrupted in-flight rollback and a health-failed rollback whose `restore_current` failed, and discards the `Result` of `record_release` on line 3085 before gating `end_pending` solely on `active_release(&root)`.",
+      "impact": "When rollback health checks fail under disk-full or permission faults (the exact fault class C37-OPS-004 targeted), the next operator recovery command either unpauses and launches the unhealthy previous binary while falsely reporting rollback success, or leaves `install.json` and `updates/state.json` permanently inverted relative to the active `current` symlink (causing `postquay --version`, `doctor`, `self update`, and subsequent `self rollback` to act on the wrong release).",
+      "recommendation": "1. Move `record_rollback(...)` in `src/self_update.rs::rollback` so it runs only AFTER `run_version`, `check_schema_bounds`, `spawn_daemon`/`wait_service_running`, and `doctor_check_bounds` all pass (matching `finish_replacement`; `doctor` does not require `install.json` to have switched beforehand). 2. In the `Err(error) = health` branch, if `restore_current(&root, &state.current_version)` fails, keep `pending.json` marked with an explicit rollback-abort/recovery state (or distinct field/phase) so `recover_pending_steps` retries restoring `from_version` (`state.current_version`) instead of invoking `finish_rollback` to bless and restart the unhealthy `previous` binary, and `cut_off_rollback` does not report a failed rollback as succeeded. 3. If `record_release` is still needed on any recovery path, check its `Result` and keep `pending.json` open (do not call `end_pending`) whenever `record_release` fails, so the next recovery reconciles `install.json` and `updates/state.json` with `active_release(root)`.",
+      "tradeoffs": "Deferring `record_rollback` until after `doctor_check_bounds` means that if the process crashes right after `spawn_daemon` during a healthy rollback, `finish_rollback` will see `current == previous` while `state.current_version == from_version` and can either re-verify `previous` before committing or restore `from_version`; adding a small phase/flag in `pending.json` (or checking health in `finish_rollback`) keeps the state machine unambiguous and backward-compatible with `format_version = 1`.",
+      "verification": "Add regression tests in `src/self_update.rs` and `tests/self_update.rs` covering: (1) a rollback whose target fails `doctor` and whose `restore_current` fails, verifying that a subsequent `self rollback` / `self update` / `service start` does NOT restart the unhealthy release or report `outcome == \"rolled_back\"` and instead restores `from_version`; (2) a rollback whose target fails `doctor` and whose `restore_current` succeeds while `updates/state.json` or `install.json` write fails, verifying `pending.json` is not marked terminal and `install.json`/`updates/state.json` are reconciled on retry; (3) also add a regression test for C37-OPS-003 (`finish_replacement` when `put_previous_back` returns `Err(still_in_place)`).",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent fail-closed verification across the release and supply-chain pipeline: SHA-pinned GitHub Actions, SHA-256 verification of downloaded cargo-deny and rustup-init tools, reproducible USTAR/gzip archives with fixed mtime/uid/gid, OpenSSH sshsig verification shared between POSIX install.sh and Rust ssh-key, monotonic release_seq replay protection, and signed key rotation.",
+    "Off-host backup and restore (src/backup.rs) enforces online SQLite backup via read-only snapshot, maintenance lease locking with periodic renewal, fsync before plaintext deletion on encrypted backups (C34-OPS-001), dedicated decryption_failed diagnostics (C34-OPS-002), full ciphertext+plaintext digest verification, mandatory independent deletion log or explicit override, and complete revocation/session/ticket/preview cleanup before atomic directory swap.",
+    "Read-only diagnostics (src/doctor.rs and src/server/check.rs) strictly avoid side effects, mutations, lock creation, or content leakage; server check-config inspects only the 100-byte SQLite header and warns when an uncheckpointed WAL is present.",
+    "Deploy package (deploy/) maintains strong defense-in-depth: hardened systemd unit (ProtectSystem=strict, UMask=0077, NoNewPrivileges), Caddy access/default log URI and header redaction, default-drop nftables with loopback-only 8787, provision.sh validation before atomic replacement with previous backups, and automated schema parity test in tests/deploy.rs (C37-OPS-001).",
+    "Legacy share module (src/legacy/) enforces read-only share scanning, symlink/reparse rejection, bounded manifests and attachment quotas, single-writer role locking, millisecond RFC 3339 timestamps verified in staging (C37-OPS-002), and content-free parity/cutover reports.",
+    "Clean Cargo.lock (377 packages, crates.io only, no libdbus-sys) and web/package-lock.json (250 packages, registry.npmjs.org only, permissive production licenses) with documented cargo-deny policy."
+  ],
+  "coverage": [
+    {
+      "module": "C37-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed (including duplicate ARCH37-001): deploy/pilot-check.sh defaults EXPECTED_SCHEMA=\"19\" and help text says \"(default 19)\", matching src/server/migrate.rs::SCHEMA_VERSION = 19; docs/system.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/guide/operator-reference.html all reflect server schema 19; tests/deploy.rs::the_pilot_check_script_is_read_only_and_never_provisions parses SCHEMA_VERSION directly from migrate.rs and asserts parity."
+    },
+    {
+      "module": "C37-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed: src/legacy/protocol.rs adds rfc3339_utc_millis producing 24-byte YYYY-MM-DDTHH:MM:SS.sssZ timestamps; used in src/legacy/cutover.rs::write_staging (channel.json and both state.json) and src/legacy/adapter.rs::process_publishes (write_state); cutover::verify_staging parses channel.json and both state.json via protocol::parse_channel/parse_state; tested by protocol::tests::rfc3339_utc_millis_matches_v1_parser and tests/exit_s10.rs."
+    },
+    {
+      "module": "C37-OPS-003",
+      "depth": "full",
+      "note": "Verified fixed in code: src/self_update.rs::finish_replacement:2657 guards restart_prior_service with `if went_back.is_ok()`, so failed rollback (`still_running` or `still_in_place`) never restarts or unpauses the unhealthy binary, and pending.json remains open so recover_pending_locked does not resume. Note: no dedicated unit/integration regression test was added for the `Err(still_in_place)` path."
+    },
+    {
+      "module": "C37-OPS-004",
+      "depth": "full",
+      "note": "Incomplete fix — reported as C38-OPS-001. Switching rollback to restore_current eliminated self-copying and prevented immediate restart on failed restore_current, but record_rollback still rewrites install.json/updates/state.json before health checks, finish_rollback/cut_off_rollback subsequently restart the unhealthy binary and report rollback success when restore_current failed, and `let _ = record_release(&root, &state);` discards write failures after a successful restore_current, allowing end_pending to permanently seal inverted metadata."
+    },
+    {
+      "module": "TESTB37-002",
+      "depth": "full",
+      "note": "Verified fixed: scripts/host_pilot.py::pilot calls require_service(home) before prepare_project(...), and scripts/test_host_pilot.py::STUB_POSTQUAY returns ok=False code=\"service_unavailable\" for profile/channel/roster/bind when STUB_SERVICE != \"running\"."
+    },
+    {
+      "module": "TESTA37-01",
+      "depth": "full",
+      "note": "Verified fixed: tests/exit_s11.rs uses deterministic SIGSTOP with ResumeOnDrop for Kill Point 1 (verified) and a gated release wrapper blocking before spawn_daemon for Kill Point 2 (replaced), asserting exact post-kill phases and recovery branches."
+    },
+    {
+      "module": "TESTA37-02",
+      "depth": "full",
+      "note": "Verified fixed: tests/exit_s10.rs::verify_bundle checks 24-byte millisecond timestamps on channel.json and both state.json files, state.json processed parity against role dirs, and expected message/attachment counts (0/0 for pre-activation rehearsal)."
+    },
+    {
+      "module": "TESTB37-004",
+      "depth": "full",
+      "note": "Verified fixed: tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program deterministically holds service.lock until pending.json reaches phase == \"verified\"."
+    },
+    {
+      "module": "C36-OPS-001",
+      "depth": "full",
+      "note": "Verified intact: src/self_update.rs computes already_active before phase/snapshot writes, skips phase regression/snapshot/restart when already_active, and fail_pending returns early when active_release(root) == Some(pending.to_version)."
+    },
+    {
+      "module": "C36-OPS-002",
+      "depth": "full",
+      "note": "Verified intact: src/self_update.rs::run_update passes spawn_service directly to finish_replacement so failed-update rollback stops any concurrently started daemon."
+    },
+    {
+      "module": "C35-OPS-001",
+      "depth": "full",
+      "note": "Verified intact: src/self_update.rs::run_update calls service::pause() only when spawn_service && prior == \"running\"."
+    },
+    {
+      "module": "C35-OPS-002",
+      "depth": "full",
+      "note": "Verified intact: src/self_update.rs::run_update calls restore_after_record_failure while held lock is owned and passes already_active to finish_replacement."
+    },
+    {
+      "module": "C34-OPS-001",
+      "depth": "full",
+      "note": "Verified intact: src/backup.rs:1032-1041 fsyncs each encrypted .age file and syncs its parent directory before/after removing the plaintext copy."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified intact: src/backup.rs::AgeTool::decrypt maps decryption failures to BackupError::decryption_failed()."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Verified deferral remains appropriate: Cargo.lock pins zbus 4.4.0 via keyring 3.6.3; deny.toml ignores RUSTSEC-2026-0724 with accurate rationale (new D-Bus connection per keyring operation; keyring 5 still preview)."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified in snapshot: tests/test_portable.py statically checks explicit encoding= on all Python read_text/write_text/open calls across scripts/ and tests/; Windows runtime remains unverified without CI execution."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified in snapshot: .gitattributes pins *.sh text eol=lf and tests/test_deploy.py guards bash -n and shellcheck tests with os.name != \"posix\" and asserts the .gitattributes rule; Windows CI execution remains unverified locally."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4227) and unit tests; confirmed C38-OPS-001 in rollback/finish_rollback/cut_off_rollback."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2644); verified lease handling, online SQLite backup, encryption fsync, checksum/manifest validation, deletion reconciliation, and atomic restore."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1507); verified allowlist redaction, read-only journal inspection, escalation rules, and bundle creation."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "partial",
+      "note": "Read protocol.rs, mod.rs, share.rs, writer.rs, and cutover.rs in full; read adapter.rs production core (lines 1-2000), inventory.rs (lines 1-400), and import.rs (lines 1-450)."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1061); verified Linux systemd user unit and macOS launchd plist ownership markers, escaping, atomic writes, and install-scoped uninstall."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-575); verified read-only 100-byte SQLite header inspection, WAL warning, exit codes, and headroom reporting."
+    },
+    {
+      "module": "src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-85); verified early signal listener registration."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-1018); verified canonical manifest parsing, OpenSSH sshsig verification, trust store/rotation rules, and replay protection."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read full file (lines 1-1400); verified POSIX portability, signature/hash verification before extraction, trust-store preservation, release_seq checks, PATH editing, and uninstall fallback."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read all 8 files in deploy/ (Caddyfile.template, firewall.nft, pilot-check.sh, postquay.service, provision.sh, README.md, rollback.md, server.toml.template) and tests/deploy.rs / tests/test_deploy.py."
+    },
+    {
+      "module": "scripts/",
+      "depth": "partial",
+      "note": "Read host_pilot.py, test_host_pilot.py, release.py, verify.py, sync_agent_skills.py, and sprint_workflow.py in full; did not read test_sprint_workflow.py or test_sync_agent_skills.py."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml and release.yml in full, plus .gitattributes; verified SHA-pinned actions, SHA-256 tool checks, safe.directory, and publish monotonic checks."
+    },
+    {
+      "module": "build.rs, Cargo.toml, Cargo.lock, deny.toml, web/package.json, web/package-lock.json",
+      "depth": "full",
+      "note": "Read build.rs, Cargo.toml, deny.toml, and web/package.json in full; programmatically audited all 377 Cargo.lock entries and all 250 web/package-lock.json entries for sources, integrity, licenses, and crate duplication."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/",
+      "depth": "full",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, and docs/release/RELEASE_DECISION.md in full; verified schema version notes and external-gap boundaries."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-module path tracing of snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (commit b439a02).",
+    "Read-only Python 3 lockfile audit of Cargo.lock (377 packages, 342 unique crates, crates.io-only sources) and web/package-lock.json (250 packages, registry.npmjs.org-only resolved URLs, 80 prod packages all MIT/Apache-2.0/0BSD/OFL-1.1).",
+    "Read-only grep parity check for server schema version 19 across deploy/, docs/, src/server/migrate.rs, and tests/deploy.rs.",
+    "Schema validation of this JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit rules, no builds, Cargo/Python/npm test suites, shellcheck, caddy validate, systemd-analyze, cargo-deny, or npm audit commands were executed; test and CI evidence is relied on only as documented in review-context/evidence.md.",
+    "No live vulnerability database or network lookup was performed for Cargo.lock or web/package-lock.json; advisory status beyond deny.toml and review-context/evidence.md is unverified.",
+    "GitHub Actions workflows (.github/workflows/preview.yml and release.yml), macOS native CI, Windows cross-CI checks (TESTB33-001, TESTB35-001), and live DigitalOcean pilot/restore drills remain unexecuted in this read-only audit."
+  ],
+  "release_blockers": [
+    "C38-OPS-001 (P2): Incomplete C37-OPS-004 fix in src/self_update.rs::rollback allows a failed rollback whose restore_current fails to be restarted and falsely reported as succeeded by the next recovery command, and allows a failed record_release after successful restore_current to permanently invert install.json and updates/state.json relative to current.",
+    "Documented external release conditions in docs/release/RELEASE_DECISION.md remain open (not new code defects): macOS native CI run (S11-O4), production signing key ceremony and stable HTTPS URL/DNS ownership (S11-O3), live DigitalOcean pilot/restore drill (S5-O1), live coding-host pilot (S9-O1), and real legacy-share inventory (S10-O1)."
+  ]
+}

@@ -267,6 +267,58 @@ pub fn set_observed(
     Ok(())
 }
 
+/// Atomically record a profile's observed state and pause its channels inside
+/// one IMMEDIATE transaction so a partial SQLite fault never leaves split
+/// profile/channel state (LC38D-02).
+pub fn set_observed_and_pause_channels(
+    connection: &mut Connection,
+    profile_id: &str,
+    desired_state: &str,
+    observed_state: &str,
+    last_error: Option<&str>,
+    channel_observed: &str,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ProfileError::from)?;
+    set_observed(
+        &transaction,
+        profile_id,
+        desired_state,
+        observed_state,
+        last_error,
+        now,
+    )?;
+    pause_profile_channels(&transaction, profile_id, channel_observed, now)?;
+    transaction.commit().map_err(ProfileError::from)
+}
+
+/// Atomically record a profile's observed state and reopen its locked channels
+/// inside one IMMEDIATE transaction (LC38D-02).
+pub fn set_observed_and_reopen_channels(
+    connection: &mut Connection,
+    profile_id: &str,
+    desired_state: &str,
+    observed_state: &str,
+    last_error: Option<&str>,
+    now: SystemTime,
+) -> Result<(), ProfileError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(ProfileError::from)?;
+    set_observed(
+        &transaction,
+        profile_id,
+        desired_state,
+        observed_state,
+        last_error,
+        now,
+    )?;
+    reopen_profile_channels(&transaction, profile_id, now)?;
+    transaction.commit().map_err(ProfileError::from)
+}
+
 /// In-memory runtime state for one signed-in profile. The refresh secret stays
 /// in the credential store and access tokens stay in the profile's worker
 /// thread; only status is mirrored here so the service thread can render it and
@@ -356,20 +408,27 @@ impl ProfileRuntime {
                     (LOCKED, Some("credential_store_unavailable"))
                 }
             };
-            set_observed(
-                connection,
-                &row.profile_id,
-                SIGNED_IN,
-                observed,
-                last_error,
-                now,
-            )?;
-            let last_error = last_error.map(str::to_owned);
             if observed == LOCKED || observed == REAUTH_REQUIRED {
-                pause_profile_channels(connection, &row.profile_id, observed, now)?;
+                set_observed_and_pause_channels(
+                    connection,
+                    &row.profile_id,
+                    SIGNED_IN,
+                    observed,
+                    last_error,
+                    observed,
+                    now,
+                )?;
             } else {
-                reopen_profile_channels(connection, &row.profile_id, now)?;
+                set_observed_and_reopen_channels(
+                    connection,
+                    &row.profile_id,
+                    SIGNED_IN,
+                    observed,
+                    last_error,
+                    now,
+                )?;
             }
+            let last_error = last_error.map(str::to_owned);
             runtime.entries.insert(
                 row.profile_id.clone(),
                 RuntimeProfile {

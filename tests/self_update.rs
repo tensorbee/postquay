@@ -1503,3 +1503,84 @@ fn a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback() {
         "rollback must not replace current while service.lock is held"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_tty_self_update_and_rollback_emit_clean_json_and_check_sanitizes_notes() {
+    let directory = temp_home();
+    let (key, _, mirror, _) = prepare(&directory);
+    ensure_journal(&directory);
+    let binary = release_binary(&directory);
+    promote_011(&mirror, &key, &binary);
+
+    // Rewrite 0.1.1's manifest notes with CR + bidi override and re-sign with ssh-keygen.
+    for dir in [
+        mirror.join(target()).join("releases").join("0.1.1"),
+        mirror.join(target()).join("stable"),
+    ] {
+        let rel = dir.join("manifest.json");
+        let mut manifest = read_json(&rel);
+        manifest["notes"] = serde_json::json!("safe\rfake\u{202e}notes");
+        let bytes = serde_json::to_vec(&manifest).expect("manifest json");
+        fs::write(&rel, &bytes).expect("write");
+        let sig = rel.with_extension("json.sig");
+        let _ = fs::remove_file(&sig);
+        let status = Command::new("ssh-keygen")
+            .args(["-Y", "sign", "-n", "postquay-release", "-f"])
+            .arg(&key)
+            .arg(&rel)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .status()
+            .expect("sign manifest");
+        assert!(status.success(), "manifest must re-sign");
+        fs::write(dir.join("stable.json"), &bytes).expect("write stable");
+        fs::copy(&sig, dir.join("stable.json.sig")).expect("copy stable sig");
+    }
+
+    // CLI38-002: real `self update --check` must strip CR and bidi overrides from notes.
+    let check = run_installed(&directory, &["self", "update", "--check"]);
+    assert!(check.status.success(), "{check:?}");
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(check_out.contains("notes: "), "{check_out}");
+    assert!(
+        !check_out.contains('\r'),
+        "CR must be stripped: {check_out:?}"
+    );
+    assert!(
+        !check_out.contains('\u{202e}'),
+        "bidi override must be stripped: {check_out:?}"
+    );
+
+    // CLI38-001: non-TTY `self update` without --yes or --json must emit ONLY a
+    // single valid JSON confirmation_required envelope on stdout (no prose preview).
+    let update_refused = run_installed(&directory, &["self", "update"]);
+    assert_eq!(update_refused.status.code(), Some(2), "{update_refused:?}");
+    let update_json: Value = serde_json::from_slice(&update_refused.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a single JSON envelope without prose preview: {e}; got: {}",
+            String::from_utf8_lossy(&update_refused.stdout)
+        )
+    });
+    assert_eq!(update_json["error"]["code"], "confirmation_required");
+
+    // Apply update to 0.1.1 so rollback is available, then check non-TTY `self rollback`.
+    let applied = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert!(applied.status.success(), "{applied:?}");
+
+    let rollback_refused = run_installed(&directory, &["self", "rollback"]);
+    assert_eq!(
+        rollback_refused.status.code(),
+        Some(2),
+        "{rollback_refused:?}"
+    );
+    let rollback_json: Value =
+        serde_json::from_slice(&rollback_refused.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout must be a single JSON envelope without prose preview: {e}; got: {}",
+                String::from_utf8_lossy(&rollback_refused.stdout)
+            )
+        });
+    assert_eq!(rollback_json["error"]["code"], "confirmation_required");
+}

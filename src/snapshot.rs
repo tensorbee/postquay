@@ -390,10 +390,12 @@ pub fn snapshot(
     let included = channel_rows.len();
     let budget =
         (MAX_MESSAGE_BYTES / included.max(1)).clamp(MIN_CHANNEL_BUDGET, MAX_CHANNEL_BUDGET);
-    // Pre-aggregate spool bytes and bindings once per snapshot instead of
-    // running N per-channel full table scans on the daemon thread (ARCH37-002).
+    // Pre-aggregate spool bytes, bindings (including wake binding IDs), and
+    // active outbox counts once per snapshot instead of running N per-channel
+    // scans on the daemon thread (ARCH37-002, SC38-002/ARCH38-001, ARCH38-002).
     let spool_totals = all_spool_bytes(connection)?;
     let mut all_bindings = all_channel_bindings(connection)?;
+    let outbox_totals = all_outbox_summary(connection)?;
 
     let mut channels = Vec::with_capacity(included);
     for (
@@ -426,13 +428,20 @@ pub fn snapshot(
                 }
             },
         };
-        let (bindings, binding_count, bindings_truncated) = all_bindings
+        let (bindings, binding_count, bindings_truncated, wake_ids) = all_bindings
             .remove(&channel_id)
-            .map(|(rows, total)| {
-                let truncated = total > rows.len();
-                (Value::Array(rows), total, truncated)
+            .map(|entry| {
+                let truncated = entry.total > entry.rows.len();
+                let mut wake_pairs = entry.wake_pairs;
+                wake_pairs.sort();
+                let wake_ids: Vec<String> = wake_pairs
+                    .into_iter()
+                    .take(11)
+                    .map(|(_, binding_id)| binding_id)
+                    .collect();
+                (Value::Array(entry.rows), entry.total, truncated, wake_ids)
             })
-            .unwrap_or_else(|| (Value::Array(Vec::new()), 0, false));
+            .unwrap_or_else(|| (Value::Array(Vec::new()), 0, false, Vec::new()));
         let threads = threads(connection, &channel_id, budget)?;
         // A local-only channel uses the fixed local identity. A profile channel
         // uses that profile's verified account and device; labels stay
@@ -454,11 +463,12 @@ pub fn snapshot(
             &identity,
         )?;
         let spool_bytes = spool_totals.get(&channel_id).copied().unwrap_or(0);
-        let queue = queue_summary(connection, &channel_id, spool_bytes)?;
+        let outbox_counts = outbox_totals.get(&channel_id);
+        let queue = queue_summary(connection, &channel_id, spool_bytes, outbox_counts)?;
         let held_drafts = held_drafts(connection, &channel_id)?;
         // F-051: bounded per-binding wake state, content-free. A binding with
         // no settings row reports the local-notification default.
-        let wake_block = crate::wake::channel_summary(connection, &channel_id);
+        let wake_block = crate::wake::channel_summary_for_bindings(connection, &wake_ids);
         // Coordination is remote-only; a local channel carries no block. A
         // remote channel carries the bounded cache block, `stale` until the
         // operator fetches a fresh read (F-038).
@@ -544,45 +554,80 @@ fn all_spool_bytes(connection: &Connection) -> Result<HashMap<String, i64>, Erro
     Ok(totals)
 }
 
+#[derive(Default)]
+struct ChannelOutboxSummary {
+    queued: i64,
+    uncertain: i64,
+    oldest_ts: Option<String>,
+}
+
+fn all_outbox_summary(
+    connection: &Connection,
+) -> Result<HashMap<String, ChannelOutboxSummary>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, state, COUNT(*),
+                    MIN(CASE WHEN state = 'queued' THEN queued_at ELSE uncertain_since END)
+             FROM outbox
+             WHERE state IN ('queued', 'uncertain')
+             GROUP BY channel_id, state",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|_| journal_error())?;
+    let mut by_channel: HashMap<String, ChannelOutboxSummary> = HashMap::new();
+    for row in rows {
+        let (channel_id, state, count, min_ts) = row.map_err(|_| journal_error())?;
+        let entry = by_channel.entry(channel_id).or_default();
+        if state == "queued" {
+            entry.queued = count;
+        } else if state == "uncertain" {
+            entry.uncertain = count;
+        }
+        if let Some(ts) = min_ts {
+            match &entry.oldest_ts {
+                Some(existing) if existing.as_str() <= ts.as_str() => {}
+                _ => entry.oldest_ts = Some(ts),
+            }
+        }
+    }
+    Ok(by_channel)
+}
+
 fn queue_summary(
     connection: &Connection,
     channel_id: &str,
     spool_bytes: i64,
+    outbox: Option<&ChannelOutboxSummary>,
 ) -> Result<Value, ErrorBody> {
-    let (queued, uncertain, held, oldest_age, quarantined): (i64, i64, i64, Option<i64>, i64) =
-        connection
-            .query_row(
-                "SELECT
-               (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'queued'),
-               (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'uncertain'),
+    let queued = outbox.map(|entry| entry.queued).unwrap_or(0);
+    let uncertain = outbox.map(|entry| entry.uncertain).unwrap_or(0);
+    let oldest_outbox = outbox.and_then(|entry| entry.oldest_ts.as_deref());
+    let (held, oldest_age, quarantined): (i64, Option<i64>, i64) = connection
+        .query_row(
+            "SELECT
                (SELECT COUNT(*) FROM held_drafts
                  WHERE channel_id = ?1),
                (SELECT CAST(strftime('%s','now') AS INTEGER)
                        - CAST(strftime('%s', MIN(ts)) AS INTEGER)
-                  FROM (SELECT queued_at AS ts FROM outbox
-                         WHERE channel_id = ?1 AND state = 'queued'
-                        UNION ALL
-                        SELECT uncertain_since AS ts FROM outbox
-                         WHERE channel_id = ?1 AND state = 'uncertain'
+                  FROM (SELECT ?2 AS ts WHERE ?2 IS NOT NULL
                         UNION ALL
                         SELECT held_at AS ts FROM held_drafts
                          WHERE channel_id = ?1)),
                (SELECT COUNT(*) FROM sync_quarantine
                  WHERE channel_id = ?1)",
-                params![channel_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .map_err(|_| journal_error())?;
+            params![channel_id, oldest_outbox],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| journal_error())?;
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
@@ -601,9 +646,9 @@ pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, E
         .query_row(
             "SELECT
                (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'queued'),
+                 WHERE +channel_id = ?1 AND state = 'queued'),
                (SELECT COUNT(*) FROM outbox
-                 WHERE channel_id = ?1 AND state = 'uncertain'),
+                 WHERE +channel_id = ?1 AND state = 'uncertain'),
                (SELECT COUNT(*) FROM held_drafts
                  WHERE channel_id = ?1),
                (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
@@ -805,12 +850,19 @@ pub(crate) fn latest_attribution(
     }
 }
 
+#[derive(Default)]
+struct ChannelBindingsEntry {
+    rows: Vec<Value>,
+    total: usize,
+    wake_pairs: Vec<(String, String)>,
+}
+
 fn all_channel_bindings(
     connection: &Connection,
-) -> Result<HashMap<String, (Vec<Value>, usize)>, ErrorBody> {
+) -> Result<HashMap<String, ChannelBindingsEntry>, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT b.channel_id, b.binding_id, m.display_name,
+            "SELECT b.channel_id, b.binding_id, b.agent_id, m.display_name,
                     substr(b.canonical_root, 1, ?1),
                     length(b.canonical_root), b.enabled
              FROM bindings b
@@ -822,26 +874,31 @@ fn all_channel_bindings(
     let rows = statement
         .query_map(params![MAX_ROOT_CHARS as i64], |row| {
             let channel_id: String = row.get(0)?;
-            let root_length: i64 = row.get(4)?;
+            let binding_id: String = row.get(1)?;
+            let agent_id: String = row.get(2)?;
+            let root_length: i64 = row.get(5)?;
             Ok((
                 channel_id,
+                agent_id,
+                binding_id.clone(),
                 json!({
-                    "binding_id": row.get::<_, String>(1)?,
-                    "agent": row.get::<_, String>(2)?,
-                    "root": row.get::<_, String>(3)?,
+                    "binding_id": binding_id,
+                    "agent": row.get::<_, String>(3)?,
+                    "root": row.get::<_, String>(4)?,
                     "root_truncated": root_length > MAX_ROOT_CHARS as i64,
-                    "enabled": row.get::<_, i64>(5)? != 0,
+                    "enabled": row.get::<_, i64>(6)? != 0,
                 }),
             ))
         })
         .map_err(|_| journal_error())?;
-    let mut by_channel: HashMap<String, (Vec<Value>, usize)> = HashMap::new();
+    let mut by_channel: HashMap<String, ChannelBindingsEntry> = HashMap::new();
     for row in rows {
-        let (channel_id, item) = row.map_err(|_| journal_error())?;
+        let (channel_id, agent_id, binding_id, item) = row.map_err(|_| journal_error())?;
         let entry = by_channel.entry(channel_id).or_default();
-        entry.1 += 1;
-        if entry.0.len() < MAX_BINDINGS_PER_CHANNEL {
-            entry.0.push(item);
+        entry.total += 1;
+        entry.wake_pairs.push((agent_id, binding_id));
+        if entry.rows.len() < MAX_BINDINGS_PER_CHANNEL {
+            entry.rows.push(item);
         }
     }
     Ok(by_channel)
@@ -2354,5 +2411,166 @@ mod tests {
             assert_eq!(channel[list], json!([]), "{list}");
             assert_eq!(channel[format!("{list}_truncated")], true, "{list}");
         }
+    }
+
+    #[test]
+    fn snapshot_wake_and_outbox_queries_stay_bounded_and_match_channel_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let (ch1, agent1) = insert_channel(journal.connection(), "alpha");
+        let (ch2, agent2) = insert_channel(journal.connection(), "beta");
+        // Insert 12 bindings in ch1 so truncation (>10) is exercised.
+        for i in 0..12 {
+            let sub = root.join(format!("b-{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            insert_binding(journal.connection(), &ch1, &agent1, sub.to_str().unwrap());
+        }
+        insert_binding(journal.connection(), &ch2, &agent2, root.to_str().unwrap());
+        // Insert one queued outbox row in ch1 and many historical accepted rows.
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, queued_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'd', '{}', '[]', 'queued', 1,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&ch1, &agent1, Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        journal.connection().execute_batch("BEGIN").unwrap();
+        for _ in 0..500 {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, payload, staged_files, state, allow_queue, queued_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', NULL, '[]', 'accepted', 1,
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![&ch1, &agent1, Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+        }
+        journal.connection().execute_batch("COMMIT").unwrap();
+
+        // SC38-002 / ARCH38-001 / ARCH38-002: snapshot wake block matches
+        // wake::channel_summary including >10 binding truncation, and
+        // `snapshot()` accesses `outbox` only once and does not execute
+        // per-channel `bindings` scans as channel count grows.
+        let measure_reads = |journal: &mut Journal| -> (Value, usize, usize) {
+            let bindings_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let outbox_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            {
+                let b_count = std::sync::Arc::clone(&bindings_reads);
+                let o_count = std::sync::Arc::clone(&outbox_reads);
+                journal
+                    .connection_mut()
+                    .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                        if let rusqlite::hooks::AuthAction::Read {
+                            table_name,
+                            column_name,
+                        } = ctx.action
+                        {
+                            if table_name == "bindings" && column_name == "channel_id" {
+                                b_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else if table_name == "outbox" && column_name == "state" {
+                                o_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        rusqlite::hooks::Authorization::Allow
+                    }))
+                    .unwrap();
+            }
+            let value = snapshot(
+                journal.connection(),
+                &ProfileRuntime::empty(),
+                dir.path(),
+                &CoordinationCache::default(),
+            )
+            .unwrap();
+            journal
+                .connection_mut()
+                .authorizer(
+                    None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+                )
+                .unwrap();
+            (
+                value,
+                bindings_reads.load(std::sync::atomic::Ordering::Relaxed),
+                outbox_reads.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let (value, bindings_before, outbox_before) = measure_reads(&mut journal);
+        assert!(
+            outbox_before > 0,
+            "snapshot() must execute all_outbox_summary"
+        );
+        // Adding 3 empty channels must add 0 extra `bindings.channel_id` scans
+        // and 0 extra `outbox` scans.
+        insert_channel(journal.connection(), "gamma");
+        insert_channel(journal.connection(), "delta");
+        insert_channel(journal.connection(), "epsilon");
+        let (_, bindings_after, outbox_after) = measure_reads(&mut journal);
+        assert_eq!(
+            bindings_after, bindings_before,
+            "snapshot() must not run per-channel bindings scans"
+        );
+        assert_eq!(
+            outbox_after, outbox_before,
+            "snapshot() must keep a single outbox scan as channel count grows"
+        );
+        let channels = value["channels"].as_array().unwrap();
+        let alpha = channels.iter().find(|c| c["name"] == "alpha").unwrap();
+        assert_eq!(
+            alpha["wake"],
+            crate::wake::channel_summary(journal.connection(), &ch1)
+        );
+        assert_eq!(alpha["wake"]["truncated"], true);
+        assert_eq!(alpha["wake"]["bindings"].as_array().unwrap().len(), 10);
+        assert_eq!(alpha["queue"]["queued"], 1);
+        assert!(alpha["queue"]["oldest_age"].as_i64().is_some());
+
+        // ARCH38-002: all_outbox_summary and leave_local use index outbox_due.
+        let explain = |sql: &str| -> String {
+            journal
+                .connection()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ")
+        };
+        let outbox_plan = explain(
+            "SELECT channel_id, state, COUNT(*),
+                    MIN(CASE WHEN state = 'queued' THEN queued_at ELSE uncertain_since END)
+             FROM outbox WHERE state IN ('queued', 'uncertain') GROUP BY channel_id, state",
+        );
+        assert!(
+            outbox_plan.contains("USING INDEX outbox_due"),
+            "all_outbox_summary must use outbox_due: {outbox_plan}"
+        );
+        let leave_plan: Vec<String> = journal
+            .connection()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*) FROM outbox WHERE +channel_id = ?1 AND state = 'queued'",
+            )
+            .unwrap()
+            .query_map(params![&ch1], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            leave_plan.join(" | ").contains("USING INDEX outbox_due"),
+            "leave_local must use outbox_due: {leave_plan:?}"
+        );
+        let leave = leave_local(journal.connection(), &ch1).unwrap();
+        assert_eq!(leave["queued"], 1);
+        assert_eq!(leave["uncertain"], 0);
     }
 }

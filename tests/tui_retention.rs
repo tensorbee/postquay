@@ -501,18 +501,20 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
         "the policy hint was not rendered: {:?}",
         tui.text()
     );
-    assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(30)),
-        "the local preview did not finish: {:?}",
-        tui.text()
-    );
+    // Wait for the settled post-chain notice (`HistoryPreview` -> `HistoryPolicyStatus`)
+    // instead of racing the 100 ms transient preview notice window (TESTB38-001).
     assert!(
         tui.wait_text("local retention policy read.", Duration::from_secs(30)),
-        "the local policy read did not finish: {:?}",
+        "the local preview and policy read did not finish: {:?}",
         tui.text()
     );
+    let settled = tui.text();
+    assert!(
+        settled.contains("Cutoff") && settled.contains("Candidates"),
+        "expected persistent local preview fields on History screen: {settled}"
+    );
 
-    assert_no_content(&tui.text());
+    assert_no_content(&settled);
 
     tui.send(b"g");
     assert!(
@@ -546,11 +548,13 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
 
     tui.send(b"r");
     assert!(
-        tui.wait_text("local retention preview ready", Duration::from_secs(30))
-            || tui.wait_text("Reading retention preview", Duration::from_secs(1)),
-        "R did not re-read the preview: {:?}",
+        tui.wait_text("local retention policy read.", Duration::from_secs(30)),
+        "R did not finish re-reading preview and policy: {:?}",
         tui.text()
     );
+    let refreshed = tui.text();
+    assert!(refreshed.contains("Cutoff"), "{refreshed}");
+    assert!(refreshed.contains("Candidates"), "{refreshed}");
 
     tui.send(b"q");
     assert!(tui.wait_exit(Duration::from_secs(30)).success());

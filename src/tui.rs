@@ -3994,10 +3994,17 @@ impl LiveState {
                             status.generation = generation;
                         }
                     }
-                    self.lifecycle_loading = true;
-                    self.pending_action = self.selected_remote().map(|(channel, profile)| {
-                        OperatorAction::LifecycleStatus { channel, profile }
-                    });
+                    self.pending_action = self
+                        .lifecycle_target
+                        .as_ref()
+                        .filter(|(channel_id, channel, _)| {
+                            self.pinned_channel_error(channel_id, channel).is_none()
+                        })
+                        .map(|(_, channel, profile)| OperatorAction::LifecycleStatus {
+                            channel: channel.clone(),
+                            profile: profile.clone(),
+                        });
+                    self.lifecycle_loading = self.pending_action.is_some();
                 }
             }
             OperatorAction::HistoryPreview { .. } => {
@@ -4897,40 +4904,53 @@ impl LiveState {
                 self.update_preview = None;
                 KeyAction::Submit(OperatorAction::UpdateStatus)
             }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                if self.view == LiveView::Wake {
-                    return KeyAction::Refresh;
+            KeyCode::Char('r') | KeyCode::Char('R') => match self.view {
+                LiveView::Wake | LiveView::Detach => KeyAction::Refresh,
+                LiveView::Lifecycle => {
+                    let Some((channel_id, channel, profile)) = self.lifecycle_target.clone() else {
+                        return KeyAction::Continue;
+                    };
+                    if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+                        self.set_action_notice(reason, true, false);
+                        return KeyAction::Continue;
+                    }
+                    self.lifecycle_loading = true;
+                    self.lifecycle_error = None;
+                    KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile })
                 }
-                if self.view == LiveView::Lifecycle {
+                LiveView::History => {
+                    let scope = self.history_scope.clone();
+                    let Some((channel_id, channel, profile)) = self.history_target.clone() else {
+                        return KeyAction::Continue;
+                    };
+                    if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+                        self.set_action_notice(reason, true, false);
+                        return KeyAction::Continue;
+                    }
+                    self.history_policy_loading = true;
+                    self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+                        channel: if scope == "server" {
+                            channel
+                        } else {
+                            channel_id
+                        },
+                        profile: (scope == "server").then_some(profile),
+                        scope: scope.clone(),
+                    });
+                    self.preview_history(&scope)
+                }
+                LiveView::Coordinator
+                | LiveView::Handover
+                | LiveView::Transfer
+                | LiveView::Departure => {
                     let Some((channel, profile)) = self.selected_remote() else {
                         return KeyAction::Continue;
                     };
-                    self.lifecycle_loading = true;
-                    self.lifecycle_error = None;
-                    return KeyAction::Submit(OperatorAction::LifecycleStatus { channel, profile });
+                    self.coord_loading = true;
+                    KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
                 }
-                if self.view == LiveView::History {
-                    let scope = self.history_scope.clone();
-                    if let Some((channel_id, channel, profile)) = self.history_target.clone() {
-                        self.history_policy_loading = true;
-                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                            channel: if scope == "server" {
-                                channel
-                            } else {
-                                channel_id
-                            },
-                            profile: (scope == "server").then_some(profile),
-                            scope: scope.clone(),
-                        });
-                    }
-                    return self.preview_history(&scope);
-                }
-                let Some((channel, profile)) = self.selected_remote() else {
-                    return KeyAction::Continue;
-                };
-                self.coord_loading = true;
-                KeyAction::Submit(OperatorAction::CoordinationRead { channel, profile })
-            }
+                _ => KeyAction::Continue,
+            },
             KeyCode::Char('d') | KeyCode::Char('D') if self.view == LiveView::Wake => {
                 self.open_wake_disable_confirm()
             }
@@ -5255,9 +5275,13 @@ impl LiveState {
             );
             return KeyAction::Continue;
         }
-        let Some((channel, profile)) = self.selected_remote() else {
+        let Some((channel_id, channel, profile)) = self.lifecycle_target.clone() else {
             return KeyAction::Continue;
         };
+        if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
         self.lifecycle_loading = true;
         self.lifecycle_error = None;
         KeyAction::Submit(OperatorAction::LifecyclePreview {
@@ -5271,7 +5295,9 @@ impl LiveState {
         if !matches!(scope, "local" | "server") {
             return KeyAction::Continue;
         }
-        let Some((channel, profile)) = self.selected_remote() else {
+        let Some((channel_id, channel, profile)) = self.history_target.clone() else {
+            self.history_apply_after_preview = false;
+            self.history_trim_after_preview = false;
             self.set_action_notice(
                 "History is available only on remote profile channels.",
                 true,
@@ -5279,6 +5305,12 @@ impl LiveState {
             );
             return KeyAction::Continue;
         };
+        if let Some(reason) = self.pinned_channel_error(&channel_id, &channel) {
+            self.history_apply_after_preview = false;
+            self.history_trim_after_preview = false;
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
         self.history_scope = scope.to_owned();
         self.history_loading = true;
         self.history_error = None;
@@ -5286,17 +5318,15 @@ impl LiveState {
         // prefill the policy form with the wrong row. Read it after the
         // preview; F and T replace this pending action with their apply step
         // and re-read the policy when that step settles.
-        if self.history_policy_is_stale()
-            && let Some((channel_id, channel_name, profile)) = self.history_target.clone()
-        {
+        if self.history_policy_is_stale() {
             self.history_policy_loading = true;
             self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
                 channel: if scope == "server" {
-                    channel_name
+                    channel.clone()
                 } else {
                     channel_id
                 },
-                profile: (scope == "server").then_some(profile),
+                profile: (scope == "server").then_some(profile.clone()),
                 scope: scope.to_owned(),
             });
         }
@@ -9887,13 +9917,13 @@ mod tests {
         let mut state = LiveState::default();
         state.apply(snapshot(vec![remote_channel(false)]));
         state.view = LiveView::History;
-        state.history_target = Some(("c1".to_owned(), "pilot".to_owned(), "ops".to_owned()));
+        state.history_target = Some(("c1".to_owned(), "remote".to_owned(), "ops".to_owned()));
         let stale = Instant::now()
             .checked_sub(COORDINATION_STALE_AFTER + Duration::from_secs(1))
             .expect("backdate");
         state.history = Some(HistoryPreviewView {
             scope: "server".to_owned(),
-            channel: "pilot".to_owned(),
+            channel: "remote".to_owned(),
             cutoff: "2026-01-01T00:00:00Z".to_owned(),
             cutoff_local: None,
             high_water_seq: 3,
@@ -11709,5 +11739,95 @@ mod tests {
         }))
         .expect("check");
         assert_eq!(check.available_seq, 2);
+    }
+
+    #[test]
+    fn detach_r_never_fires_coordination_rpc_and_pinned_views_do_not_query_sibling() {
+        let make_channel = |id: &str, name: &str| {
+            json!({
+                "channel_id": id,
+                "name": name,
+                "profile": "ops",
+                "profile_id": "p1",
+                "remote_channel_id": format!("rem-{id}"),
+                "connection": "online",
+                "generation": 1,
+                "desired": "running",
+                "observed": "running",
+                "binding_count": 0,
+                "bindings": [],
+                "thread_count": 0,
+                "message_count": 0,
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+            })
+        };
+        let snap_ab = Snapshot::from_value(&json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "profiles": [{"profile_id": "p1", "name": "ops", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [make_channel("ch-a", "alpha"), make_channel("ch-b", "beta")],
+            }
+        }))
+        .unwrap();
+        let snap_b = Snapshot::from_value(&json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "profiles": [{"profile_id": "p1", "name": "ops", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [make_channel("ch-b", "beta")],
+            }
+        }))
+        .unwrap();
+
+        // WT38-02: Pressing 'r'/'R' in LiveView::Detach must NEVER fire a remote
+        // CoordinationRead RPC or set coord_loading = true.
+        let mut state = LiveState::default();
+        state.apply(snap_ab.clone());
+        let _ = state.open_view(LiveView::Detach);
+        assert_eq!(state.view, LiveView::Detach);
+        for key in [KeyCode::Char('r'), KeyCode::Char('R')] {
+            let act = state.handle_key(key);
+            assert!(
+                !matches!(
+                    act,
+                    KeyAction::Submit(OperatorAction::CoordinationRead { .. })
+                ),
+                "Detach R must never submit CoordinationRead"
+            );
+            assert!(!state.coord_loading);
+        }
+
+        // WT38-03: Lifecycle and History views must use their pinned target
+        // rather than selected_remote() when the pinned channel disappears.
+        let mut lc_state = LiveState::default();
+        lc_state.apply(snap_ab.clone());
+        let _ = lc_state.open_view(LiveView::Lifecycle);
+        lc_state.lifecycle_loading = false;
+        lc_state.apply(snap_b.clone());
+        let act_r = lc_state.handle_key(KeyCode::Char('r'));
+        assert!(matches!(act_r, KeyAction::Continue));
+        assert!(!lc_state.lifecycle_loading);
+        let act_a = lc_state.handle_key(KeyCode::Char('a'));
+        assert!(matches!(act_a, KeyAction::Continue));
+        assert!(!lc_state.lifecycle_loading);
+
+        let mut h_state = LiveState::default();
+        h_state.apply(snap_ab);
+        let _ = h_state.open_view(LiveView::History);
+        h_state.history_loading = false;
+        h_state.history_policy_loading = false;
+        h_state.apply(snap_b);
+        let act_hr = h_state.handle_key(KeyCode::Char('r'));
+        assert!(matches!(act_hr, KeyAction::Continue));
+        assert!(!h_state.history_loading);
+        let act_hs = h_state.handle_key(KeyCode::Char('s'));
+        assert!(matches!(act_hs, KeyAction::Continue));
+        assert!(!h_state.history_loading);
     }
 }

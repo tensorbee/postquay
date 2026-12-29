@@ -1046,8 +1046,12 @@ fn parse_exchange(value: &Value) -> Result<Exchange, AuthError> {
     {
         return Err(AuthError::InvalidPayload);
     }
-    let text = |name: &str| object.get(name).and_then(Value::as_str);
-    let code = match (text("invite"), text("key")) {
+    let optional_str = |name: &str| match object.get(name) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(AuthError::InvalidPayload),
+    };
+    let code = match (optional_str("invite")?, optional_str("key")?) {
         (Some(code), None) if people::is_code(code) => zeroize::Zeroizing::new(code.to_owned()),
         (None, Some(key))
             if tokens::is_well_formed(key, KEY_PREFIX) && !object.contains_key("device") =>
@@ -1957,6 +1961,31 @@ mod tests {
             "token=",
         ] {
             assert!(!logs.contains(secret), "log leaked {secret}: {logs:?}");
+        }
+    }
+
+    #[test]
+    fn parse_exchange_rejects_non_string_secondary_credential_fields() {
+        let valid_key = format!("{KEY_PREFIX}{}", "a".repeat(32));
+        let valid_invite = "a".repeat(24);
+        for body in [
+            json!({"key": valid_key, "invite": 123}),
+            json!({"key": valid_key, "invite": null}),
+            json!({
+                "invite": valid_invite,
+                "key": 123,
+                "device": {"hostname_label": "laptop"}
+            }),
+            json!({
+                "invite": valid_invite,
+                "key": true,
+                "device": {"hostname_label": "laptop"}
+            }),
+        ] {
+            match parse_exchange(&body) {
+                Err(err) => assert_eq!(err, AuthError::InvalidPayload, "{body}"),
+                Ok(_) => panic!("expected InvalidPayload for {body}"),
+            }
         }
     }
 }

@@ -342,6 +342,7 @@ pub fn feature_value(connection: &Connection, binding_id: &str) -> Value {
 }
 
 /// The bounded per-channel wake block carried by the operator snapshot.
+#[cfg(test)]
 pub fn channel_summary(connection: &Connection, channel_id: &str) -> Value {
     let mut statement = match connection.prepare(
         "SELECT binding_id FROM bindings WHERE channel_id = ?1
@@ -358,6 +359,13 @@ pub fn channel_summary(connection: &Connection, channel_id: &str) -> Value {
         Err(_) => return json!({"bindings": [], "truncated": false}),
     };
     drop(statement);
+    channel_summary_for_bindings(connection, &ids)
+}
+
+/// Build the bounded per-channel wake block from pre-loaded binding IDs
+/// ordered by `(agent_id, binding_id)` so `snapshot::snapshot` never rescans
+/// `bindings` per channel (SC38-002 / ARCH38-001).
+pub fn channel_summary_for_bindings(connection: &Connection, ids: &[String]) -> Value {
     let truncated = ids.len() > 10;
     let bindings: Vec<Value> = ids
         .iter()
@@ -617,6 +625,22 @@ pub fn bindings_of_channel(connection: &Connection, channel_id: &str) -> Vec<Str
         "SELECT binding_id FROM bindings WHERE channel_id = ?1",
         channel_id,
     )
+}
+
+/// Cancel every pending wake of one departing/reassigned agent in one channel
+/// and return its binding IDs so callers can stop any running launchers
+/// (SC38-003).
+pub fn cancel_agent(
+    connection: &Connection,
+    channel_id: &str,
+    agent_id: &str,
+    class: &str,
+) -> Vec<String> {
+    let bindings = bindings_of_agent(connection, channel_id, agent_id);
+    for binding_id in &bindings {
+        let _ = cancel_binding(connection, binding_id, class);
+    }
+    bindings
 }
 
 /// The bindings of one departing agent in one channel.
@@ -1027,8 +1051,12 @@ impl WakeSupervisor {
                     "SELECT b.channel_id,
                             c.desired_state = 'running' AND c.observed_state NOT IN
                                 ('membership_revoked', 'archived', 'purged', 'detached'),
-                            b.enabled
-                     FROM bindings b JOIN channels c ON c.channel_id = b.channel_id
+                            b.enabled,
+                            COALESCE(m.origin <> 'remote_peer', 0)
+                     FROM bindings b
+                     JOIN channels c ON c.channel_id = b.channel_id
+                     LEFT JOIN memberships m
+                       ON m.channel_id = b.channel_id AND m.agent_id = b.agent_id
                      WHERE b.binding_id = ?1",
                     params![binding_id],
                     |row| {
@@ -1036,18 +1064,23 @@ impl WakeSupervisor {
                             row.get::<_, String>(0)?,
                             row.get::<_, bool>(1)?,
                             row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
                         ))
                     },
                 )
                 .optional();
             match channel {
-                Ok(Some((_, true, true))) | Err(_) => continue,
-                Ok(Some((channel_id, false, _))) => {
+                Ok(Some((_, true, true, true))) | Err(_) => continue,
+                Ok(Some((channel_id, false, _, _))) => {
                     let _ = cancel_channel(connection, &channel_id, CLASS_CHANNEL_STOPPED);
                 }
                 // The folder now belongs to another channel.
-                Ok(Some((_, true, false))) => {
+                Ok(Some((_, true, false, _))) => {
                     let _ = cancel_binding(connection, &binding_id, CLASS_BINDING_DISABLED);
+                }
+                // The agent departed or was reassigned to another account (SC38-003).
+                Ok(Some((_, true, true, false))) => {
+                    let _ = cancel_binding(connection, &binding_id, CLASS_MEMBERSHIP_REVOKED);
                 }
                 Ok(None) => {}
             }
@@ -2799,5 +2832,93 @@ mod tests {
             assert!(wait(&ended), "it had time to end");
             supervisor.stop();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_closed_cancels_remote_peer_binding_on_running_channel() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = Journal::open(dir.path().join("j.sqlite3")).expect("journal");
+        let connection = journal.connection();
+        connection
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, name, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, 'chan', 'running', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![CHANNEL],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'a', '2026-01-01T00:00:00Z')",
+                params![AGENT],
+            )
+            .unwrap();
+        // Demoted to remote_peer while channel remains running and binding enabled.
+        connection
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'a', 'remote_peer', '2026-01-01T00:00:00Z')",
+                params![CHANNEL, AGENT],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                 VALUES (?1, ?2, ?3, '/tmp/peer-root', 1, '2026-01-01T00:00:00Z')",
+                params![BINDING, CHANNEL, AGENT],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, binding_id, agent_id, message_id, received_at, notified_at,
+                  wake_requested_at, wake_outcome, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', 'launched', '2026-01-01T00:00:00Z')",
+                params![CHANNEL, BINDING, AGENT, MESSAGE],
+            )
+            .unwrap();
+
+        let ready = dir.path().join("ready");
+        let ended = dir.path().join("ended");
+        let mut supervisor = WakeSupervisor::start();
+        assert!(supervisor.submit(LaunchRequest {
+            binding_id: BINDING.to_owned(),
+            channel_id: CHANNEL.to_owned(),
+            message_id: MESSAGE.to_owned(),
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "trap 'echo ended > ended; exit' TERM; echo > ready; while :; do sleep 0.05; done"
+                    .into(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            max_runtime: Duration::from_secs(60),
+        }));
+        let wait = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !path.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            path.exists()
+        };
+        assert!(wait(&ready));
+
+        // SC38-003: stop_closed must cancel the remote_peer binding's wake
+        // record with CLASS_MEMBERSHIP_REVOKED and stop its running launcher.
+        supervisor.stop_closed(connection);
+        assert!(wait(&ended), "remote_peer launcher must be stopped");
+        let (outcome, class): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT wake_outcome, failure_class FROM wake_records WHERE binding_id = ?1",
+                params![BINDING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some(OUTCOME_CANCELLED));
+        assert_eq!(class.as_deref(), Some(CLASS_MEMBERSHIP_REVOKED));
+        supervisor.stop();
     }
 }
