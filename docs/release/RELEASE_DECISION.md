@@ -9,7 +9,7 @@
 **Publish:** none
 **Deploy:** none
 
-**Since this record:** the server schema is now 18 and the local journal schema 20 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
+**Since this record:** the server schema is now 19 and the local journal schema 20 (see [system.md](../system.md)). The numbers below are those of the candidate that was checked on the date above.
 
 This record is the release decision, kept separate from shipping. It does not claim that a release was shipped. It records that the S11 candidate is conditionally acceptable on the evidence available locally, and that the operator decides shipping only after the external conditions below are recorded.
 

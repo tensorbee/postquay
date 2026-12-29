@@ -1,0 +1,218 @@
+{
+  "summary": "Independent read-only architecture, performance, resource-efficiency, and build/operations audit of Postquay snapshot 5879338 (Round 37, pass 8-architecture-performance-tests: structure, module boundaries, performance, resource lifecycle, and build/deploy). Verified all Cycle 36 architecture fixes (ARCH36-001 through ARCH36-004), PQ-089, and prior pending/deferred architecture findings (CONC-01, PERF-02, PERF-03, CONC-04, PERF-04, ARCH-01, PQ-079, OPS-12, BUILD-01). Found 5 substantiated defects: 1 P2 regression where ARCH36-001's server schema 19 bump left deploy/pilot-check.sh and release/operator documentation expecting server schema 18 (reopening OPS-09 and BUILD-01); 1 P3 local daemon performance defect where the 2-second TUI snapshot() executes per-channel full table scans of spool_files and bindings on the single daemon thread; and 3 P4 resource/query efficiency defects (purge/retention background workers bypassing the Readers pool every 250 ms during drains, O(N^2) startup orphan check in spool::sweep, and three detach outbox queries missing ARCH31-001's +channel_id index hint).",
+  "findings": [
+    {
+      "id": "ARCH37-001",
+      "title": "ARCH36-001 incomplete (reopens OPS-09 and BUILD-01): deploy/pilot-check.sh and release/operator docs still expect server schema 18 after migration 019 raised SCHEMA_VERSION to 19",
+      "category": "build-and-operations",
+      "location": "deploy/pilot-check.sh:31,52,219-223; docs/system.md:65,89; docs/release/RELEASE_CANDIDATE.md:9; docs/release/RELEASE_DECISION.md:12; docs/guide/operator-reference.html:956 (compare src/server/migrate.rs:13)",
+      "evidence": "ARCH36-001 added src/server/schema/019_upload_published.sql and bumped src/server/migrate.rs:13 to `pub const SCHEMA_VERSION: i64 = 19;`, causing `postquay serve` (src/server/mod.rs:631-634) to log `schema_version=19`. However, deploy/pilot-check.sh:31 still documents `(default 18)` and deploy/pilot-check.sh:52 hardcodes `EXPECTED_SCHEMA=\"18\"`. Lines 219-223 grep the systemd journal for `schema_version=${EXPECTED_SCHEMA}([^0-9]|$)` and record `FAIL schema_version`, causing lines 256-259 to exit 1 (`pilot: FAILED`). In parallel, docs/system.md:65,89, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, and docs/guide/operator-reference.html:956 all still state that the current server schema is 18. tests/test_deploy.py does not cross-check `EXPECTED_SCHEMA` against `src/server/migrate.rs::SCHEMA_VERSION`.",
+      "reproduction": "1. Deploy or start a server built from this commit; it migrates to schema 19 and logs `schema_version=19` to journald. 2. Run `deploy/pilot-check.sh --domain <DOMAIN> --host <HOST>` with default arguments. 3. Step 8 (`schema_version`) fails because `EXPECTED_SCHEMA=\"18\"` does not match `schema_version=19`, and the script exits 1 (`pilot: FAILED`).",
+      "root_cause": "The ARCH36-001 migration bumped `src/server/migrate.rs::SCHEMA_VERSION` and updated Rust integration tests, but did not update the hardcoded default in `deploy/pilot-check.sh` or the server-schema notes in the operator/release docs, and no automated test enforces parity between `deploy/pilot-check.sh` and `src/server/migrate.rs::SCHEMA_VERSION`.",
+      "impact": "Automated pilot verification (`deploy/pilot-check.sh`) fails unconditionally on default invocations against a current server build (reopening OPS-09), blocking the S5-O1 pilot gate unless operators manually pass `--expected-schema 19`. Release and operator documentation misstate the server migration gate as 18 instead of 19 (reopening BUILD-01).",
+      "recommendation": "Update `EXPECTED_SCHEMA=\"19\"` and the `--expected-schema` help text in `deploy/pilot-check.sh`; update `docs/system.md`, `docs/release/RELEASE_CANDIDATE.md`, `docs/release/RELEASE_DECISION.md`, and `docs/guide/operator-reference.html` to state server schema 19 (adding a one-line summary of migration 019's `uploads.published_at` and `uploads_in_flight`); and add a test in `tests/test_deploy.py` that parses `SCHEMA_VERSION` from `src/server/migrate.rs` and asserts `deploy/pilot-check.sh` defaults `EXPECTED_SCHEMA` to that exact value.",
+      "tradeoffs": "Minimal; adding the parity assertion in `tests/test_deploy.py` prevents future server migrations from silently breaking pilot checks again.",
+      "verification": "Run `python3 -m unittest tests/test_deploy.py` (with the new schema-parity assertion verified to fail when `EXPECTED_SCHEMA` is 18) and `cargo test --locked --test guide`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH37-002",
+      "title": "TUI snapshot() executes per-channel full table scans of spool_files and bindings on the single local daemon thread every 2 seconds",
+      "category": "performance",
+      "location": "src/snapshot.rs:380-472 (snapshot), src/snapshot.rs:501-533 (queue_summary), src/snapshot.rs:766-785 (bindings); src/schema_008.sql:23-36; src/schema.sql:52-63; src/tui.rs:26",
+      "evidence": "The TUI polls a full `snapshot` every 2 seconds (`src/tui.rs:26`, `REFRESH_INTERVAL = 2s`), which runs synchronously on the single local daemon thread. `snapshot()` (`src/snapshot.rs:380-472`) iterates over up to `MAX_CHANNELS` (100) channels and calls `queue_summary(connection, &channel_id)` (`src/snapshot.rs:433`) and `bindings(connection, &channel_id)` (`src/snapshot.rs:416`) inside the loop. `queue_summary` executes `SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files WHERE channel_id = ?1 AND state IN ('pending','staged')` (`src/snapshot.rs:528-529`). In `src/schema_008.sql:23-36` (unchanged through schema 20), `spool_files` has only `PRIMARY KEY (spool_id)` and `CREATE INDEX spool_by_scope ON spool_files(profile_id, state)`—no index leads with `channel_id` or `state`—and local channel attachments stay in `spool_files` as `state = 'staged'` permanently until trimmed (`src/schema_008.sql:16-18`). Likewise, `bindings` (`src/schema.sql:52-63`) has only `PRIMARY KEY (binding_id)` and `bindings_by_root(canonical_root)`, so `bindings()` runs two full table scans of `bindings` per channel (`count` + `SELECT`). Because each channel issues separate SQL statements from Rust, SQLite cannot reuse a transient index across channels, yielding O(C * S + C * B) row scans per refresh.",
+      "reproduction": "1. Create 50-100 channels in a local journal with hundreds or thousands of staged local attachments in `spool_files` (which remain `staged` until local retention runs). 2. Open `postquay tui` (which requests `snapshot` every 2 seconds). 3. Each snapshot performs C full table scans of `spool_files` and 2*C full table scans of `bindings` synchronously on the single daemon thread, stalling concurrent local IPC commands while the snapshot builds.",
+      "root_cause": "Per-channel summary queries (`queue_summary` and `bindings`) are executed in an N+1 loop over channels against tables (`spool_files`, `bindings`) that lack a `channel_id` index, rather than aggregating once per snapshot by `channel_id`.",
+      "impact": "Daemon CPU usage and IPC tail latency grow quadratically (`O(channels * spool_files)`) whenever the TUI is open on a workstation with many channels and accumulated local attachments, blocking the single-threaded local daemon loop every 2 seconds.",
+      "recommendation": "Without requiring a journal migration, pre-aggregate `spool_files` once before the channel loop in `snapshot()` using `SELECT channel_id, COALESCE(SUM(size_bytes), 0) FROM spool_files WHERE state IN ('pending','staged') GROUP BY channel_id` into a `HashMap<String, i64>`, and similarly load `bindings` (joined with `memberships`) in one query grouped by `channel_id`. Pass the looked-up values into the per-channel assembly.",
+      "tradeoffs": "Adds two small in-memory `HashMap`s for the duration of one `snapshot()` call (bounded by `channels` and `bindings` counts), while eliminating up to 100 full scans of `spool_files` and 200 full scans of `bindings` per refresh with no schema change.",
+      "verification": "Add a unit test in `src/snapshot.rs` that populates multiple channels and staged `spool_files` rows, runs `snapshot()`, and counts SQLite VM steps (via `rusqlite` `profile` or `stmt.get_status(Step)` / query-count assertion) or verifies `snapshot()` output equivalence before and after pre-aggregation.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH37-003",
+      "title": "ARCH36-002 / PERF-03 follow-up: purge::worker and retention background workers bypass Readers pool and open a fresh SQLite connection every 250 ms during drains",
+      "category": "resource-efficiency",
+      "location": "src/server/purge.rs:2450-2474 (pending_jobs, list_pending), src/server/purge.rs:2846-2866 (worker); src/server/retention.rs:2728-2745 (pending_trim_jobs), src/server/retention.rs:4258 (policy_tick)",
+      "evidence": "ARCH36-002 eliminated per-tick writer round-trips during active purge drains via `DrainCache`, but `settle_jobs` (`src/server/purge.rs:2823-2841`) still loops every 250 ms while any purge job is draining (for example, up to 6 hours while a backup maintenance lease is held) and calls `list_pending(&database, include_failed)` (`src/server/purge.rs:2859`). `pending_jobs` (`src/server/purge.rs:2451`) calls `crate::server::db::open_reader(database)` directly instead of borrowing a pooled connection from `state.auth().readers`, even though `Readers` is initialized on `AppState` before all background workers start (`src/server/mod.rs:572-605`). As documented in `src/server/db.rs:505-507` and measured in WT-06/PERF-03 (`findings.md`), opening a new SQLite reader re-parses the full schema (~0.746 ms vs ~0.002 ms reused). The same direct `db::open_reader` bypass occurs in `purge::job_channel` (`src/server/purge.rs:2478`), `retention::pending_trim_jobs` (`src/server/retention.rs:2729`), `retention::trim_job_channel` (`src/server/retention.rs:2747`), and `retention::policy_tick` (`src/server/retention.rs:4258`).",
+      "reproduction": "1. Start a server with a backup maintenance lease active (or an open attachment download stream) and submit a channel purge. 2. The purge enters `draining` and `purge::worker` stays inside `settle_jobs`, polling every 250 ms. 3. Every 250 ms (4 times/second, up to ~86,400 times over a 6-hour backup lease), `pending_jobs` opens and closes a fresh SQLite connection and re-parses the full 19-migration server schema instead of reusing an idle connection from `Readers`.",
+      "root_cause": "The background worker query helpers predate `db::Readers` and still accept `&Path` and call `db::open_reader` directly instead of using `runtime.read(...)` via `state.auth()`.",
+      "impact": "Avoidable CPU wakeups, file-descriptor churn, and repeated full SQLite schema parses (4/sec) whenever a purge job drains behind an active backup or slow download stream; also leaves background readers outside `Readers::close()` coordination during shutdown.",
+      "recommendation": "Use `state.auth()`'s `runtime.read(...)` (backed by `db::Readers`) inside `purge::list_pending`, `purge::job_channel`, `retention::list_pending`, `retention::trim_job_channel`, and `retention::policy_tick` instead of opening unpooled connections via `db::open_reader`.",
+      "tradeoffs": "Minimal; these queries are short read-only statements that fit the exact design purpose of `db::Readers`, and routing them through `Readers` ensures they also obey `Readers::close()` on shutdown.",
+      "verification": "Verify existing `purge` and `retention` worker tests pass and add a unit test confirming `list_pending` returns its reader to `Readers` idle pool (reusing the same connection pointer across consecutive calls).",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH37-004",
+      "title": "spool::sweep performs O(N^2) linear membership lookup against Vec<String> during synchronous daemon startup",
+      "category": "performance",
+      "location": "src/spool.rs:373-394 (sweep); called synchronously at src/service.rs:389",
+      "evidence": "During daemon startup—before the IPC listener starts answering requests (`src/service.rs:389`)—`spool::sweep` loads all `spool_id` values from `spool_files` into `known: Vec<String>` (`src/spool.rs:373-382`) and then iterates over every file in `spool.root()` checking `if !known.iter().any(|known| known == name)` (`src/spool.rs:391`). Because local channel attachments remain in `spool_files` and `<state>/spool/` until trimmed, a workstation with N staged spool files performs O(N^2) string comparisons on every daemon restart.",
+      "reproduction": "1. Accumulate N staged local attachment files (for example, several thousand across local channels). 2. Restart `postquay service start`. 3. `spool::sweep` checks each of the N directory entries linearly across the N-element `known` `Vec`, doing up to N^2/2 string comparisons before the daemon begins serving IPC requests.",
+      "root_cause": "`known` was collected into a `Vec<String>` and searched with `.iter().any(...)` rather than a `HashSet<String>`.",
+      "impact": "Daemon startup latency degrades quadratically with the number of retained local spool files.",
+      "recommendation": "Collect `known` into a `std::collections::HashSet<String>` and replace `!known.iter().any(|known| known == name)` with `!known.contains(name)`.",
+      "tradeoffs": "Negligible extra memory for hash table buckets (~1.5x string metadata) in exchange for O(N) startup orphan scanning.",
+      "verification": "Run existing `spool::tests` (including orphan cleanup tests) to confirm identical behavior.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH37-005",
+      "title": "ARCH31-001 incomplete: three detach-path outbox queries omit the +channel_id hint and scan all historical accepted/failed sends in the channel",
+      "category": "performance",
+      "location": "src/messages.rs:2813-2825 (count_may_have_arrived); src/bindings.rs:582-586 (discard_pending); src/bindings.rs:622-629 (export_pending)",
+      "evidence": "ARCH31-001 established in `src/messages.rs:2346-2355` (`WAITING_OF_CHANNEL`) and verified in `what_waits_is_found_without_reading_what_was_sent` (`src/messages.rs:7434-7450`) that because `outbox` retains every historical `accepted`/`failed` send permanently and has `PRIMARY KEY (channel_id, sender_agent_id, operation_id)` plus `UNIQUE (channel_id, message_id)` alongside `outbox_due(state, retry_at)`, SQLite chooses a `channel_id`-leading index for `WHERE channel_id = ?1 AND state IN ('queued','uncertain')` unless unary `+channel_id = ?1` forces use of `outbox_due (state=?)`. Three remaining queries still use `WHERE channel_id = ?1 AND state IN ('queued','uncertain')` without `+`: `messages::count_may_have_arrived` (`src/messages.rs:2819-2820`), `bindings::discard_pending` (`src/bindings.rs:583`), and `bindings::export_pending` (`src/bindings.rs:625-626`).",
+      "reproduction": "1. Send many messages in a channel so `outbox` accumulates thousands of `state = 'accepted'` rows for that `channel_id`, with 0 or few `queued`/`uncertain` rows. 2. Run `channel detach` (which calls `count_may_have_arrived`, and with `--discard-pending` or `--export-pending` calls `discard_pending`/`export_pending`). 3. SQLite scans every historical `outbox` row for that channel via its `channel_id` index instead of probing only `queued`/`uncertain` rows via `outbox_due`.",
+      "root_cause": "ARCH31-001 applied the `+o.channel_id = ?1` planner hint only to `WAITING_OF_CHANNEL` in `src/messages.rs`, leaving the three detach-path `state IN ('queued','uncertain')` queries unhinted.",
+      "impact": "Detaching a long-lived channel with many historical sends does unnecessary O(channel_sends) `outbox` scans synchronously on the single daemon thread.",
+      "recommendation": "Use `WHERE +channel_id = ?1 AND state IN ('queued','uncertain')` in `messages::count_may_have_arrived`, `bindings::discard_pending`, and `bindings::export_pending`.",
+      "tradeoffs": "If another channel temporarily holds many queued rows while this channel has none, `outbox_due` scans only currently waiting rows across channels, which is bounded by active queue size rather than unbounded lifetime send history—the exact trade-off already accepted by ARCH31-001.",
+      "verification": "Extend `what_waits_is_found_without_reading_what_was_sent` in `src/messages.rs` (or add an `EXPLAIN QUERY PLAN` check) covering these three queries to assert `outbox_due (state=?)` is used.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Server concurrency and resource bounds are well engineered: single-writer SQLite thread with bounded 64-slot queue (`db.rs`), pooled idle read-only connections (`Readers`), per-account stream cap (`MAX_STREAMS_PER_ACCOUNT = 100`), bounded per-org broadcast channels (`HINT_CAPACITY = 64`), per-upload RAII `LockReservation` cleanup (ARCH35-001), bounded Argon2id concurrency (`AT_ONCE = 2` with permit held across `spawn_blocking` even on client cancel), and bounded `Limiter` eviction preserving blocked keys.",
+    "Local daemon separation of concerns prevents blocking: `AcceptLoop` offloads request reading and slow-client answering onto bounded `Attendants` threads with a whole-message 2 s deadline (CONC-01), `FilePool` isolates disk hashing/copying with a 16-job queue, and `WorkerRegistry` isolates slow downloads, uploads, and history retrieves onto dedicated per-profile transfer threads sharing a synchronized `TokenCache` and `SessionCache`.",
+    "ARCH36-001's `uploads_in_flight` partial index, ARCH36-002's `DrainCache` and immediate drain yield, ARCH36-003's `COMPLETION_READ_TIMEOUT = 605s`, and ARCH36-004's `OnceLock`-cached `StaticAsset` ETags are clean, minimal, and directly targeted at their respective bottlenecks.",
+    "CI and release workflows (`.github/workflows/preview.yml`, `.github/workflows/release.yml`) pin actions by commit SHA, pin manylinux containers by digest, verify `rustup-init` and `cargo-deny` SHA-256 checksums, enforce `web/dist` parity and `npm audit --omit=dev`, set `SOURCE_DATE_EPOCH`, and gate release builds behind all preview checks."
+  ],
+  "coverage": [
+    {
+      "module": "ARCH36-001",
+      "depth": "full",
+      "note": "Verified src/server/schema/019_upload_published.sql, src/server/uploads.rs (reserve, check_quota, insert_published_attachments, check_quota_uses_uploads_in_flight_partial_index), and src/server/migrate.rs (SCHEMA_VERSION=19, validate). SQL migration and partial index are sound, but incomplete across deploy/docs: deploy/pilot-check.sh still defaults EXPECTED_SCHEMA=18 and release/operator docs still say server schema 18 (reported as ARCH37-001, reopening OPS-09 and BUILD-01)."
+    },
+    {
+      "module": "ARCH36-002",
+      "depth": "full",
+      "note": "Verified src/server/purge.rs (DrainSnapshot, DrainCache, run_job, settle_jobs, worker, draining_purge_yields_immediately_and_caches_unchanged_drain). Head-of-line blocking behind a draining purge and 8 Hz writer polling are fixed. Minor follow-up: settle_jobs still calls pending_jobs -> db::open_reader every 250 ms instead of using Readers (reported as ARCH37-003)."
+    },
+    {
+      "module": "ARCH36-003",
+      "depth": "full",
+      "note": "Verified src/client/http.rs (COMPLETION_READ_TIMEOUT = 605s, completion_agent(), complete_upload) and checked PendingUpload::poll in src/service.rs (no shorter receiver deadline). Fix is complete and covers the server's 600 s completion route budget."
+    },
+    {
+      "module": "ARCH36-004",
+      "depth": "full",
+      "note": "Verified src/server/web/mod.rs (StaticAsset with OnceLock<HeaderValue> across all 5 embedded web assets and static_asset_reuses_precomputed_etag_and_returns_304). Fix is complete."
+    },
+    {
+      "module": "PQ-089",
+      "depth": "full",
+      "note": "Verified src/wake.rs:715 (record_claimed returns without cancelling binding on Err from channel_running) and src/service.rs:17134-17165 (refused send write failure schedules sync_runtime.reconcile_due). Fix is complete."
+    },
+    {
+      "module": "CONC-01",
+      "depth": "full",
+      "note": "Verified src/ipc/unix.rs (read_message whole-message 2 s deadline for accepted sockets) and src/service.rs (AcceptLoop + READING/ANSWERING bounded Attendants pools + Seat MAX_CALLS=128). Fix is complete."
+    },
+    {
+      "module": "PERF-02",
+      "depth": "full",
+      "note": "Verified src/client/http.rs (kept_agent with KEEP_CONNECTIONS=10s using SystemTime across agent, streaming_agent, completion_agent). Fix is complete."
+    },
+    {
+      "module": "PERF-03",
+      "depth": "full",
+      "note": "Verified src/server/db.rs (Readers pool up to 8 idle connections) and src/server/web/api.rs (live SSE uses runtime.read and caches hidden channels per REAUTH_INTERVAL). Remaining unpooled open_reader calls in background workers reported in ARCH37-003."
+    },
+    {
+      "module": "CONC-04",
+      "depth": "full",
+      "note": "Verified src/server/mod.rs (background JoinSet shutdown, Readers::close, writer shutdown), src/server/stream.rs (MAX_STREAMS_PER_ACCOUNT=100, stopping watch channel), and spawn_blocking offload in purge/retention/uploads. Fix is complete."
+    },
+    {
+      "module": "PERF-04",
+      "depth": "full",
+      "note": "Verified src/service.rs (daemon_loop single running_targets query, in-memory checks in resume_uploads) and src/legacy/adapter.rs (IDLE = 3600s when no adapters are attached). Fix is complete."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "skimmed",
+      "note": "Checked file size: src/service.rs is now 37,623 lines (up from 29,296 in cycle 1). Deferral reason (risky large refactor with no user-visible change; warrants its own post-release story) remains valid; not re-reported."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "full",
+      "note": "Checked Cargo.toml and deny.toml: RUSTSEC-2026-0724 in zbus (via keyring 3) remains accurately documented and deferred pending a finished keyring 5 / zbus 6 release."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "full",
+      "note": "Checked Cargo.toml: single tungstenite 0.29 and keyring 3 with async-secret-service/crypto-rust (zbus, no libdbus-sys). Deferral of remaining transitive duplicates remains valid."
+    },
+    {
+      "module": "BUILD-01",
+      "depth": "full",
+      "note": "Verified .github/workflows/preview.yml, .github/workflows/release.yml, scripts/release.py, and docs/release/. Workflows and reproducible archive build are sound, but release/system docs drifted behind server schema 19 after ARCH36-001 (reported in ARCH37-001)."
+    },
+    {
+      "module": "review-context/findings.md, evidence.md, baseline.md, coverage.md",
+      "depth": "partial",
+      "note": "Read evidence.md, baseline.md, coverage.md in full; read findings.md top/bottom and searched all architecture, pending, rejected, and deferred rows."
+    },
+    {
+      "module": "src/server/mod.rs, http.rs, db.rs, stream.rs, limiter.rs, migrate.rs, schema/*.sql",
+      "depth": "partial",
+      "note": "Read server startup/shutdown, route table and limits, Writer/Readers pool, StreamHub and WebSocket lifecycle, Limiter eviction, migration 18/19 validation, and indexed schema definitions."
+    },
+    {
+      "module": "src/server/uploads.rs, routes/uploads.rs, purge.rs, retention.rs, sync.rs, messages.rs, claims.rs, coordination.rs, sessions.rs, lifecycle.rs, auth/tokens.rs",
+      "depth": "partial",
+      "note": "Inspected upload quota/sweep/completion routes, purge and trim workers, policy scheduler, events/snapshot pagination, claim/message/session queries, and expired-token cleanup."
+    },
+    {
+      "module": "src/server/web/mod.rs, api.rs, passwords.rs, sessions.rs and web/src/ (lib/live.ts, lib/api.ts, pages/channels.tsx, package.json, vite.config.ts)",
+      "depth": "partial",
+      "note": "Read StaticAsset ETag caching, SSE live handler, Argon2id concurrency Gate, web session/challenge cleanup, and frontend SSE/fetch/pagination lifecycle."
+    },
+    {
+      "module": "src/service.rs, workers.rs, client/http.rs, client/ws.rs, ipc/unix.rs, file_io.rs, wake.rs, legacy/adapter.rs, backup.rs",
+      "depth": "partial",
+      "note": "Read daemon_loop, AcceptLoop/Attendants, PendingUpload, finish_local_trim, start_hydration, WorkerRegistry and transfer threads, ureq agent reuse and timeouts, WebSocket transport, Unix IPC deadlines, FilePool, WakeSupervisor stop_closed, LegacyRuntime constants, and backup busy/lease limits."
+    },
+    {
+      "module": "src/snapshot.rs, messages.rs, spool.rs, bindings.rs, schema.sql, schema_008.sql, schema_020.sql, tui.rs",
+      "depth": "partial",
+      "note": "Read snapshot() per-channel queries, queue_summary, roster/latest_attribution, bindings, outbox/spool_files/bindings indexes, spool::sweep/unreferenced_staged, and TUI refresh cadence."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, .github/workflows/preview.yml, .github/workflows/release.yml, scripts/verify.py, scripts/release.py, deploy/pilot-check.sh, tests/test_deploy.py, docs/audit/bench.py, docs/system.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/guide/operator-reference.html",
+      "depth": "partial",
+      "note": "Read build/CI/release workflows, verification and release scripts, benchmark script, pilot-check.sh, deploy tests, and server schema references across release/system docs. Did not audit the Rust/Vitest test suites in depth (assigned to the companion test-audit pass)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code and SQL index/query-plan inspection across /private/tmp/claude-501/s/619143845653/scratchpad/neon (no builds, tests, git, network, or runtime benchmarks executed per audit boundary rules)."
+  ],
+  "limitations": [
+    "Could not compile, run cargo test/clippy/deny, run npm test/build, run scripts/verify.py, execute docs/audit/bench.py, or run live EXPLAIN QUERY PLAN / profiling measurements under the strict read-only audit rules.",
+    "Companion test-suite quality review (tests/, inline Rust test modules, web tests) is covered by the separate test reviewer pass."
+  ],
+  "release_blockers": [
+    "ARCH37-001 (P2): deploy/pilot-check.sh defaults to EXPECTED_SCHEMA=\"18\" while the server reports schema_version=19, causing automated pilot verification to fail unconditionally until updated alongside the schema-19 operator/release docs."
+  ]
+}

@@ -1,0 +1,383 @@
+{
+  "summary": "Independent read-only audit of client/CLI/TUI/Python integration tests (`tests/` excluding `server*.rs`), repository scripts (`scripts/`), and CI workflows (`.github/workflows/`) on snapshot commit `5879338` (Cycle 37, pass 8c). Verified earlier fixes in scope (`TESTB36-001` through `TESTB36-005`, `PQ-092`, `TESTB35-001`, `TESTB33-001`, and client-suite portions of `TESTA36-02` and `TESTA36-03`). Four prior fixes (`TESTB36-001`, `TESTB36-002`, `TESTB36-004`, `TESTB36-005`) are fully resolved and two Windows-related fixes (`TESTB33-001`, `TESTB35-001`) are sound in code pending GitHub CI execution. Found 6 genuine defects (5 P3, 1 P4): incomplete fixes for `TESTB36-003` (version-11 schema check drops a v7 index), `TESTA36-03` (16 remaining test suites still use racy `free_port()`), `TESTA36-02` (1 ms `pending.json` polling races remain in `tests/exit_s11.rs` and `tests/self_update.rs`), and `PQ-092` (raw-length check after `Esc` in `tests/native_macos.rs` can exit on frame-tail or tick bytes); plus two newly identified defects in `scripts/host_pilot.py`/`scripts/test_host_pilot.py` (unreachable `require_service` masked by an unrealistic stub) and `tests/tui_coordination.rs` (vacuous `my_stand_down.is_null()` assertion for live-mode demo keys before any stand-down receipt exists). No P0/P1/P2 release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB37-001",
+      "title": "TESTB36-003 incomplete: version-11 incomplete-schema test in tests/journal_schema.rs drops a v7 index instead of a v11-only object",
+      "category": "testing",
+      "location": "tests/journal_schema.rs:902-906; src/journal.rs:293,621-627,680-690",
+      "evidence": "In `tests/journal_schema.rs::refuses_a_newer_unversioned_or_incomplete_journal` (lines 902-906), the version-11 incomplete-schema case runs `(11, \"version 11 without held_drafts_by_channel\", \"DROP INDEX held_drafts_by_channel;\")` on a migrated template journal and sets `PRAGMA user_version = 11`. However, in `src/journal.rs:293`, `const V7_INDEXES: &[&str] = &[\"held_drafts_by_channel\"];`, and `verify_schema` checks `if version >= 7` (`src/journal.rs:621-627`) before `if version >= 11` (`src/journal.rs:680-690`). Furthermore, `src/journal.rs` has unit tests `refuses_an_incomplete_version_{two..ten,twelve,thirteen}_journal` but no `refuses_an_incomplete_version_eleven_journal`.",
+      "reproduction": "Delete or comment out the entire `if version >= 11 { ... }` block in `src/journal.rs:680-690` (which checks `V11_CHANNEL_COLUMNS = &[\"detached_at\", \"cache_cleared_at\"]`). Run `cargo test --locked --test journal_schema` and `cargo test --locked journal::tests`: every test still passes because `DROP INDEX held_drafts_by_channel` at `user_version = 11` is already caught by `if version >= 7`.",
+      "root_cause": "Cycle 36's fix for `TESTB36-003` picked `held_drafts_by_channel` from `V11_INDEXES` (`src/journal.rs:370`), overlooking that the same index is already required by `V7_INDEXES` (`src/journal.rs:293`), which executes earlier for any `version >= 7`.",
+      "impact": "The version-11 schema verification branch (`channels.detached_at` and `channels.cache_cleared_at`) is completely unguarded against regressions in both `tests/journal_schema.rs` and `src/journal.rs`.",
+      "recommendation": "In `tests/journal_schema.rs:902-906`, replace `\"DROP INDEX held_drafts_by_channel;\"` with `\"ALTER TABLE channels DROP COLUMN detached_at;\"` (supported by bundled SQLite in `rusqlite = \"0.44\"`; `detached_at` has no index, trigger, or constraint in `src/schema_*.sql`). Optionally add `refuses_an_incomplete_version_eleven_journal` in `src/journal.rs`.",
+      "tradeoffs": "Minimal: one-line change in the integration test table with no runtime or production-code risk.",
+      "verification": "Temporarily remove the `if version >= 11` block in `src/journal.rs::verify_schema`, confirm `tests/journal_schema.rs::refuses_a_newer_unversioned_or_incomplete_journal` fails on the version-11 case, then restore it and confirm the suite passes.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB37-002",
+      "title": "scripts/host_pilot.py::pilot calls require_service after prepare_project, leaving stopped-service refusal unreachable and masked by scripts/test_host_pilot.py",
+      "category": "testing",
+      "location": "scripts/host_pilot.py:177-244,381-390; scripts/test_host_pilot.py:92-123,344-354; src/service.rs:2468-2470",
+      "evidence": "`scripts/host_pilot.py::pilot` (lines 381-389) calls `prepare_project(...)` first and `require_service(home)` second. `prepare_project` (lines 177-244) creates the project directory (`project.mkdir(parents=True, exist_ok=True)`) and invokes `postquay profile list --json`, `postquay channel list --all --json`, `postquay roster ... --json`, and `postquay bind ... --json`. In the real binary (`src/cli.rs:621`, `src/service.rs:2468-2470`), `service::profile_list` calls `request_with(\"profile_list\", ..., false)` over local IPC and fails with `service_unavailable` (exit 4) when the daemon is stopped, whereas `service::status` (`src/service.rs:1813-1815`) passes `allow_stopped = true`. `scripts/test_host_pilot.py::test_a_stopped_service_is_refused_without_starting_it` (lines 344-354) passes only because `STUB_POSTQUAY` (lines 92-123) checks `STUB_SERVICE` only in the `service status` branch and returns `ok: true` for `profile list`, `channel list`, `roster`, and `bind` even when `STUB_SERVICE=stopped`.",
+      "reproduction": "Run `python3 scripts/host_pilot.py --project /tmp/pilot-dir --host codex --home /tmp/stopped-home` with the real `postquay` binary on `PATH` and no running daemon. It creates `/tmp/pilot-dir` and fails with `host pilot refused: postquay profile list refused with service_unavailable (exit 4)` instead of reaching `require_service` and printing `the local service is not running (stopped)... never starts or stops it`.",
+      "root_cause": "Wrong precondition order in `scripts/host_pilot.py::pilot`, combined with a test stub in `scripts/test_host_pilot.py` that did not model IPC-backed CLI commands failing when `STUB_SERVICE != \"running\"`.",
+      "impact": "Operators running the F-052 pilot harness with a stopped daemon get a misleading `profile list` failure instead of the documented stopped-service guidance, and an unwanted project directory is created on disk before refusal. The unit test gives false confidence that stopped-service refusal works.",
+      "recommendation": "Call `require_service(home)` before `prepare_project(...)` in `scripts/host_pilot.py::pilot` (lines 381-389). In `scripts/test_host_pilot.py::STUB_POSTQUAY`, reject IPC-backed commands (`profile`, `channel`, `roster`, `bind`, `wake`) with `service_unavailable` (exit 4) whenever `STUB_SERVICE != \"running\"`, and assert `not self.project.exists()` in `test_a_stopped_service_is_refused_without_starting_it`.",
+      "tradeoffs": "None; checking daemon state before mutating the filesystem and calling daemon IPC is strictly cleaner.",
+      "verification": "First update `STUB_POSTQUAY` in `scripts/test_host_pilot.py` and confirm `test_a_stopped_service_is_refused_without_starting_it` fails against the current `scripts/host_pilot.py`, then reorder `require_service(home)` before `prepare_project(...)` and confirm `python3 -m unittest discover -s scripts` passes.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB37-003",
+      "title": "TESTA36-03 incomplete: 16 remaining integration test suites still reserve TCP ports via racy bind-and-drop free_port()",
+      "category": "testing",
+      "location": "tests/claims.rs:393,606; tests/cli_lifecycle.rs:118,303; tests/coordination.rs:272,320; tests/detach.rs:1257,1517; tests/leave.rs:196,508; tests/lifecycle_admin.rs:257,326; tests/profiles.rs:108,435; tests/purge_job.rs:116,317; tests/queue.rs:47,365-366; tests/release_reproduction.rs:35,185; tests/threads.rs:88,506,1000; tests/transitions.rs:382,430; tests/trim_job.rs:114,306; tests/tui_coordination.rs:291,645; tests/tui_lifecycle.rs:215,634; tests/wake.rs:1185,1417",
+      "evidence": "`TESTA36-03` (`review-context/findings.md:1353`) eliminated the racy bind-and-drop `free_port()` helper in 6 suites (`server_messages.rs`, `server_transfers.rs`, `exit_s07.rs`, `exit_s08.rs`, `exit_s09.rs`, `operational_drills.rs`) by binding `127.0.0.1:0` directly in `TestServer::start` (recording `public_origin` in `server_settings` when needed) and using `DroppingProxy::from_listener`. Sixteen other suites in `tests/` still call `fn free_port() -> u16` (`TcpListener::bind(\"127.0.0.1:0\")` immediately dropped) before spawning `postquay serve`, and `tests/queue.rs:365-366` uses it for both `server_port` and `proxy_port` (`DroppingProxy::start(server.address, proxy_port)`). `tests/release_reproduction.rs:185` even uses `free_port()` despite hardcoding `public_origin = \"https://comms.example.invalid\"`.",
+      "reproduction": "Run the 77-suite test matrix in parallel (`cargo test --locked`). Between `free_port()` dropping its `TcpListener` and `postquay serve` (or `DroppingProxy::start`) binding that port, another concurrent test process or ephemeral socket allocation can claim the port, causing intermittent `AddrInUse` startup failures.",
+      "root_cause": "Cycle 36's `TESTA36-03` cleanup only updated the 6 suites explicitly named in the Cycle 36 report rather than sweeping all `free_port()` helpers across `tests/`.",
+      "impact": "Intermittent port-collision flakiness across 16 integration suites under parallel local and CI test runs.",
+      "recommendation": "Remove `free_port()` from all 16 suites: configure `listen = \"127.0.0.1:0\"`, start `TestServer::start`, and (where `public_origin` must match the bound loopback port) omit `public_origin` from initial `server.toml` and write it into `server_settings` (or pin `server.toml` after bind for restart tests, matching `tests/exit_s07.rs:434-456`). In `tests/queue.rs:365-366`, bind a `TcpListener::bind(\"127.0.0.1:0\")` and pass it directly to `DroppingProxy::from_listener`.",
+      "tradeoffs": "Small mechanical edit across 16 test files; can be factored into a small helper in `tests/support/server.rs` to reduce duplication.",
+      "verification": "Confirm `grep -rn 'fn free_port' tests/` returns zero matches and run the full integration test suite (`cargo test --locked`).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB37-004",
+      "title": "TESTA36-02 incomplete (plus parallel race in tests/self_update.rs): update kill-point recovery tests still race pending.json via 1 ms polling without synchronizing the child",
+      "category": "testing",
+      "location": "tests/exit_s11.rs:220-239,513-534,581-604; tests/self_update.rs:950-973",
+      "evidence": "`TESTA36-02` (`review-context/findings.md:1352`) reported that `exit_s11` kill-point recovery tests both raced `pending.json` via 1 ms polling and omitted post-kill phase assertions. Cycle 36 added post-kill phase assertions (`tests/exit_s11.rs:530-533` and `597-604`), but left the unthrottled 1 ms polling loop (`wait_phase`, lines 220-239) intact for both the `staged` (lines 513-533) and `replaced` (lines 581-604) kill points. In addition, `tests/self_update.rs::a_start_that_finishes_an_update_runs_the_new_program` (lines 950-973) has the same 1 ms polling race against an unthrottled `self update` while the daemon is stopped (so `staged -> verified -> snapshot_taken -> replaced` executes in milliseconds with no daemon pause/stop step) and does not even check `updater.try_wait()`, so missing the `staged | verified` window stalls for 60 seconds before panicking.",
+      "reproduction": "Run `cargo test --locked --test exit_s11 --test self_update` on a fast filesystem or under CPU scheduling jitter where the parent test thread is briefly preempted between `wait_phase` observing `\"staged\"`/`\"replaced\"` and `child.kill()` delivering `SIGKILL` (or before `wait_phase` observes the phase). `tests/exit_s11.rs` fails at line 525, 531, 591, or 598; `tests/self_update.rs` hangs for 60 s at line 967 or fails `assert_eq!(current(), PathBuf::from(\"releases/0.1.0\"))` at line 973.",
+      "root_cause": "Both tests kill a live, unsynchronized `self update` child based on polling `pending.json` on disk rather than holding a deterministic synchronization barrier (unlike `tests/self_update.rs::interrupt_an_update` at lines 1100-1139 and `tests/self_update.rs:1430-1470`, which use a gate-file wrapper binary and `service.lock`).",
+      "impact": "Time-dependent flakiness in critical self-update recovery tests (`exit_s11` and `self_update`), now surfaced as hard failures rather than silent false-greens after Cycle 36 added post-kill phase assertions.",
+      "recommendation": "Replace unsynchronized 1 ms polling with deterministic barriers: for pre-replacement (`staged`/`verified`) kill points, hold `service.lock` before spawning `self update` (when starting from stopped, as in `tests/self_update.rs:950`, `run_update` blocks deterministically on `service.lock` right after `PHASE_VERIFIED` and before `PHASE_SNAPSHOT_TAKEN`/`PHASE_REPLACED`) and check `updater.try_wait()` inside the wait loop; for post-replacement (`replaced`) kill points in `tests/exit_s11.rs:581`, wrap the target binary with a gate file (as in `tests/self_update.rs::interrupt_an_update`) so the health check blocks deterministically after `PHASE_REPLACED` until the child is killed.",
+      "tradeoffs": "Slightly more test setup in `exit_s11.rs` (a small wrapper script for the `replaced` kill point, or using the real binary for the normal update and a gated wrapper for the crash-recovery phase), with elimination of scheduling-dependent flakiness.",
+      "verification": "Run `cargo test --locked --test exit_s11 --test self_update` repeatedly under background CPU load and verify every kill point lands deterministically on its expected `pending.json` phase.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB37-005",
+      "title": "tests/tui_coordination.rs checks my_stand_down.is_null() for live-mode demo keys before any stand-down receipt exists",
+      "category": "testing",
+      "location": "tests/tui_coordination.rs:824-846,935-942; src/snapshot.rs:265-282",
+      "evidence": "At `tests/tui_coordination.rs:824-846`, immediately after spawning `view_a` on the initial channel list (before `view_a` opens `C`, requests the coordinator at line 853, transfers the role at lines 881-899, or receives a `stand_down` receipt at line 911), the test sends `b\"AKg\"` and asserts `after[\"data\"][\"channels\"][0][\"coordination\"][\"revision\"] == before[...]` and `after[\"data\"][\"channels\"][0][\"coordination\"][\"my_stand_down\"].is_null()` with message `\"a demo key acknowledged a receipt\"`. Because no coordination fetch has occurred and no stand-down receipt exists, `CoordCache::block` (`src/snapshot.rs:265-282`) returns default `revision: 0` and `my_stand_down: Value::Null` both before and after. When an actual unacknowledged `stand_down` receipt later exists at line 935 (`stand_down(&mut view_a, false)`), the test never presses `A`/`K`/`g`.",
+      "reproduction": "Even if live-mode `A` or `K` in `src/tui.rs` were wired to acknowledge an active stand-down receipt (or advance a real coordination revision), lines 824-846 of `tests/tui_coordination.rs` would still pass because `my_stand_down` is already `null` and `revision` is already `0` (unfetched).",
+      "root_cause": "The demo-key no-op check was placed at the start of `two_device_live_coordination_terminal` before the scenario created any coordinator role or stand-down receipt.",
+      "impact": "The regression guard claiming live-mode `A`/`K`/`g` cannot acknowledge a stand-down receipt cannot fail.",
+      "recommendation": "Move or repeat the `view_a.send(b\"AKg\")` check immediately after `stand_down(&mut view_a, false)` at `tests/tui_coordination.rs:935` (when an unacknowledged `stand_down` receipt actually exists and `view_a` is on the `H` handover screen), asserting that `my_stand_down` is non-null with `acknowledged == false` and that `revision` remains non-zero and unchanged.",
+      "tradeoffs": "Adds ~500 ms to one Linux integration test; directly guards the documented live-mode boundary against demo keys.",
+      "verification": "Verify that `snapshot(&home_a)[\"data\"][\"channels\"][0][\"coordination\"][\"my_stand_down\"][\"acknowledged\"]` is `Some(false)` (not `null`) both before and after `view_a.send(b\"AKg\")`, and run `cargo test --locked --test tui_coordination`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB37-006",
+      "title": "PQ-092 incomplete: tests/native_macos.rs waits only for pty.raw().len() growth after Esc, which can exit on frame-tail or periodic-tick bytes before Esc is consumed",
+      "category": "testing",
+      "location": "tests/native_macos.rs:1051-1071; src/tui.rs:7334-7364; src/ui.rs:533-535",
+      "evidence": "Cycle 36's fix for `PQ-092` (`tests/native_macos.rs:1056-1066`) records `let before_esc = pty.raw().len();`, writes `b\"\\x1b\"`, and waits `while pty.raw().len() == before_esc` before calling `pty.resize(40, 12)`. However, `pty.wait_for(\"submit\")` on line 1052 returns as soon as the substring `\"submit\"` (drawn inside the popup at `src/ui.rs:533`, before the popup's bottom border and trailing escape sequences) reaches the reader buffer, so trailing bytes from the same frame can increment `pty.raw().len()` immediately. Moreover, the TUI event loop (`src/tui.rs:7334-7354`) periodically applies background snapshot updates (updating the header timestamp) and calls `terminal.draw(...)`, which also appends bytes to `pty.raw()` independently of whether `event::read()` has consumed `\\x1b`.",
+      "reproduction": "Under CPU scheduling load on macOS, if either trailing bytes of the `\"submit\"` frame or a periodic snapshot tick arrive in `pty.output` after `before_esc` is captured and before the TUI reads `\\x1b`, the `while` loop exits immediately and `pty.resize(40, 12)` runs while `\\x1b` is still unread in the PTY buffer, reproducing the `PQ-092` collision with `Viewport::Inline`'s `\\x1b[6n` query.",
+      "root_cause": "Checking `pty.raw().len() > before_esc` observes any terminal output rather than verifying that the new-channel popup actually closed in response to `Esc`.",
+      "impact": "Residual low-probability flakiness in `tests/native_macos.rs::tui_pty_accepts_keys_narrow_resize_no_color_and_detaches` on busy macOS CI runners.",
+      "recommendation": "Render `pty.output` through the terminal screen parser (`vt100`, already a dev-dependency used by `tests/tui.rs`, `tests/tui_retention.rs`, and `tests/tui_wake.rs`) and wait until `\"submit\"` (or the new-channel popup) is no longer rendered on screen before calling `pty.resize(40, 12)`.",
+      "tradeoffs": "Adds ~10 lines to `Pty` in `tests/native_macos.rs` using an existing dev-dependency, making the synchronization condition exact.",
+      "verification": "Run `cargo test --locked --test native_macos` on macOS under load and confirm the `Esc` wait only succeeds once the modal disappears from the rendered screen.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong doc-to-CLI drift prevention in `tests/guide.rs`: parses `postquay --help` and verifies every command path, required `--json` flag, and option in `docs/guide/index.html`, `docs/guide/operator-reference.html`, `README.md`, `deploy/`, `docs/*.md`, and both product `skills/*/SKILL.md` files, plus self-containment and Windows-boundary assertions.",
+    "Careful secret and content redaction testing across `tests/doctor.rs`, `tests/auth.rs`, `tests/credential_store.rs`, `tests/legacy_inventory.rs`, `tests/skills.rs`, `tests/local_trim.rs`, and `tests/exit_s10.rs`, checking both SQLite files and `-wal` logs (`tests/support/leak.rs`) as well as stdout/stderr/bundles.",
+    "Good CI safety discipline in `.github/workflows/preview.yml` and `.github/workflows/release.yml`: pinned action commit SHAs, pinned toolchains and container digests, `POSTQUAY_REQUIRE_SECRET_SERVICE=1` on Linux CI so Secret Service tests cannot silently skip, `cargo-deny` with SHA-256 verification, and rehearsal vs. pushed-tag separation with `test_release.py` directly executing the `release.yml` publish shell logic.",
+    "Zero `#[ignore]` tests, zero `set_var`/`set_current_dir` process-global mutations in client Rust tests, and thread-local cleanup (`tests/support/scratch.rs`) plus `ServiceGuard`/`ChildGuard`/`GroupGuard` process cleanup across daemon-spawning suites.",
+    "Cycle 36 fixes `TESTB36-001`, `TESTB36-002`, `TESTB36-004`, and `TESTB36-005` cleanly addressed their root causes with genuine, fail-capable assertions."
+  ],
+  "coverage": [
+    {
+      "module": "TESTB36-001",
+      "depth": "full",
+      "note": "Verified fixed in `tests/lifecycle_admin.rs:344-390,513-522`: starts `remote`, appoints a coordinator via `agent transition request --json`, verifies `holder_agent_id IS NOT NULL` in `server.database()`, stops the channel, archives and restores, then verifies `holder_agent_id == None`."
+    },
+    {
+      "module": "TESTB36-002",
+      "depth": "full",
+      "note": "Verified fixed in `tests/local_trim.rs:658-727` (and checked against `src/retention.rs:993-1037`): asserts `stale_preview` with `reason == \"changed\"` under active claim barrier, deletes the claim barrier, proves re-applying the refused preview still returns `stale_preview`, then takes a fresh preview, applies it successfully, and proves re-applying the succeeded preview fails with `stale_preview`."
+    },
+    {
+      "module": "TESTB36-003",
+      "depth": "full",
+      "note": "Verified incomplete in `tests/journal_schema.rs:881-935` against `src/journal.rs:293,369-370,621-627,680-690`: v6 (`sync_cursors`), v7 (`held_drafts`), v8 (`spool_files`), v10 (`claim_leases`), and v18 (`legacy_import_batches`) now properly drop version-N-only objects from a migrated template DB, but v11 drops `held_drafts_by_channel` which is already checked by `if version >= 7` (`V7_INDEXES`), leaving `if version >= 11` (`V11_CHANNEL_COLUMNS`) untested. Reported as `TESTB37-001`."
+    },
+    {
+      "module": "TESTB36-004",
+      "depth": "full",
+      "note": "Verified fixed in `tests/tui.rs:2051-2103`: replaced fixed 2.6 s sleep with `view.wait_text(\"renamed\", Duration::from_secs(30))`, and verified `\"renamed\"` does not appear on screen prior to the SQL `UPDATE`."
+    },
+    {
+      "module": "TESTB36-005",
+      "depth": "full",
+      "note": "Verified fixed in `tests/attribution.rs:332-373`: creates `before_session`, asserts `hostname == \"host-a\"`, patches device to `\"renamed-host\"`, verifies new session gets `\"renamed-host\"`, and queries `agent_sessions` to confirm `before_session_id` still has `hostname_label == \"host-a\"`."
+    },
+    {
+      "module": "PQ-092",
+      "depth": "full",
+      "note": "Verified incomplete in `tests/native_macos.rs:1051-1071` against `src/tui.rs:7334-7364` and `src/ui.rs:533-535`: waiting only for `pty.raw().len() != before_esc` can exit on trailing bytes of the `\"submit\"` frame or a periodic snapshot tick before `Esc` is consumed. Reported as `TESTB37-006`."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified fixed in `.gitattributes` (`*.sh text eol=lf`) and `tests/test_deploy.py:72-97` (`@unittest.skipIf(os.name != \"posix\", ...)` on `test_shell_syntax` and `test_shellcheck_when_available`, plus `test_gitattributes_pins_shell_scripts_to_lf`). Windows CI execution remains unproven until run on GitHub Actions."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified fixed in `tests/test_portable.py:1-47` and checked all Python files in `scripts/` and `tests/` for `read_text`, `write_text`, `open`, and `Path.open` calls; no unguarded text encodings found. Windows CI execution remains unproven until run on GitHub Actions."
+    },
+    {
+      "module": "TESTA36-02",
+      "depth": "full",
+      "note": "Verified incomplete in `tests/exit_s11.rs:220-239,513-534,581-604` (and found parallel race in `tests/self_update.rs:950-973`): post-kill phase assertions were added, but the unsynchronized 1 ms `pending.json` polling race remains. Reported as `TESTB37-004`."
+    },
+    {
+      "module": "TESTA36-03",
+      "depth": "full",
+      "note": "Verified incomplete across `tests/`: 6 suites fixed, but 16 other suites still use racy bind-and-drop `free_port()`. Reported as `TESTB37-003`."
+    },
+    {
+      "module": ".github/workflows/preview.yml",
+      "depth": "full",
+      "note": "Read in full (lines 1-128)."
+    },
+    {
+      "module": ".github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read in full (lines 1-215)."
+    },
+    {
+      "module": ".gitattributes",
+      "depth": "full",
+      "note": "Read in full (lines 1-9)."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-72)."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-526)."
+    },
+    {
+      "module": "scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-578); found `TESTB37-002`."
+    },
+    {
+      "module": "scripts/test_host_pilot.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-482); found `TESTB37-002`."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-241)."
+    },
+    {
+      "module": "scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-105)."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-223)."
+    },
+    {
+      "module": "scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-86)."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-223)."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-182)."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-154)."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-47)."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-81)."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-367)."
+    },
+    {
+      "module": "tests/linux_reboot/test_linux_reboot.py",
+      "depth": "full",
+      "note": "Read in full (lines 1-316)."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-547)."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-426)."
+    },
+    {
+      "module": "tests/auth.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-408)."
+    },
+    {
+      "module": "tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-164)."
+    },
+    {
+      "module": "tests/credential_store.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-501)."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-533)."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-802)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-528)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-726); found `TESTB37-004`."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-741)."
+    },
+    {
+      "module": "tests/journal_schema.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-1132); found `TESTB37-001`."
+    },
+    {
+      "module": "tests/legacy_inventory.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-795)."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-575); verified `TESTB36-001` and found `free_port()` in `TESTB37-003`."
+    },
+    {
+      "module": "tests/local_trim.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-911); verified `TESTB36-002`."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-812)."
+    },
+    {
+      "module": "tests/restore_regression.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-436)."
+    },
+    {
+      "module": "tests/retention_eligibility.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-190)."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read in full (lines 1-806)."
+    },
+    {
+      "module": "tests/support/{agent,host,leak,proxy,scratch,skip,terminal}.rs",
+      "depth": "full",
+      "note": "Read in full; `tests/support/server.rs` read partially (lines 1-120)."
+    },
+    {
+      "module": "tests/{attachments,attribution,backup,cli,cli_lifecycle,coordination,exit_s07,exit_s09,installer,leave,legacy_adapter,lifecycle,native_macos,operational_drills,purge_job,queue,release,release_reproduction,retirement_convergence,self_update,skills,threads,transitions,trim_job,tui,tui_coordination,tui_lifecycle,tui_retention,tui_wake,wake,web}.rs",
+      "depth": "partial",
+      "note": "Read targeted sections and ran static scans across all 58 non-server Rust test files for `free_port()`, env/HOME isolation, `#[ignore]`, `.iter().all()`, `unwrap_or`, `Value==Value` null-equality, `if let` guarded assertions, fixed `sleep()`, bare `Child` handles, and `NO_COLOR` checks; found `TESTB37-003`, `TESTB37-004`, `TESTB37-005`, and `TESTB37-006`."
+    },
+    {
+      "module": "tests/{claims,detach,exit_s08,legacy_cutover,legacy_import,profiles,service,session,sync}.rs",
+      "depth": "skimmed",
+      "note": "Covered via repository-wide static pattern scans across all 58 client test files (`free_port()`, env isolation, assertions, sleeps, drop guards, `cfg` gating), not read line-by-line in full."
+    },
+    {
+      "module": "tests/server*.rs",
+      "depth": "not_read",
+      "note": "Assigned to pass 8b (`8b-tests-server`); only grepped `tests/server_trim.rs` for `cancel` and `tests/server_*.rs` for `free_port`."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and cross-reference of tests/, scripts/, .github/workflows/, .gitattributes, and referenced product code in src/ within /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Read-only Python pattern scans across all 58 non-server Rust test files in tests/ for free_port()/TcpListener::bind, HOME/XDG/POSTQUAY_HOME env isolation, #[ignore], iter().all(), Value==Value comparisons, unwrap_or in assertions, if-let wrapped assertions, fixed sleeps, unjoined threads, and missing Drop guards.",
+    "JSON schema validation of this report file against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per strict read-only audit rules, Postquay binaries, Cargo tests, Python unittest suites, Clippy, npm tests, git commands, and CI workflows were not built or executed; all findings are statically proven from source code and cross-checked against review-context/evidence.md.",
+    "Windows CI execution (`python-reference` and `ratatui` jobs on `windows-latest`) and GitHub Actions release runs cannot be observed locally and remain unproven until run on GitHub.",
+    "Nine large client test suites (`claims.rs`, `detach.rs`, `exit_s08.rs`, `legacy_cutover.rs`, `legacy_import.rs`, `profiles.rs`, `service.rs`, `session.rs`, `sync.rs`) were covered via automated static scans rather than full line-by-line reading."
+  ],
+  "release_blockers": []
+}

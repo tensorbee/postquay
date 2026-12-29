@@ -885,8 +885,8 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
         ),
         (
             11,
-            "version 11 without held_drafts_by_channel",
-            "DROP INDEX held_drafts_by_channel;",
+            "version 11 without detached_at column",
+            "ALTER TABLE channels DROP COLUMN detached_at;",
         ),
         (
             18,

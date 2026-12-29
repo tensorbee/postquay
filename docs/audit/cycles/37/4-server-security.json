@@ -1,0 +1,154 @@
+{
+  "summary": "Independent read-only audit of Postquay server identity, authorization, browser sign-in/rendering security, rate limiting, and data deletion (Round 37, pass 4-server-security, commit 5879338). All pending Cycle 35/36 fixes in scope (4SS35-001, 4SS36-001, 4SS36-002, 3SM36-01, 3SM36-02, LC36B-001, LC36B-002, ARCH36-002, ARCH36-004, WT35-01, WT36-01, WT36-02, TESTA36-01, TESTA36-04) were verified directly in the snapshot source and regression tests; every fix eliminates its root cause with tests that fail when the fix is removed and introduces no regressions. A fresh end-to-end audit across authentication, tenancy isolation, web sessions/passkeys/passwords, CSRF/Origin/CSP/XSS protections, approval gates, lifecycle/purge/retention deletion paths, streaming/download rechecks, filesystem hardening, and dependency advisories found no new or reopened defects.",
+  "findings": [],
+  "strengths": [
+    "Strict tenant isolation: every Tenant route runs behind AuthContext extractor middleware with a mandatory OrgContext, re-reads membership/role/device state inside single-writer BEGIN IMMEDIATE transactions, rejects caller-supplied identity fields, and returns uniform 404s across organisations.",
+    "Browser session defense in depth: HttpOnly/SameSite=Strict/__Host- cookies on HTTPS, constant-time CSRF header verification, exact Origin enforcement, strict nonce-based CSP blocking inline and external scripts, plain-text React rendering with no dangerouslySetInnerHTML sinks, and per-tab CSRF token pinning preventing cross-tab identity confusion.",
+    "Robust credential and password lifecycle: SHA-256-only storage for all tokens/keys/codes/cookies, Argon2id (19 MiB, t=2) password hashing bounded by an AT_ONCE=2 semaphore off async threads, pre-work IP and per-person/per-name rate limiting without account-enumeration oracles, and atomic revocation of sessions, tokens, grants, and web links on disable/remove/device-revoke/logout.",
+    "Verified, resumable deletion architecture: archive/purge/trim/policy mutations require preview tickets, immutable-ID confirmation phrases, and one-use password/passkey approvals; immutability triggers restrict deletes to purging/trim states; purges verify zero live rows and files (treating unreadable directories as errors) before writing content-free tombstones; backup restore clears web_sessions, web_links, challenges, approvals, invites, and preview tickets.",
+    "Hostile input and transport hardening: Content-Disposition attachment headers with bidi-control stripping and nosniff on downloads, strict origin/code validation before shell-script interpolation on /join/{code}, owner-only 0700/0600 data directory and lock enforcement refusing symlinks, and periodic re-authorization on WebSocket, SSE, and streaming download connections."
+  ],
+  "coverage": [
+    {
+      "module": "4SS35-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/sessions.rs:1015-1065 (redeem_link checks people::org_context and active unrevoked devices+device_org_grants before minting a session) and src/server/tenancy.rs:591-596 (end_account_sessions deletes web_links). Regression test redeem_link_refuses_disabled_account_and_revoked_device at src/server/web/sessions.rs:1825-1891 exercises disabled account (AccountDisabled), revoked grant (DeviceRevoked), and end_account_sessions (InviteNotFound)."
+    },
+    {
+      "module": "4SS36-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/tenancy.rs:584-590 (end_account_sessions revokes active web_sessions for (org_id, account_id) inside the same transaction as disabling/removing). Regression test disabling_revokes_web_sessions_and_removed_members_cannot_be_patched at src/server/tenancy.rs:1765-1815 inserts an active web_sessions row, disables the member via patch_member, and asserts revoked_at.is_some()."
+    },
+    {
+      "module": "4SS36-002",
+      "depth": "full",
+      "note": "Verified fixed in src/server/tenancy.rs:384-386 (patch_member_if returns AuthError::NotFound when current_state == MembershipState::Removed). Verified parse_patch_member in src/server/routes/admin.rs:248 also rejects state=removed, so patch_member cannot bypass remove_member/revoke_account. Regression test at src/server/tenancy.rs:1816-1833 removes a member and asserts patch_member(..., Active) returns Err(AuthError::NotFound)."
+    },
+    {
+      "module": "3SM36-01",
+      "depth": "full",
+      "note": "Verified fixed in src/server/coordination.rs:1817-1831 and 1994-2003: both eligible_members and omitted.eligible_members join org_memberships om ON om.org_id = ?2 AND om.account_id = m.account_id AND om.state = 'active'. Regression test coordination_view_excludes_disabled_org_members_from_eligible_members exists at src/server/coordination.rs:4137."
+    },
+    {
+      "module": "3SM36-02",
+      "depth": "full",
+      "note": "Verified fixed in src/server/membership.rs:1066-1097: join_channel queries active memberships matching input.agent_name across all active agents of (channel_id, account_id) and replays that agent before checking whether the account already holds another active membership. Regression test join_channel_replays_non_primary_active_agent_in_team_open_channel exists at src/server/membership.rs:3824."
+    },
+    {
+      "module": "LC36B-001",
+      "depth": "full",
+      "note": "Verified fixed in src/server/retention.rs:183,223,245 and src/retention.rs:91,194-198: status_blocked is populated via CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END and mapped to threads::STATUS_BLOCKED so derive_state classifies blocked threads accurately. Regression test blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict verified at src/retention.rs:3495."
+    },
+    {
+      "module": "LC36B-002",
+      "depth": "full",
+      "note": "Verified fixed in src/retention.rs:279,318-347: parse_utc_nanos and is_at_or_after_cutoff compare exact (unix_seconds, nanos) tuples and fail closed on unparseable timestamps, preventing fractional-second timestamps at or after the cutoff from being deleted. Covered by regression test at src/retention.rs:3495."
+    },
+    {
+      "module": "ARCH36-002",
+      "depth": "full",
+      "note": "Verified fixed in src/server/purge.rs:2569-2715: run_job yields immediately on active drain/backup wait and caches unchanged drain snapshots in DrainCache off the writer thread, clearing entries on completion/failure/held/worker idle. Regression test draining_purge_yields_immediately_and_caches_unchanged_drain at src/server/purge.rs:4674-4755 verifies immediate yield under an active download guard."
+    },
+    {
+      "module": "ARCH36-004",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/mod.rs:38-67: StaticAsset caches its SHA-256 ETag HeaderValue once in OnceLock. Regression test static_asset_reuses_precomputed_etag_and_returns_304 at src/server/web/mod.rs:468-484 asserts pointer identity and 304 response."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/people.tsx:83-87,138-146: join and reset link menu items require person.state === 'active', and concurrent account_disabled from POST /people/{id}/link is translated to name the target person rather than the active admin."
+    },
+    {
+      "module": "WT36-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/computers.tsx:177-182,199,289-301: dialog open resets account to me.account_id, selectedAccount clamps stale values, and concurrent account_disabled for a workload target names the workload. Regression test at web/src/pages/pages.test.tsx:1114-1135 exercises both."
+    },
+    {
+      "module": "WT36-02",
+      "depth": "full",
+      "note": "Verified fixed in web/src/components/layout.tsx:64-72: Frame resets main.current.scrollTop, documentElement/body scrollTop, and window.scrollTo?.(0, 0) on path change. Regression test at web/src/pages/pages.test.tsx:1137-1155 asserts scrollTo(0, 0) on route change."
+    },
+    {
+      "module": "TESTA36-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:1054-1104: adds disabled account Lee (has_computer: false, can_sign_in: false) and verifies 'Make a new join link' is hidden alongside Maya and Sam."
+    },
+    {
+      "module": "TESTA36-04",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:84-89: afterEach calls vi.restoreAllMocks() alongside cleanup(), vi.unstubAllGlobals(), and history.replaceState."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Audited setup, handle allocation, returning-member rules, invite lifetimes/15-minute second-use window, may_make_link guards, script key creation/exchange/revocation, and unit tests."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Audited bootstrap, device grants, list/add/patch/delete member, last-admin guard, end_account_sessions, revoke_device_transaction, remove_member/revoke_account, and concurrent demotion and disable/remove tests."
+    },
+    {
+      "module": "src/server/auth/{config,extractor,mod,tokens}.rs",
+      "depth": "full",
+      "note": "Audited Bearer token extraction, opaque token hashing/validation, refresh rotation, repeat-window handling, reuse detection/revocation, logout, lookup_context, resolve_device, and credential expiration cleanup."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passwords,passkeys}.rs",
+      "depth": "full",
+      "note": "Audited router/CSP/headers/cookies/Origin/CSRF/session middleware, /join/{code} script safety, all open/session/live endpoints, WebAuthn ES256/RS256 registration and assertion verification, Argon2id Gate semaphore and anti-enumeration rate limiting, and session replacement chains."
+    },
+    {
+      "module": "src/server/{approvals,limiter,http,error,config,fs,mod,context}.rs",
+      "depth": "full",
+      "note": "Audited deletion approval lifecycle, per-IP and loopback-proxy X-Forwarded-For rate limiting, route table auth classes and body/timeout limits, error redaction and status mappings, config validation, owner-only filesystem/lock checks, and startup deletion reconciliation."
+    },
+    {
+      "module": "src/server/{membership,invitations,account_leave,lifecycle,purge,retention}.rs",
+      "depth": "full",
+      "note": "Audited channel creation/joining/invitations, human account departure, archive/restore lifecycle tickets and phase CAS, resumable purge jobs, DrainCache, tombstone and restore deletion reconciliation, and retention preview/trim/cancellation/standing-policy execution."
+    },
+    {
+      "module": "src/server/routes/{admin,channels,claims,coordination,invitations,lifecycle,messages,org,retention,sessions,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Audited payload/query validation, identity-field rejection, session_id operator_forbidden checks, streaming download Content-Disposition/recheck_stream cadence, and cross-org 404 uniformity across all server HTTP routes."
+    },
+    {
+      "module": "src/server/{stream,sync,uploads,db,coordination,sessions}.rs",
+      "depth": "partial",
+      "note": "Audited WebSocket/SSE hint auth and 30s re-auth intervals, events_page visibility/retirement enforcement, download_record/recheck_stream, patch_device_label, writer approval recording, and coordination eligible_members queries."
+    },
+    {
+      "module": "src/server/schema/{012,013,015,016,017,019}*.sql",
+      "depth": "full",
+      "note": "Audited purge triggers, ON DELETE CASCADE constraints for channel_retention/retention_previews/retention_policies, keys/passwords/approvals/web_sessions/web_links schemas, and uploads_in_flight partial index."
+    },
+    {
+      "module": "src/cli/server_admin.rs & src/backup.rs (restore revocations) & src/retention.rs",
+      "depth": "partial",
+      "note": "Audited operator CLI commands (setup, invite, reset, remove, key, approve), backup restore invalidation of web_sessions/web_links/challenges/approvals/invites/tickets, and shared retention evaluation engine."
+    },
+    {
+      "module": "web/src/{main.tsx,lib/{api,session,passkeys,live}.ts,components/{layout,password,recent-sign-in}.tsx,pages/{welcome,channels,people,computers,approve,settings,pages.test}.tsx}",
+      "depth": "full",
+      "note": "Audited browser sign-in flows, CSRF token pinning across tabs, WebAuthn helpers, message/attachment plain-text rendering and DOM sink absence, recent-sign-in confirmation, error translation, and Vitest regression tests."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, web/package.json, deploy/Caddyfile.template, docs/hld/17-keys-and-web-app.md",
+      "depth": "partial",
+      "note": "Reviewed dependency manifest, documented keyring/zbus advisory deferrals (PQ-079 / RUSTSEC-2026-0724), reverse-proxy log redaction and headers, and documented security rules/limits."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit and cross-module execution-path tracing across snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Static grep verification for DOM XSS/redirect sinks in web/src/, patch_member callers across src/, STATUS_BLOCKED usage, and CREATE TABLE inventory vs purge::DELETE_TABLES.",
+    "Validated JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per audit rules, no builds, Cargo/Vitest test suites, live server runs, browser sessions, or network vulnerability database queries (cargo audit / npm audit) were executed; runtime test and browser check results rely on review-context/evidence.md.",
+    "Dependency vulnerability status beyond deny.toml ignores and Cargo.toml/web/package.json inspection could not be checked against live advisory databases.",
+    "Modules outside the server-security pass (local daemon sync/queue core, CLI/TUI internals, installer scripts) were not audited except where directly called by server security or retention paths."
+  ],
+  "release_blockers": []
+}

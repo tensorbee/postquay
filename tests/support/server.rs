@@ -103,6 +103,38 @@ impl TestServer {
             .join("server.sqlite3")
     }
 
+    /// Pin the bound loopback address as `public_origin` in both
+    /// `server_settings` (for live invitation minting) and `server.toml` (so
+    /// subsequent restarts bind the same port without an initial port race).
+    pub fn pin_origin(&self, config: &Path) -> String {
+        let origin = format!("http://{}", self.address);
+        self.pin_origin_as(config, &origin);
+        origin
+    }
+
+    /// Like `pin_origin`, when clients reach the server through a proxy origin.
+    pub fn pin_origin_as(&self, config: &Path, origin: &str) {
+        if let Ok(text) = std::fs::read_to_string(config) {
+            let updated = text.replace(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"{}\"", self.address),
+            );
+            let with_origin = if updated.contains("public_origin") {
+                updated
+            } else {
+                format!("public_origin = \"{origin}\"\n{updated}")
+            };
+            let _ = std::fs::write(config, with_origin);
+        }
+        if let Ok(db) = rusqlite::Connection::open(self.database()) {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![origin],
+            );
+        }
+    }
+
     fn stop_process(&mut self) -> (Option<ExitStatus>, String) {
         #[cfg(unix)]
         unsafe {

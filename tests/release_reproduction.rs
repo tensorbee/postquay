@@ -21,7 +21,8 @@ mod scratch;
 
 use serde_json::Value;
 use std::fs;
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -30,11 +31,6 @@ use std::time::{Duration, Instant};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_postquay")
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-    listener.local_addr().expect("local addr").port()
 }
 
 fn private_dir(path: &Path) {
@@ -94,20 +90,46 @@ impl Drop for ChildGuard {
     }
 }
 
-fn start_server(config: &Path) -> ChildGuard {
-    let child = Command::new(binary())
+fn start_server(config: &Path) -> (ChildGuard, u16) {
+    let mut child = Command::new(binary())
         .args(["serve", "--config"])
         .arg(config)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn postquay serve");
-    ChildGuard {
-        child,
-        home: PathBuf::new(),
-        stop_command: false,
-    }
+    let stderr = child.stderr.take().expect("server stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<u16>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut sent = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !sent && let Some(pos) = line.find("listen=") {
+                let token = line[pos + "listen=".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if let Ok(addr) = token.parse::<SocketAddr>() {
+                    let _ = tx.send(addr.port());
+                    sent = true;
+                }
+            }
+            line.clear();
+        }
+    });
+    let port = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("server did not report bound port");
+    (
+        ChildGuard {
+            child,
+            home: PathBuf::new(),
+            stop_command: false,
+        },
+        port,
+    )
 }
 
 fn wait_ready(port: u16) {
@@ -182,12 +204,11 @@ fn fresh_local_deployment_serve_and_client() {
     let state = root.join("state");
     private_dir(&data);
     private_dir(&state);
-    let port = free_port();
     let config = root.join("server.toml");
     let text = format!(
         "public_origin = \"https://comms.example.invalid\"\n\n\
          [server]\n\
-         listen = \"127.0.0.1:{port}\"\n\
+         listen = \"127.0.0.1:0\"\n\
          data_dir = \"{}\"\n\
          allow_non_loopback = false\n\
          shutdown_timeout_seconds = 30\n\
@@ -222,7 +243,7 @@ fn fresh_local_deployment_serve_and_client() {
         "the read-only check must not create the database"
     );
 
-    let _server = start_server(&config);
+    let (_server, port) = start_server(&config);
     wait_ready(port);
 
     let _client = start_client(&state);

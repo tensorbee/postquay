@@ -4419,7 +4419,10 @@ fn self_update_command(
                         report.expires_at
                     );
                     if !report.notes.is_empty() {
-                        println!("notes: {}", report.notes);
+                        println!(
+                            "notes: {}",
+                            crate::tui::sanitize_lines(&report.notes, usize::MAX).0
+                        );
                     }
                 }
                 ExitCode::SUCCESS
@@ -5060,20 +5063,27 @@ fn channel_lifecycle_action(
     let confirm = match confirm {
         Some(confirm) if !confirm.is_empty() => confirm.to_owned(),
         _ => {
+            let need_phrase = || {
+                ErrorBody::new(
+                    "confirmation_required",
+                    false,
+                    "This action requires confirmation on a terminal or --confirm PHRASE.",
+                )
+            };
             if !may_ask() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             eprint!("Type the {action} phrase shown by channel preview: ");
             if io::stderr().flush().is_err() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             let mut answer = String::new();
             if io::stdin().read_line(&mut answer).is_err() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             let answer = answer.trim().to_owned();
             if answer.is_empty() {
-                return failure(ClientError::ConfirmationRequired.to_error_body());
+                return failure(need_phrase());
             }
             answer
         }
@@ -8195,5 +8205,16 @@ mod tests {
         }
         let odd = auth_server_error(400, &serde_json::json!({"error": {"code": "other"}}));
         assert_eq!((odd.code, odd.retryable), ("invalid_response", false));
+    }
+
+    #[test]
+    fn confirmation_required_descriptions_and_sanitized_notes() {
+        let generic = ClientError::ConfirmationRequired.to_error_body();
+        assert!(!generic.description.contains("Saving a profile"));
+        assert!(generic.description.contains("--yes"));
+        let dirty = "ok\rfake\u{202e}notes";
+        let clean = crate::tui::sanitize_lines(dirty, usize::MAX).0;
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{202e}'));
     }
 }

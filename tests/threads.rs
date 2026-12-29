@@ -12,7 +12,6 @@ mod acceptance {
     use super::*;
     use serde_json::{Value, json};
     use std::io::Write;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
@@ -85,16 +84,10 @@ mod acceptance {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    }
-
-    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
              [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -503,15 +496,10 @@ mod acceptance {
         }
         start_gnome_keyring();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let origin = format!("http://127.0.0.1:{server_port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &origin,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let admin = admin_token(&server);
         add_member(&server, &admin, "subject-a");
@@ -997,15 +985,10 @@ mod acceptance {
         }
         start_gnome_keyring();
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let origin = format!("http://127.0.0.1:{server_port}");
-        let config = write_config(
-            server_dir.path(),
-            &format!("127.0.0.1:{server_port}"),
-            &origin,
-        );
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let admin = admin_token(&server);
         add_member(&server, &admin, "subject-a");

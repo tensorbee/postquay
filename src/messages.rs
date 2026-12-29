@@ -115,6 +115,7 @@ fn prepare_send(
     fields: &Map<String, Value>,
 ) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
+    let _ = optional_bool(fields, "allow_queue")?;
     let operation_id = operation_id(fields)?;
     let kind = string(fields, "kind")?;
     if !threads::is_kind(kind) {
@@ -228,6 +229,7 @@ fn prepare_reply(
     fields: &Map<String, Value>,
 ) -> Result<Prepared, ErrorBody> {
     reject_unknown(fields, REPLY_FIELDS)?;
+    let _ = optional_bool(fields, "allow_queue")?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let kind = string(fields, "kind")?;
@@ -320,6 +322,7 @@ pub fn resolve(
     evidence_verified_at: Option<String>,
 ) -> Result<Value, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
+    let _ = optional_bool(fields, "allow_queue")?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let body = optional_string(fields, "body")?.unwrap_or_default();
@@ -414,6 +417,7 @@ pub fn send_remote_with_attachments(
     staged: &[ManifestEntry],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, SEND_FIELDS)?;
+    let _ = optional_bool(fields, "allow_queue")?;
     let operation_id = operation_id(fields)?;
     let kind = string(fields, "kind")?;
     if !threads::is_kind(kind) {
@@ -578,6 +582,7 @@ pub fn resolve_remote(
     evidence: &[attachments::EvidenceRef],
 ) -> Result<RemoteMessage, ErrorBody> {
     reject_unknown(fields, RESOLVE_FIELDS)?;
+    let _ = optional_bool(fields, "allow_queue")?;
     let operation_id = operation_id(fields)?;
     let parent_id = operation_id_from(fields, "parent_id")?;
     let body = optional_string(fields, "body")?.unwrap_or_default();
@@ -2079,8 +2084,19 @@ pub fn mark_archived_in_transaction(
     transaction
         .execute(
             "UPDATE channels
-             SET desired_state = 'stopped', observed_state = 'archived',
-                 last_error = NULL,
+             SET desired_state = 'stopped',
+                 observed_state = CASE
+                     WHEN observed_state IN ('purged', 'detached', 'membership_revoked')
+                          THEN observed_state
+                     WHEN detached_at IS NOT NULL THEN 'detached'
+                     ELSE 'archived'
+                 END,
+                 last_error = CASE
+                     WHEN observed_state = 'purged' THEN last_error
+                     WHEN 'membership_revoked' IN (observed_state, last_error)
+                          THEN 'membership_revoked'
+                     ELSE NULL
+                 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id],
@@ -2817,7 +2833,7 @@ pub(crate) fn count_may_have_arrived(
     let waiting = connection
         .prepare(
             "SELECT operation_id FROM outbox
-             WHERE channel_id = ?1 AND state IN ('queued','uncertain')
+             WHERE +channel_id = ?1 AND state IN ('queued','uncertain')
              UNION SELECT operation_id FROM held_drafts WHERE channel_id = ?1
              UNION SELECT operation_id FROM sync_quarantine WHERE channel_id = ?1",
         )
@@ -4150,7 +4166,7 @@ const THREAD_MESSAGES: &str = "SELECT m.message_id, m.parent_id, m.thread_id, m.
             m.recipient_agent_id, m.kind, m.subject, m.actor_account_id
      FROM messages m
      WHERE m.channel_id = ?1 AND m.thread_id = ?2
-     ORDER BY m.event_sequence IS NULL, m.event_sequence";
+     ORDER BY m.event_sequence IS NULL, m.event_sequence, m.rowid";
 
 pub(crate) fn load_thread(
     connection: &Connection,
@@ -7596,5 +7612,90 @@ mod tests {
             (observed.as_str(), last_error.as_deref()),
             ("purged", Some("channel_purged"))
         );
+    }
+
+    #[test]
+    fn mark_archived_in_transaction_preserves_purged_detached_and_revoked() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        for (sql, expected_state, expected_err) in [
+            (
+                "UPDATE channels SET detached_at = NULL, observed_state = 'purged', last_error = 'channel_purged' WHERE channel_id = ?1",
+                "purged",
+                Some("channel_purged"),
+            ),
+            (
+                "UPDATE channels SET detached_at = '2026-01-01T00:00:00Z', observed_state = 'detached', last_error = NULL WHERE channel_id = ?1",
+                "detached",
+                None,
+            ),
+            (
+                "UPDATE channels SET detached_at = NULL, observed_state = 'membership_revoked', last_error = 'membership_revoked' WHERE channel_id = ?1",
+                "membership_revoked",
+                Some("membership_revoked"),
+            ),
+        ] {
+            journal
+                .connection()
+                .execute(sql, params![&context.channel_id])
+                .unwrap();
+            let tx = journal.connection_mut().transaction().unwrap();
+            mark_archived_in_transaction(&tx, &context.channel_id).unwrap();
+            tx.commit().unwrap();
+            let (observed, last_error): (String, Option<String>) = journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                    params![&context.channel_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (observed.as_str(), last_error.as_deref()),
+                (expected_state, expected_err)
+            );
+        }
+    }
+
+    #[test]
+    fn local_send_rejects_non_boolean_allow_queue_and_load_thread_orders_null_seq_by_rowid() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let attr = MessageAttribution {
+            account_id: "acct".into(),
+            device_id: "dev".into(),
+            session_id: "sess".into(),
+            username: "u".into(),
+            hostname: "h".into(),
+            agent_name: "infra".into(),
+        };
+        let mut bad = serde_json::Map::new();
+        bad.insert("operation_id".into(), json!(Uuid::new_v4().to_string()));
+        bad.insert("kind".into(), json!("status"));
+        bad.insert("body".into(), json!("hi"));
+        bad.insert("allow_queue".into(), json!("yes"));
+        let err = send(journal.connection_mut(), &context, &attr, &bad).unwrap_err();
+        assert_eq!(err.code, "invalid_payload");
+
+        // ARCH37-005: count_may_have_arrived uses outbox_by_state index via +channel_id.
+        let plan: Vec<String> = journal
+            .connection()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT operation_id FROM outbox
+                 WHERE +channel_id = ?1 AND state IN ('queued','uncertain')",
+            )
+            .unwrap()
+            .query_map(params![&context.channel_id], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.join(" | ").contains("USING INDEX outbox_due"),
+            "expected state-leading outbox_due index: {plan:?}"
+        );
+
+        // LC37-05: load_thread orders event_sequence IS NULL rows by rowid.
+        assert!(THREAD_MESSAGES.contains("m.rowid"));
     }
 }

@@ -619,6 +619,18 @@ pub fn bindings_of_channel(connection: &Connection, channel_id: &str) -> Vec<Str
     )
 }
 
+/// The bindings of one departing agent in one channel.
+pub fn bindings_of_agent(connection: &Connection, channel_id: &str, agent_id: &str) -> Vec<String> {
+    connection
+        .prepare("SELECT binding_id FROM bindings WHERE channel_id = ?1 AND agent_id = ?2")
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![channel_id, agent_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+}
+
 /// The bindings of every channel of a profile.
 pub fn bindings_of_profile(connection: &Connection, profile_id: &str) -> Vec<String> {
     binding_ids(

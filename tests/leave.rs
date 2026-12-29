@@ -193,19 +193,12 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn free_port() -> u16 {
-    use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
 const ORG: &str = "99999999-9999-4999-8999-999999999999";
 
-fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+fn write_config(directory: &Path, listen: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
-        "public_origin = \"{origin}\"\n\
-         [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
          [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -505,11 +498,10 @@ mod acceptance {
         }
         start_keyring();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = private_tempdir();
         let guard = start(state.path());
@@ -872,9 +864,10 @@ mod acceptance {
             "http://{}",
             proxy_listener.local_addr().expect("proxy address")
         );
-        let config = write_config(server_dir.path(), "127.0.0.1:0", &proxy_origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        server.pin_origin_as(&config, &proxy_origin);
         let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
 
         let state = private_tempdir();

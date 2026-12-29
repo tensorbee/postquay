@@ -238,6 +238,10 @@ pub fn upsert_signed_in(
         }
     };
 
+    // Re-login reactivates the same profile id and unpauses its channels in the
+    // same transaction so a DB error can never leave ProfileRuntime or channels
+    // out of sync with the signed-in profile row (LC37C-001).
+    resume_profile_channels(&transaction, &profile_id, profile.now)?;
     transaction.commit().map_err(ProfileError::from)?;
     find_by_id(connection, &profile_id)?.ok_or(ProfileError::NotFound)
 }

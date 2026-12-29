@@ -337,17 +337,38 @@ fn snapshot(root: &Path) -> Vec<(String, u64, u32, i64, i64)> {
     out
 }
 
-fn verify_bundle(bundle: &Path) {
-    assert!(bundle.join("channel.json").is_file());
+fn verify_bundle(bundle: &Path, expected_messages: usize, expected_attachments: usize) {
+    let channel: Value =
+        serde_json::from_slice(&fs::read(bundle.join("channel.json")).expect("channel.json"))
+            .expect("parse channel.json");
+    let created_at = channel["created_at"].as_str().expect("channel created_at");
+    assert_eq!(
+        created_at.len(),
+        24,
+        "channel.json created_at must be millisecond RFC3339: {created_at}"
+    );
     assert!(bundle.join("quarantine.json").is_file());
+    let mut message_count = 0usize;
+    let mut attachment_count = 0usize;
     for role in ["OWNER", "INFRA"] {
         let role_dir = bundle.join(role);
-        assert!(role_dir.join("state.json").is_file(), "{role} state");
+        let state: Value =
+            serde_json::from_slice(&fs::read(role_dir.join("state.json")).expect("state"))
+                .expect("parse state");
+        let updated_at = state["updated_at"].as_str().expect("state updated_at");
+        assert_eq!(
+            updated_at.len(),
+            24,
+            "{role} state.json updated_at must be millisecond RFC3339: {updated_at}"
+        );
+        let mut dir_ids: Vec<String> = Vec::new();
         for entry in fs::read_dir(&role_dir).expect("role dir") {
             let entry = entry.expect("entry");
             if !entry.path().is_dir() {
                 continue;
             }
+            message_count += 1;
+            dir_ids.push(entry.file_name().to_string_lossy().into_owned());
             let dir = entry.path();
             let manifest: Value =
                 serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
@@ -362,13 +383,33 @@ fn verify_bundle(bundle: &Path) {
                 );
                 assert_eq!(hex_sha(&bytes), file["sha256"].as_str().expect("sha"));
                 records.push((name.to_owned(), bytes.len() as u64, hex_sha(&bytes)));
+                if name != "message.json" {
+                    attachment_count += 1;
+                }
             }
             assert_eq!(
                 manifest_digest(&records),
                 manifest["manifest_digest"].as_str().expect("digest")
             );
         }
+        dir_ids.sort();
+        let mut processed: Vec<String> = state["processed"]
+            .as_array()
+            .expect("processed")
+            .iter()
+            .map(|value| value.as_str().expect("id").to_owned())
+            .collect();
+        processed.sort();
+        assert_eq!(dir_ids, processed, "{role} processed list must match dirs");
     }
+    assert_eq!(
+        message_count, expected_messages,
+        "rollback export must contain all expected messages"
+    );
+    assert_eq!(
+        attachment_count, expected_attachments,
+        "rollback export must contain all expected attachments"
+    );
 }
 
 #[test]
@@ -497,7 +538,10 @@ fn exit_s10_cutover_and_rollback_rehearsal() {
         before_delta,
         "rollback-export must not touch the share"
     );
-    verify_bundle(&bundle);
+    // Pre-activation rollback exports zero post-cutover messages (all three
+    // imported messages already live on the untouched legacy share) while still
+    // writing valid millisecond-timestamped channel.json and role state.json.
+    verify_bundle(&bundle, 0, 0);
     let quarantine: Value =
         serde_json::from_slice(&fs::read(bundle.join("quarantine.json")).expect("quarantine"))
             .expect("parse");

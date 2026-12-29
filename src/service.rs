@@ -396,16 +396,66 @@ fn run_daemon(
         files.remove(&path);
     }
     // F-045: a local trim that stopped between its row commit and the file
-    // deletion leaves unreferenced cache files. The sweep removes them before
-    // any request is served.
+    // deletion leaves unreferenced cache files. Unlink deterministic cache paths
+    // synchronously before any request is served so an async removal cannot race
+    // a hydration of the same path (LC37B-001).
     for path in attachments::orphan_cache_files(journal.connection(), &state).unwrap_or_default() {
-        files.remove(&path);
+        let _ = std::fs::remove_file(&path);
     }
     let mut profiles =
         ProfileRuntime::restore(journal.connection_mut(), store.as_ref(), SystemTime::now())
             .map_err(|error| {
                 ServiceError::Protocol(format!("profile restore failed: {}", error.code()))
             })?;
+
+    let mut sync_runtime = SyncRuntime {
+        poll_scale: tuning.poll_scale,
+        ..SyncRuntime::default()
+    };
+    // Run every fallible local SQLite startup check and crash-recovery step
+    // BEFORE clearing manual_stop, binding IPC, advertising readiness, or
+    // starting background workers/adapters (LC37-03).
+    let startup_profiles =
+        at_start(profiles::list(journal.connection()).map_err(|_| bindings::journal_error()))?;
+    // Every running channel and every channel with pending rows owes a
+    // tombstone probe before any replay on this start (F-042, S7-R8).
+    at_start(mark_purge_checks(&journal, &mut sync_runtime))?;
+    // Resume any multi-page snapshot rebuild that was stopped by a generation
+    // bump before the daemon restarted.
+    for channel_id in at_start(sync::snapshot_targets_in_progress(journal.connection()))? {
+        sync_runtime.continue_with(&channel_id);
+    }
+    // Promote interrupted effect intents before any new claim can repeat the
+    // external action. Leases that ran out long ago end here. The service loop
+    // renews the others; a failed renewal marks one locally instead of reviving it.
+    at_start(crate::claims::mark_interrupted_uncertain(
+        journal.connection(),
+    ))?;
+    let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
+    at_start(messages::doubt_queued(journal.connection()))?;
+    // Expire consented rows that passed their deadline before any replay, then
+    // reconcile queued and uncertain rows once the ready line is out. This is
+    // bounded per profile and never delays startup.
+    let _ = messages::expire_queued(journal.connection());
+    let profiles_with_queue = at_start(messages::profiles_with_queue(journal.connection()))?;
+    sync_runtime.reconcile_due.extend(profiles_with_queue);
+    // A trim that was cut off would keep its channel closed for an import.
+    at_start(retention::abandon_interrupted_trims(journal.connection()))?;
+    // F-051: keep the newest 500 wake records per binding and drop anything
+    // older than 30 days before serving.
+    let _ = crate::wake::sweep(journal.connection());
+    // F-055: a batch left `running` by a crash is abandoned before serving so a
+    // resumed import skips the already-committed IDs and never duplicates one.
+    at_start(crate::legacy::import::abandon_running_batches(
+        journal.connection(),
+        None,
+    ))?;
+    // F-056: keep the writer frozen for every cutover from its freeze on and the
+    // attachment retired after activation, so a crash cannot resume publishing.
+    at_start(crate::legacy::cutover::reconcile_startup(
+        journal.connection(),
+    ))?;
+
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
     let mut workers = WorkerRegistry::new(
         store.clone(),
@@ -444,9 +494,7 @@ fn run_daemon(
     // Reconcile only after readiness, on the workers. Replaying a provisioning
     // row or refreshing connection status never delays the ready line, and a
     // worker panic or authentication failure pauses only its own profile.
-    for row in
-        at_start(profiles::list(journal.connection()).map_err(|_| bindings::journal_error()))?
-    {
+    for row in startup_profiles {
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
@@ -469,32 +517,6 @@ fn run_daemon(
         }
     }
 
-    let mut sync_runtime = SyncRuntime {
-        poll_scale: tuning.poll_scale,
-        ..SyncRuntime::default()
-    };
-    // Every running channel and every channel with pending rows owes a
-    // tombstone probe before any replay on this start (F-042, S7-R8).
-    at_start(mark_purge_checks(&journal, &mut sync_runtime))?;
-    // Resume any multi-page snapshot rebuild that was stopped by a generation
-    // bump before the daemon restarted.
-    for channel_id in at_start(sync::snapshot_targets_in_progress(journal.connection()))? {
-        sync_runtime.continue_with(&channel_id);
-    }
-    // Promote interrupted effect intents before any new claim can repeat the
-    // external action. Leases that ran out long ago end here. The service loop
-    // renews the others; a failed renewal marks one locally instead of reviving it.
-    at_start(crate::claims::mark_interrupted_uncertain(
-        journal.connection(),
-    ))?;
-    let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
-    at_start(messages::doubt_queued(journal.connection()))?;
-    // Expire consented rows that passed their deadline before any replay, then
-    // reconcile queued and uncertain rows once the ready line is out. This is
-    // bounded per profile and never delays startup.
-    let _ = messages::expire_queued(journal.connection());
-    let profiles_with_queue = at_start(messages::profiles_with_queue(journal.connection()))?;
-    sync_runtime.reconcile_due.extend(profiles_with_queue);
     for deferred in background_purge_checks(
         &journal,
         &profiles,
@@ -554,25 +576,9 @@ fn run_daemon(
         });
     }
 
-    // A trim that was cut off would keep its channel closed for an import.
-    at_start(retention::abandon_interrupted_trims(journal.connection()))?;
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
     let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now(), &HashSet::new());
-    // F-051: keep the newest 500 wake records per binding and drop anything
-    // older than 30 days before serving.
-    let _ = crate::wake::sweep(journal.connection());
-    // F-055: a batch left `running` by a crash is abandoned before serving so a
-    // resumed import skips the already-committed IDs and never duplicates one.
-    at_start(crate::legacy::import::abandon_running_batches(
-        journal.connection(),
-        None,
-    ))?;
-    // F-056: keep the writer frozen for every cutover from its freeze on and the
-    // attachment retired after activation, so a crash cannot resume publishing.
-    at_start(crate::legacy::cutover::reconcile_startup(
-        journal.connection(),
-    ))?;
     // One dedicated supervisor thread owns every fixed launcher spawn.
     let wake_supervisor = crate::wake::WakeSupervisor::start();
     // F-054: one supervisor thread owns every legacy share read and write. It
@@ -5652,17 +5658,20 @@ impl PendingUpload {
         self.phase = UploadPhase::Done;
         // The message may have left the queue while the server answered: held
         // and quarantined messages keep their files, and those of a settled one
-        // are released by `release_settled_uploads`.
-        if !matches!(
-            messages::waiting_upload(
-                journal.connection(),
-                &self.channel_id,
-                &self.agent_id,
-                &self.operation_id,
-            ),
-            Ok(Some(_))
+        // are released by `release_settled_uploads`. On a journal read error,
+        // rest on the journal backoff instead of reporting Settled (LC37C-002).
+        match messages::waiting_upload(
+            journal.connection(),
+            &self.channel_id,
+            &self.agent_id,
+            &self.operation_id,
         ) {
-            return;
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(_) => {
+                self.wait_for_journal();
+                return;
+            }
         }
         if messages::mark_state(
             journal.connection(),
@@ -8653,6 +8662,10 @@ fn dispatch_async(
                         &sync_runtime.being_sent,
                     )?;
                 }
+                // Collect purge/retirement targets BEFORE stopping the worker or
+                // writing to the OS credential store so a transient DB error
+                // leaves credentials and runtime state untouched (LC37C-001).
+                let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;
                 let reference = credential_ref(&profile_id);
                 // First, so a request still running for the old sign-in cannot
                 // use or replace the new secret.
@@ -8663,7 +8676,6 @@ fn dispatch_async(
                     // the service thread.
                     return Err(ClientError::CredentialStoreUnavailable.to_error_body());
                 }
-                let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;
                 let new_profile = profiles::NewProfile {
                     profile_id: &profile_id,
                     name: &name,
@@ -8697,14 +8709,6 @@ fn dispatch_async(
                     last_sync: None,
                     last_error: None,
                 });
-                // Re-login reactivates the same profile id and unpauses only its
-                // channels; other profiles and local channels were never paused.
-                profiles::resume_profile_channels(
-                    journal.connection(),
-                    &row.profile_id,
-                    SystemTime::now(),
-                )
-                .map_err(profile_error_body)?;
                 // Start the profile worker with the fresh access token. The
                 // worker owns all network I/O and the token stays in its memory.
                 workers.stop(&row.profile_id);
@@ -12953,7 +12957,11 @@ fn history_policy_status_command(
             &["version", "request_id", "command", "profile", "channel"],
         )?;
         let channel = field(value, "channel")?;
-        let profile = value.get("profile").and_then(Value::as_str);
+        let profile = match value.get("profile") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(_) => return Err(invalid_request()),
+        };
         let resolved = resolve_history_channel(journal.connection(), channel, profile)?;
         // F-054: local-scope policy status stays available on an attached
         // legacy channel.
@@ -13767,9 +13775,9 @@ fn history_cancel_command(
             value,
             &["version", "request_id", "command", "profile", "job_id"],
         )?;
-        let profile = match value.get("profile").and_then(Value::as_str) {
-            Some(profile) => profile.to_owned(),
-            None => {
+        let profile = match value.get("profile") {
+            Some(Value::String(profile)) => profile.to_owned(),
+            None | Some(Value::Null) => {
                 let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
                 let mut signed_in = rows
                     .into_iter()
@@ -13780,6 +13788,7 @@ fn history_cancel_command(
                 }
                 first.name
             }
+            Some(_) => return Err(invalid_request()),
         };
         let job_id = &*standard_id(field(value, "job_id")?);
         if Uuid::parse_str(job_id).is_err() {
@@ -13832,9 +13841,9 @@ fn job_status_command(
             value,
             &["version", "request_id", "command", "profile", "job_id"],
         )?;
-        let profile = match value.get("profile").and_then(Value::as_str) {
-            Some(profile) => profile.to_owned(),
-            None => {
+        let profile = match value.get("profile") {
+            Some(Value::String(profile)) => profile.to_owned(),
+            None | Some(Value::Null) => {
                 let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
                 let mut signed_in = rows
                     .into_iter()
@@ -13845,6 +13854,7 @@ fn job_status_command(
                 }
                 first.name
             }
+            Some(_) => return Err(invalid_request()),
         };
         let job_id = &*standard_id(field(value, "job_id")?);
         if Uuid::parse_str(job_id).is_err() {
@@ -15218,10 +15228,11 @@ fn transition_command(
         if !matches!(action, "request" | "release" | "acknowledge") {
             return Err(invalid_request());
         }
-        let event_id = value
-            .get("event_id")
-            .and_then(Value::as_str)
-            .map(standard_id);
+        let event_id = match value.get("event_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(standard_id(text)),
+            Some(_) => return Err(invalid_request()),
+        };
         let event_id = event_id.as_deref();
         if action == "acknowledge" {
             let event_id = event_id.ok_or_else(invalid_request)?;
@@ -16625,7 +16636,7 @@ fn resolve_deferred(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16662,7 +16673,7 @@ fn resolve_deferred(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17937,6 +17948,7 @@ fn resolve_deferred(
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("action".into(), json!(action));
                     }
+                    coordination.invalidate(&channel_id);
                     success(request_id, body)
                 }
                 WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
@@ -18045,6 +18057,7 @@ fn resolve_deferred(
                         return failure(request_id, error);
                     }
                     stop_departed_channel(journal, sync_runtime, &channel_id, wake);
+                    coordination.invalidate(&channel_id);
                     match snapshot::leave_local(journal.connection(), &channel_id) {
                         Ok(local) => {
                             if let Some(object) = body.as_object_mut() {
@@ -18675,14 +18688,32 @@ fn resolve_deferred(
                         ) {
                             return failure(request_id, error);
                         }
-                        let member = messages::has_another_agent(
+                        let member = match messages::has_another_agent(
                             journal.connection(),
                             &channel_id,
                             &agent_id,
-                        )
-                        .unwrap_or(false);
+                        ) {
+                            Ok(member) => member,
+                            Err(error) => return failure(request_id, error),
+                        };
                         if !member {
                             stop_departed_channel(journal, sync_runtime, &channel_id, wake);
+                        } else {
+                            let agent_bindings = crate::wake::bindings_of_agent(
+                                journal.connection(),
+                                &channel_id,
+                                &agent_id,
+                            );
+                            for binding_id in &agent_bindings {
+                                let _ = crate::wake::cancel_binding(
+                                    journal.connection(),
+                                    binding_id,
+                                    crate::wake::CLASS_MEMBERSHIP_REVOKED,
+                                );
+                            }
+                            if let Some(supervisor) = wake {
+                                supervisor.cancel(&agent_bindings);
+                            }
                         }
                         match snapshot::leave_local(journal.connection(), &channel_id) {
                             Ok(local) => {
@@ -18772,6 +18803,7 @@ fn resolve_deferred(
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("operation_id".into(), json!(operation_id));
                     }
+                    coordination.invalidate(&channel_id);
                     success(request_id, body)
                 }
                 WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
@@ -18815,6 +18847,7 @@ fn resolve_deferred(
                         object.insert("profile_id".into(), json!(deferred_profile_id));
                         object.insert("operation_id".into(), json!(operation_id));
                     }
+                    coordination.invalidate(&channel_id);
                     success(request_id, body)
                 }
                 WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
@@ -32358,7 +32391,9 @@ mod tests {
             let failed =
                 send_request(&state, &create_request("alpha", "boom")).expect("panic response");
             assert_eq!(failed["ok"], false, "response: {failed}");
-            assert_eq!(failed["error"]["code"], "reauth_required");
+            // Create is server-mutating, so a worker panic reports uncertain_outcome
+            // while still marking only the panicked profile reauth_required (LC37D-01).
+            assert_eq!(failed["error"]["code"], "uncertain_outcome");
 
             // The other profile's worker still completes a remote create.
             let ok = send_request(&state, &create_request("beta", "fine"))
@@ -37619,5 +37654,344 @@ mod tests {
             assert_eq!(error.code, "uncertain_outcome");
             assert_eq!(error.operation_id.as_deref(), Some(op.as_str()));
         }
+        // LC37D-01: Create is mutating (uncertain_outcome), JoinPreview is read-only (reauth_required).
+        let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+            .unwrap()
+            .unwrap();
+        let create_reply = harness.finish(
+            DeferredKind::Create {
+                row,
+                channel_id: "00000000-0000-4000-8000-000000000099".into(),
+                channel: "ops".into(),
+                again: false,
+            },
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::Panicked,
+                status: WorkerStatus::ReauthRequired {
+                    error: "worker_panic".into(),
+                },
+                last_sync: None,
+            },
+            None,
+        );
+        assert_eq!(
+            create_reply.error.as_ref().map(|e| e.code),
+            Some("uncertain_outcome")
+        );
+        let preview_reply = harness.finish(
+            DeferredKind::JoinPreview,
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::Panicked,
+                status: WorkerStatus::ReauthRequired {
+                    error: "worker_panic".into(),
+                },
+                last_sync: None,
+            },
+            None,
+        );
+        assert_eq!(
+            preview_reply.error.as_ref().map(|e| e.code),
+            Some("reauth_required")
+        );
+    }
+
+    #[test]
+    fn pending_upload_fail_backs_off_on_waiting_upload_journal_error() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut upload = PendingUpload {
+            profile_id,
+            channel_id: channel_id.clone(),
+            remote_channel_id: channel_id,
+            agent_id,
+            operation_id: "00000000-0000-4000-8000-000000000095".into(),
+            message_id: "00000000-0000-4000-8000-000000000096".into(),
+            generation: 1,
+            entries: Vec::new(),
+            current: 0,
+            phase: UploadPhase::Reserve,
+            receiver: None,
+            chunk_receiver: None,
+            next_attempt: Instant::now(),
+            attempts: 0,
+            publish_resets: 0,
+            sign_in_lost: None,
+            end: UploadEnd::Settled,
+        };
+        harness
+            .journal
+            .connection()
+            .execute_batch("DROP TABLE outbox;")
+            .unwrap();
+        upload.fail(
+            &mut harness.journal,
+            &harness.files,
+            &harness.spool_dir,
+            "remote_unavailable",
+        );
+        assert!(
+            matches!(upload.end, UploadEnd::Waiting),
+            "PendingUpload::fail must set UploadEnd::Waiting on journal read error"
+        );
+    }
+
+    #[test]
+    fn optional_profile_and_event_id_reject_non_string_values() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let cap = harness.remote_capability(workspace.path());
+        let channel: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT name FROM channels LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        for bad in [
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy_status",
+                "channel": channel,
+                "profile": 123,
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_cancel",
+                "job_id": job_id,
+                "profile": true,
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "job_status",
+                "job_id": job_id,
+                "profile": ["eng"],
+            }),
+        ] {
+            let reply = harness.dispatch(&bad);
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code),
+                Some("invalid_request"),
+                "{bad}"
+            );
+        }
+        let bad_transition = json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "transition",
+            "session": cap,
+            "action": "request",
+            "event_id": 42,
+        });
+        match transition_command(
+            &bad_transition,
+            &Uuid::new_v4().to_string(),
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut harness.sessions,
+            &cap,
+        ) {
+            DispatchResult::Reply(reply, _) => {
+                assert_eq!(
+                    reply.error.as_ref().map(|e| e.code),
+                    Some("invalid_request")
+                );
+            }
+            _ => panic!("expected invalid_request reply"),
+        }
+    }
+
+    #[test]
+    fn login_complete_leaves_credential_store_untouched_when_purge_check_read_fails() {
+        let mut harness = Harness::new();
+        let profile_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let device_id = Uuid::new_v4().to_string();
+        let reference = credential_ref(&profile_id);
+        // Seed a disconnected profile row so login_complete reuses this known profile_id.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO profiles
+                 (profile_id, name, origin, subject, account_id, device_id,
+                  credential_ref, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, 'eng', 'https://comms.example.test', 'sub', ?2, ?3,
+                         ?4, 'signed_out', 'offline', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&profile_id, &account_id, &device_id, &reference],
+            )
+            .unwrap();
+        let pre = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "login_preflight",
+            "profile": "eng",
+            "origin": "https://comms.example.test",
+        }));
+        assert_eq!(pre.error, None);
+        // Drop outbox so collect_purge_checks fails before store.store runs.
+        harness
+            .journal
+            .connection()
+            .execute_batch("DROP TABLE outbox;")
+            .unwrap();
+        let reply = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "login_complete",
+            "profile": "eng",
+            "origin": "https://comms.example.test",
+            "access_token": "pqa_synthetic_access_token_123456",
+            "refresh_secret": "pqr_synthetic_refresh_secret_123456",
+            "access_expires_at": "2027-01-01T00:00:00Z",
+            "account": {"account_id": account_id, "subject": "sub"},
+            "device": {"device_id": device_id, "hostname_label": "host-a"},
+        }));
+        assert_eq!(reply.error.as_ref().map(|e| e.code), Some("journal_error"));
+        assert!(
+            harness.store.load(&reference).is_err(),
+            "credential store must stay untouched when collect_purge_checks fails"
+        );
+    }
+
+    #[test]
+    fn multi_agent_transition_leave_cancels_departing_agent_wakes_and_invalidates_cache() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, agent_a) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let binding_a: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT binding_id FROM bindings WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![&channel_id, &agent_a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Add a second remote_self agent B in the same channel so leaving A keeps channel running.
+        let agent_b = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'peer-self', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&agent_b],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'peer-self', 'remote_self', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id, &agent_b],
+            )
+            .unwrap();
+        // Insert a pending wake record for departing agent A's binding.
+        let wake_msg = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO wake_records
+                 (channel_id, message_id, agent_id, binding_id, received_at,
+                  notified_at, wake_requested_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id, &wake_msg, &agent_a, &binding_a],
+            )
+            .unwrap();
+        // Fill coordination cache so we can verify mutations invalidate it (SC37-003).
+        harness.coordination.fill(&channel_id, 1, None, &json!({}));
+        assert_eq!(
+            harness.coordination.block(&channel_id, 1)["stale"].as_bool(),
+            Some(false)
+        );
+        let reply = harness.finish(
+            DeferredKind::TransitionApply {
+                profile: "eng".into(),
+                profile_id: profile_id.clone(),
+                channel_id: channel_id.clone(),
+                channel: "remote".into(),
+                agent_id: agent_a.clone(),
+                action: "leave".into(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::TransitionApplied(json!({"applied": true})),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        assert_eq!(reply.error, None);
+        let outcome: Option<String> = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT wake_outcome FROM wake_records
+                 WHERE channel_id = ?1 AND message_id = ?2 AND binding_id = ?3",
+                rusqlite::params![&channel_id, &wake_msg, &binding_a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.as_deref(),
+            Some(crate::wake::OUTCOME_CANCELLED),
+            "departing agent's pending wake must be cancelled even when another agent stays"
+        );
+        assert_eq!(
+            harness.coordination.block(&channel_id, 1)["stale"].as_bool(),
+            Some(true),
+            "TransitionApply must invalidate coordination cache"
+        );
+
+        // Also verify CoordinatorTransition invalidates the cache.
+        harness.coordination.fill(&channel_id, 1, None, &json!({}));
+        let _ = harness.finish(
+            DeferredKind::CoordinatorTransition {
+                profile: "eng".into(),
+                profile_id: profile_id.clone(),
+                channel_id: channel_id.clone(),
+                channel: "remote".into(),
+                action: "request".into(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::CoordinatorTransition(json!({"ok": true})),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        assert_eq!(
+            harness.coordination.block(&channel_id, 1)["stale"].as_bool(),
+            Some(true),
+            "CoordinatorTransition must invalidate coordination cache"
+        );
     }
 }

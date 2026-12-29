@@ -267,13 +267,13 @@ pub fn set_resolved_state(
     resolved: ChannelRef,
     desired: &str,
 ) -> Result<Value, ErrorBody> {
-    if desired == "running" && resolved.detached_at.is_some() {
-        return Err(ErrorBody::channel_detached());
-    }
     if desired == "running" && channel_purged(connection, &resolved.channel_id)? {
         // A confirmed purge is irreversible on this device: the channel can
-        // never be restarted or reattached (S7-R7).
+        // never be restarted or reattached (S7-R7), even if also detached.
         return Err(ErrorBody::channel_purged());
+    }
+    if desired == "running" && resolved.detached_at.is_some() {
+        return Err(ErrorBody::channel_detached());
     }
     // What the server said about the channel stays visible. A start is still
     // allowed on an archived channel, because a stopped one does not sync: it is
@@ -524,14 +524,16 @@ pub fn detach(
     }
     for path in cache_files {
         if removed.insert(path.clone()) {
-            files.remove(&path);
+            // Deterministic attachment cache paths are unlinked synchronously so
+            // an async FilePool removal cannot race a reattach + hydration.
+            let _ = std::fs::remove_file(&path);
         }
     }
     // Without `--remove-cache` the verified files stay, as their rows do.
     if cache_cleared {
         for path in crate::attachments::channel_cache_files(state_dir, &resolved.channel_id) {
             if removed.insert(path.clone()) {
-                files.remove(&path);
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -580,7 +582,7 @@ fn discard_pending_rows(
             .map_err(|_| journal_error())?
     };
     for statement in [
-        "DELETE FROM outbox WHERE channel_id = ?1 AND state IN ('queued','uncertain')",
+        "DELETE FROM outbox WHERE +channel_id = ?1 AND state IN ('queued','uncertain')",
         "DELETE FROM held_drafts WHERE channel_id = ?1",
         "DELETE FROM sync_quarantine WHERE channel_id = ?1",
         "DELETE FROM upload_progress WHERE channel_id = ?1",
@@ -623,7 +625,7 @@ fn export_pending(
         let mut statement = connection
             .prepare(
                 "SELECT operation_id, message_id, staged_files, payload FROM outbox
-                 WHERE channel_id = ?1 AND state IN ('queued','uncertain')
+                 WHERE +channel_id = ?1 AND state IN ('queued','uncertain')
                  ORDER BY rowid",
             )
             .map_err(|_| journal_error())?;
@@ -2776,5 +2778,26 @@ mod tests {
                 .total(),
             0
         );
+    }
+
+    #[test]
+    fn set_resolved_state_returns_channel_purged_before_channel_detached() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let created = create_channel(journal.connection_mut(), "ops", "infra").unwrap();
+        let channel_id = created["channel_id"].as_str().unwrap().to_owned();
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels
+                 SET observed_state = 'purged',
+                     last_error = 'channel_purged',
+                     detached_at = '2026-01-01T00:00:00Z'
+                 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        let resolved = resolve_channel(journal.connection(), "ops", None).unwrap();
+        let err = set_resolved_state(journal.connection(), resolved, "running").unwrap_err();
+        assert_eq!(err.code, "channel_purged");
     }
 }

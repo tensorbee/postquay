@@ -15,7 +15,6 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -105,15 +104,9 @@ impl Drop for ServiceGuard {
     }
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
-fn server_config(directory: &Path, port: u16) -> String {
+fn server_config(directory: &Path) -> String {
     format!(
-        "public_origin = \"http://127.0.0.1:{port}\"\n\
-         [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
          [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG_A}\"\nname = \"Engineering\"\n\
@@ -432,14 +425,11 @@ fn run_flow() {
     std::thread::sleep(Duration::from_millis(500));
 
     let server_dir = private_tempdir();
-    let port = free_port();
     let config_path = server_dir.path().join("server.toml");
-    std::fs::write(&config_path, server_config(server_dir.path(), port))
-        .expect("write server config");
+    std::fs::write(&config_path, server_config(server_dir.path())).expect("write server config");
     let server = TestServer::start(&config_path, server_dir);
     wait_until_ready(server.address);
-    let origin = format!("http://127.0.0.1:{port}");
-    assert_eq!(origin, format!("http://{}", server.address));
+    let origin = server.pin_origin(&config_path);
 
     let home = private_tempdir();
     let _daemon = start_daemon(home.path());

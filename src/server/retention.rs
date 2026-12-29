@@ -2725,8 +2725,10 @@ pub fn trim_job_status(
 
 /// Pending trim jobs on a read connection, including resumable `failed` jobs.
 /// Only IDs leave the database.
-fn pending_trim_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
-    let connection = crate::server::db::open_reader(database).map_err(|_| AuthError::Internal)?;
+fn pending_trim_jobs_on(
+    connection: &Connection,
+    include_failed: bool,
+) -> Result<Vec<String>, AuthError> {
     let mut statement = connection
         .prepare(
             "SELECT job_id FROM trim_jobs
@@ -2743,8 +2745,13 @@ fn pending_trim_jobs(database: &Path, include_failed: bool) -> Result<Vec<String
         .collect()
 }
 
-fn trim_job_channel(database: &Path, job_id: &str) -> Option<String> {
-    let connection = crate::server::db::open_reader(database).ok()?;
+#[cfg(test)]
+fn pending_trim_jobs(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
+    let connection = crate::server::db::open_reader(database).map_err(|_| AuthError::Internal)?;
+    pending_trim_jobs_on(&connection, include_failed)
+}
+
+fn trim_job_channel_on(connection: &Connection, job_id: &str) -> Result<Option<String>, AuthError> {
     connection
         .query_row(
             "SELECT channel_id FROM trim_jobs WHERE job_id = ?1",
@@ -2752,8 +2759,7 @@ fn trim_job_channel(database: &Path, job_id: &str) -> Option<String> {
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .ok()
-        .flatten()
+        .map_err(|_| AuthError::Internal)
 }
 
 /// Observe the residual state for a failure report on a blocking task. No file
@@ -2799,11 +2805,24 @@ async fn observe_trim_failure(
     })
 }
 
-async fn list_pending(database: &Path, include_failed: bool) -> Result<Vec<String>, AuthError> {
+async fn list_pending(
+    state: &crate::server::AppState,
+    database: &Path,
+    include_failed: bool,
+) -> Result<Vec<String>, AuthError> {
+    if let Some(runtime) = state.auth() {
+        return runtime
+            .read(move |connection| pending_trim_jobs_on(connection, include_failed))
+            .await;
+    }
     let database = database.to_path_buf();
-    tokio::task::spawn_blocking(move || pending_trim_jobs(&database, include_failed))
-        .await
-        .map_err(|_| AuthError::Internal)?
+    tokio::task::spawn_blocking(move || {
+        let connection =
+            crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+        pending_trim_jobs_on(&connection, include_failed)
+    })
+    .await
+    .map_err(|_| AuthError::Internal)?
 }
 
 async fn record_trim_failure(
@@ -2814,9 +2833,24 @@ async fn record_trim_failure(
     job_id: &str,
     error_class: &str,
 ) {
-    let (path, id) = (database.to_path_buf(), job_id.to_owned());
-    let found = tokio::task::spawn_blocking(move || trim_job_channel(&path, &id)).await;
-    let Some(channel_id) = found.ok().flatten() else {
+    let found = if let Some(runtime) = state.auth() {
+        let id = job_id.to_owned();
+        runtime
+            .read(move |connection| trim_job_channel_on(connection, &id))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        let (path, id) = (database.to_path_buf(), job_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let connection = crate::server::db::open_reader(&path).ok()?;
+            trim_job_channel_on(&connection, &id).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(channel_id) = found else {
         tracing::warn!(job_id = %job_id, code = error_class, "trim job failure was not recorded");
         return;
     };
@@ -2994,7 +3028,7 @@ pub async fn worker(
         state.trim_notify().notified().await;
         crate::server::purge::settle_jobs(
             "trim",
-            |include_failed| list_pending(&database, include_failed),
+            |include_failed| list_pending(&state, &database, include_failed),
             |job_id| {
                 let (state, database, data_dir) = (&state, &database, &data_dir);
                 async move { run_trim_job(state, database, data_dir, &job_id).await }
@@ -4249,13 +4283,13 @@ pub fn policy_run(
 /// Run the hourly policy tick. Every due, enabled, unpaused policy is evaluated
 /// through the writer; a created job wakes the trim worker.
 pub async fn policy_tick(state: &crate::server::AppState, database: &Path) {
+    let Some(runtime) = state.auth() else {
+        return;
+    };
     let now_text = rfc3339_utc(state.clock().now());
-    let due: Vec<String> = match tokio::task::spawn_blocking({
-        let database = database.to_path_buf();
-        let now_text = now_text.clone();
-        move || -> Result<Vec<String>, AuthError> {
-            let connection =
-                crate::server::db::open_reader(&database).map_err(|_| AuthError::Internal)?;
+    let _ = database;
+    let due: Vec<String> = match runtime
+        .read(move |connection| -> Result<Vec<String>, AuthError> {
             let mut statement = connection
                 .prepare(
                     "SELECT channel_id FROM retention_policies
@@ -4269,18 +4303,14 @@ pub async fn policy_tick(state: &crate::server::AppState, database: &Path) {
                 .map_err(|_| AuthError::Internal)?;
             rows.map(|row| row.map_err(|_| AuthError::Internal))
                 .collect()
-        }
-    })
-    .await
+        })
+        .await
     {
-        Ok(Ok(due)) => due,
-        _ => {
+        Ok(due) => due,
+        Err(_) => {
             tracing::warn!("retention policy tick could not read due policies");
             return;
         }
-    };
-    let Some(runtime) = state.auth() else {
-        return;
     };
     for channel_id in due {
         let receiver = match runtime.writer.try_policy_run(channel_id.clone()) {

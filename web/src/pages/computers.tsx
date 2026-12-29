@@ -289,34 +289,34 @@ function Keys({ me }: { me: Me }) {
             onSubmit={(event) => {
               event.preventDefault()
               void run(async () => {
-                try {
-                  const key = await recently(() =>
-                    api<Key>('POST', '/keys', {
+                const key = await recently(async () => {
+                  try {
+                    return await api<Key>('POST', '/keys', {
                       account_id: selectedAccount,
                       label,
                       days: Number(days),
-                    }),
-                  )
-                  // Its only showing, also when the dialog was closed meanwhile.
-                  setMade(key)
-                  setEnding(undefined)
-                  setAdding(true)
-                  await keys.reload()
-                } catch (cause) {
-                  if (
-                    cause instanceof ApiError &&
-                    cause.code === 'account_disabled' &&
-                    selectedAccount !== me.account_id
-                  ) {
-                    const target = people.data?.people.find(
-                      (person) => person.account_id === selectedAccount,
-                    )
-                    throw new Error(
-                      `${target?.name ?? 'That account'} is turned off. Turn them on before making a key.`,
-                    )
+                    })
+                  } catch (cause) {
+                    if (
+                      cause instanceof ApiError &&
+                      cause.code === 'account_disabled' &&
+                      selectedAccount !== me.account_id
+                    ) {
+                      const target = people.data?.people.find(
+                        (person) => person.account_id === selectedAccount,
+                      )
+                      throw new Error(
+                        `${target?.name ?? 'That account'} is turned off. Turn them on before making a key.`,
+                      )
+                    }
+                    throw cause
                   }
-                  throw cause
-                }
+                })
+                // Its only showing, also when the dialog was closed meanwhile.
+                setMade(key)
+                setEnding(undefined)
+                setAdding(true)
+                await keys.reload()
               }, 'Create key')
             }}
           >

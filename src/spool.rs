@@ -371,14 +371,14 @@ pub fn sweep(
         release(connection, pool, spool, &unreferenced);
     }
 
-    let known: Vec<String> = {
+    let known: std::collections::HashSet<String> = {
         let mut statement = connection
             .prepare("SELECT spool_id FROM spool_files")
             .map_err(|_| journal_error())?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|_| journal_error())?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.collect::<Result<std::collections::HashSet<_>, _>>()
             .map_err(|_| journal_error())?
     };
     if let Ok(paths) = ops.list(spool.root()) {
@@ -389,7 +389,7 @@ pub fn sweep(
             if name == TMP_DIR {
                 continue;
             }
-            if !known.iter().any(|known| known == name) {
+            if !known.contains(name) {
                 ops.remove(&path);
                 report.orphan_files += 1;
             }

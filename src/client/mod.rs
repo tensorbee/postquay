@@ -79,7 +79,7 @@ impl ClientError {
             }
             Self::UnsupportedPlatform => "This platform is not supported yet.",
             Self::ConfirmationRequired => {
-                "Saving a profile requires confirmation on a terminal or --yes."
+                "This action requires confirmation on a terminal or --yes."
             }
             Self::InvalidConnectArgs => {
                 "Paste the whole link you were given: postquay connect https://SERVER/join/CODE"

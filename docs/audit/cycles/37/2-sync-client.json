@@ -1,0 +1,262 @@
+{
+  "summary": "Independent read-only audit of the sync client pass (src/sync.rs, src/sync_quarantine.rs, src/workers.rs, src/client/, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and sync/worker/profile/upload/hydration/coordination paths in src/service.rs). Verified all Cycle 35 and Cycle 36 fixes in scope: SC35-001, SC35-002, SC36-001/LC36D-02, SC36-002, SC36-003, SC36-004, SC36-005, ARCH36-003, CLI36-001, LC36C-02, LC36D-03, LC36D-04, and LC36D-06 are sound. Found four actionable defects: (1) LC36D-05 is incomplete and modified the wrong deferred arm (DeferredKind::Create still returns reauth_required on WorkerOutcome::Panicked while read-only DeferredKind::JoinPreview returns uncertain_outcome, and the regression test only covers Rename and Assign); (2) LC36C-01 missed two deterministic-path async FilePool::remove sites (bindings::detach --remove-cache and run_daemon startup orphan_cache_files sweep) that can still race with a subsequent DownloadAttachment finalize_cache; (3) CoordinationCache::note_transition reads nonexistent top-level revision and holder_agent_id fields from ApplyOutcome, leaves pre-transition fields intact, and clears invalidated/resets fetched_at so snapshots falsely report stale: false after TransitionApply (and other coordination mutations do not invalidate the cache); and (4) LC36-01 left login_complete storing the new refresh secret in the OS credential store and stopping the old worker before collect_purge_checks without deleting the stored secret if collect_purge_checks fails. No P0-P2 release blockers found.",
+  "findings": [
+    {
+      "id": "SC37-001",
+      "title": "LC36D-05 incomplete: DeferredKind::Create still returns reauth_required on worker panic while read-only JoinPreview returns uncertain_outcome",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:16655 (resolve_deferred DeferredKind::Create), src/service.rs:16695 (DeferredKind::JoinPreview), src/service.rs:37586-37622 (remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic)",
+      "evidence": "In resolve_deferred, DeferredKind::Create still maps WorkerOutcome::Panicked to ErrorBody::reauth_required() at src/service.rs:16655, whereas read-only DeferredKind::JoinPreview (which calls POST /v1/join-preview without consuming the invitation and is false in changes_the_server) was changed to ErrorBody::uncertain_outcome() at src/service.rs:16695. The LC36D-05 regression test remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic at src/service.rs:37586-37622 iterates only over [DeferredKind::Rename { .. }, DeferredKind::Assign { .. }], leaving Create, Join, DeviceLabel, and Publish untested.",
+      "reproduction": "1. Trigger channel_create_remote (DeferredKind::Create) and deliver WorkerOutcome::Panicked from the profile worker. resolve_deferred returns error.code = \"reauth_required\" (exit 5) even though POST /v1/channels may have committed and left a provisioning row. 2. Trigger channel_join_preview (DeferredKind::JoinPreview) and deliver WorkerOutcome::Panicked. resolve_deferred returns error.code = \"uncertain_outcome\" (exit 7) for a read-only preview, contradicting every other read-only preview arm (TransitionPreview, LifecyclePreview, HistoryPreview, Roster, Coordination).",
+      "root_cause": "During the LC36D-05 edit in resolve_deferred, the WorkerOutcome::Panicked arm of DeferredKind::JoinPreview was edited instead of the immediately preceding DeferredKind::Create arm, and the new unit test only exercised Rename and Assign.",
+      "impact": "Callers of channel create remote receive reauth_required (exit 5) instead of uncertain_outcome (exit 7) after a worker panic, hiding that the channel creation may have committed on the server. Conversely, callers of read-only join preview receive uncertain_outcome (exit 7), implying a side effect may have occurred when none is possible.",
+      "recommendation": "Change DeferredKind::Create's WorkerOutcome::Panicked arm at src/service.rs:16655 to failure(request_id, ErrorBody::uncertain_outcome()) (consistent with Join and DeviceLabel, which also have no operation_id receipt). Restore DeferredKind::JoinPreview's WorkerOutcome::Panicked arm at src/service.rs:16695 to failure(request_id, ErrorBody::reauth_required()) to match all other read-only deferred arms. Extend remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic to test Create, Join, Rename, Assign, DeviceLabel, and Publish (and assert JoinPreview does not return uncertain_outcome).",
+      "tradeoffs": "None; directly aligns the implementation with the documented mutation uncertainty contract and the LC36D-05 specification.",
+      "verification": "Extend remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic in src/service.rs to cover DeferredKind::Create, Join, Rename, Assign, DeviceLabel, Publish (with operation_id assertions where present) and JoinPreview; confirm it fails before the fix and passes after.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC37-002",
+      "title": "LC36C-01 incomplete: async FilePool::remove on deterministic attachment cache paths remains in bindings::detach and run_daemon startup sweep",
+      "category": "Resource lifecycle and concurrency",
+      "location": "src/bindings.rs:525-535 (bindings::detach), src/service.rs:401-403 (run_daemon)",
+      "evidence": "LC35C-01 and LC36C-01 replaced async files.remove(&path) with synchronous std::fs::remove_file on deterministic cache/attachments/<channel>/<message>/<file_id> paths in start_hydration (src/service.rs:6423, 6503), PendingHydration::apply (src/service.rs:4337), and finish_local_trim (src/service.rs:12689) because FilePool runs 4 concurrent worker threads (FILE_THREADS = 4, FILE_QUEUE = 16 in src/file_io.rs:19-20) with no path ordering between Job::Remove and a later DownloadAttachment Job::FinalizeCache. However, two remaining call sites still enqueue async files.remove(&path) on those exact deterministic paths: (1) bindings::detach at src/bindings.rs:525-535 removes cache_files and attachments::channel_cache_files(state_dir, &resolved.channel_id) asynchronously on --remove-cache; (2) run_daemon at src/service.rs:401-403 removes attachments::orphan_cache_files(journal.connection(), &state) asynchronously immediately before AcceptLoop::start.",
+      "reproduction": "1. Detach a remote channel with --remove-cache while FilePool threads are busy; bindings::detach enqueues Job::Remove for cache/attachments/<channel>/<message>/<file_id> and returns. Immediately reattach, start, sync, and hydrate that attachment: Job::FinalizeCache renames the newly verified download to the deterministic final_path, and the earlier queued Job::Remove on another FilePool thread unlinks the newly verified file while the journal row records verification_state = 'verified'. 2. Equivalently, restart the daemon with unreferenced files under cache/attachments/ from an interrupted local trim; run_daemon queues async files.remove and immediately opens AcceptLoop, allowing an immediate history retrieve + agent attachment hydration to race the queued startup Job::Remove on the same final_path.",
+      "root_cause": "LC36C-01 audited async files.remove sites in hydration and local trim paths inside src/service.rs, but did not update the startup orphan_cache_files sweep in run_daemon or the --remove-cache sweep in bindings::detach.",
+      "impact": "A newly hydrated, hash-verified remote attachment can be silently unlinked right after finalize_cache commits, causing subsequent reads or resolution evidence checks to fail with missing_local_file and mark a valid row corrupt.",
+      "recommendation": "Unlink deterministic cache/attachments/ paths synchronously with std::fs::remove_file (as finish_local_trim already does at src/service.rs:12689 and as FilePool::remove already falls back to after 16 entries) in both bindings::detach (src/bindings.rs:525-535) and run_daemon's orphan_cache_files sweep (src/service.rs:401-403). Nonce-suffixed quarantine/ and tmp/ paths remain safe to remove either synchronously or via FilePool.",
+      "tradeoffs": "Unlinking metadata entries synchronously adds minor latency on the service thread only during explicit --remove-cache detach or daemon startup when orphan cache files exist, matching the trade-off already accepted in finish_local_trim and FilePool::remove's queue-full fallback.",
+      "verification": "Add a unit test (or extend start_hydration_removes_corrupt_final_path_synchronously_before_download) verifying that after bindings::detach --remove-cache returns and after run_daemon's orphan sweep runs, deterministic cache/attachments/ paths are already absent on disk even while FilePool worker threads are blocked.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC37-003",
+      "title": "CoordinationCache::note_transition reads nonexistent ApplyOutcome fields and un-invalidates stale coordination state",
+      "category": "Functional correctness and contracts",
+      "location": "src/snapshot.rs:234-260 (CoordinationCache::note_transition), src/service.rs:18699 (resolve_deferred DeferredKind::TransitionApply), src/service.rs:17924, 18100, 18771, 18815",
+      "evidence": "The only production caller of CoordinationCache::note_transition is resolve_deferred for DeferredKind::TransitionApply at src/service.rs:18699, passing the server's ApplyOutcome JSON (src/server/transitions.rs:189-243). ApplyOutcome never contains top-level \"revision\" or \"holder_agent_id\" (it returns nested revisions.coordinator.revision, coordinator_disposition, successor_agent_id, and does not return counts). Yet src/snapshot.rs:246-257 checks result.get(\"revision\") and result.get(\"holder_agent_id\") (both None), leaves holder_agent_id, holder_agent_name, revision, pending_proposals_count, assignments_count, duties_count, and reconcile_required_count at pre-transition values, and then executes entry.invalidated = false; entry.fetched_at = Instant::now(); entry.fetched_at_epoch = epoch_now(). In addition, even if holder_agent_id were present and changed to a different non-null agent ID, line 251 only clears holder_agent_name when holder_agent_id.is_none(); if no entry existed yet in CoordinationCache, last_transition is dropped; and DeferredKind::CoordinatorTransition (src/service.rs:17924), AccountLeave (18100), DutyCreate (18771), and CoordinatorOverride (18815) never call coordination.invalidate(&channel_id).",
+      "reproduction": "1. Open a remote channel with a coordinator and run coordination_view so CoordinationCache caches holder_agent_id = A, holder_agent_name = \"alpha\", revision = 1, stale = false. 2. Apply a transition via agent/operator transition apply (e.g., transferring the coordinator to B, departing so the role becomes vacant, or creating a pending proposal). 3. Request snapshot() immediately (or while the channel is stopped / before the catch-up event arrives): channels[i].coordination reports stale: false with the pre-transition holder A, revision 1, and old counts, even if a generation bump had already invalidated the cache. 4. Alternatively, apply a transition before any coordination_view has been fetched in the current daemon: snapshot() reports last_transition: null.",
+      "root_cause": "note_transition assumed a flat {revision, holder_agent_id} response schema that ApplyOutcome does not emit, treated a partial mutation response as a full fresh coordination read by clearing invalidated and resetting fetched_at, and other coordination-mutating deferred arms omitted coordination.invalidate.",
+      "impact": "The operator snapshot and any consumer inspecting snapshot().channels[*].coordination see stale pre-transition coordinator holder, revision, and counts marked stale: false for up to 30 seconds (and can even have a generation-invalidated entry silently marked fresh again). Transitions applied before the first coordination read also lose their last_transition receipt link in the handover view.",
+      "recommendation": "In CoordinationCache::note_transition, record last_transition (inserting an invalidated placeholder entry if none exists so last_transition is never lost) and set entry.invalidated = true instead of resetting invalidated = false and fetched_at, so consumers know a fresh coordination read is required. Also call coordination.invalidate(&channel_id) on successful DeferredKind::CoordinatorTransition, AccountLeave, DutyCreate, and CoordinatorOverride in src/service.rs.",
+      "tradeoffs": "After a local transition, the snapshot reports coordination.stale = true until the next coordination read (which the TUI handover view already schedules after mutations), trading optimistic local caching for truthful staleness.",
+      "verification": "Update coordination_block_is_stale_until_a_read_and_carries_counts_only in src/snapshot.rs to feed a realistic ApplyOutcome JSON to note_transition and assert stale == true while last_transition is preserved (including when the cache had no prior entry), and add a service test asserting CoordinatorTransition/DutyCreate/AccountLeave/CoordinatorOverride invalidate cached coordination.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC37-004",
+      "title": "LC36-01 incomplete in login_complete: refresh secret is stored in OS credential store before collect_purge_checks without rollback",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:8660-8667 (dispatch_with login_complete)",
+      "evidence": "LC36-01 split collect_purge_checks and apply_purge_checks so purge targets are read before mutating profile state or DB in set_profile_connected, reopen_profile, and login_complete. In login_complete (src/service.rs:8660-8667), workers.stop(&profile_id) and store.store(&reference, refresh_secret) execute before let purge_channels = collect_purge_checks(journal, Some(&profile_id))?. If collect_purge_checks returns Err (e.g. transient SQLite read error), login_complete returns early via ? without deleting the stored secret from the credential store (unlike upsert_signed_in right below at lines 8679-8683, which explicitly calls let _ = store.delete(&reference) on failure).",
+      "reproduction": "During login_complete, inject a SQLite read failure in collect_purge_checks (for example after store.store succeeds). login_complete returns journal_error, the CLI revokes the exchanged refresh secret on the server, the profile row is not created/updated, and the revoked secret remains stored under postquay/<profile_id> in the OS credential store (and for a re-login on an existing profile, the previous worker was already stopped).",
+      "root_cause": "collect_purge_checks was inserted immediately before profiles::upsert_signed_in rather than before the workers.stop and store.store side effects.",
+      "impact": "On a transient journal failure during login_complete, a revoked refresh secret is left orphaned in the OS credential store instead of leaving both the journal and credential store untouched.",
+      "recommendation": "Move let purge_channels = collect_purge_checks(journal, Some(&profile_id))?; above workers.stop(&profile_id) and store.store(&reference, refresh_secret) in login_complete (src/service.rs:8657).",
+      "tradeoffs": "None; collect_purge_checks is a read-only journal query that depends only on profile_id, which is already resolved by line 8646.",
+      "verification": "Add a unit test for login_complete where collect_purge_checks fails (e.g. missing outbox table) and assert that MemoryStore remains unchanged (no secret stored) and the call returns an error.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer journal architecture is strictly maintained across all workers, wake supervisor, and file pool; worker threads never touch SQLite and communicate via typed mpsc reports with catch_unwind panic containment.",
+    "Refresh-token rotation in workers::refresh serializes concurrent profile threads (main, downloads, uploads, histories) under SignIn::token Mutex and checks SignIn::ended before accessing the credential store, preventing refresh-reuse revocations on concurrent 401s or profile logout/re-login.",
+    "Sync catch-up, snapshot rebuild, tombstone purge probing, retirement feed application, and server-regression quarantine maintain strong ordering invariants: retirements gate ingest and replay, regressions rewind cursors and quarantine pending work without losing local accepted history, and multi-page snapshot/events drains now complete cleanly after generation increases (SC35-002, SC36-001/LC36D-02, SC36-002).",
+    "Upload and download pipelines handle slow links, token expiry, mid-stream Range resumes, completion 600s timeouts (ARCH36-003), session renewal on session_closed (SC36-004), and receipt-first S4-R1 reconciliation (SC36-005) cleanly.",
+    "URL and error handling strictly distrust server-supplied approval_url (SC35-001) and validate browser URLs against userinfo, whitespace, and terminal/bidi control characters (CLI36-001)."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read lines 1-274 (complete). Fail-closed KeyringStore, Zeroizing secrets, test-only MemoryStore verified."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-489 (complete). Profile/origin/invitation validation, is_web_page (CLI36-001), open_browser/wait_for_opener verified."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-600 (all production code + backoff tests). Connect/handshake/poll/write timeouts, 401/403 proxy vs server error handling, 1008 vs 4001 close handling, frame validation, and StreamBackoff verified."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read lines 1-2181 (complete). Agent pooling (kept_agent), streaming_agent, completion_agent (ARCH36-003), response caps, proxy refusal handling, Range download streaming, and all RemoteApi routes verified."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read lines 1-650 (all production code + initial tests). Restore, upsert_signed_in, pause/resume/reopen_profile_channels, ended_by_server, and profile_values verified."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read lines 1-350 (all production code + test seed). quarantine_regression, quarantine_purged, quarantine_rows (preserving staged_files from held_drafts), find, discard, count verified."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 (all production code). Verification state transitions, evidence parsing/digest, cache/quarantine/tmp paths, orphan_cache_files, clear_channel_cache_rows, portable name and NFC folding verified."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-3150 (all production code) plus tests at 4630-4720 and 6060-6158. SyncRuntime, event/snapshot/retirement parsing and ingest, regression checks, rehydrate_thread, follow_up_target, snapshot_targets_in_progress, plan, status, repair verified."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read lines 1-1400 (all production code) plus coordination tests at 1650-1700. Found SC37-003 in CoordinationCache::note_transition. Wire budget enforcement, queue_summary, leave_local, roster, threads verified."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read lines 1-1710 (all production code). Delivery/claim/session/handled stage recording, WakeSupervisor process-group supervision, cancellation ordering, coalescing, rate limits, and sweep verified."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read lines 1-5260 (all production code) plus Cycle 36 tests at 9448-9801. WorkerRegistry, multi-queue transfer threads, run_worker stream loop, token refresh serialization, session caching/renewal (with_session_retry), publish S4-R1 recovery, upload/download state machines, and queue_pass verified."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all sync-client-relevant production sections: run_daemon and daemon_loop (364-1481), PendingHydration/PendingWait/PendingUpload/resume_uploads/check_resolution_evidence/start_hydration (4225-6525), channel_start/stop/detach/reattach/sync_repair/login_preflight/login_complete (8058-8750), finish_local_trim (12675-12700), background_reconcile/apply_worker_status/resolve_deferred/operation_of (16193-19190), StoreCheck/reopen_profile/mark_profile_reauth/set_profile_connected/deliver_staged/background_*/apply_*/drain_worker_events/poll_sync/follow_up_sync/prepare_queue_entries/collect_purge_checks/stop_departed_channel/apply_queue_outcomes (19220-22090), and Cycle 36 regression tests (37255-37623). Did not read legacy folder import/cutover or unrelated local-only IPC boilerplate."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read detach cache cleanup (515-550) and set_observed_lifecycle (958-983); found SC37-002 async files.remove in detach."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "skimmed",
+      "note": "Read ApplyOutcome struct (120-260) and apply entry to confirm wire response shape for SC37-003."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "skimmed",
+      "note": "Read message_json and event_json (100-210) to verify message-level attribution in thread retrieval."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "skimmed",
+      "note": "Checked CoordBlockView and coordination_block/coord_is_stale usages (1085-1115, 4443-4475) to trace impact of SC37-003."
+    },
+    {
+      "module": "SC35-001",
+      "depth": "full",
+      "note": "Verified fixed: call_with_token removes top-level and error.approval_url and only builds approval_url locally from valid UUID approval_id; remote_failure reads only top-level approval_url; download_attachment strips approval_url."
+    },
+    {
+      "module": "SC35-002",
+      "depth": "full",
+      "note": "Verified fixed: ingest_snapshot marks observed_state = 'archived' on any archived page (even page 1 with has_more); follow_up_target and snapshot_targets_in_progress drain active snapshot/catching_up cursors while excluding detached/purged/revoked and manually stopped idle channels; test a_snapshot_with_a_newer_generation_stops_a_running_channel exercises both."
+    },
+    {
+      "module": "SC36-001",
+      "depth": "full",
+      "note": "Verified fixed (with LC36D-02): background_retirement_checks at src/service.rs:21662 uses sync::follow_up_target; regression test background_retirement_checks_drains_stopped_mid_snapshot_channel directly exercises a stopped archived mid-snapshot channel."
+    },
+    {
+      "module": "LC36D-02",
+      "depth": "full",
+      "note": "Verified fixed (same as SC36-001): background_retirement_checks uses sync::follow_up_target and is covered by background_retirement_checks_drains_stopped_mid_snapshot_channel."
+    },
+    {
+      "module": "SC36-002",
+      "depth": "full",
+      "note": "Verified fixed: ingest_events_notifying writes sync_cursors.state = 'catching_up' while page.has_more (src/sync.rs:1877), follow_up_target and snapshot_targets_in_progress match sc.state IN ('snapshot', 'catching_up'), and multi_page_events_catch_up_continues_after_generation_increase_stops_page_1 proves page 2 delivers channel_archived and returns cursor to idle."
+    },
+    {
+      "module": "SC36-003",
+      "depth": "full",
+      "note": "Verified fixed: WorkerStatus::Unchanged is a no-op in apply_worker_status, workers::reconcile merges replay failure statuses via merge_reconcile_status and returns Unchanged with last_sync: None when no remote call ran, background_reconcile skips empty replay lists, and empty_incremental_reconcile_leaves_status_unchanged_and_replay_failure_propagates covers both cases."
+    },
+    {
+      "module": "SC36-004",
+      "depth": "full",
+      "note": "Verified fixed: with_session_retry wraps claim_lease, coordination_transition, coordination_grant, transition_preview (non-override), and transition_apply; claim_lease_renews_cached_session_on_session_closed tests session eviction and renewal on session_closed."
+    },
+    {
+      "module": "SC36-005",
+      "depth": "full",
+      "note": "Verified fixed: queue_pass at src/workers.rs:5033 only short-circuits !entry.allow_queue rows on grant_revoked/membership_revoked, allowing receipt lookup for non-consented uncertain rows after stale_generation/channel_not_open; queue_pass_checks_receipt_for_uncertain_row_after_stale_generation_block covers it."
+    },
+    {
+      "module": "ARCH36-003",
+      "depth": "full",
+      "note": "Verified fixed: src/client/http.rs defines COMPLETION_READ_TIMEOUT = 605 s and completion_agent(), and UreqRemoteApi::complete_upload uses bearer_post_with(&completion_agent(), ...). Note that completion_read_timeout_covers_server_600s_budget asserts only the constant value rather than calling complete_upload over a slow socket, though the wiring in complete_upload is direct."
+    },
+    {
+      "module": "CLI36-001",
+      "depth": "full",
+      "note": "Verified fixed: src/client/mod.rs::is_web_page rejects whitespace, userinfo, and tui::controls_the_screen (tested by only_a_web_page_is_opened), and src/cli/onboard.rs:568 prints shown(&url)."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "full",
+      "note": "Partially verified (also covers LC36D-01 and LC35-02): set_profile_connected and reopen_profile correctly call collect_purge_checks before mutating DB or runtime state (tested by set_profile_connected_keeps_offline_status_when_purge_check_read_fails). However, login_complete still calls workers.stop and store.store before collect_purge_checks without deleting the stored secret on error (reported as SC37-004)."
+    },
+    {
+      "module": "LC36C-01",
+      "depth": "full",
+      "note": "Incomplete (also covers LC35C-01): synchronous std::fs::remove_file is in place for start_hydration, finish_local_trim, and PendingHydration::apply, but async files.remove on deterministic cache/attachments/ paths remains in bindings::detach (src/bindings.rs:525-535) and run_daemon startup orphan_cache_files sweep (src/service.rs:401-403), reported as SC37-002."
+    },
+    {
+      "module": "LC36C-02",
+      "depth": "full",
+      "note": "Verified fixed: PendingUpload::poll calls self.wait_for_journal(); return true; on Err(_) from waiting_upload, barrier_for, channel_running, and queue_entry; pending_upload_poll_backs_off_on_journal_error_instead_of_spinning verifies Waiting backoff."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed: bindings::set_observed_lifecycle preserves purged and detached observed_state (src/bindings.rs:978-982), and messages::mark_membership_revoked has matching regression test mark_membership_revoked_preserves_detached_and_purged_observed_state."
+    },
+    {
+      "module": "LC36D-04",
+      "depth": "full",
+      "note": "Verified fixed: stop_departed_channel cancels wakes/launchers, demotes remote_self to remote_peer, sets desired_state = 'stopped', and calls mark_purge_held; invoked by AccountLeave and last-agent TransitionApply leave; verified by account_leave_stops_channel_clears_remote_self_and_cancels_wakes."
+    },
+    {
+      "module": "LC36D-05",
+      "depth": "full",
+      "note": "Incomplete / regression (also covers LC35D-05): Rename, Assign, Join, DeviceLabel, and Publish uncertain/panic arms were updated, but DeferredKind::Create at src/service.rs:16655 still returns reauth_required on WorkerOutcome::Panicked, read-only DeferredKind::JoinPreview at src/service.rs:16695 was mistakenly changed to uncertain_outcome, and the regression test only covers Rename and Assign (reported as SC37-001)."
+    },
+    {
+      "module": "LC36D-06",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Sync at src/service.rs:19054-19070 checks ready first, then failed -> retry_fetch before hinted -> continue_with; tested by failed_sync_fetch_with_hint_keeps_exponential_backoff."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection and cross-module path tracing across /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Read-only grep/python searches over snapshot source files and review-context/findings.md and review-context/evidence.md.",
+    "JSON schema validation of this report file with python3."
+  ],
+  "limitations": [
+    "By audit rules, Postquay was not built, executed, or tested (no cargo test, clippy, scripts/verify.py, or live network/daemon/TUI/browser execution).",
+    "Did not inspect live repository state, git history, host processes, or other reviewers' reports.",
+    "Only sync-client-related sections of src/service.rs, src/bindings.rs, src/server/, and src/tui.rs were inspected; unrelated domains (server security, web frontend, legacy share adapter internals, packaging/deploy) belong to other specialist passes."
+  ],
+  "release_blockers": []
+}

@@ -279,6 +279,27 @@ fn the_pilot_check_script_is_read_only_and_never_provisions() {
         PILOT.contains("_SYSTEMD_INVOCATION_ID"),
         "an earlier server must not answer for the one that runs"
     );
+    let migrate_rs = include_str!("../src/server/migrate.rs");
+    let schema_line = migrate_rs
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("pub const SCHEMA_VERSION: i64 = ")
+        })
+        .expect("SCHEMA_VERSION constant in src/server/migrate.rs");
+    let expected = schema_line
+        .trim_start()
+        .strip_prefix("pub const SCHEMA_VERSION: i64 = ")
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("parse SCHEMA_VERSION");
+    assert!(
+        PILOT.contains(&format!("EXPECTED_SCHEMA=\"{expected}\"")),
+        "deploy/pilot-check.sh EXPECTED_SCHEMA default must match migrate::SCHEMA_VERSION ({expected})"
+    );
+    assert!(
+        PILOT.contains(&format!("(default {expected})")),
+        "deploy/pilot-check.sh help text must match migrate::SCHEMA_VERSION ({expected})"
+    );
     assert!(
         !PILOT.contains("systemctl enable"),
         "the pilot script must not enable a service"

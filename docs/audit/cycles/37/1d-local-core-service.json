@@ -1,0 +1,172 @@
+{
+  "summary": "Independent read-only audit of src/service.rs lines 12915-22560 (local retention execution, remote command dispatch, resolve_deferred, profile lifecycle, background sync/purge/retirement/queue/lease/heartbeat schedulers, and session/attachment helpers) plus verification of 16 earlier findings touching this code. Found 3 confirmed P3 defects: (1) LC36D-05 is incomplete and regressed because DeferredKind::Create still returns reauth_required on WorkerOutcome::Panicked while read-only DeferredKind::JoinPreview was mistakenly changed to uncertain_outcome, and the regression test omits Create/Join/DeviceLabel/Publish; (2) LC36D-04 is incomplete for multi-agent channel departure because DeferredKind::TransitionApply leave leaves the departing agent's pending wakes and running wake launchers active when another agent of the account remains in the channel, and swallows messages::has_another_agent errors with unwrap_or(false); (3) four command handlers silently ignore non-string JSON values for optional string fields (profile, event_id) instead of returning invalid_request. No P0/P1/P2 defects or release blockers were found in this slice.",
+  "findings": [
+    {
+      "id": "LC37D-01",
+      "title": "LC36D-05 incomplete and regressed: DeferredKind::Create still returns reauth_required on worker panic while read-only JoinPreview returns uncertain_outcome",
+      "category": "functional_correctness",
+      "location": "src/service.rs:16628 (resolve_deferred, DeferredKind::Create), src/service.rs:16665 (resolve_deferred, DeferredKind::JoinPreview), src/service.rs:37589-37622 (remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic)",
+      "evidence": "In resolve_deferred, DeferredKind::Create (which is classified as server-mutating in changes_the_server at src/service.rs:6671 and persists a provisioning row before submitting CreateChannel at src/service.rs:11791-11805) still handles WorkerOutcome::Panicked at src/service.rs:16628 with `failure(request_id, ErrorBody::reauth_required())`. Immediately below it, read-only DeferredKind::JoinPreview (changes_the_server returns false at src/service.rs:6695) was changed at src/service.rs:16665 to `failure(request_id, ErrorBody::uncertain_outcome())`. The Cycle 36 regression test `remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic` (src/service.rs:37589-37622) only iterates over DeferredKind::Rename and DeferredKind::Assign, leaving Create, Join, DeviceLabel, and Publish untested for WorkerOutcome::Panicked.",
+      "reproduction": "1. Dispatch a remote channel creation command (`channel_create_remote_command` -> `DeferredKind::Create`) and resolve it in `resolve_deferred` with `WorkerReport { outcome: WorkerOutcome::Panicked, status: WorkerStatus::Connected, last_sync: None }`. Observe `error.code == \"reauth_required\"` instead of `\"uncertain_outcome\"`. 2. Resolve `DeferredKind::JoinPreview` with the same panicked `WorkerReport`. Observe `error.code == \"uncertain_outcome\"` even though `JoinPreview` performs no server mutation.",
+      "root_cause": "When applying the LC36D-05 patch to resolve_deferred, the edit targeting DeferredKind::Create was applied to the adjacent DeferredKind::JoinPreview arm instead, and the new regression test only covered Rename and Assign so the missed Create arm and regressed JoinPreview arm went undetected.",
+      "impact": "If a profile worker panics during remote channel creation, the caller receives `reauth_required` (exit 5), falsely indicating broken credentials rather than an uncertain mutation whose provisioning row may have already committed on the server. Conversely, a worker panic during a read-only invitation preview returns `uncertain_outcome`, falsely warning callers that a state change may have occurred.",
+      "recommendation": "Change `DeferredKind::Create`'s `WorkerOutcome::Panicked` arm at src/service.rs:16628 to return `failure(request_id, ErrorBody::uncertain_outcome())`, restore `DeferredKind::JoinPreview`'s `WorkerOutcome::Panicked` arm at src/service.rs:16665 to `failure(request_id, ErrorBody::reauth_required())` (matching all other read-only preview/query arms), and extend `remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic` to cover `Create`, `Join`, `Rename`, `Assign`, `DeviceLabel`, and `Publish`, plus assert that `JoinPreview` does not return `uncertain_outcome`.",
+      "tradeoffs": "Minimal two-line change in resolve_deferred plus test expansion; aligns panic outcomes cleanly with changes_the_server.",
+      "verification": "Run the expanded `remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic` unit test covering Create, Join, Rename, Assign, DeviceLabel, Publish (including Publish's operation_id) and JoinPreview; confirm it fails against the current code on Create and JoinPreview and passes after the fix.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37D-02",
+      "title": "LC36D-04 incomplete for multi-agent departure: TransitionApply leave skips wake cancellation for the departing agent and swallows has_another_agent errors",
+      "category": "resource_lifecycle",
+      "location": "src/service.rs:18666-18686 (resolve_deferred, DeferredKind::TransitionApply), src/wake.rs:1010-1047 (WakeSupervisor::stop_closed)",
+      "evidence": "In `resolve_deferred` for `DeferredKind::TransitionApply` when `action == \"leave\"` (src/service.rs:18666-18686): `messages::hold_agent_drafts` demotes only the departing `agent_id`'s membership to `origin = 'remote_peer'` when another `remote_self` agent exists in the channel (src/messages.rs:1996-2016). `service.rs:18678-18686` then checks `let member = messages::has_another_agent(journal.connection(), &channel_id, &agent_id).unwrap_or(false); if !member { stop_departed_channel(...); }`. When `member == true`, `stop_departed_channel` is skipped and nothing cancels pending `wake_records` or calls `wake.cancel(...)` for bindings of `(channel_id, agent_id)`. `WakeSupervisor::stop_closed` (src/wake.rs:1010-1047) only checks `c.desired_state = 'running'`, `c.observed_state NOT IN ('membership_revoked', 'archived', 'purged', 'detached')`, and `b.enabled = 1`; it does not check `memberships.origin = 'remote_self'`, so it never stops launchers for the departed agent while the channel stays running for the remaining agent. In addition, `.unwrap_or(false)` on `messages::has_another_agent` silently treats a journal read error as `!member` and calls `stop_departed_channel`, marking `purge_held` and attempting to stop the channel and demote all remaining `remote_self` agents.",
+      "reproduction": "1. Join two agents (`agent_a`, `agent_b`) of the same profile to a remote channel, bind `agent_a` with wake enabled, and insert a pending wake record / active launcher for `agent_a`'s binding. 2. Depart `agent_a` via `DeferredKind::TransitionApply { action: \"leave\", agent_id: agent_a, .. }` with `WorkerOutcome::TransitionApplied`. 3. Observe that `agent_a`'s `memberships.origin` is now `'remote_peer'`, `channels.desired_state` remains `'running'`, `agent_a`'s pending `wake_records` remain un-cancelled, and `WakeSupervisor::stop_closed` does not cancel `agent_a`'s running launcher. 4. Separately, if `messages::has_another_agent` fails with a journal error, `.unwrap_or(false)` causes `stop_departed_channel` to execute for the whole channel instead of returning an error.",
+      "root_cause": "LC36D-04 added `stop_departed_channel` only for the whole-channel departure cases (`AccountLeave` and `!member` in `TransitionApply`) without cancelling agent-scoped wakes/launchers when `member == true`, and used `.unwrap_or(false)` on `has_another_agent` instead of propagating the error.",
+      "impact": "When one of multiple agents owned by the same account leaves a channel, its pending wakes remain un-cancelled and any running wake launcher for that departed agent continues executing until timeout or exit (failing with `membership_revoked` upon session use). On a transient journal error during `has_another_agent`, the service mistakenly marks the entire channel `purge_held` and attempts to stop it for the remaining active agent.",
+      "recommendation": "In `DeferredKind::TransitionApply` when `is_leave`: (1) propagate `Err(error)` from `messages::has_another_agent` via `return failure(request_id, error)` instead of `.unwrap_or(false)`; (2) when `member == true`, query all `binding_id` rows for `(channel_id, agent_id)`, cancel their pending wakes with `crate::wake::cancel_binding(journal.connection(), &binding_id, crate::wake::CLASS_MEMBERSHIP_REVOKED)`, and call `supervisor.cancel(&agent_bindings)`; (3) optionally tighten `WakeSupervisor::stop_closed` in `src/wake.rs` to also stop launchers whose remote binding's membership is no longer `remote_self` (covering departures observed via sync `member_left` events as well).",
+      "tradeoffs": "Slightly more SQL work on single-agent leave (one indexed query over bindings for `(channel_id, agent_id)`), with strict isolation so the remaining agent's bindings and wakes are untouched.",
+      "verification": "Add unit tests in `src/service.rs` for `DeferredKind::TransitionApply` leave in both last-agent and two-agent channels with pending `wake_records`, verifying that last-agent leave stops the channel and cancels wakes, while two-agent leave keeps the channel running and agent B's wakes intact while cancelling agent A's pending wakes and stopping its launcher.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37D-03",
+      "title": "Four IPC command handlers silently ignore non-string optional profile/event_id parameters instead of returning invalid_request",
+      "category": "functional_correctness",
+      "location": "src/service.rs:12956 (history_policy_status_command), src/service.rs:13770 (history_cancel_command), src/service.rs:13835 (job_status_command), src/service.rs:15221-15224 (transition_command)",
+      "evidence": "Unlike `history_policy_command` (fixed in LC36C-03) and `optional_text`/`optional_uuid` helpers (src/service.rs:22102-22127), four handlers in this slice coerce non-string JSON values to `None` via `.get(...).and_then(Value::as_str)`: (1) `history_policy_status_command` at src/service.rs:12956 (`let profile = value.get(\"profile\").and_then(Value::as_str);`); (2) `history_cancel_command` at src/service.rs:13770 (`match value.get(\"profile\").and_then(Value::as_str)`); (3) `job_status_command` at src/service.rs:13835 (`match value.get(\"profile\").and_then(Value::as_str)`); and (4) `transition_command` at src/service.rs:15221-15224 (`let event_id = value.get(\"event_id\").and_then(Value::as_str).map(standard_id);`).",
+      "reproduction": "1. Send IPC `history_policy_status` with `{\"channel\": \"pilot\", \"profile\": 123}`: `profile` becomes `None`, so the service silently returns local policy status instead of `invalid_request`. 2. Send IPC `history_cancel` or `job_status` with `{\"job_id\": \"<uuid>\", \"profile\": 123}` while one profile is signed in: `profile` becomes `None`, so the service silently targets the sole signed-in profile (cancelling a server trim job for `history_cancel`) instead of returning `invalid_request`. 3. Send IPC `transition` with `{\"action\": \"request\", \"event_id\": 123}`: `event_id` becomes `None`, bypassing the `else if event_id.is_some()` rejection at src/service.rs:15231.",
+      "root_cause": "Optional string fields were read with `.and_then(Value::as_str)`, which conflates absent/`null` fields with wrong-typed values (numbers, booleans, objects, arrays), rather than matching `None | Some(Value::Null)` vs `Some(Value::String(_))` vs `Some(_) => Err(invalid_request())`.",
+      "impact": "Malformed IPC requests with non-string `profile` or `event_id` fields are silently accepted and can execute against the wrong scope (local policy instead of server policy, or an auto-selected profile for a mutating `history_cancel`) rather than failing closed with `invalid_request`.",
+      "recommendation": "Use strict matching (`None | Some(Value::Null) => None`, `Some(Value::String(s)) => Some(s.as_str())`, `Some(_) => return Err(invalid_request())`) or `optional_text`/`optional_uuid` in all four handlers.",
+      "tradeoffs": "No compatibility impact for valid callers (absent, `null`, and string inputs behave identically); strictly rejects malformed IPC payloads.",
+      "verification": "Add unit tests dispatching `history_policy_status`, `history_cancel`, `job_status` with `\"profile\": 123` and `transition` (`action: \"request\"`) with `\"event_id\": 123`, asserting `error.code == \"invalid_request\"` for each.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer discipline on the service thread is consistently enforced across all deferred outcomes in resolve_deferred, preventing concurrent SQLite write races from worker threads.",
+    "Queue reconciliation and outbox barriers (being_sent tracking, prepare_queue_entries, hold_after_revocation, doubt_operation on worker panic, and purge/retirement gating before replay) form a cohesive crash-safe state machine that avoids double-sending or silently dropping messages.",
+    "Profile status transitions in apply_worker_status, apply_worker_status_guarded, set_profile_connected, and reopen_profile cleanly preserve revocation/lock/stream-pause invariants and avoid advancing state on transient journal errors (LC36-01/LC36D-01).",
+    "Sync scheduling in apply_events_page, apply_snapshot_page, follow_up_sync, and SyncRuntime cleanly guards against Retry-After clobbering (retry_fetch checks !self.more.contains), preserves exponential backoff under concurrent hints (LC36D-06), and resumes multi-page snapshot/catch-up drains after generation increases (SC35-002/SC36-002/LC36D-02)."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:12915-22560",
+      "depth": "full",
+      "note": "Read every line in full across local policy execution, history retrieve/trim/cancel/status, lifecycle/purge/job/channel_list/logout/resubmit/device_label commands, claim/lease/effect/coordination/transition/override/rename/assign/web_link/roster commands, background_reconcile, apply_worker_status*, apply_reconcile, the entire resolve_deferred state machine, StoreCheck/profile state helpers, publish/receipt/session/lease/effect/heartbeat/sync/purge/retirement/queue_reconcile schedulers, and parsing/auth/wait/attachment helpers. Lines 1-12914 and 22561-37623 were only read selectively where needed to trace calls or verify regression tests."
+    },
+    {
+      "module": "src/service.rs:3040-3160,4240-4360,6450-6550,6660-6720,8645-8735,11640-11820,12100-12145,12655-12810,24315-24365,37000-37623",
+      "depth": "partial",
+      "note": "Read selectively to follow calls out of lines 12915-22560 (changes_the_server, create_channel_request, channel_create_remote_command, login_complete, finish_local_trim, history_policy_command, start_hydration, PendingHydration::apply) and to inspect Cycle 35/36 regression tests."
+    },
+    {
+      "module": "src/sync.rs, src/messages.rs, src/bindings.rs, src/wake.rs, src/workers.rs",
+      "depth": "partial",
+      "note": "Followed calls out of src/service.rs lines 12915-22560 into SyncRuntime retry/purge/retirement methods, sync::apply_retirements/ingest_events_notifying/follow_up_target/snapshot_targets_in_progress, messages::has_another_agent/hold_agent_drafts/hold_channel_drafts/mark_archived_in_transaction/mark_membership_revoked, bindings::apply_purged/set_observed_lifecycle/validate_session_context, wake::cancel_binding/cancel_channel/record_claimed/stop_closed/request_wake, and workers::reconcile."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:478,8666,8721,19319,19341,19453,19480,21470-21515 and test mark_purge_checks_reports_unreadable_tables (src/service.rs:36988). mark_purge_checks and collect_purge_checks return Result<_, ErrorBody> and propagate errors cleanly."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "full",
+      "note": "Verified fixed in src/service.rs:8666-8721 (login_complete), 19319-19341 (reopen_profile), 19453-19480 (set_profile_connected), 21470-21515 (collect_purge_checks/apply_purge_checks), and test set_profile_connected_keeps_offline_status_when_purge_check_read_fails (src/service.rs:37258). Purge/retirement targets are collected before mutating profile status or DB."
+    },
+    {
+      "module": "LC36D-01",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of LC36-01) in set_profile_connected (src/service.rs:19453-19480) and reopen_profile (src/service.rs:19319-19341)."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified fixed in bindings::set_observed_lifecycle (src/bindings.rs:958-999, called from src/service.rs:18458-18495) and test an_archive_does_not_forget_that_the_person_left (src/bindings.rs:2442-2515). Preserves observed_state = 'detached' when detached_at IS NOT NULL."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified fixed in bindings::set_observed_lifecycle (src/bindings.rs:958-999), messages::mark_membership_revoked (src/messages.rs:2326-2342), and both regression tests (src/bindings.rs:2442-2515, src/messages.rs:7549-7600). Also checked messages::mark_archived_in_transaction (src/messages.rs:2075) called via hold_refused -> hold_draft_archived and verified it is guarded because detach/purge/revocation drain outbox first so queue_entry returns None."
+    },
+    {
+      "module": "LC35D-05",
+      "depth": "full",
+      "note": "Verified fixed for all 15 non-Publish server-mutating arms and Resubmit in resolve_deferred (src/service.rs:17428-18820) and test non_publish_mutations_return_uncertain_outcome_with_operation_id_on_worker_panic (src/service.rs:37074)."
+    },
+    {
+      "module": "LC36D-05",
+      "depth": "full",
+      "note": "INCOMPLETE + REGRESSION (reported as LC37D-01): Rename (L16852), Assign (L16877), Join (L16710), DeviceLabel (L16910), and Publish (L17118/L17172) were fixed and Rename/Assign added to operation_of (L19095-19096), but DeferredKind::Create (L16628) still returns ErrorBody::reauth_required() on WorkerOutcome::Panicked while read-only DeferredKind::JoinPreview (L16665) was mistakenly edited to return ErrorBody::uncertain_outcome(). The regression test (L37589-37622) only covers Rename and Assign."
+    },
+    {
+      "module": "LC36D-02",
+      "depth": "full",
+      "note": "Verified fixed in background_retirement_checks (src/service.rs:21660 calling sync::follow_up_target), src/sync.rs:2798-2816, and test background_retirement_checks_drains_stopped_mid_snapshot_channel (src/service.rs:37396)."
+    },
+    {
+      "module": "SC36-001",
+      "depth": "full",
+      "note": "Verified fixed (duplicate of LC36D-02) in background_retirement_checks (src/service.rs:21660)."
+    },
+    {
+      "module": "SC35-002",
+      "depth": "partial",
+      "note": "Verified the service/sync interface in follow_up_sync (src/service.rs:21287), background_retirement_checks (src/service.rs:21660), sync::follow_up_target (src/sync.rs:2798-2816), and sync::snapshot_targets_in_progress (src/sync.rs:2818-2836)."
+    },
+    {
+      "module": "SC36-002",
+      "depth": "partial",
+      "note": "Verified sync::ingest_events_notifying (src/sync.rs:1891) writing state='catching_up' when page.has_more, sync::follow_up_target (src/sync.rs:2809) matching ('snapshot', 'catching_up'), and apply_events_page (src/service.rs:20689-20691) scheduling continue_with on has_more."
+    },
+    {
+      "module": "LC36D-04",
+      "depth": "full",
+      "note": "INCOMPLETE FOR MULTI-AGENT LEAVE (reported as LC37D-02): stop_departed_channel (src/service.rs:21518-21545) correctly stops the channel, clears remote_self, cancels wakes/launchers, and marks purge_held for AccountLeave (L18040) and last-agent TransitionApply (L18684). However, non-last-agent TransitionApply leave (L18666-18686) leaves the departing agent's pending wakes and active wake launchers un-cancelled, and swallows messages::has_another_agent errors via unwrap_or(false)."
+    },
+    {
+      "module": "LC36D-06",
+      "depth": "full",
+      "note": "Verified fixed in DeferredKind::Sync (src/service.rs:19036-19066), SyncRuntime::retry_fetch/schedule_retry (src/sync.rs:776-796), and test failed_sync_fetch_with_hint_keeps_exponential_backoff (src/service.rs:37495). Verified Retry-After delays set in apply_events_page/apply_snapshot_page are also preserved because retry_fetch guards on !self.more.contains(channel_id)."
+    },
+    {
+      "module": "SC36-003",
+      "depth": "full",
+      "note": "Verified fixed in background_reconcile (src/service.rs:16193-16224), apply_worker_status (src/service.rs:16266-16268), workers::reconcile (src/workers.rs:3264-3372), and test empty_incremental_reconcile_leaves_status_unchanged_and_replay_failure_propagates (src/workers.rs:9449-9520)."
+    },
+    {
+      "module": "LC31D-02",
+      "depth": "full",
+      "note": "Verified fixed in DeferredKind::Publish (src/service.rs:17087-17111): hold_refused failure and mark_refused Ok(true)/Err re-insert profile_id into sync_runtime.reconcile_due."
+    },
+    {
+      "module": "PQ-089",
+      "depth": "full",
+      "note": "Verified fixed in DeferredKind::Publish (src/service.rs:17087-17111) and wake::record_claimed (src/wake.rs:715-722, which returns early without cancelling wakes on Err(_) from channel_running)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of /private/tmp/claude-501/s/619143845653/scratchpad/neon/src/service.rs (full lines 12915-22560 plus targeted helper/test sections) and cross-module call tracing into src/sync.rs, src/messages.rs, src/bindings.rs, src/wake.rs, and src/workers.rs.",
+    "Read-only search of review-context/findings.md, review-context/evidence.md, and targeted sections of review-context/changes.diff.",
+    "Python3 JSON syntax and schema validation of the written report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json."
+  ],
+  "limitations": [
+    "Per audit rules, no builds, unit/integration tests, benchmarks, git commands, network calls, or runtime diagnostics were executed; all findings are verified by static code inspection of the read-only snapshot.",
+    "This specialist pass covers src/service.rs lines 12915-22560; lines 1-12914 of src/service.rs and full audits of other modules belong to sibling specialist passes."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,355 @@
+{
+  "summary": "Independent read-only audit of all 42 assigned server, exit, web, sync, operational, backup, support, and frontend test files in snapshot neon (commit 5879338). Verified all six Cycle 36 TESTA36-01..06 fixes (plus WT36-01/WT36-02 web tests). Five of the six Cycle 36 fixes (TESTA36-01, TESTA36-03, TESTA36-04, TESTA36-05, TESTA36-06) are cleanly fixed and verified in real code. One Cycle 36 fix (TESTA36-02 in tests/exit_s11.rs) is incomplete: wait_phase still races pending.json with 1 ms exact-phase polling, and Kill Point 2's widened post-kill phase match accepts service_started/health_checked without stopping the daemon that the killed updater already spawned, causing the subsequent start_service recovery step to fail. One additional low-severity vacuous loop oracle was found in tests/exit_s10.rs::verify_bundle, which verifies manifests of present subdirectories without asserting that the three expected messages or the attachment were actually exported. No release blockers were found in this test scope.",
+  "findings": [
+    {
+      "id": "TESTA37-01",
+      "title": "Incomplete fix of TESTA36-02: exit_s11 kill-point tests still race pending.json via 1 ms polling and fail recovery if Kill Point 2 lands at service_started or health_checked",
+      "category": "testing",
+      "location": "tests/exit_s11.rs:226-247 (wait_phase), tests/exit_s11.rs:489-594 (verified_update_preserves_queue_and_stopped_channels_and_rolls_back); interacts with src/self_update.rs:1978-2001, 2474-2489, 2639-2655 and src/service.rs:254-272, 3178",
+      "evidence": "TESTA36-02 reported that exit_s11 kill-point recovery tests raced pending.json via 1 ms polling and did not assert the post-kill phase or recovery branch. The Cycle 36 fix added post-kill assertions at tests/exit_s11.rs:505-525 and 569-574, but left wait_phase (lines 226-247) polling pending.json every 1 ms for exact equality `observed == phase` (\"staged\" at line 497, \"replaced\" at line 563) and then calling `child.kill()` asynchronously while the updater continues running. In src/self_update.rs:2639-2645, `PHASE_REPLACED` only lasts across `run_version(&binary)` and `check_schema(state_dir, manifest)` before `spawn_daemon(&binary)` runs and writes `PHASE_SERVICE_STARTED`. Worse, the Cycle 36 fix explicitly widened Kill Point 2's post-kill assertion (lines 569-574) to accept `Some(\"replaced\" | \"service_started\" | \"health_checked\")`, yet line 579 immediately calls `let recovery_guard = start_service(&home);` without calling `stop_any_service(&home)` first. When the kill lands after `spawn_daemon(&binary)` (at `service_started` or `health_checked`), that updater-spawned daemon entered `recover_pending_before_start` (src/service.rs:312) while the updater still held `update.lock`, saw `update_in_progress` (src/self_update.rs:1985), skipped recovery, and kept running holding `service.lock` with `pending.json` uncommitted. Calling `start_service(&home)` spawns a second `service start` that immediately fails `lock_after_a_stop` with `AlreadyRunning` (src/service.rs:262-270) without running recovery, while `wait_service(&home, \"running\")` observes the orphaned updater-spawned daemon returning `\"state\": \"running\"` (src/service.rs:3178) and returns immediately—leaving `pending.json[\"phase\"]` at `service_started`/`health_checked` so line 580 (`assert_eq!(read_json(&pending)[\"phase\"].as_str(), Some(\"committed\"))`) fails.",
+      "reproduction": "1. Run `tests/exit_s11.rs::verified_update_preserves_queue_and_stopped_channels_and_rolls_back` under CPU contention or slow scheduler wakeup around Kill Point 2 (lines 555-586).\n2. Either (a) the updater advances from `replaced` to `service_started` before `wait_phase`'s 1 ms poll reads `pending.json`, causing `wait_phase` to never match `\"replaced\"`, spin until the updater exits, and fail `assert_eq!(observed_phase.as_deref(), Some(\"replaced\"))`; or (b) `wait_phase` observes `\"replaced\"`, the updater executes `spawn_daemon(&binary)` and writes `\"service_started\"` before `child.kill()` lands, the widened assertion at lines 569-574 passes, the orphaned daemon retains `service.lock` with `pending.json` uncommitted, `start_service(&home)` at line 579 fails to acquire the lock and returns because the orphan reports `state: running`, and line 580 fails because `pending.json[\"phase\"]` is still `service_started` instead of `committed`.",
+      "root_cause": "The Cycle 36 fix addressed only the missing post-kill assertions from TESTA36-02 without removing the 1 ms polling race in `wait_phase`, and widened Kill Point 2's allowed post-kill phases to include post-`spawn_daemon` states without stopping any updater-spawned daemon before invoking `start_service(&home)`.",
+      "impact": "Flaky failures in the S11 release-gating exit drill on busy CI runners (Linux and macOS). Additionally, Kill Point 2's widened assertion gives false confidence that `service_started`/`health_checked` post-kill states are supported by the test's recovery step when they actually break line 580.",
+      "recommendation": "Remove the timing race for kill-point recovery in `tests/exit_s11.rs`: either construct deterministic interrupted `pending.json` + staging fixtures (or use a deterministic pause/stop boundary) to test `staged` and `replaced` recovery reliably, and if retaining a live-process kill check, call `stop_any_service(&home)` before `start_service(&home)` in Kill Point 2 (or wait for any phase in the target recovery set and stop any updater-spawned daemon before invoking `start_service`).",
+      "tradeoffs": "Fixture-seeded recovery tests eliminate timing flakes completely while keeping a separate end-to-end live update check; calling `stop_any_service` before `start_service` in Kill Point 2 is a minimal fix for the `service_started`/`health_checked` orphan-daemon failure, though eliminating the 1 ms polling race altogether is needed to prevent missed-phase flakes under load.",
+      "verification": "In Kill Point 2, verify that even if a daemon is already running when `pending.json` is in `service_started` (simulating a kill right after `spawn_daemon`), stopping the orphaned daemon and calling `start_service(&home)` transitions `pending.json[\"phase\"]` to `committed` and unpauses the service; run `exit_s11` repeatedly under parallel load (`--test-threads` / CPU stress) to confirm zero flakes.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA37-02",
+      "title": "tests/exit_s10.rs::verify_bundle checks manifests only for directories present and would pass an empty or truncated rollback export",
+      "category": "testing",
+      "location": "tests/exit_s10.rs:318-354 (verify_bundle) and tests/exit_s10.rs:486-504 (exit_s10_cutover_and_rollback_rehearsal)",
+      "evidence": "`exit_s10_cutover_and_rollback_rehearsal` imports three messages (`ROOT` under `OWNER`, `ANSWER` with `evidence.bin` under `INFRA`, and `DELTA` under `INFRA`) and runs `legacy cutover rollback-export` to `bundle` (lines 487-497). It then calls `verify_bundle(&bundle)` (lines 318-354), which asserts `channel.json`, `quarantine.json`, `OWNER/state.json`, and `INFRA/state.json` exist, then iterates `for entry in fs::read_dir(&role_dir)` with `if !entry.path().is_dir() { continue; }` to validate `manifest.json` for whatever subdirectories happen to exist. Neither `verify_bundle` nor `exit_s10_cutover_and_rollback_rehearsal` asserts the count of exported message directories, checks that `OWNER/<ROOT>`, `INFRA/<ANSWER>`, and `INFRA/<DELTA>` exist, checks `INFRA/<ANSWER>/evidence.bin` contents against `ATTACHMENT`, or checks `rolled[\"data\"][\"report\"][\"messages\"]`.",
+      "reproduction": "1. Introduce a defect in `src/legacy/cutover.rs::write_staging` that writes `channel.json`, `quarantine.json`, and empty `OWNER/state.json` and `INFRA/state.json` with zero message subdirectories (or omits `DELTA` or `evidence.bin`).\n2. Run `tests/exit_s10.rs::exit_s10_cutover_and_rollback_rehearsal`.\n3. `verify_bundle(&bundle)` loops over zero (or fewer) subdirectories without failing, and the S10 exit rehearsal passes despite data loss in the rollback bundle.",
+      "root_cause": "The directory verification loop in `verify_bundle` validates integrity of whatever subdirectories it finds without asserting the expected set or count of exported messages and attachments.",
+      "impact": "The S10 cutover-and-rollback exit demonstration would fail to catch a regression where `rollback-export` drops messages (such as the post-freeze `DELTA` message) or attachments while still writing valid top-level metadata files.",
+      "recommendation": "Assert inside `exit_s10_cutover_and_rollback_rehearsal` / `verify_bundle` that `OWNER` exports exactly `[ROOT]`, `INFRA` exports exactly `[ANSWER, DELTA]`, `INFRA/<ANSWER>/evidence.bin` matches `ATTACHMENT`, and each role's `state.json[\"processed\"]` contains the expected message IDs.",
+      "tradeoffs": "Slightly couples `verify_bundle` to the three fixture IDs of `exit_s10.rs`, which is appropriate because `verify_bundle` is a private helper used only by `exit_s10_cutover_and_rollback_rehearsal`.",
+      "verification": "Remove one exported message or attachment in a scratch copy and confirm `exit_s10_cutover_and_rollback_rehearsal` fails immediately; restore and confirm it passes.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong isolation from real user data, keychains, and live infrastructure across the audited suites: all Linux Secret Service tests re-exec inside a private `dbus-run-session` with disposable `HOME` and `XDG_*` directories, `tests/support/scratch.rs` cleans up temporary directories on thread drop, and `tests/sync.rs` seeds signed-out profiles to avoid touching the developer keychain.",
+    "High-signal end-to-end coverage against the real `postquay serve` and `postquay` binaries, including cross-tenant uniform 404 byte-identity checks, secret-leak sweeps across logs/SQLite/WAL (`tests/support/leak.rs`), dropped-response recovery via `DroppingProxy` (`tests/support/proxy.rs`), and backup/deletion-log reconciliation.",
+    "Cycle 36 fixes TESTA36-01, TESTA36-03, TESTA36-04, TESTA36-05, and TESTA36-06 were cleanly implemented: `free_port()` is completely removed from all six assigned suites, `pages.test.tsx` restores spies in `afterEach` and tests disabled accounts lacking computer/sign-in, `server_messages.rs` checks non-empty receipt counts, and `server_uploads.rs` asserts exact 401 `device_revoked`.",
+    "Concurrency race tests in `server_claims.rs`, `server_coordination.rs`, `server_leave.rs`, and `server_purge.rs` synchronize contending threads with `std::sync::Barrier` and assert exact winner/loser outcomes and single-commit invariants."
+  ],
+  "coverage": [
+    {
+      "module": "TESTA36-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:1070-1114 and web/src/pages/people.tsx:137-143. Added disabled account `Lee` with `has_computer: false`, `can_sign_in: false`, `workload: false` and asserted \"Make a new join link\" and \"Reset sign-in\" are absent while \"Turn on\" is shown."
+    },
+    {
+      "module": "TESTA36-02",
+      "depth": "full",
+      "note": "Verified incomplete in tests/exit_s11.rs:226-247, 489-594 (reported as TESTA37-01). Post-kill assertions were added, but `wait_phase` still races `pending.json` via 1 ms exact-match polling, and Kill Point 2 accepts `service_started`/`health_checked` without stopping the updater-spawned daemon before `start_service(&home)`, causing line 580 to fail if those phases are hit."
+    },
+    {
+      "module": "TESTA36-03",
+      "depth": "full",
+      "note": "Verified fixed across tests/server_messages.rs, tests/server_transfers.rs, tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, and tests/operational_drills.rs. Zero `free_port()` definitions or calls remain in any assigned suite; all bind `127.0.0.1:0` and/or use `DroppingProxy::from_listener` / `DroppingProxy::start(..., 0)`."
+    },
+    {
+      "module": "TESTA36-04",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:82-87. `afterEach` now calls `vi.restoreAllMocks()` alongside `cleanup()` and `vi.unstubAllGlobals()`."
+    },
+    {
+      "module": "TESTA36-05",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_messages.rs:940-952 (`an_events_page_marks_only_the_callers_notices_delivered`). Now asserts `member_before.len() == 1` and `admin_before.len() == 1` before `.iter().all(...)`."
+    },
+    {
+      "module": "TESTA36-06",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_uploads.rs:1185-1193. Now asserts exact `status == 401` and `parsed[\"error\"][\"code\"].as_str() == Some(\"device_revoked\")`."
+    },
+    {
+      "module": "WT36-01",
+      "depth": "full",
+      "note": "Verified web test in web/src/pages/pages.test.tsx:1116-1136 against web/src/pages/computers.tsx:157-205. Exercises concurrent workload `account_disabled` error translation and verifies `Acts as` resets to `me.account_id` on dialog reopen."
+    },
+    {
+      "module": "WT36-02",
+      "depth": "full",
+      "note": "Verified web test in web/src/pages/pages.test.tsx:1138-1155 and 1015-1044 against web/src/components/layout.tsx:58-68. Both `main.scrollTop` and `window.scrollTo(0, 0)` resets on route change are exercised."
+    },
+    {
+      "module": "TESTA35-01",
+      "depth": "full",
+      "note": "Verified intact in tests/backup.rs:706-768 (`restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target`): tests non-empty target before corrupting/removing manifest."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read all 11 lines. Module exports for test support helpers."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read all 220 lines. Disposable `POSTQUAY_HOME` CLI/daemon/session helpers with `ServiceGuard` Drop cleanup."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read all 191 lines. POSIX shell host driver for F-052 exit demonstration."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read all 14 lines. Reads SQLite database and `-wal` sidecar for secret-leak assertions."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read all 443 lines. Loopback HTTP/1.1 `DroppingProxy` supporting `from_listener` and fault injection modes."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read all 30 lines. Thread-local drop cleanup of temporary test directories."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read all 480 lines. `TestServer` real-binary harness with background stderr reader thread, readiness check, and `operator`/`invite`/`approve` helpers."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read all 15 lines. Enforces `POSTQUAY_REQUIRE_SECRET_SERVICE` in CI and prints explicit `SKIPPED` otherwise."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read all 54 lines. PTY helper for interactive CLI prompts with 20 s deadline."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read all 13 lines. Tests `fileName` bidi stripping and `clock` year formatting."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read all 17 lines. Tests HTTP fallback selection/copy with `vi.unstubAllGlobals()` in `afterEach`."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read all 33 lines. Tests `duration` and `describe` for `retention_policy` approvals."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read all 156 lines. Tests cross-tab CSRF/identity-change guards, `identify` re-check, and transport uncertainty handling."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read all 85 lines. Tests `stateOf`, `groupThreads`, `mergeMessages`, and `threadsWithoutStart`."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read all 1155 lines. Tests Setup, Join, Approve, Settings, Channels, Computers, People, App, and Frame with axe-core accessibility checks; verified TESTA36-01, TESTA36-04, WT36-01, and WT36-02."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read all 905 lines. Server startup, health, config validation, body limit, log redaction, SIGTERM/SIGKILL recovery, lock contention, and `--check-config`."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read all 968 lines. Human account leave, last-admin transfer, disabled org member guards, uncertain effects, cross-tenant 404, and schema check."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read all 1035 lines. Two-device claim race (with `Barrier`), lease fencing, effects, entitlement, visibility, and shared receipts."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read all 1126 lines. Coordinator request race (with `Barrier`), release/grant/lease/policy/acknowledge, non-admin boundaries, and coordinator-only transfers."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "Read all 736 lines. Purge tombstone and trim retirement-feed reconciliation across backup/restore before serving."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read all 1617 lines. Agent leave with/without successor, last agent, closed sessions, consent/expiry/revision/effect guards, simultaneous leave race (`Barrier`), and replay receipts."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 1812 lines. Archive/restore preview tickets, freeze enforcement, generation fencing, role revocation, approval gating, and lifecycle status."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read all 972 lines. Private invitations, team_open joins, concurrent duplicate-name races, cross-tenant 404 parity, retired names, and invite secret redaction."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read all 1687 lines. Publish/replay/conflict/receipts, thread rules, refusals, retired messages, notice delivery (TESTA36-05), and Linux proxy acceptance (TESTA36-03)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read all 2093 lines. Purge deadline/legal-hold/second-approver/role checks, restore-vs-purge race (`Barrier`), held backup draining, restart resume, file-delete failure recovery, tombstone route, and FK override cycle purge."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read all 737 lines. Retention preview gates, empty previews, thread-filtered events, ticket binding, workload admin refusal, and legal hold."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read all 494 lines. WebSocket auth, client-data disconnect, content-free hints, device revoke 1008, token expiry 4001, logout recheck, cross-tenant isolation, live channel join hints, FD budget, and shutdown 1012."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read all 415 lines. Exclusive events paging, fixed-head snapshots, and 1 MiB serialized JSON page bounds with maximal escaped body."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read all 766 lines. Multi-tenant isolation, pre-provisioning, device revocation, cross-tenant uniform 404, last-human-admin protection, concurrent demotions, bootstrap idempotency, and secret redaction."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read all 2802 lines. Lost-response receipt recovery (`DroppingProxy`), revision/effect holds, coordinator-only/override/work-only/duty-only transfers, reply rules, decline/cancel, and simultaneous accepts."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read all 1373 lines. Transfer preview/proposal/duty/override flows, stale previews, handover warnings, and completing accept rollback without handover."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read all 989 lines. Server history trim job lifecycle, retired markers, stale previews, legal hold, restart resume, cancel refusal, and role checks."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read all 1563 lines. Cross-tenant upload/file isolation, offset-checked chunking, digest mismatch, 150 MiB proxy-interrupted upload and revoked-device download (TESTA36-06), evidence validation, and completion failure recovery."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read all 1245 lines. Web HTTP/CSP/CSRF/session isolation, rate limiting, password lifecycle, role authorization, SSE visibility, Cache-Control no-store, and writer-bypass checks for invalid/expired secrets."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read all 1472 lines. Local sync status/repair with signed-out profile plus Linux Secret Service acceptance tests for ingest, multi-page snapshot rebuild across kill/restart, and retired-marker placeholders."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read all 1340 lines. 25-channel two-profile drill, two 150 MiB transfers, mid-upload stop, control-latency sampling, spool quota, login expiry/re-login, disk headroom, and backup recovery (TESTA36-03 verified)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read all 1383 lines. Online backup/restore, corrupt/incomplete/non-empty target refusals, schema-6 migration forward, fail-closed encryption and fake-age round-trip, and independent deletion-log enforcement."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read all 1072 lines. S07 lifecycle exit drill with desk/laptop homes, archive/restore/purge, returning laptop quarantine/rename/re-adoption, and backup reconciliation (TESTA36-03 verified)."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read all 1220 lines. S08 retention exit drill with local trim, server trim, retirement feed convergence, held `thread_retired` reply, and pre-trim backup reconciliation (TESTA36-03 verified)."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read all 1872 lines. S09 five-host pilot with skill installs, driver sessions, claim/reply/handover, four refusals, codex wake coalescing/injection/revocation, and secret/content leak sweeps (TESTA36-03 verified)."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read all 528 lines. S10 legacy cutover and rollback-export rehearsal; found vacuous loop oracle in `verify_bundle` (TESTA37-02)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 726 lines. S11 self-update/rollback/uninstall exit drill; found incomplete fix of TESTA36-02 (TESTA37-01)."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 1978-2130 and 2380-2700 to trace `recover_pending_before_start`, `run_update`, and `finish_replacement` for TESTA36-02 / TESTA37-01."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 250-335 and grepped `paused`/`running` status responses to trace `lock_after_a_stop` and `run_foreground` for TESTA37-01."
+    },
+    {
+      "module": "src/legacy/cutover.rs",
+      "depth": "partial",
+      "note": "Read lines 2100-2200 (`write_staging`, `write_message`) to confirm rollback-export directory structure for TESTA37-02."
+    },
+    {
+      "module": "web/src/pages/people.tsx",
+      "depth": "partial",
+      "note": "Read lines 1-200 to verify TESTA36-01 disabled-account menu gating."
+    },
+    {
+      "module": "web/src/pages/computers.tsx",
+      "depth": "partial",
+      "note": "Read lines 1-260 to verify WT36-01 test coverage in `pages.test.tsx`."
+    },
+    {
+      "module": "web/src/components/layout.tsx",
+      "depth": "partial",
+      "note": "Read lines 1-120 to verify WT36-02 `Frame` scroll reset test coverage."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Searched and read all TESTA* findings, Cycle 35/36 tables, and deferred/rejected entries."
+    },
+    {
+      "module": "review-context/evidence.md",
+      "depth": "full",
+      "note": "Read all 21 lines."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit of all 42 assigned test files (tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/support/*.rs, web/src/**/*.test.*)",
+    "Read-only pattern scans across assigned tests for vacuous `.all()` checks, permissive status assertions, `free_port()` port races, fixed sleeps, skip/ignore paths, raw temp_dir usage, and hardcoded dates",
+    "Read-only cross-reference of production code paths in src/self_update.rs, src/service.rs, src/legacy/cutover.rs, web/src/pages/people.tsx, web/src/pages/computers.tsx, and web/src/components/layout.tsx",
+    "JSON schema validation of the generated report against schema.json using python3"
+  ],
+  "limitations": [
+    "Read-only static audit per review rules: did not build or run Rust integration tests, Vitest web tests, clippy, git, or scripts/verify.py.",
+    "Remaining integration tests outside this pass's filename scope (e.g., claims.rs, detach.rs, queue.rs, tui*.rs, native_macos.rs, self_update.rs, legacy_*.rs) and unit tests in src/ were not audited here (assigned to other specialist passes)."
+  ],
+  "release_blockers": []
+}

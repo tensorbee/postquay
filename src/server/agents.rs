@@ -163,7 +163,7 @@ pub fn rename(
             &receipt_id(&input.operation_id),
             &digest,
             AGENT_RENAMED,
-            &serde_json::json!({ "agent": current }),
+            &serde_json::json!({ "agent_id": agent_id, "agent": current }),
             &now_text,
         )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
@@ -243,6 +243,17 @@ pub fn rename(
         &now_text,
     )
     .map_err(append_error)?;
+    coordination::write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &receipt_id(&input.operation_id),
+        &digest,
+        AGENT_RENAMED,
+        &serde_json::json!({ "agent_id": agent_id, "agent": input.name }),
+        &now_text,
+    )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(RenameResult {
@@ -388,7 +399,7 @@ pub fn assign(
             &receipt_id(&input.operation_id),
             &digest,
             AGENT_ASSIGNED,
-            &serde_json::json!({ "account_id": input.account_id }),
+            &serde_json::json!({ "agent_id": agent_id, "account_id": input.account_id }),
             &now_text,
         )?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
@@ -490,6 +501,17 @@ pub fn assign(
         &now_text,
     )
     .map_err(append_error)?;
+    coordination::write_receipt(
+        &transaction,
+        &channel.channel_id,
+        &context.account_id,
+        None,
+        &receipt_id(&input.operation_id),
+        &digest,
+        AGENT_ASSIGNED,
+        &serde_json::json!({ "agent_id": agent_id, "account_id": input.account_id }),
+        &now_text,
+    )?;
     transaction.commit().map_err(|_| AuthError::Internal)?;
 
     Ok(AssignResult {
@@ -1813,5 +1835,50 @@ mod tests {
             );
             assert_eq!(refused.err(), Some(AuthError::MembershipRevoked), "{name}");
         }
+    }
+
+    #[test]
+    fn committed_rename_and_assign_write_mutation_receipts() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let rename_op = Uuid::new_v4().to_string();
+        let renamed = rename(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &rename_input("renamed-sam", &rename_op),
+            FixedClock::at(T0 + 10).now(),
+        )
+        .expect("committed rename");
+        assert!(!renamed.replayed);
+        let rename_receipt =
+            crate::server::claims::mutation_receipt(&connection, &fixture.admin, &rename_op, None)
+                .expect("committed rename must write a mutation_receipts row");
+        assert_eq!(rename_receipt.kind.as_str(), AGENT_RENAMED);
+        assert_eq!(rename_receipt.result["agent"].as_str(), Some("renamed-sam"));
+
+        let assign_op = Uuid::new_v4().to_string();
+        let assigned = assign(
+            &mut connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            &fixture.member_agent,
+            &AssignAgentInput {
+                account_id: fixture.second_account.clone(),
+                operation_id: assign_op.clone(),
+            },
+            FixedClock::at(T0 + 20).now(),
+        )
+        .expect("committed assign");
+        assert!(!assigned.replayed);
+        let assign_receipt =
+            crate::server::claims::mutation_receipt(&connection, &fixture.admin, &assign_op, None)
+                .expect("committed assign must write a mutation_receipts row");
+        assert_eq!(assign_receipt.kind.as_str(), AGENT_ASSIGNED);
+        assert_eq!(
+            assign_receipt.result["account_id"].as_str(),
+            Some(fixture.second_account.as_str())
+        );
     }
 }

@@ -1153,3 +1153,64 @@ test('frame resets both main and window scroll positions on route change', () =>
   )
   expect(scrollTo).toHaveBeenCalledWith(0, 0)
 })
+
+test('passkey re-authentication account_disabled is not misattributed to active target', async () => {
+  vi.stubGlobal('PublicKeyCredential', {})
+  vi.stubGlobal('navigator', {
+    credentials: {
+      get: vi.fn(async () => ({
+        id: 'cred-1',
+        rawId: new Uint8Array([1, 2]).buffer,
+        type: 'public-key',
+        response: {
+          authenticatorData: new Uint8Array([3]).buffer,
+          clientDataJSON: new Uint8Array([4]).buffer,
+          signature: new Uint8Array([5]).buffer,
+        },
+      })),
+    },
+  })
+  const passkeyAdmin: Me = { ...me, admin: true, has_password: false }
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'a-on',
+        handle: 'sam',
+        name: 'Sam',
+        role: 'member',
+        state: 'active',
+        has_computer: true,
+        can_sign_in: true,
+        workload: false,
+      },
+      {
+        account_id: 'w-ci',
+        name: 'CI runner',
+        state: 'active',
+        workload: true,
+      },
+    ],
+  })
+  answers['POST /people/a-on/link'] = () => new Refusal(403, 'passkey_required')
+  answers['POST /sign-in/start'] = () => ({ challenge: 'AQID', site: 'localhost' })
+  answers['POST /sign-in'] = () => new Refusal(403, 'account_disabled')
+  const { unmount } = render(<People me={passkeyAdmin} onChanged={async () => {}} />)
+  await screen.findByText('Sam')
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Change Sam' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Reset sign-in' }))
+  await screen.findByText(/Your access is turned off\. Ask an administrator\./)
+  expect(screen.queryByText(/Sam is turned off/)).toBeNull()
+  unmount()
+
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['POST /keys'] = () => new Refusal(403, 'passkey_required')
+  render(<Computers me={passkeyAdmin} />)
+  await screen.findByText('Script keys')
+  press('Create key')
+  fireEvent.change(screen.getByLabelText('What is it for?'), { target: { value: 'nightly' } })
+  fireEvent.change(screen.getByLabelText('Acts as'), { target: { value: 'w-ci' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Create key' }))
+  await screen.findByText(/Your access is turned off\. Ask an administrator\./)
+  expect(screen.queryByText(/CI runner is turned off/)).toBeNull()
+})

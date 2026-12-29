@@ -225,26 +225,33 @@ fn run_installed_with_home(home: &Path, args: &[&str]) -> Output {
         .expect("run installed postquay with HOME")
 }
 
-fn wait_phase(pending: &Path, phase: &str, child: &mut Child) -> Option<String> {
-    // The slowest supported test machine needs well over 20 seconds here.
-    let deadline = Instant::now() + Duration::from_secs(180);
+fn wait_for_update_lock_free(home: &Path) {
+    let lock_path = install_root(home).join("updates/update.lock");
+    if !lock_path.exists() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(bytes) = fs::read(pending)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(observed) = value["phase"].as_str()
-            && observed == phase
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            && file.try_lock().is_ok()
         {
-            return Some(observed.to_owned());
+            return;
         }
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            eprintln!("the updater ended before {phase}: {status}");
-            return None;
+        assert!(Instant::now() < deadline, "update.lock stayed held");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+struct ResumeOnDrop(libc::pid_t);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0, libc::SIGCONT);
         }
-        if Instant::now() >= deadline {
-            eprintln!("the updater did not reach {phase} in time");
-            return None;
-        }
-        sleep(Duration::from_millis(1));
     }
 }
 
@@ -514,10 +521,19 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
     );
     assert_eq!(queued_count(&home), 1, "the queued row must be preserved");
 
-    // Kill the updater after the `staged` write, then let the next command
+    // Kill the updater deterministically after `verified` (before replacement)
+    // by pausing the running 0.1.1 daemon with SIGSTOP so stop_service_and_hold
+    // blocks cleanly while holding service.lock, then let the next command
     // resume from the staged files without re-downloading (S11-R12).
     build_release(&mirror, "0.1.2", 3, &binary, &key, "2099-01-01T00:00:00Z");
     let pending = install_root(&home).join("updates/pending.json");
+    let daemon_pid = envelope(&run_installed(&home, &["service", "status"]))["data"]["pid"]
+        .as_i64()
+        .expect("running daemon pid") as libc::pid_t;
+    unsafe {
+        assert_eq!(libc::kill(daemon_pid, libc::SIGSTOP), 0, "SIGSTOP daemon");
+    }
+    let resume_daemon = ResumeOnDrop(daemon_pid);
     let mut child = Command::new(&active)
         .args(["self", "update", "--yes", "--json"])
         .env("POSTQUAY_HOME", state_dir(&home))
@@ -526,19 +542,37 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the updater");
-    let observed_phase = wait_phase(&pending, "staged", &mut child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if fs::read(&pending)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|v| v["phase"].as_str().map(str::to_owned))
+            .as_deref()
+            == Some("verified")
+        {
+            break;
+        }
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "updater exited before verified"
+        );
+        assert!(Instant::now() < deadline, "updater never reached verified");
+        sleep(Duration::from_millis(10));
+    }
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(
-        observed_phase.as_deref(),
-        Some("staged"),
-        "the updater must be killed after the staged write"
-    );
+    drop(resume_daemon);
+    wait_for_update_lock_free(&home);
     let pending_value = read_json(&pending);
-    let post_kill_phase = pending_value["phase"].as_str().expect("post-kill phase");
-    assert!(
-        matches!(post_kill_phase, "staged" | "verified" | "snapshot_taken"),
-        "child must be killed before replacement so staged recovery runs: {pending_value}"
+    assert_eq!(
+        pending_value["phase"].as_str(),
+        Some("verified"),
+        "child must be stopped deterministically at verified before replacement: {pending_value}"
+    );
+    assert_eq!(
+        fs::read_link(install_root(&home).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1")
     );
     let staging = pending_value["staging"].as_str().expect("staging name");
     assert!(
@@ -573,10 +607,46 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         "a later update must succeed after recovery"
     );
 
-    // Kill the updater after the `replaced` write. The daemon is already
-    // stopped and the new release is active; `service start` finishes the
-    // health check and commits.
-    build_release(&mirror, "0.1.3", 4, &binary, &key, "2099-01-01T00:00:00Z");
+    // Kill the updater deterministically right after the `replaced` write
+    // (before `spawn_daemon` runs) using a gated release wrapper. The daemon is
+    // already stopped and the new release is active; `service start` finishes
+    // the health check and commits.
+    let gate_hit = home.join("kill-point-2.hit");
+    let gate_go = home.join("kill-point-2.go");
+    let gated_013 = home.join("gated-0.1.3");
+    // Exec the installed 0.1.2 binary for non-service commands (so current_exe()
+    // resolves install_root), and the real cargo binary for `service` commands
+    // (avoiding an infinite handover loop when 0.1.2 hands over to current=0.1.3).
+    let installed_012 = install_root(&home).join("releases/0.1.2/postquay");
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         if [ ! -e '{go}' ]; then\n\
+           touch '{hit}'\n\
+           while [ ! -e '{go}' ]; do sleep 0.02; done\n\
+         fi\n\
+         if [ \"$1\" = \"service\" ]; then\n\
+           exec '{bin}' \"$@\"\n\
+         fi\n\
+         exec '{inst}' \"$@\"\n",
+        go = gate_go.display(),
+        hit = gate_hit.display(),
+        bin = binary.display(),
+        inst = installed_012.display(),
+    );
+    fs::write(&gated_013, wrapper).expect("write gated wrapper");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gated_013, fs::Permissions::from_mode(0o755))
+            .expect("chmod gated wrapper");
+    }
+    build_release(
+        &mirror,
+        "0.1.3",
+        4,
+        &gated_013,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
     let mut child = Command::new(&active)
         .args(["self", "update", "--yes", "--json"])
         .env("POSTQUAY_HOME", state_dir(&home))
@@ -585,27 +655,44 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the updater");
-    let observed_phase = wait_phase(&pending, "replaced", &mut child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gate_hit.exists() {
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "updater exited before hitting replaced gate"
+        );
+        assert!(Instant::now() < deadline, "updater never hit replaced gate");
+        sleep(Duration::from_millis(10));
+    }
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(
-        observed_phase.as_deref(),
-        Some("replaced"),
-        "the updater must be killed after the replaced write"
-    );
+    wait_for_update_lock_free(&home);
+    fs::write(&gate_go, "go").expect("release gate");
     let post_kill_replaced = read_json(&pending);
-    assert!(
-        matches!(
-            post_kill_replaced["phase"].as_str(),
-            Some("replaced" | "service_started" | "health_checked")
-        ),
-        "child must be killed before commit so service start runs replaced recovery: {post_kill_replaced}"
+    assert_eq!(
+        post_kill_replaced["phase"].as_str(),
+        Some("replaced"),
+        "child must be stopped deterministically at replaced before spawn_daemon: {post_kill_replaced}"
     );
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),
         PathBuf::from("releases/0.1.3")
     );
-    let recovery_guard = start_service(&home);
+    // Start the installed 0.1.2 binary so recover_pending_before_start resolves
+    // install_root, commits 0.1.3, and hands over to current (0.1.3).
+    let recovery_child = Command::new(&installed_012)
+        .args(["service", "start"])
+        .env("POSTQUAY_HOME", state_dir(&home))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn 0.1.2 recovery service");
+    let recovery_guard = ServiceGuard {
+        child: recovery_child,
+        home: home.to_path_buf(),
+    };
+    wait_service(&home, "running");
     assert_eq!(
         read_json(&pending)["phase"].as_str(),
         Some("committed"),

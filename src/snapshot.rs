@@ -230,31 +230,44 @@ impl CoordinationCache {
     }
 
     /// Record the latest transfer or leave so the handover view can read its
-    /// receipt, and refresh the cached holder and revision from the result.
+    /// receipt, and invalidate the cached coordination block so consumers fetch
+    /// a fresh read from the server instead of relying on stale counts/holder.
     pub fn note_transition(
         &mut self,
         channel_id: &str,
         operation_id: &str,
         kind: &str,
-        result: &Value,
+        _result: &Value,
     ) {
+        let last = LastTransition {
+            operation_id: operation_id.to_owned(),
+            kind: kind.to_owned(),
+        };
         if let Some(entry) = self.entries.get_mut(channel_id) {
-            entry.last_transition = Some(LastTransition {
-                operation_id: operation_id.to_owned(),
-                kind: kind.to_owned(),
-            });
-            if let Some(revision) = result.get("revision").and_then(Value::as_i64) {
-                entry.revision = revision;
-            }
-            if let Some(holder) = result.get("holder_agent_id") {
-                entry.holder_agent_id = holder.as_str().map(str::to_owned);
-                if entry.holder_agent_id.is_none() {
-                    entry.holder_agent_name = None;
-                }
-            }
-            entry.invalidated = false;
-            entry.fetched_at = Instant::now();
-            entry.fetched_at_epoch = epoch_now();
+            entry.last_transition = Some(last);
+            entry.invalidated = true;
+        } else {
+            self.entries.insert(
+                channel_id.to_owned(),
+                CachedCoordination {
+                    generation: 0,
+                    holder_agent_id: None,
+                    holder_agent_name: None,
+                    revision: 0,
+                    self_request: 1,
+                    self_agent_id: None,
+                    fetched_at: Instant::now(),
+                    fetched_at_epoch: 0,
+                    invalidated: true,
+                    my_stand_down: None,
+                    pending_proposals_count: 0,
+                    assignments_count: 0,
+                    duties_count: 0,
+                    reconcile_required_count: 0,
+                    uncertain_effects: Vec::new(),
+                    last_transition: Some(last),
+                },
+            );
         }
     }
 
@@ -377,6 +390,10 @@ pub fn snapshot(
     let included = channel_rows.len();
     let budget =
         (MAX_MESSAGE_BYTES / included.max(1)).clamp(MIN_CHANNEL_BUDGET, MAX_CHANNEL_BUDGET);
+    // Pre-aggregate spool bytes and bindings once per snapshot instead of
+    // running N per-channel full table scans on the daemon thread (ARCH37-002).
+    let spool_totals = all_spool_bytes(connection)?;
+    let mut all_bindings = all_channel_bindings(connection)?;
 
     let mut channels = Vec::with_capacity(included);
     for (
@@ -409,7 +426,13 @@ pub fn snapshot(
                 }
             },
         };
-        let (bindings, binding_count, bindings_truncated) = bindings(connection, &channel_id)?;
+        let (bindings, binding_count, bindings_truncated) = all_bindings
+            .remove(&channel_id)
+            .map(|(rows, total)| {
+                let truncated = total > rows.len();
+                (Value::Array(rows), total, truncated)
+            })
+            .unwrap_or_else(|| (Value::Array(Vec::new()), 0, false));
         let threads = threads(connection, &channel_id, budget)?;
         // A local-only channel uses the fixed local identity. A profile channel
         // uses that profile's verified account and device; labels stay
@@ -430,7 +453,8 @@ pub fn snapshot(
             connection_label,
             &identity,
         )?;
-        let queue = queue_summary(connection, &channel_id)?;
+        let spool_bytes = spool_totals.get(&channel_id).copied().unwrap_or(0);
+        let queue = queue_summary(connection, &channel_id, spool_bytes)?;
         let held_drafts = held_drafts(connection, &channel_id)?;
         // F-051: bounded per-binding wake state, content-free. A binding with
         // no settings row reports the local-notification default.
@@ -498,17 +522,37 @@ pub fn snapshot(
 /// Counts and the oldest waiting age for one channel. Ages are computed by
 /// SQLite's clock so the snapshot never races a send; only identifiers and
 /// timestamps are returned, never a body, subject or replay payload.
-fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, ErrorBody> {
-    let (queued, uncertain, held, oldest_age, spool_bytes, quarantined): (
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        i64,
-        i64,
-    ) = connection
-        .query_row(
-            "SELECT
+fn all_spool_bytes(connection: &Connection) -> Result<HashMap<String, i64>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT channel_id, COALESCE(SUM(size_bytes), 0)
+             FROM spool_files
+             WHERE state IN ('pending', 'staged')
+             GROUP BY channel_id",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|_| journal_error())?;
+    let mut totals = HashMap::new();
+    for row in rows {
+        let (channel_id, bytes) = row.map_err(|_| journal_error())?;
+        totals.insert(channel_id, bytes);
+    }
+    Ok(totals)
+}
+
+fn queue_summary(
+    connection: &Connection,
+    channel_id: &str,
+    spool_bytes: i64,
+) -> Result<Value, ErrorBody> {
+    let (queued, uncertain, held, oldest_age, quarantined): (i64, i64, i64, Option<i64>, i64) =
+        connection
+            .query_row(
+                "SELECT
                (SELECT COUNT(*) FROM outbox
                  WHERE channel_id = ?1 AND state = 'queued'),
                (SELECT COUNT(*) FROM outbox
@@ -525,23 +569,20 @@ fn queue_summary(connection: &Connection, channel_id: &str) -> Result<Value, Err
                         UNION ALL
                         SELECT held_at AS ts FROM held_drafts
                          WHERE channel_id = ?1)),
-               (SELECT COALESCE(SUM(size_bytes), 0) FROM spool_files
-                 WHERE channel_id = ?1 AND state IN ('pending','staged')),
                (SELECT COUNT(*) FROM sync_quarantine
                  WHERE channel_id = ?1)",
-            params![channel_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .map_err(|_| journal_error())?;
+                params![channel_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| journal_error())?;
     Ok(json!({
         "queued": queued,
         "uncertain": uncertain,
@@ -764,46 +805,46 @@ pub(crate) fn latest_attribution(
     }
 }
 
-fn bindings(connection: &Connection, channel_id: &str) -> Result<(Value, usize, bool), ErrorBody> {
-    let total: i64 = count(connection, "bindings", Some(channel_id))?;
+fn all_channel_bindings(
+    connection: &Connection,
+) -> Result<HashMap<String, (Vec<Value>, usize)>, ErrorBody> {
     let mut statement = connection
         .prepare(
-            "SELECT b.binding_id, m.display_name,
-                    substr(b.canonical_root, 1, ?2),
+            "SELECT b.channel_id, b.binding_id, m.display_name,
+                    substr(b.canonical_root, 1, ?1),
                     length(b.canonical_root), b.enabled
              FROM bindings b
              JOIN memberships m ON m.channel_id = b.channel_id
                                AND m.agent_id = b.agent_id
-             WHERE b.channel_id = ?1
-             ORDER BY m.display_name, b.canonical_root, b.binding_id
-             LIMIT ?3",
+             ORDER BY b.channel_id, m.display_name, b.canonical_root, b.binding_id",
         )
         .map_err(|_| journal_error())?;
     let rows = statement
-        .query_map(
-            params![
+        .query_map(params![MAX_ROOT_CHARS as i64], |row| {
+            let channel_id: String = row.get(0)?;
+            let root_length: i64 = row.get(4)?;
+            Ok((
                 channel_id,
-                MAX_ROOT_CHARS as i64,
-                MAX_BINDINGS_PER_CHANNEL as i64
-            ],
-            |row| {
-                let root_length: i64 = row.get(3)?;
-                Ok(json!({
-                    "binding_id": row.get::<_, String>(0)?,
-                    "agent": row.get::<_, String>(1)?,
-                    "root": row.get::<_, String>(2)?,
+                json!({
+                    "binding_id": row.get::<_, String>(1)?,
+                    "agent": row.get::<_, String>(2)?,
+                    "root": row.get::<_, String>(3)?,
                     "root_truncated": root_length > MAX_ROOT_CHARS as i64,
-                    "enabled": row.get::<_, i64>(4)? != 0,
-                }))
-            },
-        )
+                    "enabled": row.get::<_, i64>(5)? != 0,
+                }),
+            ))
+        })
         .map_err(|_| journal_error())?;
-    let mut bindings = Vec::new();
+    let mut by_channel: HashMap<String, (Vec<Value>, usize)> = HashMap::new();
     for row in rows {
-        bindings.push(row.map_err(|_| journal_error())?);
+        let (channel_id, item) = row.map_err(|_| journal_error())?;
+        let entry = by_channel.entry(channel_id).or_default();
+        entry.1 += 1;
+        if entry.0.len() < MAX_BINDINGS_PER_CHANNEL {
+            entry.0.push(item);
+        }
     }
-    let truncated = total as usize > bindings.len();
-    Ok((Value::Array(bindings), total as usize, truncated))
+    Ok(by_channel)
 }
 
 struct MessageMeta {
@@ -1666,11 +1707,14 @@ mod tests {
             "a generation change invalidates the read"
         );
 
+        // Re-fill at generation 2 so stale is false before testing note_transition.
+        cache.fill(&channel_id, 2, Some(agent_id.clone()), &read);
+        assert_eq!(cache.block(&channel_id, 2)["stale"].as_bool(), Some(false));
         cache.note_transition(
             &channel_id,
             "00000000-0000-4000-8000-0000000000f9",
             "transfer",
-            &serde_json::json!({"revision": 4, "holder_agent_id": null}),
+            &serde_json::json!({"revisions": {"coordinator": {"revision": 4}}}),
         );
         let value = snapshot(
             journal.connection(),
@@ -1680,14 +1724,31 @@ mod tests {
         )
         .unwrap();
         let block = &value["channels"][0]["coordination"];
-        assert_eq!(block["stale"].as_bool(), Some(false));
-        assert_eq!(block["revision"].as_i64(), Some(4));
-        assert!(block["holder_agent_id"].is_null());
+        assert_eq!(
+            block["stale"].as_bool(),
+            Some(true),
+            "note_transition must leave coordination stale until re-read"
+        );
         assert_eq!(
             block["last_transition"]["operation_id"].as_str(),
             Some("00000000-0000-4000-8000-0000000000f9")
         );
         assert_eq!(block["last_transition"]["kind"].as_str(), Some("transfer"));
+
+        // Recording a transition before any prior read still preserves last_transition.
+        let mut fresh = CoordinationCache::default();
+        fresh.note_transition(
+            &channel_id,
+            "00000000-0000-4000-8000-0000000000fa",
+            "leave",
+            &serde_json::json!({}),
+        );
+        let fresh_block = fresh.block(&channel_id, 1);
+        assert_eq!(fresh_block["stale"].as_bool(), Some(true));
+        assert_eq!(
+            fresh_block["last_transition"]["operation_id"].as_str(),
+            Some("00000000-0000-4000-8000-0000000000fa")
+        );
     }
 
     #[test]

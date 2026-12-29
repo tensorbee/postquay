@@ -2105,7 +2105,7 @@ fn canonical_target(out: &Path) -> Result<PathBuf, ErrorBody> {
 }
 
 fn write_staging(staging: &Path, plan: &ExportPlan) -> Result<Value, ErrorBody> {
-    let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+    let now = protocol::rfc3339_utc_millis(std::time::SystemTime::now());
     let channel = json!({
         "protocol_version": 1,
         "channel_id": plan.legacy_channel_id,
@@ -2323,6 +2323,19 @@ fn copy_verified(
 }
 
 fn verify_staging(staging: &Path, plan: &ExportPlan) -> Result<(), ErrorBody> {
+    let channel_bytes = share::read_regular(&staging.join("channel.json"), MAX_MANIFEST_BYTES)
+        .map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
+    protocol::parse_channel(&channel_bytes)
+        .map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
+    for role in [ROLE_OWNER, ROLE_INFRA] {
+        let state_bytes = share::read_regular(
+            &staging.join(role).join(writer::STATE_FILE),
+            MAX_MANIFEST_BYTES,
+        )
+        .map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
+        protocol::parse_state(&state_bytes)
+            .map_err(|_| ErrorBody::legacy_export_failed("write_failed"))?;
+    }
     for message in &plan.messages {
         let dir = staging.join(message.role).join(&message.message_id);
         let manifest_bytes = share::read_regular(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)

@@ -12,7 +12,6 @@ mod support;
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -42,11 +41,6 @@ fn tools_available() -> bool {
 fn private_dir(path: &Path) {
     std::fs::create_dir_all(path).expect("create directory");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 struct ServiceGuard {
@@ -362,15 +356,11 @@ fn run_flow() {
     sleep(Duration::from_millis(500));
 
     let server_dir = private_tempdir();
-    let server_port = free_port();
-    let proxy_port = free_port();
-    let proxy_origin = format!("http://127.0.0.1:{proxy_port}");
     let config_path = server_dir.path().join("server.toml");
     std::fs::write(
         &config_path,
         format!(
-            "public_origin = \"{proxy_origin}\"\n\
-             [server]\nlisten = \"127.0.0.1:{server_port}\"\ndata_dir = '{}'\n\
+            "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
              [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -381,7 +371,9 @@ fn run_flow() {
     .expect("write server config");
     let mut server = TestServer::start(&config_path, server_dir);
     wait_until_ready(server.address);
-    let proxy = DroppingProxy::start(server.address, proxy_port);
+    let proxy = DroppingProxy::start(server.address, 0);
+    let proxy_origin = format!("http://{}", proxy.address());
+    server.pin_origin_as(&config_path, &proxy_origin);
 
     let home = private_tempdir();
     let mut daemon = start_daemon(home.path());

@@ -90,7 +90,16 @@ def flag(name, default=None):
     return default
 
 
-if args[:2] == ["profile", "list"]:
+if args[:2] == ["service", "status"]:
+    emit({"state": os.environ.get("STUB_SERVICE", "running")})
+elif os.environ.get("STUB_SERVICE", "running") != "running" and args[:1] in (
+    ["profile"],
+    ["channel"],
+    ["roster"],
+    ["bind"],
+):
+    emit(ok=False, code="service_unavailable", exit_code=4)
+elif args[:2] == ["profile", "list"]:
     if os.environ.get("STUB_NO_PROFILE") == "1":
         emit({"profiles": []})
     emit({"profiles": [
@@ -120,8 +129,6 @@ elif args[:1] == ["roster"]:
 elif args[:1] == ["bind"]:
     emit({"binding": "11111111-1111-4111-8111-111111111111",
           "channel": "pilot", "agent": "requester", "root": args[1]})
-elif args[:2] == ["service", "status"]:
-    emit({"state": os.environ.get("STUB_SERVICE", "running")})
 elif args[:2] == ["skills", "install"]:
     error = os.environ.get("STUB_INSTALL_ERROR")
     if error:

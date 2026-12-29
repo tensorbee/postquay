@@ -148,6 +148,7 @@ pub fn status(
 }
 
 /// Parse a UTC RFC 3339 second-precision timestamp produced by the server.
+/// Rejects signed numeric fields and impossible calendar dates (e.g. Feb 31).
 pub fn parse_rfc3339_seconds(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 20
@@ -160,22 +161,35 @@ pub fn parse_rfc3339_seconds(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let year: i64 = text[0..4].parse().ok()?;
-    let month: u32 = text[5..7].parse().ok()?;
-    let day: u32 = text[8..10].parse().ok()?;
-    let hour: i64 = text[11..13].parse().ok()?;
-    let minute: i64 = text[14..16].parse().ok()?;
-    let second: i64 = text[17..19].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = &bytes[range];
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let year = i64::from(digits(0..4)?);
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = i64::from(digits(11..13)?);
+    let minute = i64::from(digits(14..16)?);
+    let second = i64::from(digits(17..19)?);
+    let max_day = days_in_month(year, month)?;
+    if day < 1 || day > max_day || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -1695,6 +1709,23 @@ mod tests {
             let end = end_session(&mut connection, &fixture.admin, id, now(T0 + 5));
             assert_eq!(end.err(), Some(AuthError::ChannelNotOpen), "{phase}");
             assert_eq!(events(&connection), before, "{phase}");
+        }
+    }
+
+    #[test]
+    fn parse_rfc3339_seconds_rejects_impossible_dates_and_signed_fields() {
+        assert!(parse_rfc3339_seconds("2024-02-29T23:59:59Z").is_some());
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T-9:-9:-9Z",
+            "2026-+1-+1T+1:+1:+1Z",
+            "+026-01-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_seconds(bad), None, "{bad} must be rejected");
         }
     }
 }

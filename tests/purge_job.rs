@@ -13,7 +13,6 @@ use support::agent::scratch;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -113,11 +112,6 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
 fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + limit;
     loop {
@@ -206,11 +200,10 @@ mod acceptance {
         false
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
              [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -314,11 +307,10 @@ mod acceptance {
         }
         start_keyring();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         let state = home("acceptance");
         let guard = start(&state);

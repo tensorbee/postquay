@@ -1,0 +1,238 @@
+{
+  "summary": "Round 37 specialist audit of operations and supply chain on commit 5879338. Verified all prior Cycle 35 and Cycle 36 operations fixes (C35-OPS-001, C35-OPS-002, C36-OPS-001, C36-OPS-002, TESTB33-001, TESTB35-001) as well as earlier OPS fixes and deferred/rejected records. Found 4 genuine defects (3 P2, 1 P3): (1) ARCH36-001 bumped server SCHEMA_VERSION to 19 but left deploy/pilot-check.sh hardcoded to EXPECTED_SCHEMA=\"18\" (reopening OPS-09) and release/operator docs stating schema 18; (2) legacy::cutover::write_staging and legacy::adapter::process_publishes format channel.json and state.json timestamps with second-precision rfc3339_utc instead of millisecond-precision RFC 3339, causing Postquay's own legacy parsers to reject every rollback export bundle as legacy_channel_invalid and every adapter-written state.json as malformed_state; (3) self_update::finish_replacement unpauses and restarts the unhealthy target binary when put_previous_back fails with still_in_place (restore_snapshot or restore_current error), allowing a failed schema-migrating release to accept writes and permanently block rollback; (4) self_update::rollback's failed-health recovery re-copies the full binary via activate_release, ignores its error, and unconditionally overwrites install.json/state.json and restarts current even if the switch back failed.",
+  "findings": [
+    {
+      "id": "C37-OPS-001",
+      "title": "OPS-09 reopened after ARCH36-001: deploy/pilot-check.sh still defaults EXPECTED_SCHEMA to 18 (actual server schema is 19) and release/operator docs lag at 18",
+      "category": "Build, packaging and operations",
+      "location": "deploy/pilot-check.sh:31,52,219; src/server/migrate.rs:13; docs/release/RELEASE_CANDIDATE.md:9; docs/release/RELEASE_DECISION.md:12; docs/system.md:65,89; docs/guide/operator-reference.html:956",
+      "evidence": "Cycle 36 fix ARCH36-001 added migration src/server/schema/019_upload_published.sql and bumped src/server/migrate.rs:13 to `pub const SCHEMA_VERSION: i64 = 19;`. src/server/mod.rs:534,624,631-633 logs `schema_version=19` on readiness. However, deploy/pilot-check.sh:31 still documents `--expected-schema  Expected server schema version (default 18).`, deploy/pilot-check.sh:52 hardcodes `EXPECTED_SCHEMA=\"18\"`, and line 219 checks `grep -Eq \"schema_version=${EXPECTED_SCHEMA}([^0-9]|\\$)\"`. Neither tests/deploy.rs nor tests/test_deploy.py pins EXPECTED_SCHEMA to migrate::SCHEMA_VERSION. Additionally, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, docs/guide/operator-reference.html:956, and docs/system.md:65,89 still state that the current server schema is 18.",
+      "reproduction": "1. Provision and start a server built from commit 5879338; its systemd journal logs `schema_version=19`. 2. Run the documented command from deploy/README.md:139 (`deploy/pilot-check.sh --domain comms.example.invalid --host root@<host>`). 3. Step 8 (`schema_version`) searches the current invocation's journal for `schema_version=18`, records `FAIL schema_version: server did not report schema_version=18`, and exits 1 (`pilot: FAILED`).",
+      "root_cause": "ARCH36-001 bumped `src/server/migrate.rs::SCHEMA_VERSION` and updated `validate_objects`, while `deploy/pilot-check.sh` keeps a separate literal default (`EXPECTED_SCHEMA=\"18\"`) with no automated parity test asserting it matches `migrate::SCHEMA_VERSION` (unlike `src/release.rs:927`, which asserts `scripts/release.py::DEFAULT_LOCAL_SCHEMA_MAX` matches `journal::SCHEMA_VERSION`).",
+      "impact": "The automated live-pilot verification script fails unconditionally on every deployment of this build unless the operator discovers and manually supplies `--expected-schema 19`. Release candidate, release decision, operator reference, and system documentation misstate the live server schema version.",
+      "recommendation": "Update `deploy/pilot-check.sh:31,52` to default `EXPECTED_SCHEMA=\"19\"`, update the current-schema notices in `docs/release/RELEASE_CANDIDATE.md`, `docs/release/RELEASE_DECISION.md`, `docs/system.md`, and `docs/guide/operator-reference.html` to server schema 19, and add a test in `tests/deploy.rs` asserting that `deploy/pilot-check.sh` sets `EXPECTED_SCHEMA=\"{SCHEMA_VERSION}\"` so future server migrations cannot silently drift.",
+      "tradeoffs": "Minimal; adding the parity assertion in `tests/deploy.rs` requires updating `deploy/pilot-check.sh` whenever a server migration is added, which is the desired invariant.",
+      "verification": "Add a regression test in `tests/deploy.rs` asserting `PILOT.contains(&format!(\"EXPECTED_SCHEMA=\\\"{}\\\"\", postquay_schema))` (or parsing `src/server/migrate.rs::SCHEMA_VERSION`), prove it fails before updating `deploy/pilot-check.sh`, and re-run `cargo test --locked --test deploy` and `python3 -m unittest tests.test_deploy`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C37-OPS-002",
+      "title": "Legacy rollback export bundles and live adapter state.json write second-precision timestamps that Postquay's own v1 parsers reject as invalid",
+      "category": "Reliability and recovery",
+      "location": "src/legacy/cutover.rs:2107-2146,2325; src/legacy/adapter.rs:880,1445-1450; src/legacy/protocol.rs:101-106,222-224,317-319; src/legacy/writer.rs:178-186; src/server/events.rs:218-231",
+      "evidence": "The legacy v1 protocol (docs/legacy-protocol.md:45,58,125) and `src/legacy/protocol.rs::rfc3339_millis` (lines 101-106) require 24-byte millisecond-precision timestamps `YYYY-MM-DDTHH:MM:SS.sssZ` (`if bytes.len() != 24 { return false; }`; `protocol.rs:455` explicitly asserts `!rfc3339_millis(\"2026-12-25T00:00:00Z\")`). `protocol::parse_channel` (line 222) refuses any `channel.json` whose `created_at` fails `rfc3339_millis` with `legacy_channel_invalid` (exit 2), and `protocol::parse_state` (line 317) rejects any `state.json` whose `updated_at` fails `rfc3339_millis` with `Err(\"malformed_state\")`. Yet `crate::server::events::rfc3339_utc` (`src/server/events.rs:218-231`) formats 20-byte `YYYY-MM-DDTHH:MM:SSZ` without milliseconds, and is called in two legacy writers: (1) `src/legacy/cutover.rs:2108,2114,2145` (`write_staging`) uses `rfc3339_utc` for `channel.json`'s `created_at` and both roles' `state.json` `updated_at` (and `verify_staging` at line 2325 only checks per-message `manifest.json`, never calling `parse_channel` or `parse_state`); (2) `src/legacy/adapter.rs:1445-1450` (`process_publishes`) passes `rfc3339_utc` to `writer::write_state`, writing `<role>/state.json` with a 20-byte `updated_at`.",
+      "reproduction": "Path A (cutover rollback export): 1. Run `postquay legacy cutover rollback --channel <ch> --out <dir> --json` to write a rollback bundle via `cutover::write_bundle` -> `write_staging`. 2. Run `postquay legacy inventory --share <dir> --json` (or `legacy import` / `legacy attach` on `<dir>`). 3. `protocol::parse_channel` rejects `<dir>/channel.json` because `created_at` has length 20 (`...Z`), failing with `legacy_channel_invalid` (exit 2); `<dir>/OWNER/state.json` and `<dir>/INFRA/state.json` likewise fail `protocol::parse_state` with `malformed_state`. Path B (live adapter): 1. Start an attached legacy channel and publish a message through `adapter::process_publishes`. 2. `writer::write_state` writes `<role>/state.json` with 20-byte `updated_at`. 3. Restart the adapter (`start_adapter:880` calls `writer::read_state` -> `protocol::parse_state`), which fails and silently resets `processed` to `Vec::new()`; running `postquay legacy inventory --share <share> --json` reports `problems: [{\"code\": \"malformed_state\", ...}]` on Postquay's own role directory, and `legacy import` reports `state_incomplete`.",
+      "root_cause": "Both `cutover::write_staging` and `adapter::process_publishes` reused `server::events::rfc3339_utc` (whole-second precision) instead of formatting millisecond-precision UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`) required by `legacy::protocol::rfc3339_millis`, and existing tests (`tests/legacy_cutover.rs:744,933`) only checked `.is_file()` without parsing generated `channel.json`/`state.json` through `protocol::parse_channel`/`parse_state` or `legacy inventory`.",
+      "impact": "Every rollback export bundle produced by `legacy cutover rollback` is invalid under the documented v1 protocol and unusable with Postquay's own `legacy inventory`, `legacy import`, and `legacy attach` commands. Every live publish through the legacy adapter corrupts its own role's `state.json`, silently losing the persisted `processed` list on every restart and causing `legacy inventory`/`import` to flag Postquay's own role directory as malformed.",
+      "recommendation": "Add a shared `rfc3339_utc_millis(SystemTime) -> String` helper in `src/legacy/protocol.rs` (formatting `YYYY-MM-DDTHH:MM:SS.{millis:03}Z` from `duration_since(UNIX_EPOCH)` subsec_millis), use it in `src/legacy/cutover.rs:2108` (`write_staging`) and `src/legacy/adapter.rs:1445` (`process_publishes`), and validate `channel.json` and both `state.json` files with `protocol::parse_channel` and `protocol::parse_state` inside `cutover::verify_staging`.",
+      "tradeoffs": "None; millisecond precision is already the documented v1 format (`docs/legacy-protocol.md`) and already used by `messages.created_at` via SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.",
+      "verification": "Add regression tests verifying that (1) a bundle written by `cutover::write_bundle` passes `legacy::inventory::inventory` with zero `malformed_state`/`legacy_channel_invalid` problems and parses cleanly through `protocol::parse_channel` and `protocol::parse_state`, and (2) `state.json` written by `adapter::process_publishes` round-trips through `writer::read_state` and `protocol::parse_state`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C37-OPS-003",
+      "title": "self_update::finish_replacement unpauses and restarts the unhealthy target binary when put_previous_back fails with still_in_place",
+      "category": "Reliability and recovery",
+      "location": "src/self_update.rs:2560-2607,2667-2671,3625-3638",
+      "evidence": "In `src/self_update.rs:2667-2671` (`finish_replacement`), when the new release fails its health check (`if let Err(error) = health`), it stops the daemon, calls `put_previous_back`, and then runs:\n```rust\nlet went_back = put_previous_back(root, state_dir, readable, pending, stopped, resumed);\nif !matches!(&went_back, Err(error) if error.code == \"service_still_running\") {\n    let _ = restart_prior_service(&prior, prior == \"paused\", spawn_service);\n}\nlet went_back = went_back?;\n```\nEvery `Err` return from `put_previous_back` (`src/self_update.rs:2560-2593`) occurs before `restore_current(root, &pending.from_version)` succeeds: `stopped.map_err(|_| still_running(...))` (`code == \"service_still_running\"`), `restore_snapshot(...).map_err(|e| still_in_place(...))` (`code == \"rollback_failed\"` / `\"rollback_unavailable\"`), and `restore_current(...).map_err(|e| still_in_place(...))` (`code == \"write_failed\"`). Because `still_in_place` preserves the underlying error code rather than `service_still_running`, `!matches!` evaluates to `true` on both `still_in_place` failures while `current` still points at the unhealthy `pending.to_version`.",
+      "reproduction": "1. Start the local service (`prior == \"running\"`) on release v1 (schema 20) and run `postquay self update --yes` to release v2 (schema 21) where v2's daemon starts and migrates `journal.sqlite` to schema 21 (writing `pending.phase = \"service_started\"` and `pending.new_journal`) but v2 fails `doctor_check`. 2. `finish_replacement` stops v2 and calls `put_previous_back`, where `restore_snapshot` fails (e.g., transient ENOSPC or unreadable snapshot) and returns `Err(still_in_place)` with `code == \"rollback_failed\"`. 3. Line 2668 sees `code != \"service_still_running\"` and calls `restart_prior_service(\"running\", false, true)`, which calls `service::resume()` (clearing the update pause) and spawns `current/postquay` — the unhealthy v2 binary — unpaused. 4. v2 accepts new messages onto the schema 21 journal, changing `journal_fingerprint`. 5. When the operator frees disk space and retries `postquay self update` as instructed by `still_in_place`, resumed `put_previous_back` sees `journal_fingerprint != pending.new_journal` on `schema_now (21) > readable_schema (20)` and returns `Ok(false)`, permanently stranding the installation on the unhealthy v2.",
+      "root_cause": "Line 2668 excluded only `service_still_running` instead of checking `went_back.is_ok()`, overlooking that `still_in_place` errors also leave `current` pointing at the unverified/failing `pending.to_version` with `pending.json` open for retry.",
+      "impact": "A transient rollback error (such as ENOSPC during `restore_snapshot` or `restore_current`) causes Postquay to clear the update pause and spawn the unhealthy target binary that just failed health verification, violating the update safety invariant established in C35-OPS-002/C36-OPS-001 and permanently breaking rollback if the unhealthy binary writes to a migrated journal before the operator retries.",
+      "recommendation": "Change `src/self_update.rs:2668` to `if went_back.is_ok()` so `restart_prior_service` only runs when `put_previous_back` either successfully restored the verified previous release (`Ok(true)`) or deliberately retained the active release due to pre-existing newer writes on a higher schema (`Ok(false)`), and never unpauses or spawns the failing target binary when rollback itself failed (`Err(_)`).",
+      "tradeoffs": "When rollback fails due to ENOSPC, the service remains stopped and paused until the operator frees disk space and re-runs `postquay self update` or `postquay service start`, which matches the `still_in_place` recovery message and protects the rollback window.",
+      "verification": "Add a test in `src/self_update.rs` or `tests/self_update.rs` where a health check fails on a schema-migrating release while `restore_snapshot` (or `restore_current`) fails, asserting that `finish_replacement` does not call `service::resume()` or spawn the failing release, leaving `lifecycle.json` paused and the journal untouched for a clean retry once space/snapshot is restored.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C37-OPS-004",
+      "title": "self_update::rollback copies the full binary over itself during switch/recovery and ignores restore failure before rewriting install.json and restarting current",
+      "category": "Reliability and recovery",
+      "location": "src/self_update.rs:3032,3073-3089,3102",
+      "evidence": "In `src/self_update.rs::rollback()`, both the rollback switch (`line 3032`) and the failed-health recovery (`lines 3073-3089`) call `activate_release(&root, version, &root.join(\"releases\").join(version).join(BIN_NAME))`. `activate_release` (`src/self_update.rs:3370-3385`) copies the entire binary to a new temp file inside `releases/<version>/`, fsyncs, and renames it over itself before swapping the `current` symlink — even though the verified binary is already in place at `releases/<version>/postquay`. Moreover, in the failed-health recovery block (`lines 3073-3089`), `let _ = activate_release(...);` discards any error (such as ENOSPC during the redundant binary copy) and then unconditionally executes `let _ = record_release(&root, &state);` (overwriting `updates/state.json` and `install.json` back to `state.current_version`), `let _ = restart_prior_service(&prior_state, prior_state == \"paused\", true);` (spawning `current/postquay`, which still points to the failed `previous` release), reports `\"restored_current\": state.current_version`, and at `line 3102` calls `end_pending(&root, &mut pending)` marking `pending.json` as `PHASE_FAILED`.",
+      "reproduction": "1. On a filesystem with less free space than the Postquay binary size (or where writing a new file in `releases/<current_version>/` fails), run `postquay self rollback --yes` to a `previous` release whose post-switch health check (`doctor_check_bounds` or `spawn_daemon`) fails. 2. In `rollback()` lines 3073-3089, `activate_release` tries to duplicate `releases/<current_version>/postquay` into a `.postquay.tmp-*` file and fails with ENOSPC, leaving `current` pointing to `releases/<previous>`. 3. Because the error is discarded with `let _ =`, line 3081 writes `state.current_version` into `install.json` and `updates/state.json` (diverging from `current`), line 3083 unpauses and restarts `current/postquay` (the failed `previous` release), line 3088 claims `restored_current: <current_version>`, and line 3102 marks `pending.json` terminal (`failed`), preventing automatic recovery on next start.",
+      "root_cause": "`rollback()` calls `activate_release` (intended for installing a newly extracted staging binary) instead of `restore_current` (atomic symlink swap for an already-installed release), and ignores its failure before rewriting metadata and restarting the service.",
+      "impact": "Rollback and rollback-failure recovery can needlessly fail on low disk space by copying a ~20 MiB binary over itself; if recovery fails, `install.json`/`updates/state.json` silently diverge from the active `current` symlink, the failed rollback target binary is unpaused and restarted, and `pending.json` is closed as `failed` so recovery cannot repair the divergence.",
+      "recommendation": "Use `restore_current(&root, &previous)` at line 3032 (after verifying `previous_binary` exists and matches its digest, which lines 2941-2951 already do) and `restore_current(&root, &state.current_version)` at line 3073. Check the `Result` of restoring `current` in the failed-health recovery path: only call `record_release(&root, &state)`, `restart_prior_service`, and `end_pending` if `restore_current` succeeds; otherwise keep `pending` open (or preserve the truthful `previous` record) and report that `current` could not be restored without restarting the failed binary.",
+      "tradeoffs": "None; `restore_current` already performs an atomic symlink swap + directory fsync and is the exact helper `put_previous_back` uses for already-installed releases.",
+      "verification": "Add a unit/integration test simulating a failed rollback health check where restoring `current` fails (e.g., read-only install root after `record_rollback`), asserting that `install.json`/`updates/state.json` stay truthful to `active_release(root)` and the failed `previous` release is not restarted unpaused; also verify rollback succeeds with zero binary duplication in `releases/<version>/`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 35 and Cycle 36 updater fixes (C35-OPS-001, C35-OPS-002, C36-OPS-001, C36-OPS-002) are cleanly implemented and backed by targeted regression tests covering service lock holding, resumed active-target recovery, and concurrent daemon startup during failed updates from a stopped service.",
+    "Backup and restore (`src/backup.rs`) enforce strong safety invariants: read-only SQLite online backup with 30s busy bound and 60s lease renewal, atomic temp-dir restore with full manifest/checksum/plaintext-digest/SQLite integrity checks, mandatory independent deletion log or explicit override, fsync before plaintext unlink on encrypted backups (C34-OPS-001), and distinct `decryption_failed` diagnostics (C34-OPS-002).",
+    "Supply-chain hygiene is disciplined: `.github/workflows/release.yml` and `preview.yml` pin GitHub Actions by commit SHA, container images by digest, Rust toolchain version, rustup-init and cargo-deny by SHA-256; `Cargo.lock` and `web/package-lock.json` contain only registry packages with HTTPS URLs and integrity hashes; `deny.toml` documents license allowlists and explicitly scopes advisory ignores.",
+    "`src/server/check.rs` and `src/doctor.rs` remain strictly read-only, content-free diagnostics (`serve --check-config` inspects the 100-byte SQLite header without creating WAL sidecars or locks, and dynamically uses `migrate::SCHEMA_VERSION`).",
+    "Deployment templates (`deploy/postquay.service`, `deploy/Caddyfile.template`, `deploy/firewall.nft`, `deploy/provision.sh`) enforce strong hardening: unprivileged `postquay` user, `ProtectSystem=strict`, `NoNewPrivileges`, default-drop nftables, Caddy URI/header log redaction (including default error logs), and `--check-config` validation before replacing binaries or enabling units."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all 5072 lines (production code and unit tests). Verified C35-OPS-001, C35-OPS-002, C36-OPS-001, C36-OPS-002. Found C37-OPS-003 (finish_replacement restarts/unpauses failing binary on still_in_place error) and C37-OPS-004 (rollback copies binary over itself and ignores failed recovery switch)."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2650). Verified C34-OPS-001 (ciphertext sync_all before plaintext unlink), C34-OPS-002 (decryption_failed error), OPS-08 (30s busy limit, 60s lease renewal), deletion-log merging, and restore transaction hygiene. No defects found."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1400). Verified OPS-01 (reads managed install root), content-free allowlist, read-only journal inspection, and bounded spool/cache walk. No defects found."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines (macOS launchd and Linux systemd user unit implementations and unit tests). Verified OPS-04 (login_executable follows current/postquay), escaping, ownership checks, and install-scoped uninstall. No defects found."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-930). Verified sshsig Ed25519 verification, key rotation handling, expiry/replay checks, and schema parity test for scripts/release.py. No defects found."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines. Verified read-only SQLite header inspection, WAL presence reporting, and dynamic use of migrate::SCHEMA_VERSION (19). No defects found."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 (SCHEMA_VERSION=19, MIGRATIONS, run, apply_one, validate_objects including v18 and v19 uploads.published_at + uploads_in_flight checks). Verified ARCH36-001 migration validation is complete."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "full",
+      "note": "Read protocol.rs, share.rs, writer.rs, inventory.rs, import.rs, cutover.rs, and adapter.rs production code in full. Found C37-OPS-002: cutover::write_staging and adapter::process_publishes emit 20-char rfc3339_utc timestamps rejected by protocol::parse_channel and protocol::parse_state."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines. Verified POSIX sh compliance, signature/SHA-256 verification before extraction, trust-store merging, replay-floor check against updates/state.json, PATH block editing/removal, and uninstall service-stop wait. No defects found."
+    },
+    {
+      "module": "deploy/",
+      "depth": "full",
+      "note": "Read all 8 files (pilot-check.sh, provision.sh, postquay.service, Caddyfile.template, firewall.nft, server.toml.template, README.md, rollback.md) plus tests/deploy.rs and tests/test_deploy.py. Found C37-OPS-001: deploy/pilot-check.sh still defaults EXPECTED_SCHEMA to 18 instead of 19."
+    },
+    {
+      "module": "scripts/",
+      "depth": "full",
+      "note": "Read release.py, verify.py, host_pilot.py, sprint_workflow.py, sync_agent_skills.py. Checked reproducible tar/gzip packaging, schema constants, and script safety. No defects found."
+    },
+    {
+      "module": ".github/workflows/",
+      "depth": "full",
+      "note": "Read preview.yml and release.yml in full. Verified action SHA pinning, container digest pinning, rustup-init/cargo-deny checksum verification, safe.directory handling, and gh-pages publish sequence."
+    },
+    {
+      "module": "Cargo.toml, Cargo.lock, deny.toml, build.rs, web/package.json, web/package-lock.json",
+      "depth": "full",
+      "note": "Read Cargo.toml, deny.toml, build.rs, web/package.json, .gitattributes, and inspected all 377 Cargo.lock packages and 250 web/package-lock.json packages via read-only Python analysis. Confirmed all packages are registry-sourced with integrity hashes; documented zbus/keyring status matches deny.toml and PQ-079."
+    },
+    {
+      "module": "docs/publishing.md, docs/release/",
+      "depth": "full",
+      "note": "Read docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/legacy-protocol.md. Found stale server schema 18 references in RELEASE_CANDIDATE.md:9 and RELEASE_DECISION.md:12 (included in C37-OPS-001)."
+    },
+    {
+      "module": "C35-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed: src/self_update.rs:2425 calls service::pause() only when `spawn_service && prior == \"running\"`, preventing 30s self-deadlock when service start/run recovers an interrupted update while holding service.lock."
+    },
+    {
+      "module": "C35-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed (together with C36-OPS-001): src/self_update.rs:2392,2470-2499,2520-2532 tracks `already_active`, restores `current` while `held` is owned via `restore_after_record_failure`, and passes `already_active` to `finish_replacement`; unit test `resumed_replace_failure_preserves_newer_writes_on_higher_schema` covers it. Parallel gap in `finish_replacement:2668` on `still_in_place` errors is reported as C37-OPS-003."
+    },
+    {
+      "module": "C36-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed: src/self_update.rs:2258-2267,2392-2485 computes `already_active` before phase/snapshot writes, skips phase regression, snapshot, and prior-service restart when `already_active`, and returns early from `fail_pending` when `active_release(root) == Some(pending.to_version)`; regression assertions in `resumed_replace_failure_preserves_newer_writes_on_higher_schema` (lines 5060-5071) cover `fail_pending`."
+    },
+    {
+      "module": "C36-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed: src/self_update.rs:2490-2501 passes `spawn_service` directly to `finish_replacement`, which gates daemon start/resume on `prior` while calling `stop_service_and_hold` on failed health even when `prior == \"stopped\"`; integration test `tests/self_update.rs:1423` (`a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback`) holds `service.lock` during doctor check and asserts `service_still_running` and intact `current`."
+    },
+    {
+      "module": "OPS-09",
+      "depth": "full",
+      "note": "Reopened in part: `src/server/check.rs` dynamically uses `migrate::SCHEMA_VERSION` (still fixed), but `deploy/pilot-check.sh:31,52` remains hardcoded to `EXPECTED_SCHEMA=\"18\"` after Cycle 36 ARCH36-001 bumped `SCHEMA_VERSION` to 19. Reported as C37-OPS-001."
+    },
+    {
+      "module": "C34-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed: `src/backup.rs:1030-1033` calls `File::open(&ciphertext).and_then(|file| file.sync_all())` before removing the plaintext file."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed: `src/backup.rs:377-383,520` maps decrypt failures to distinct `decryption_failed` naming `--decrypt-with`."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified in code: `tests/test_portable.py` enforces explicit `encoding` on text I/O across tracked Python files; unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified in code: `.gitattributes:5` sets `*.sh text eol=lf` and `tests/test_deploy.py:66,79,90` guards POSIX bash/shellcheck checks and verifies `.gitattributes`; unproven on Windows until GitHub CI runs."
+    },
+    {
+      "module": "OPS-12",
+      "depth": "full",
+      "note": "Verified Cargo.lock and deny.toml: `tungstenite` is deduplicated; `rand` (0.8.8/0.9.5) and `sha2` (0.10.9/0.11.3) remain transitive duplicates; `libdbus-sys` appears in Cargo.lock for transitive optional features as previously noted; `PQ-079` (`zbus` 4.4.0 via `keyring` 3.6.3) remains accurately documented in `deny.toml`."
+    },
+    {
+      "module": "C6-OPS-003",
+      "depth": "full",
+      "note": "Verified in `.github/workflows/release.yml:62`: `git config --global --add safe.directory \"$GITHUB_WORKSPACE\"` is present before `git log -1 --format=%ct`; unproven until GitHub CI runs."
+    },
+    {
+      "module": "C6-OPS-004",
+      "depth": "full",
+      "note": "Verified in `src/self_update.rs:2235-2252`: `cannot_resume` checks active release against `from_version`/`to_version`; lack of portable shell lock in `packaging/install.sh` remains an accepted documented limit."
+    },
+    {
+      "module": "OPS2-07",
+      "depth": "full",
+      "note": "Verified in `src/self_update.rs:819-831` and `packaging/install.sh:1058-1071`: uninstall stops a running service and waits on `service.lock` before removing binaries or state."
+    }
+  ],
+  "checks_run": [
+    "Read-only code inspection of all operations, backup, doctor, supervisor, release, server check/migrate, legacy, packaging, deploy, scripts, workflow, lockfile, and release-documentation files in the snapshot",
+    "Read-only Python static audit of Cargo.lock (377 packages) and web/package-lock.json (250 packages) for non-registry sources, non-HTTPS URLs, missing integrity hashes, and duplicate crates",
+    "Read-only Python cross-check of exact file line numbers and schema/timestamp constants across code, scripts, and docs",
+    "Validated JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3"
+  ],
+  "limitations": [
+    "Per audit rules, no builds, unit/integration tests, cargo-deny/npm-audit vulnerability database lookups, git commands, docker containers, or live network/host checks were executed.",
+    "Online vulnerability advisory databases (RustSec/npm advisory feed) could not be queried offline; dependency security assessment is limited to static inspection of Cargo.toml, Cargo.lock, deny.toml, web/package.json, and web/package-lock.json.",
+    "GitHub Actions workflows (.github/workflows/preview.yml, release.yml), Windows CI fixes (TESTB33-001, TESTB35-001), Linux container safe.directory (C6-OPS-003), and live DigitalOcean pilot steps remain unexecuted in this read-only audit."
+  ],
+  "release_blockers": [
+    "C37-OPS-001: deploy/pilot-check.sh hardcodes EXPECTED_SCHEMA=\"18\" while the server runs schema 19, causing pilot verification to fail unconditionally against any server built from this commit.",
+    "C37-OPS-002: Legacy rollback export bundles (channel.json and state.json) and live adapter state.json files use 20-char whole-second timestamps that Postquay's own v1 parsers reject as legacy_channel_invalid / malformed_state.",
+    "C37-OPS-003: self_update::finish_replacement unpauses and restarts an unhealthy target binary when rollback fails with still_in_place, risking permanent stranding on a failed schema-migrating release.",
+    "Documented external release conditions in docs/release/RELEASE_DECISION.md remain open (native macOS CI run, production signing key ceremony and URL ownership, live DigitalOcean pilot, live coding-host pilot, real legacy-share inventory)."
+  ]
+}

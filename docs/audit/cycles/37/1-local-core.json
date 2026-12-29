@@ -1,0 +1,217 @@
+{
+  "summary": "Independent read-only audit pass 1-local-core (Cycle 37) covering all non-test code in src/messages.rs (lines 1-4589), src/service.rs (lines 1-4219), followed call sites, and earlier fixes in scope. Core message staging, outbox/held_drafts ordering, pagination byte bounds, IPC accept/answer concurrency, and attachment staging are generally well engineered. Five confirmed defects remain: three P3 incomplete fixes from cycles 35-36 (mark_archived_in_transaction overwriting purged/detached/membership_revoked states; login_complete running collect_purge_checks after stopping the worker and writing the OS credential store; run_daemon advertising readiness, clearing manual_stop, binding IPC, and submitting background worker jobs before executing startup crash-recovery at_start checks) and two P4 consistency/ordering defects in src/messages.rs.",
+  "findings": [
+    {
+      "id": "LC37-01",
+      "title": "LC36D-03 (LC35D-04) incomplete: messages::mark_archived_in_transaction overwrites purged, detached, and membership_revoked channel states and clears last_error",
+      "category": "Messaging integrity and durability",
+      "location": "src/messages.rs:2061-2088 (hold_draft_archived, mark_archived_in_transaction); callers src/service.rs:5630 (PendingUpload::hold) and src/service.rs:22062 (hold_refused)",
+      "evidence": "messages::mark_archived_in_transaction executes `UPDATE channels SET desired_state = 'stopped', observed_state = 'archived', last_error = NULL, updated_at = ... WHERE channel_id = ?1` with no guard on `observed_state = 'purged'`, `detached_at IS NOT NULL`, or `membership_revoked` (unlike bindings::set_observed_lifecycle at src/bindings.rs:975-990 and messages::mark_membership_revoked at src/messages.rs:2326-2342). In addition, hold_refused (src/service.rs:22058) looks up rows via messages::queue_entry without filtering out failed rows, and move_to_held (src/messages.rs:2261) silently returns Ok(()) for state = 'failed', after which hold_draft_archived still unconditionally executes mark_archived_in_transaction. Both bindings::detach (src/bindings.rs:583) and sync_quarantine (src/sync_quarantine.rs:180) only delete outbox rows where state IN ('queued','uncertain'), leaving failed rows in outbox.",
+      "reproduction": "Case 1 (membership_revoked): Have two in-flight operations on a running remote channel. Operation A finishes with membership_revoked and calls hold_draft -> mark_membership_revoked, setting observed_state = 'membership_revoked' and last_error = 'membership_revoked' while leaving Operation B in outbox. Operation B then resolves with channel_not_open (archived = true), calling hold_refused -> hold_draft_archived -> mark_archived_in_transaction, which overwrites observed_state to 'archived' and clears last_error to NULL. Case 2 (detached/purged): Operation B is in flight and receives channel_not_open while locally expiring to state = 'failed' (result = 'queue_expired'). Before the worker reply resolves, the operator runs channel detach (or a Tombstone probe sets observed_state = 'purged', last_error = 'channel_purged'). When Operation B resolves, hold_refused finds the failed outbox row via queue_entry and calls hold_draft_archived; move_to_held is a no-op, and mark_archived_in_transaction overwrites observed_state = 'purged' (clearing last_error = 'channel_purged') or overwrites observed_state = 'detached' while detached_at remains non-null.",
+      "root_cause": "Cycle 35/36 fixes (LC35D-04, LC36D-03) guarded bindings::set_observed_lifecycle and messages::mark_membership_revoked against overwriting purged/detached/membership_revoked channel states, but omitted messages::mark_archived_in_transaction, which writes channels.observed_state and channels.last_error directly.",
+      "impact": "A purged channel can be reverted to observed_state = 'archived' with last_error cleared, a detached channel with detached_at set can lose observed_state = 'detached', and a revoked membership can lose last_error = 'membership_revoked' (reopening LC34B-01 so local retention can trim the last local copy of history).",
+      "recommendation": "Update messages::mark_archived_in_transaction to use the same CASE guards as bindings::set_observed_lifecycle (src/bindings.rs:975-990): preserve observed_state = 'purged' and its last_error, preserve observed_state = 'detached' when detached_at IS NOT NULL, and preserve last_error = 'membership_revoked' when 'membership_revoked' IN (observed_state, last_error). Optionally skip channel state updates in hold_draft_archived when the outbox row is already failed/accepted.",
+      "tradeoffs": "Minimal SQL complexity increase in mark_archived_in_transaction; aligns all local channel lifecycle transitions on one consistent state invariant.",
+      "verification": "Add a unit test in src/messages.rs verifying hold_draft_archived / mark_archived_in_transaction preserves (1) observed_state = 'purged' and last_error = 'channel_purged', (2) observed_state = 'detached' when detached_at IS NOT NULL, and (3) last_error = 'membership_revoked' when the channel was already membership_revoked (including when the outbox row is already state = 'failed').",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37-02",
+      "title": "LC36-01 incomplete: login_complete calls collect_purge_checks after stopping the worker and writing the OS credential store without rollback",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:8656-8723 (handle_request login_complete arm); caller src/cli/onboard.rs:344-349",
+      "evidence": "In the login_complete handler, workers.stop(&profile_id) runs at line 8658 and store.store(&reference, refresh_secret) runs at line 8659 before `let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;` at line 8666. Unlike the upsert_signed_in error handler immediately below (line 8682: `let _ = store.delete(&reference);`), a failure from collect_purge_checks returns Err via `?` without deleting `&reference` from the OS credential store or restarting a stopped worker. When login_complete returns an error, the CLI (src/cli/onboard.rs:344-349) revokes the newly issued refresh_secret on the server via client::http::logout assuming nothing was saved. Similarly, profiles::resume_profile_channels at line 8705 runs after upsert_signed_in and profiles.insert(..., status: CONNECTED), so a DB error there also returns Err (triggering CLI logout) while leaving the profile signed in, marked CONNECTED in memory, the worker stopped, and apply_purge_checks/reconcile_due skipped.",
+      "reproduction": "Trigger login_complete (fresh login or re-login of an existing profile) while collect_purge_checks fails on a transient journal read error (e.g., unreadable outbox or held_drafts table). login_complete stops any existing worker for profile_id, writes refresh_secret to the OS credential store under postquay/<profile_id>, fails at line 8666, and returns journal_error without deleting the stored secret. The CLI then revokes refresh_secret via /logout, leaving an orphaned/revoked secret in the credential store and a stopped worker.",
+      "root_cause": "LC36-01 placed collect_purge_checks before upsert_signed_in in login_complete, but left it after the non-transactional side effects (workers.stop and store.store), and left resume_profile_channels outside the upsert_signed_in transaction and after profiles.insert.",
+      "impact": "A transient journal read failure during login_complete leaves a revoked refresh secret in the OS keyring (overwriting any prior secret on re-login) and stops an existing profile's worker; a failure in resume_profile_channels leaves DB, keyring, and in-memory ProfileRuntime diverged with no running worker and dropped purge/reconcile scheduling.",
+      "recommendation": "Move `let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;` above `workers.stop(&profile_id)` and `store.store(&reference, refresh_secret)` (right after hold_profile_drafts at line 8655). In addition, execute resume_profile_channels inside the same SQLite transaction as upsert_signed_in (before profiles.insert), deleting `&reference` from the store if that transaction fails.",
+      "tradeoffs": "No behavioral change on the happy path; slightly tighter coupling between upsert_signed_in and resume_profile_channels so both commit or roll back atomically before in-memory state mutates.",
+      "verification": "Add a unit test in src/service.rs invoking login_complete against a journal with an unreadable outbox table (and a separate case where resume_profile_channels fails) and assert that the credential store is unchanged (secret not stored or deleted), existing worker state is intact, and ProfileRuntime does not transition to connected.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37-03",
+      "title": "LC35-02 incomplete: run_daemon advertises readiness, clears manual_stop, binds IPC, and submits background worker jobs before running local SQLite startup crash-recovery checks",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:424-598 (run_daemon) and src/service.rs:708-709 (daemon_loop)",
+      "evidence": "In run_daemon, AcceptLoop::start (line 424), lifecycle.set_manual_stop(false) (line 426), and print_ready (line 433, printing `{\"ok\": true, \"data\": {\"state\": \"running\", ...}}`) execute BEFORE ten local SQLite `at_start(...)?` startup reads/writes: profiles::list (444), mark_purge_checks (478), snapshot_targets_in_progress (481), claims::mark_interrupted_uncertain (489), messages::doubt_queued (492), messages::profiles_with_queue (496), retention::abandon_interrupted_trims (558), legacy::import::abandon_running_batches (568), legacy::cutover::reconcile_startup (575), and start_legacy_adapters (592), as well as claims::active_leases (708) and claims::uncertain_effects (709) inside daemon_loop. Moreover, background_reconcile (459), background_purge_checks (498), background_retirement_checks (512), background_queue_reconcile (526), and background_sync (542) submit remote worker jobs to `workers` before lines 478-592 complete. Early `?` returns in run_daemon lines 444-592 also bypass the post-daemon_loop cleanup at lines 608-615 (`calls_not_begun(&connection_rx)` and `ANSWERING.finish(LAST_ANSWERS)`) and drop `pending` without calling `settle_unanswered`.",
+      "reproduction": "Start the daemon (explicit_start = true, announce = true) when any table read or updated by lines 444-592 (e.g., outbox, claim_effect_intents, retention_trims, or legacy_import_batches) is unreadable or the journal is read-only. run_daemon clears manual_stop to false, binds the IPC socket, prints the `state: \"running\"` ready envelope on stdout, submits remote background worker requests, and then exits with `ServiceError::Protocol(\"start failed: ...\")` while dropping any already-accepted client connections in connection_rx without sending `service_unavailable`.",
+      "root_cause": "LC35-02 converted previously ignored startup crash-recovery calls in run_daemon into fail-fast `at_start(...)?` calls in place, without moving those fast local SQLite crash-recovery operations ahead of AcceptLoop::start, lifecycle.set_manual_stop(false), print_ready, and background worker submission (unlike attachments::reconcile_hydrations at line 394, which already runs before readiness).",
+      "impact": "Callers observing stdout readiness receive a false `state: \"running\"` success line immediately before daemon exit, manual_stop is mutated despite failed startup, clients connecting in the startup window receive abrupt EOF instead of a structured service_unavailable envelope, and remote background jobs may be transmitted to servers before local crash recovery finishes and then abandoned without settle_unanswered.",
+      "recommendation": "Execute all local SQLite startup/crash-recovery reads and writes (profiles::list, mark_purge_checks, snapshot_targets_in_progress, mark_interrupted_uncertain, end_lapsed, doubt_queued, expire_queued, profiles_with_queue, abandon_interrupted_trims, abandon_running_batches, reconcile_startup, active_leases, uncertain_effects, and reading legacy_attachments start requests) before AcceptLoop::start, lifecycle.set_manual_stop(false), print_ready, and any background worker job submission. Keep only non-failing background job submission and legacy adapter startup after readiness.",
+      "tradeoffs": "Adds a few milliseconds of local SQLite work before print_ready, matching attachments::reconcile_hydrations; ensures readiness is never announced until local crash recovery has succeeded.",
+      "verification": "Add a unit/integration test calling run_daemon with announce = true (or observing readiness/manual_stop) against a journal where a crash-recovery write fails (e.g., dropped outbox or retention_trims table) and verify run_daemon returns Err without clearing manual_stop, printing ready, or submitting worker requests.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37-04",
+      "title": "Local messages::send, reply, and resolve accept non-boolean allow_queue payloads without validation",
+      "category": "Functional correctness and contracts",
+      "location": "src/messages.rs:117-203 (prepare_send), src/messages.rs:227-297 (prepare_reply), src/messages.rs:304-349 (resolve)",
+      "evidence": "SEND_FIELDS (line 28), REPLY_FIELDS (line 38), and RESOLVE_FIELDS (line 60) all allow `\"allow_queue\"`, so reject_unknown accepts it on local channels. Remote paths (send_remote_with_attachments at line 425, reply_remote_with_attachments at line 561, resolve_remote at line 593) all validate `let allow_queue = optional_bool(fields, \"allow_queue\")?;`, returning `invalid_payload` (`wrong_field(\"allow_queue\", \"must be true or false\")`) for non-boolean values. Local prepare_send, prepare_reply, and resolve never call `optional_bool(fields, \"allow_queue\")?`, so arbitrary JSON types (strings, integers, arrays, objects, null) are silently accepted.",
+      "reproduction": "Call messages::send, messages::reply, or messages::resolve on a local channel with `{\"operation_id\": \"...\", \"kind\": \"status\", \"body\": \"hi\", \"allow_queue\": \"not-a-bool\"}`. The call commits and returns Ok instead of Err(invalid_payload).",
+      "root_cause": "`allow_queue` was added to the shared SEND_FIELDS/REPLY_FIELDS/RESOLVE_FIELDS allowlists so local and remote request shapes match, but type validation was only added to the remote staging functions.",
+      "impact": "Malformed agent/IPC requests with invalid `allow_queue` types succeed on local channels and fail on remote channels, violating the uniform message payload contract.",
+      "recommendation": "Call `let _ = optional_bool(fields, \"allow_queue\")?;` in prepare_send, prepare_reply, and resolve.",
+      "tradeoffs": "None; rejects strictly invalid payload types consistently across local and remote channels.",
+      "verification": "Add a unit test in src/messages.rs passing a non-boolean `allow_queue` to local send, reply, and resolve and asserting each returns `invalid_payload`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC37-05",
+      "title": "messages::load_thread omits m.rowid tie-breaker for event_sequence IS NULL rows, diverging from messages::thread ordering under clock skew",
+      "category": "Messaging integrity and durability",
+      "location": "src/messages.rs:4163-4167 (THREAD_MESSAGES, load_thread)",
+      "evidence": "THREAD_MESSAGES queries `SELECT ... FROM messages m WHERE m.channel_id = ?1 AND m.thread_id = ?2 ORDER BY m.event_sequence IS NULL, m.event_sequence`. By contrast, messages::thread (src/messages.rs:3672) orders by `COALESCE(m.event_sequence, ONLY_HERE + m.rowid)` and messages::inbox (src/messages.rs:3463) orders `event_sequence IS NULL` rows by `m.rowid`. Because THREAD_MESSAGES has no `m.rowid` tie-breaker and SQLite indexes messages by `messages_by_thread(channel_id, thread_id, created_at)` (src/schema.sql:109), multiple `only_here` messages (`event_sequence IS NULL` after a server restore/regression) are ordered by `created_at` instead of `m.rowid`. threads::derive_state (src/threads.rs:129-160) depends directly on message order for `latest_status` (`blocked` vs non-blocked) and `answer > clarification`.",
+      "reproduction": "In a thread with two `only_here` (`event_sequence IS NULL`) replies whose `created_at` timestamps are out of `rowid` order due to clock skew (e.g., an earlier `clarification` with a later `created_at` than a subsequent `answer`, or a `status: blocked` with a later `created_at` than a subsequent `status: working`), `messages::thread` displays them in `rowid` order while `load_thread` / `thread_summary` feeds them to `threads::derive_state` in `created_at` order, producing an inconsistent `thread_state`.",
+      "root_cause": "When `event_sequence IS NULL` handling was added for server regression `only_here` rows, `m.rowid` was added to `inbox` and `thread` queries but omitted from `THREAD_MESSAGES`.",
+      "impact": "After a server regression leaves multiple `only_here` replies in one thread with skewed timestamps, derived `thread_state` can disagree with the thread's actual commit/display order.",
+      "recommendation": "Change `THREAD_MESSAGES` in src/messages.rs:4167 to `ORDER BY m.event_sequence IS NULL, m.event_sequence, m.rowid`.",
+      "tradeoffs": "Negligible; SQLite already carries rowid in the index entry for rowid tables.",
+      "verification": "Add a unit test in src/messages.rs with two `event_sequence IS NULL` replies in one thread whose `created_at` values are reversed relative to `rowid` (e.g., `clarification` then `answer`) and assert `thread_summary` derives `answered` matching `messages::thread` display order.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Outbox and held_drafts rowid ordering via NEXT_PLACE, waits_behind, hold_answer, and refuse_before_older cleanly prevents out-of-order delivery across restarts and resumptions, and LC35-01's COALESCE(?8, NEXT_PLACE) closes the concurrent discard rowid collision.",
+    "messages::resubmit_commit atomically re-validates held_drafts.reason (thread_retired, invalid_parent, stale_generation), outbox expiry, and older held messages inside the SQLite transaction, eliminating TOCTOU races across async FetchOperation lookups.",
+    "Both messages::inbox and messages::thread bound serialized page size at PAGE_BYTES (RESPONSE_LIMIT * 3 / 4) while guaranteeing forward progress of at least one message, and cursor decoding strictly validates channel_id, agent_id, non-negative sequence, and regression bounds.",
+    "AcceptLoop uses an O_CLOEXEC wake mechanism with a Drop guard, and Attendants + Seat bound open client connections and slow reader/writer threads cleanly with panic-safe accounting."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read all non-test code in full (lines 1-4589) and cycle 35-36 regression tests (lines 7450-7600); did not read earlier test code (lines 4590-7449)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read assigned lines 1-4219 in full, plus followed calls in lines 5610-5645, 5818-5835, 7092-7104, 8615-8740, 8775-8825, 9627-9665, 14010-14070, 17325-17440, 19300-19490, 21465-21540, 22040-22080, 36980-37010, and 37250-37290; did not read the remaining lines (assigned to other passes)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "skimmed",
+      "note": "Followed calls to set_observed_lifecycle (lines 965-1005) and detach outbox deletion (line 583)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "skimmed",
+      "note": "Followed calls to upsert_signed_in (lines 166-215), resume_profile_channels (lines 469-489), and reopen_profile_channels (lines 493-514)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "skimmed",
+      "note": "Followed ingest_events_notifying and ingest_snapshot (lines 1726-1755, 1880-1970, 1997-2025, 2050-2140) to verify detached/purged guards."
+    },
+    {
+      "module": "src/threads.rs",
+      "depth": "skimmed",
+      "note": "Followed derive_state / derive_for (lines 119-165) to verify ordering sensitivity of load_thread."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "skimmed",
+      "note": "Followed WorkerRegistry::stop / stop_all (lines 1290-1375) to verify worker drop behavior on early daemon exit."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "skimmed",
+      "note": "Followed service::login_complete caller (lines 328-365) to confirm CLI revokes refresh_secret on login_complete failure."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "skimmed",
+      "note": "Followed service::wait caller and parse_wait_args (lines 3510-3565, 3730-3755, 5197-5202) to verify timeout bounds."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "skimmed",
+      "note": "Checked outbox deletion scope on purge (line 180)."
+    },
+    {
+      "module": "LC36-01",
+      "depth": "full",
+      "note": "Verified collect_purge_checks / apply_purge_checks in set_profile_connected (19438-19485), reopen_profile (19306-19344), login_complete (8656-8723), and test set_profile_connected_keeps_offline_status_when_purge_check_read_fails (37255-37290). Fixed cleanly in set_profile_connected and reopen_profile, but incomplete in login_complete where collect_purge_checks still runs after workers.stop and store.store without rollback (reported as LC37-02)."
+    },
+    {
+      "module": "LC36D-01",
+      "depth": "full",
+      "note": "Verified duplicate of LC36-01 for set_profile_connected and reopen_profile: both read collect_purge_checks before mutating DB or profile status. Fixed for those two paths; login_complete gap reported as LC37-02."
+    },
+    {
+      "module": "LC36D-03",
+      "depth": "full",
+      "note": "Verified messages::mark_membership_revoked (src/messages.rs:2326-2342), bindings::set_observed_lifecycle (src/bindings.rs:975-990), and test mark_membership_revoked_preserves_detached_and_purged_observed_state (src/messages.rs:7549-7599). Those two functions are fixed, but messages::mark_archived_in_transaction (src/messages.rs:2075-2088) was missed and still overwrites purged/detached/membership_revoked states (reported as LC37-01)."
+    },
+    {
+      "module": "LC35-01",
+      "depth": "full",
+      "note": "Verified messages::accept_held (src/messages.rs:3267-3320) uses COALESCE(?8, NEXT_PLACE) and regression test accept_held_after_concurrent_discard_does_not_collide_with_other_held_drafts (7456-7494) reproduces the collision without the fix. Fixed."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified mark_purge_checks returns Result<(), ErrorBody> (src/service.rs:21510) with test mark_purge_checks_reports_unreadable_tables (36988-36997), and run_daemon propagates at_start(...) on crash-recovery writes (lines 478-592). Incomplete: those at_start(...)? calls still execute after AcceptLoop::start, lifecycle.set_manual_stop(false), print_ready, and background worker submissions (reported as LC37-03)."
+    },
+    {
+      "module": "LC35D-03",
+      "depth": "full",
+      "note": "Verified messages::resubmit_commit (src/messages.rs:3110-3260) and test resubmit_commit_refuses_newly_retired_held_draft_and_expired_outbox_row (7496-7547). Held reason and outbox expiry are re-checked atomically inside the transaction. Fixed."
+    },
+    {
+      "module": "LC35D-04",
+      "depth": "full",
+      "note": "Verified bindings::set_observed_lifecycle (src/bindings.rs:975-990) preserves detached when detached_at IS NOT NULL and purged with its last_error; remaining parallel gap in messages::mark_archived_in_transaction reported as LC37-01."
+    },
+    {
+      "module": "LC34-02",
+      "depth": "full",
+      "note": "Verified messages::inbox (src/messages.rs:3541-3547) and messages::thread (3733-3739) enforce PAGE_BYTES = RESPONSE_LIMIT / 4 * 3 while always returning at least one message. Fixed."
+    },
+    {
+      "module": "LC32-02",
+      "depth": "full",
+      "note": "Verified messages::age_seconds (src/messages.rs:2393-2403) truncates fractional-second timestamps via get(..19)? before RFC3339 parsing. Fixed."
+    },
+    {
+      "module": "LC30-01",
+      "depth": "full",
+      "note": "Verified NEXT_PLACE (src/messages.rs:1330-1335), waits_behind (1536-1565), hold_answer (2005-2020), move_to_held (2268-2299), and refuse_before_older (3059-3105) preserve queue ordering across outbox and held_drafts. Fixed."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified AcceptLoop (src/service.rs:1710-1810) uses ipc::Waker and a Drop guard (stop_inner) so shutdown does not deadlock if the socket file is already removed. Fixed."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit and cross-module call-path tracing inside snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "JSON schema validation of /private/tmp/claude-501/s/619143845653/scratchpad/rev/claude/c37-1-local-core.json against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json via python3."
+  ],
+  "limitations": [
+    "Read-only audit pass: did not build Postquay, execute cargo test, run Clippy, run live daemons, or measure runtime performance (evidence.md reports prior test runs by the implementer).",
+    "This pass scoped strictly to src/messages.rs (non-test lines 1-4589) and src/service.rs (lines 1-4219), plus targeted call-site tracing; remaining lines of src/service.rs and other local-core modules are covered by sibling passes."
+  ],
+  "release_blockers": []
+}

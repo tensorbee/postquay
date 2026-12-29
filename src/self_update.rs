@@ -2665,7 +2665,7 @@ fn finish_replacement(
         };
         let readable = readable_before(state, &manifest.version);
         let went_back = put_previous_back(root, state_dir, readable, pending, stopped, resumed);
-        if !matches!(&went_back, Err(error) if error.code == "service_still_running") {
+        if went_back.is_ok() {
             let _ = restart_prior_service(&prior, prior == "paused", spawn_service);
         }
         let went_back = went_back?;
@@ -3029,7 +3029,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             lock_held = stop_for_rollback(&state_dir, &prior_state)?;
         }
 
-        let activated = activate_release(&root, &previous, &previous_binary);
+        // The verified previous release is already in `releases/<previous>/`;
+        // switch `current` directly without copying the binary over itself (C37-OPS-004).
+        let activated = restore_current(&root, &previous);
         drop(lock_held);
         if let Err(error) = activated {
             let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
@@ -3070,14 +3072,17 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
                 }
                 still_running(&previous)
             })?;
-            let _ = activate_release(
-                &root,
-                &state.current_version,
-                &root
-                    .join("releases")
-                    .join(&state.current_version)
-                    .join(BIN_NAME),
-            );
+            if let Err(restore_err) = restore_current(&root, &state.current_version) {
+                drop(held);
+                return Err(ErrorBody::rollback_failed().with_details(json!({
+                    "reason": format!(
+                        "{}; could not restore current release {}: {}",
+                        error.description, state.current_version, restore_err.description
+                    ),
+                    "previous_release": previous,
+                    "active_release": previous,
+                })));
+            }
             let _ = record_release(&root, &state);
             drop(held);
             let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
@@ -3099,7 +3104,9 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     let snapshot_restored = match switched {
         Ok(restored) => restored,
         Err(error) => {
-            end_pending(&root, &mut pending);
+            if active_release(&root).as_deref() == Some(state.current_version.as_str()) {
+                end_pending(&root, &mut pending);
+            }
             return Err(error);
         }
     };

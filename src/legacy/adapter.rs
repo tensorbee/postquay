@@ -1442,7 +1442,7 @@ fn process_publishes(
                         adapter.processed.remove(0);
                     }
                 }
-                let now = crate::server::events::rfc3339_utc(std::time::SystemTime::now());
+                let now = protocol::rfc3339_utc_millis(std::time::SystemTime::now());
                 let _ = writer::write_state(
                     &adapter.share_root.join(&adapter.role),
                     &adapter.processed,

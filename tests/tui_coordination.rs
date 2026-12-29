@@ -14,7 +14,6 @@ mod support;
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
@@ -288,16 +287,10 @@ fn session_run_stdin(
     child.wait_with_output().expect("wait session")
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
-fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+fn write_config(directory: &Path, listen: &str) -> PathBuf {
     let config = directory.join("server.toml");
     let text = format!(
-        "public_origin = \"{origin}\"\n\
-         [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+        "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
          [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -642,11 +635,10 @@ mod acceptance {
         }
         start_keyring();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = server.pin_origin(&config);
 
         // Two homes, two services and one signed-in profile each.
         let home_a = home("device-a");
@@ -837,10 +829,6 @@ mod acceptance {
             "a demo key changed the coordination revision"
         );
         assert!(
-            after["data"]["channels"][0]["coordination"]["my_stand_down"].is_null(),
-            "a demo key acknowledged a receipt"
-        );
-        assert!(
             !view_a.text().contains("GRANT · COORDINATOR"),
             "a demo key opened a grant form:\n{}",
             view_a.text()
@@ -932,6 +920,24 @@ mod acceptance {
             }
         };
         stand_down(&mut view_a, false);
+        // TESTB37-005: now that an unacknowledged stand-down receipt exists,
+        // verify demo keys A, K, and g do not acknowledge or alter it in live mode.
+        let before_ack = snapshot(&home_a);
+        assert_eq!(
+            before_ack["data"]["channels"][0]["coordination"]["my_stand_down"]["acknowledged"]
+                .as_bool(),
+            Some(false),
+            "stand-down receipt must exist and be unacknowledged before demo-key check"
+        );
+        view_a.send(b"AKg");
+        sleep(Duration::from_millis(500));
+        let after_demo_keys = snapshot(&home_a);
+        assert_eq!(
+            after_demo_keys["data"]["channels"][0]["coordination"]["my_stand_down"]["acknowledged"]
+                .as_bool(),
+            Some(false),
+            "demo keys must not acknowledge a live stand-down receipt"
+        );
 
         // A acknowledges the stand-down through its agent CLI; the receipt is
         // then acknowledged while the holder is unchanged.

@@ -1,0 +1,235 @@
+{
+  "summary": "Independent read-only audit of Postquay's CLI, agent integration, skills, prompts, README, and offline guides at snapshot 5879338 (Cycle 37, pass 6-cli-agents). Both Cycle 36 CLI fixes (CLI36-001 and CLI36-002) and the Cycle 1 CLI fixes are verified in code and tests. Three genuine defects remain: (1) P2: the Cycle 36 server schema bump to 19 (ARCH36-001) left docs/guide/operator-reference.html, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/system.md, and deploy/pilot-check.sh hardcoded at server schema 18, causing deploy/pilot-check.sh to fail unconditionally against the current binary (reopening OPS-09); (2) P4: channel archive, restore, and purge (plus other confirmation-gated CLI commands) emit the stale ClientError::ConfirmationRequired message \"Saving a profile requires confirmation on a terminal or --yes.\", which misnames the operation and advises --yes on archive/restore/purge where --yes is rejected with unsupported_command; (3) P4: postquay self update --check prints manifest notes raw without terminal-control sanitization while release::parse_manifest allows \\r and Unicode bidi control characters.",
+  "findings": [
+    {
+      "id": "CLI37-001",
+      "title": "ARCH36-001 server schema bump to 19 left operator-reference.html, release/system docs, and deploy/pilot-check.sh hardcoded at schema 18 (reopens OPS-09)",
+      "category": "CLI, documentation, and operational contract drift",
+      "location": "docs/guide/operator-reference.html:956; deploy/pilot-check.sh:31,52,219-222; docs/release/RELEASE_CANDIDATE.md:9; docs/release/RELEASE_DECISION.md:12; docs/system.md:65,89 (vs src/server/migrate.rs:13 SCHEMA_VERSION = 19)",
+      "evidence": "src/server/migrate.rs:13 defines `pub const SCHEMA_VERSION: i64 = 19;` after Cycle 36 ARCH36-001 added src/server/schema/019_upload_published.sql, and src/server/mod.rs:534,624,631 logs and prints `schema_version=19` at startup. However, docs/guide/operator-reference.html:956 still states `migration gate (server schema 18 and local journal 20)`, docs/release/RELEASE_CANDIDATE.md:9 and docs/release/RELEASE_DECISION.md:12 still state `the server schema is now 18 and the local journal schema 20`, docs/system.md:65,89 documents server schemas only through 18, and deploy/pilot-check.sh:31,52 still hardcodes `EXPECTED_SCHEMA=\"18\"` (checked at line 219 via `grep -Eq \"schema_version=${EXPECTED_SCHEMA}([^0-9]|\\$)\"`). Neither tests/deploy.rs nor tests/guide.rs compares deploy/pilot-check.sh or docs/guide/operator-reference.html against server::migrate::SCHEMA_VERSION.",
+      "reproduction": "1. Start a server built from commit 5879338 with `postquay serve --config /etc/postquay/server.toml`; it migrates to schema 19 and emits `schema_version=19`. 2. Run `deploy/pilot-check.sh --domain comms.example.invalid --host root@HOST` without overriding `--expected-schema`. 3. Line 219 searches the server journal for `schema_version=18` and records `FAIL schema_version \"server did not report schema_version=18\"`. 4. Inspect docs/guide/operator-reference.html:956, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, and docs/system.md:65,89, which all still report server schema 18.",
+      "root_cause": "When ARCH36-001 bumped `src/server/migrate.rs::SCHEMA_VERSION` from 18 to 19, no automated drift test pinned `deploy/pilot-check.sh`'s `EXPECTED_SCHEMA` or `docs/guide/operator-reference.html`'s migration gate string to `server::migrate::SCHEMA_VERSION` (unlike `the_release_script_names_the_current_schema` for the local journal schema), so all five schema-18 references were missed.",
+      "impact": "Operators running the documented `deploy/pilot-check.sh` command against a current server hit an unconditional pilot-check failure unless they manually discover and pass `--expected-schema 19`. Operators verifying the migration gate or upgrade notes in `docs/guide/operator-reference.html`, `docs/release/RELEASE_CANDIDATE.md`, `docs/release/RELEASE_DECISION.md`, and `docs/system.md` are given an outdated server schema version (18 instead of 19).",
+      "recommendation": "Update `EXPECTED_SCHEMA=\"19\"` and its usage text in `deploy/pilot-check.sh:31,52`, update `docs/guide/operator-reference.html:956`, `docs/release/RELEASE_CANDIDATE.md:9`, `docs/release/RELEASE_DECISION.md:12`, and `docs/system.md:65,89` to document server schema 19 (`019_upload_published.sql`), and add a regression test in `tests/deploy.rs` and `tests/guide.rs` asserting that `deploy/pilot-check.sh` and `docs/guide/operator-reference.html` match `crate::server::migrate::SCHEMA_VERSION` (or read it via `postquay serve --check-config` / source constant).",
+      "tradeoffs": "Adding a schema-number assertion to `tests/deploy.rs` and `tests/guide.rs` requires updating the script and guide in lockstep with any future server migration, which is desirable because it prevents OPS-09 from regressing again.",
+      "verification": "Verify that removing the update from `deploy/pilot-check.sh` or `docs/guide/operator-reference.html` fails the new regression test, and that `cargo test --locked --test deploy --test guide` passes with schema 19.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI37-002",
+      "title": "channel archive/restore/purge and other confirmation-gated commands emit stale \"Saving a profile requires confirmation on a terminal or --yes.\" error text",
+      "category": "CLI UX and error contracts",
+      "location": "src/cli.rs:5064,5068,5072,5076 (channel_lifecycle_action); src/cli.rs:3994,3998,4001,4774,4778,4782,4785,4881,4885,4889,4892,4919,4923,4927,4930,4973,5020; src/cli/onboard.rs:956 (ask_name); src/client/mod.rs:81-83 (ClientError::ConfirmationRequired)",
+      "evidence": "`ClientError::ConfirmationRequired::description()` in `src/client/mod.rs:81-83` returns `\"Saving a profile requires confirmation on a terminal or --yes.\"`, a leftover from the removed `postquay login` command. `src/cli.rs:5064-5076` (`channel_lifecycle_action` for `channel archive`, `channel restore`, and `channel purge`) returns `ClientError::ConfirmationRequired.to_error_body()` when `--confirm` is omitted in non-interactive or `--json` mode, even though `route_channel` (`src/cli.rs:1788-1818`, tested at `src/cli.rs:7826-7845`) explicitly refuses `--yes` on archive/restore/purge with `unsupported_command`. The same stale \"Saving a profile...\" description is also returned by `channel_join`, `channel_leave`, `channel_account_leave`, `channel_detach`, `channel_reattach`, `wake_command`, and `onboard::ask_name`—none of which saves a profile.",
+      "reproduction": "1. Run `postquay channel archive --profile eng --channel ops --ticket TICKET --json` (or pipe `/dev/null` into stdin without `--confirm`). 2. Observe exit code 2 with `error.code = \"confirmation_required\"` and `error.description = \"Saving a profile requires confirmation on a terminal or --yes.\"`. 3. Follow the description by adding `--yes`: `postquay channel archive --profile eng --channel ops --ticket TICKET --yes --json`. 4. Observe refusal with `unsupported_command` because `--yes` is not accepted on archive/restore/purge.",
+      "root_cause": "`ClientError::ConfirmationRequired` kept its legacy `postquay login` description after `login` was replaced by `connect`, and `channel_lifecycle_action` reused `ClientError::ConfirmationRequired` instead of `ErrorBody::confirmation_required()` (`src/domain.rs:1252`, which already says `\"An explicit confirmation phrase is required before this change.\"`) or a command-accurate description naming `--confirm`.",
+      "impact": "Operators and scripts automating `channel archive`, `channel restore`, or `channel purge` receive a factually false error description that refers to saving a profile and instructs them to pass `--yes`, a flag those commands reject. Other confirmation-gated commands (`channel join|leave|account-leave|detach|reattach`, `wake configure`, `here`) also print an inaccurate \"Saving a profile\" message.",
+      "recommendation": "Use `ErrorBody::confirmation_required()` (or a message naming `--confirm PHRASE` on a non-terminal run) in `channel_lifecycle_action` (`src/cli.rs:5064-5076`), and generalize `ClientError::ConfirmationRequired::description()` in `src/client/mod.rs:81-83` to `\"This action requires confirmation on a terminal or --yes.\"` so every `--yes`-supporting command reports accurate guidance.",
+      "tradeoffs": "Minimal; no existing test asserts the literal \"Saving a profile\" substring (verified via snapshot-wide search), and `error.code` (`confirmation_required`) and exit code (2) stay unchanged.",
+      "verification": "Add a unit/CLI test verifying `channel archive|restore|purge` without `--confirm` (non-TTY / `--json`) returns `confirmation_required` whose description mentions `--confirm` or a confirmation phrase and does not mention `--yes` or saving a profile, and that `channel detach` without `--yes` does not mention saving a profile.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI37-003",
+      "title": "postquay self update --check prints manifest notes raw without stripping \\r or Unicode bidi controls",
+      "category": "CLI terminal output sanitization",
+      "location": "src/cli.rs:4421-4423 (self_update_command); src/release.rs:251-257 (parse_manifest)",
+      "evidence": "`release::parse_manifest` (`src/release.rs:251-257`) rejects ASCII/Unicode control characters in `manifest.notes` EXCEPT `\\n`, `\\t`, and `\\r`, and uses `char::is_control()` which does not match Unicode bidirectional control characters (`U+200E`, `U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`). In `self_update_command` (`src/cli.rs:4421-4423`), non-JSON `postquay self update --check` prints `println!(\"notes: {}\", report.notes);` directly without sanitization. By contrast, `--json` mode (`print_json` -> `printable` at `src/cli.rs:4082-4094`), `server_admin.rs:366` (`sanitize_lines`), and the TUI (`UpdateCheckView::from_value` at `src/tui.rs:3103-3107`) all strip or escape `\\r` and bidi controls via `controls_the_screen` / `sanitize`.",
+      "reproduction": "1. Sign a release manifest whose `notes` field contains `\"safe\\rFAKE STATUS\"` or a Unicode bidi override such as `\"\\u202esafe\"`. 2. `release::parse_manifest` accepts it because `\\r` is explicitly whitelisted and `U+202E` has `is_control() == false`. 3. Run `postquay self update --check` (without `--json`) in a terminal; line 4422 writes the raw `\\r` and bidi controls directly to stdout.",
+      "root_cause": "`src/cli.rs:4422` assumed `parse_manifest` stripped all terminal-manipulating characters from `notes`, overlooking that `parse_manifest` allows `\\r` and does not check `tui::controls_the_screen` (bidi controls).",
+      "impact": "Low-severity terminal display spoofing or inconsistent sanitization if a signed manifest's notes contain carriage returns or bidi controls. Mitigated by the requirement that the manifest carry a valid trusted release signature.",
+      "recommendation": "Sanitize `report.notes` before printing in `src/cli.rs:4422` using `crate::tui::sanitize_lines(&report.notes, usize::MAX).0` (matching `src/cli/server_admin.rs:366`), and optionally reject bidi controls in `release::parse_manifest` (`src/release.rs:254`).",
+      "tradeoffs": "Preserves legitimate multiline notes and tabs (via `sanitize_lines`) while neutralizing carriage-return line overwrites and bidi spoofing.",
+      "verification": "Add a unit test verifying `sanitize_lines` on notes containing `\\r` and `\\u{202e}` strips both while preserving normal newlines, or verify `self update --check` output contains no `\\r` or bidi controls.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Session boundary isolation is enforced consistently before argument parsing for all operator commands (including device, agent rename/assign, skills, wake, history, legacy, doctor, self, uninstall, server, connect, here, run, web) and capabilities are delivered via sealed memfd (Linux), unlinked read-only shm (macOS), or peer-UID + descendant-PID-verified local IPC sockets without leaking secrets to argv, env, or logs.",
+    "CLI JSON output passes through one shared `printable()` sanitizer that escapes terminal and Unicode bidi controls as valid JSON `\\uXXXX` escapes, and broken stdout/stderr pipes (e.g. `| head`) exit cleanly instead of panicking.",
+    "Project-local skill management (`src/skills.rs`) enforces canonical project containment, refuses symlinks/reparse points before creating `.postquay`, uses advisory locking with atomic temp-file renames, and preserves user-modified or unmanaged files unless `--force` is given.",
+    "Agent command allowlists (`src/contract.rs`), bundled skills (`skills/postquay/SKILL.md`, `skills/postquay-coordinator/SKILL.md`), `postquay --help`, and `tests/guide.rs` stay tightly synchronized—`tests/guide.rs` mechanically verifies every command block and inline command across guides, README, docs, and skills against `postquay --help`.",
+    "Wake supervision (`src/wake.rs`) spawns fixed operator-configured commands directly without a shell, serializes concurrent wakes per folder/binding, kills entire process groups on timeout/cancellation/shutdown, and never passes message content into process arguments or environment."
+  ],
+  "coverage": [
+    {
+      "module": "CLI36-001",
+      "depth": "full",
+      "note": "Verified fixed in src/client/mod.rs:157-198 (`is_web_page` rejects empty, untrimmed, any whitespace, `tui::controls_the_screen` including bidi/C0/C1 controls, userinfo username/password, and invalid origins), src/service.rs:16766 (gates `WorkerOutcome::WebLink`), and src/cli/onboard.rs:568 (prints `super::shown(&url)`). Regression test `only_a_web_page_is_opened` exercises userinfo, whitespace, bidi override, ANSI escape, bad schemes, and empty string and would fail without the fix."
+    },
+    {
+      "module": "CLI36-002",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:5849-5851 (`postquay web [--profile NAME] [--print]`), matching `onboard::route_web` and included by both `postquay --help` and `postquay web --help` via `command_help(\"web\")`."
+    },
+    {
+      "module": "CLI-001",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:791 (`device` blocked when `has_session`) and src/cli.rs:807-812 (`agent rename`/`agent assign` blocked when `has_session`), with regression test `an_agent_session_cannot_change_computers_or_owners`."
+    },
+    {
+      "module": "CLI-003",
+      "depth": "full",
+      "note": "Verified fixed in skills/postquay-coordinator/SKILL.md (no `agent join-preview`, `action: \"join\"`, or rejected `operation_id` field); guarded by `tests/guide.rs::skills_name_only_commands_that_exist`."
+    },
+    {
+      "module": "CLI-004",
+      "depth": "full",
+      "note": "Verified fixed in src/skills.rs:615-631 (`managed_roots` selects only manifest-owned roots when `--host` is omitted) and used by `preflight`, `update`, and `uninstall`."
+    },
+    {
+      "module": "CLI-005",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:4456 (`Ok(_) if json => return failure(ErrorBody::confirmation_required())` refuses before printing preview text)."
+    },
+    {
+      "module": "CLI-006",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:5582 (`service_exit_code` delegates directly to `domain::exit_code_for`), guarded by `every_error_exits_the_same_way_wherever_it_was_found`."
+    },
+    {
+      "module": "CLI-007",
+      "depth": "full",
+      "note": "Verified fixed in src/cli/onboard.rs:956 (`run_agent` passes `folder.to_str()` to `session_launch`, preserving subdirectory cwd)."
+    },
+    {
+      "module": "CLI-008",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs (`route_job`, `route_history` status/cancel check `--json` first and return `invalid_payload` for malformed UUIDs)."
+    },
+    {
+      "module": "CLI-009",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs (`parse_command_args` rejects duplicate flags and `--flag` values; `wants_json` excludes `run` child args and uses `own_words`)."
+    },
+    {
+      "module": "CLI-010",
+      "depth": "full",
+      "note": "Verified fixed in src/cli/onboard.rs (`free_profile` matches `organisation_id`; `checked_profiles` waits only when `web_link` returns a revocation/disabled error code)."
+    },
+    {
+      "module": "CLI-011",
+      "depth": "full",
+      "note": "Verified fixed in src/cli.rs:4718-4735 (`read_masked_line` tracks `too_long` past `MAX_INVITATION` and returns `InvalidInput` mapped to `input_too_large`)."
+    },
+    {
+      "module": "CLI-012",
+      "depth": "full",
+      "note": "Verified fixed in src/cli/server_admin.rs:425-433 (`server approve` strips query/fragment/trailing slash/path) and docs/help."
+    },
+    {
+      "module": "OPS-09",
+      "depth": "partial",
+      "note": "Reopened by Cycle 36 ARCH36-001: `deploy/pilot-check.sh:31,52` still hardcodes `EXPECTED_SCHEMA=\"18\"` while `src/server/migrate.rs:13` bumped `SCHEMA_VERSION` to 19; reported as CLI37-001."
+    },
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read in full (81 lines): custom BrokenPipe-safe print macros and UTF-8 argument validation entrypoint."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read in full (8,199 lines): all command routes, flag parsers, session boundary checks, interactive prompts, stdin payload validation, output sanitization, help text, and unit tests. Found CLI37-002 and CLI37-003."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read in full (1,058 lines): connect, here, web, run_agent, link parsing, profile selection, service startup wait, and unit tests. Verified CLI36-001 and found `ask_name` reusing stale `ClientError::ConfirmationRequired` (CLI37-002)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read in full (674 lines): route_server, database opening/locking, setup, invite, reset, people, remove, key create/list/revoke, approve, and output sanitization."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read in full (1,496 lines): host-to-root map, path containment and reparse-point checks, manifest locking, atomic writes, plan/install/update/uninstall, unified diff bounding, and unit tests."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read in full (1,301 lines): session grant lifecycle, Linux sealed memfd and macOS unlinked read-only shm handle creation/reading, fallback launcher socket, Dekker-ordered signal forwarding, and unit tests."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-1760 of 2,791): status_block, configure, cancellation, delivery/claim/session/handled stage recording, WakeSupervisor process-group management, rate limiting, coalescing, and sweep; unit tests skimmed."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-400 of 469): protocol constants, command/feature/limit discovery tables, and all stdin field allowlists cross-checked against CLI, skills, and docs."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 1-250 of 489: ClientError table, validate_profile_name, validate_origin, is_web_page, only_a_web_page_is_opened, and open_browser."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read lines 70-130 and 280-410 of 1,067: descendant PID verification, session run socket bind/connect/cleanup."
+    },
+    {
+      "module": "skills/postquay/ and skills/postquay-coordinator/",
+      "depth": "full",
+      "note": "Read all four bundled files (both SKILL.md and agents/openai.yaml) in full and verified every command, flag, JSON payload field, and error/recovery rule against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Read in full (75 lines) and checked every prompt against the implemented CLI and skill contracts."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Read in full (126 lines) and checked commands, workflow, and platform support statements against code."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "full",
+      "note": "Read in full (217 lines, ~110 KiB) and cross-checked commands, flags, exit codes, payload schemas, skills, and wake semantics against code."
+    },
+    {
+      "module": "docs/guide/index.html and docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read all prose, tables, and command blocks in both guides (skipping embedded base64/SVG image payloads) and cross-checked against CLI, server schema, and tests/guide.rs. Found stale server schema 18 in operator-reference.html:956 (CLI37-001)."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read in full (121 lines) including Limits section to distinguish documented deliberate limits from defects."
+    },
+    {
+      "module": "tests/guide.rs, tests/onboard.rs, tests/cli.rs, tests/deploy.rs, deploy/pilot-check.sh",
+      "depth": "partial",
+      "note": "Read tests/guide.rs in full (741 lines), targeted sections of tests/onboard.rs, tests/cli.rs, tests/deploy.rs, and deploy/pilot-check.sh to verify regression coverage and confirm CLI37-001."
+    }
+  ],
+  "checks_run": [
+    "Static code review and cross-module path tracing of src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/wake.rs, src/contract.rs, src/client/mod.rs, src/ipc/unix.rs, src/release.rs, src/tui.rs, src/service.rs, src/server/people.rs, and src/server/migrate.rs.",
+    "Static cross-check of skills/, prompts/README.md, README.md, docs/agents.md, docs/guide/index.html, docs/guide/operator-reference.html, docs/release/, docs/system.md, and deploy/pilot-check.sh against the CLI implementation and schema constants.",
+    "JSON report schema validation using python3."
+  ],
+  "limitations": [
+    "Per audit rules, no builds, Cargo/Python/Vitest test runs, live CLI executions, interactive terminal/PTY sessions, browser workflows, or real coding-host integrations were executed; all findings are from static inspection of snapshot 5879338.",
+    "Windows execution paths remain out of scope/deferred for this release and were not audited for runtime behavior."
+  ],
+  "release_blockers": [
+    "CLI37-001 (P2): Update deploy/pilot-check.sh EXPECTED_SCHEMA from 18 to 19 (and update docs/guide/operator-reference.html, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, and docs/system.md to server schema 19) with a regression test pinning pilot-check.sh and the operator reference to server::migrate::SCHEMA_VERSION so pilot verification does not fail unconditionally."
+  ]
+}

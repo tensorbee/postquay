@@ -440,6 +440,7 @@ def session_launch_command(binding, host):
 
 def pilot(project, *, hosts, record, outcomes, profile, channel, agent, home):
     """Run the harness and return the results object."""
+    require_service(home)
     prepared, binding = prepare_project(
         project,
         profile=profile,
@@ -447,7 +448,6 @@ def pilot(project, *, hosts, record, outcomes, profile, channel, agent, home):
         agent=agent,
         home=home,
     )
-    require_service(home)
 
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime(
         GENERATED_AT_FORMAT

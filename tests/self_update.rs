@@ -947,6 +947,16 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     promote_011(&mirror, &key, &binary);
     let root = install_root(&directory);
     let pending = root.join("updates/pending.json");
+    // Hold service.lock deterministically so the updater blocks in
+    // stop_service_and_hold right after writing `verified` (TESTB37-004).
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir(&directory).join("service.lock"))
+        .expect("open service.lock");
+    lock.try_lock().expect("hold service.lock");
     let mut updater = Command::new(root.join("current/postquay"))
         .args(["self", "update", "--yes", "--json"])
         .env("POSTQUAY_HOME", state_dir(&directory))
@@ -961,16 +971,22 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|value| value["phase"].as_str().map(str::to_owned));
-        if matches!(phase.as_deref(), Some("staged" | "verified")) {
+        if phase.as_deref() == Some("verified") {
             break;
         }
-        assert!(Instant::now() < deadline, "the update was never staged");
-        sleep(Duration::from_millis(1));
+        assert!(
+            updater.try_wait().expect("try_wait").is_none(),
+            "updater exited before verified"
+        );
+        assert!(Instant::now() < deadline, "the update was never verified");
+        sleep(Duration::from_millis(10));
     }
     let _ = updater.kill();
     let _ = updater.wait();
+    drop(lock);
     let current = || fs::read_link(root.join("current")).expect("current link");
     assert_eq!(current(), PathBuf::from("releases/0.1.0"));
+    assert_eq!(read_json(&pending)["phase"].as_str(), Some("verified"));
     // As if a running service had been paused for the update.
     let mut journal = read_json(&pending);
     journal["prior_service_state"] = "running".into();
