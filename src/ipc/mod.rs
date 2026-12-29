@@ -83,8 +83,8 @@ mod unix;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use unix::{
-    Connection, Listener, acquire_lock, bind, bind_run, connect, connect_run, ensure_state_dir,
-    refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, bind_run, connect, connect_run,
+    ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(windows)]
@@ -92,7 +92,7 @@ mod windows;
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use windows::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(not(any(unix, windows)))]
@@ -102,6 +102,11 @@ mod unsupported {
 
     pub struct Connection;
     pub struct Listener;
+    pub struct Waker;
+
+    impl Waker {
+        pub fn wake(self) {}
+    }
 
     impl Connection {
         pub fn keep(&mut self, _value: Box<dyn Send>) {}
@@ -140,6 +145,10 @@ mod unsupported {
             Err(Error::InvalidState("local IPC is unsupported".into()))
         }
 
+        pub fn waker(&mut self) -> Result<Waker> {
+            Ok(Waker)
+        }
+
         pub fn close(self) {}
     }
 
@@ -166,7 +175,7 @@ mod unsupported {
 
 #[cfg(not(any(unix, windows)))]
 pub use unsupported::{
-    Connection, Listener, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
+    Connection, Listener, Waker, acquire_lock, bind, connect, ensure_state_dir, refuse_reparse,
 };
 
 #[cfg(test)]

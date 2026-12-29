@@ -51,6 +51,7 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
+        stop_any_service(&self.path);
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -323,6 +324,46 @@ fn seed_queued_message(home: &Path, channel: &str) {
         .expect("seed queued row");
 }
 
+fn service_lock_free(state: &Path) -> bool {
+    let lock_path = state.join("service.lock");
+    if !lock_path.exists() {
+        return true;
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return true;
+    };
+    file.try_lock().is_ok()
+}
+
+fn stop_any_service(home: &Path) {
+    let state = state_dir(home);
+    if service_lock_free(&state) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_stop = Instant::now() - Duration::from_secs(1);
+    loop {
+        if last_stop.elapsed() >= Duration::from_millis(250) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["service", "stop"])
+                .env("POSTQUAY_HOME", &state)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            last_stop = Instant::now();
+        }
+        if service_lock_free(&state) || Instant::now() >= deadline {
+            return;
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
 struct ServiceGuard {
     child: Child,
     home: PathBuf,
@@ -335,17 +376,8 @@ impl Drop for ServiceGuard {
             let _ = self.child.wait();
         }
         // The updater may have started its own daemon from `current/postquay`;
-        // stop it here so no daemon outlives the test.
-        let binary = current_binary(&self.home);
-        if binary.is_file() {
-            let _ = Command::new(binary)
-                .args(["service", "stop"])
-                .env("POSTQUAY_HOME", state_dir(&self.home))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        // stop it and wait for its lock before the temp home is removed.
+        stop_any_service(&self.home);
     }
 }
 
@@ -385,10 +417,13 @@ fn wait_service(home: &Path, state: &str) {
 fn stop_service(home: &Path, guard: ServiceGuard) {
     let output = run_installed(home, &["service", "stop"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    stop_any_service(home);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut guard = guard;
     loop {
-        if guard.child.try_wait().expect("try_wait").is_some() {
+        if guard.child.try_wait().expect("try_wait").is_some()
+            && service_lock_free(&state_dir(home))
+        {
             return;
         }
         if Instant::now() >= deadline {

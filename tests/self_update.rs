@@ -45,6 +45,7 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
+        stop_any_service(&self.path);
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -288,6 +289,7 @@ fn assert_error(output: &Output, code: &str, exit: u8) {
 
 struct ServiceGuard {
     child: Child,
+    home: PathBuf,
 }
 
 impl Drop for ServiceGuard {
@@ -296,6 +298,50 @@ impl Drop for ServiceGuard {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        // `self update` / `self rollback` may have replaced `self.child` with a
+        // detached `postquay service start`. Stop it and wait for its lock to
+        // release before the temp home is removed.
+        stop_any_service(&self.home);
+    }
+}
+
+fn service_lock_free(state: &Path) -> bool {
+    let lock_path = state.join("service.lock");
+    if !lock_path.exists() {
+        return true;
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return true;
+    };
+    file.try_lock().is_ok()
+}
+
+fn stop_any_service(home: &Path) {
+    let state = state_dir(home);
+    if service_lock_free(&state) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_stop = Instant::now() - Duration::from_secs(1);
+    loop {
+        if last_stop.elapsed() >= Duration::from_millis(250) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["service", "stop"])
+                .env("POSTQUAY_HOME", &state)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            last_stop = Instant::now();
+        }
+        if service_lock_free(&state) || Instant::now() >= deadline {
+            return;
+        }
+        sleep(Duration::from_millis(25));
     }
 }
 
@@ -314,7 +360,10 @@ fn start_service_with(home: &Path, release: &str) -> ServiceGuard {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn service");
-    let guard = ServiceGuard { child };
+    let guard = ServiceGuard {
+        child,
+        home: home.to_path_buf(),
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let output = run_installed(home, &["service", "status"]);
@@ -329,10 +378,12 @@ fn start_service_with(home: &Path, release: &str) -> ServiceGuard {
 }
 
 fn stop_service(home: &Path, mut guard: ServiceGuard) {
-    let _ = run_installed(home, &["service", "stop"]);
+    stop_any_service(home);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if guard.child.try_wait().expect("try_wait").is_some() {
+        if guard.child.try_wait().expect("try_wait").is_some()
+            && service_lock_free(&state_dir(home))
+        {
             return;
         }
         if Instant::now() >= deadline {
@@ -849,7 +900,7 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     build_release_for_schema(
         &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "21",
     );
-    let _guard = start_service(&directory);
+    let guard = start_service(&directory);
     let lifecycle = state_dir(&directory).join("lifecycle.json");
     let database = state_dir(&directory).join("journal.sqlite");
     let arrival = std::thread::spawn(move || {
@@ -883,7 +934,7 @@ fn a_message_that_arrives_while_an_update_ends_is_not_lost_by_a_rollback() {
     arrival.join().expect("the arrival");
     let output = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
     assert_error(&output, "rollback_would_lose_writes", 6);
-    let _ = run_installed(&directory, &["service", "stop"]);
+    stop_service(&directory, guard);
 }
 
 /// `service start` can finish an interrupted update. The program that did so is
@@ -941,7 +992,10 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
         .stderr(Stdio::null())
         .spawn()
         .expect("start the old program");
-    let guard = ServiceGuard { child };
+    let guard = ServiceGuard {
+        child,
+        home: directory.to_path_buf(),
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let status = run_installed(&directory, &["service", "status"]);
@@ -976,6 +1030,7 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
             .stderr(Stdio::null())
             .spawn()
             .expect("start the old program"),
+        home: directory.to_path_buf(),
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {

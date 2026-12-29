@@ -427,11 +427,11 @@ fn run_daemon(
     let (connection_tx, connection_rx) = mpsc::channel::<Call>();
     let accept = AcceptLoop::start(state.clone(), connection_tx)?;
     if explicit_start && let Err(error) = lifecycle.set_manual_stop(false) {
-        accept.stop(&state);
+        accept.stop();
         return Err(error.into());
     }
     if announce && let Err(error) = print_ready(schema_version, &state, lifecycle.preferences()) {
-        accept.stop(&state);
+        accept.stop();
         return Err(error);
     }
 
@@ -593,7 +593,7 @@ fn run_daemon(
     );
     // Take no more calls before the threads are awaited. Who called since the loop
     // ended gets an answer too.
-    accept.stop(&state);
+    accept.stop();
     for (request_id, connection, error) in calls_not_begun(&connection_rx) {
         answer(connection, failure(request_id, error));
     }
@@ -1656,8 +1656,9 @@ fn read_request(connection: &mut Connection) -> Result<Value, ErrorBody> {
 /// The accepting thread binds, verifies peers and has each request read. The
 /// service thread owns the journal and decides every answer.
 struct AcceptLoop {
-    handle: thread::JoinHandle<()>,
+    handle: Option<thread::JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
+    waker: Option<ipc::Waker>,
     error: Arc<Mutex<Option<ipc::Error>>>,
 }
 
@@ -1672,10 +1673,17 @@ impl AcceptLoop {
             .name("postquay-ipc-accept".into())
             .spawn(move || {
                 let mut listener = match ipc::bind(&state) {
-                    Ok(listener) => {
-                        let _ = ready_tx.send(Ok(()));
-                        listener
-                    }
+                    Ok(mut listener) => match listener.waker() {
+                        Ok(waker) => {
+                            let _ = ready_tx.send(Ok(waker));
+                            listener
+                        }
+                        Err(error) => {
+                            listener.close();
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    },
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                         return;
@@ -1726,8 +1734,8 @@ impl AcceptLoop {
                 listener.close();
             })
             .map_err(|_| ServiceError::Protocol("could not start the IPC accept thread".into()))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let waker = match ready_rx.recv() {
+            Ok(Ok(waker)) => waker,
             Ok(Err(error)) => {
                 let _ = handle.join();
                 return Err(error.into());
@@ -1738,10 +1746,11 @@ impl AcceptLoop {
                     "the IPC listener stopped during start".into(),
                 ));
             }
-        }
+        };
         Ok(Self {
-            handle,
+            handle: Some(handle),
             shutdown,
+            waker: Some(waker),
             error,
         })
     }
@@ -1761,17 +1770,31 @@ impl AcceptLoop {
         })
     }
 
-    /// Stop the accepting thread and remove the endpoint. A self-connect wakes
-    /// a blocked accept so the thread observes the shutdown flag.
-    fn stop(self, state: &Path) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = ipc::connect(state);
-        let _ = self.handle.join();
+    /// Stop the accepting thread and remove the endpoint. The waker unblocks
+    /// `accept` directly so shutdown still finishes if the socket file is gone.
+    fn stop(mut self) {
+        self.stop_inner();
         let _ = self
             .error
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
+    }
+
+    fn stop_inner(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AcceptLoop {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -22382,7 +22405,28 @@ mod tests {
         assert!(taken.len() > 900_000);
         let _ = client.acknowledge();
         drop(silent);
-        accept.stop(state.path());
+        accept.stop();
+    }
+
+    /// Stopping the listener must still finish when its socket file and folder
+    /// were removed before shutdown ran.
+    #[cfg(unix)]
+    #[test]
+    fn accept_loop_stops_even_after_its_socket_is_removed() {
+        let folder = private_folder();
+        let (calls, _received) = mpsc::channel();
+        let accept = AcceptLoop::start(folder.path().to_path_buf(), calls).expect("accept");
+        // Remove the socket and its directory before stopping.
+        drop(folder);
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            accept.stop();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "accept loop hung after its socket was removed"
+        );
     }
 
     /// More slow clients than threads wait for their turn. The caller, which
@@ -25342,7 +25386,7 @@ mod tests {
             (&*command, operation_id.as_deref()),
             ("claim", Some("synthetic"))
         );
-        accept.stop(folder.path());
+        accept.stop();
     }
 
     /// Otherwise each repeat of an interrupted command reads the whole share
@@ -25464,7 +25508,7 @@ mod tests {
         assert!(!poll(&mut harness), "the command waits");
         drop(client);
         assert!(poll(&mut harness), "nobody waits");
-        accept.stop(state.path());
+        accept.stop();
     }
 
     /// Whoever left on another computer cannot read that here. The refusals are
@@ -33977,8 +34021,9 @@ mod tests {
         for error in [Some(ipc::Error::PeerRejected), None] {
             let expected = error.as_ref().map(ToString::to_string);
             let accept = AcceptLoop {
-                handle: thread::spawn(|| {}),
+                handle: Some(thread::spawn(|| {})),
                 shutdown: Arc::default(),
+                waker: None,
                 error: Arc::new(Mutex::new(error)),
             };
             let told = accept.why_it_ended().to_string();

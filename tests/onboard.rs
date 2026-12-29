@@ -162,10 +162,28 @@ fn profiles(computer: &Computer) -> Vec<Value> {
 
 impl Drop for Computer {
     fn drop(&mut self) {
+        let lock_path = self.home.path().join("service.lock");
+        let lock_free = || {
+            if !lock_path.exists() {
+                return true;
+            }
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                return true;
+            };
+            file.try_lock().is_ok()
+        };
         let _ = Command::new(env!("CARGO_BIN_EXE_postquay"))
             .args(["service", "stop"])
             .env("POSTQUAY_HOME", self.home.path())
             .output();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !lock_free() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 }
 

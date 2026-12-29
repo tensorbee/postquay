@@ -754,19 +754,51 @@ pub fn spawn(
 /// the session is closed only then. A request to end is passed on to it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+    const BIT_TERM: u32 = 1 << 0;
+    const BIT_HUP: u32 = 1 << 1;
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
-    static EARLY: AtomicI32 = AtomicI32::new(0);
+    static PENDING: AtomicU32 = AtomicU32::new(0);
+
+    fn bit_for(signal: i32) -> u32 {
+        match signal {
+            libc::SIGTERM => BIT_TERM,
+            libc::SIGHUP => BIT_HUP,
+            _ => 0,
+        }
+    }
+
+    fn drain_to(child: i32, send: impl Fn(i32, i32)) {
+        let bits = PENDING.swap(0, Ordering::SeqCst);
+        if bits & BIT_TERM != 0 {
+            send(child, libc::SIGTERM);
+        }
+        if bits & BIT_HUP != 0 {
+            send(child, libc::SIGHUP);
+        }
+    }
+
+    fn kill_child(child: i32, signal: i32) {
+        unsafe {
+            libc::kill(child, signal);
+        }
+    }
 
     extern "C" fn from_the_keyboard(_signal: i32) {}
 
     extern "C" fn pass_on(signal: i32) {
-        match CHILD.load(Ordering::SeqCst) {
-            0 => EARLY.store(signal, Ordering::SeqCst),
-            child => unsafe {
-                libc::kill(child, signal);
-            },
+        record_and_forward(signal, kill_child);
+    }
+
+    /// Record first, then load `CHILD`, matching `watch_with`'s store-then-swap
+    /// order so a signal arriving on another thread can never be lost.
+    pub(super) fn record_and_forward(signal: i32, send: impl Fn(i32, i32)) {
+        PENDING.fetch_or(bit_for(signal), Ordering::SeqCst);
+        let child = CHILD.load(Ordering::SeqCst);
+        if child != 0 {
+            drain_to(child, send);
         }
     }
 
@@ -795,12 +827,17 @@ mod signals {
         }
     }
 
-    pub fn watch(child: i32) {
+    pub(super) fn watch_with(child: i32, send: impl Fn(i32, i32)) {
         CHILD.store(child, Ordering::SeqCst);
-        let early = EARLY.swap(0, Ordering::SeqCst);
-        if early != 0 {
-            pass_on(early);
+        if child != 0 {
+            drain_to(child, send);
+        } else {
+            PENDING.store(0, Ordering::SeqCst);
         }
+    }
+
+    pub fn watch(child: i32) {
+        watch_with(child, kill_child);
     }
 }
 
@@ -818,6 +855,7 @@ pub fn run_to_end(
     let child = spawn(program, args, capability, root);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let child = child.inspect_err(|_| {
+        signals::watch(0);
         if let Some(place) = &place {
             let _ = std::fs::remove_file(place);
         }
@@ -1208,6 +1246,49 @@ mod tests {
         );
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn early_signals_are_all_forwarded_without_racing_watch() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        signals::watch_with(0, |_, _| {});
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = |target: &Arc<Mutex<Vec<(i32, i32)>>>| {
+            let target = Arc::clone(target);
+            move |child, signal| target.lock().expect("lock").push((child, signal))
+        };
+
+        // Both distinct early signals survive until the child is registered.
+        signals::record_and_forward(libc::SIGTERM, record(&seen));
+        signals::record_and_forward(libc::SIGHUP, record(&seen));
+        assert!(seen.lock().expect("lock").is_empty());
+        signals::watch_with(42, record(&seen));
+        let forwarded = seen.lock().expect("lock").clone();
+        assert!(forwarded.contains(&(42, libc::SIGTERM)), "{forwarded:?}");
+        assert!(forwarded.contains(&(42, libc::SIGHUP)), "{forwarded:?}");
+        signals::watch_with(0, |_, _| {});
+
+        // A signal arriving concurrently with `watch_with` is never lost.
+        for _ in 0..200 {
+            seen.lock().expect("lock").clear();
+            let start = Arc::new(Barrier::new(2));
+            let s2 = Arc::clone(&start);
+            let seen2 = Arc::clone(&seen);
+            let t = std::thread::spawn(move || {
+                s2.wait();
+                signals::record_and_forward(libc::SIGTERM, move |child, signal| {
+                    seen2.lock().expect("lock").push((child, signal));
+                });
+            });
+            start.wait();
+            signals::watch_with(99, record(&seen));
+            t.join().expect("signal thread");
+            let forwarded = seen.lock().expect("lock").clone();
+            assert_eq!(forwarded, vec![(99, libc::SIGTERM)]);
+            signals::watch_with(0, |_, _| {});
+        }
     }
 
     #[test]

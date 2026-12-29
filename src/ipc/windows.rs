@@ -148,12 +148,28 @@ impl Connection {
     }
 }
 
+pub struct Waker {
+    name: Vec<u16>,
+}
+
+impl Waker {
+    pub fn wake(self) {
+        let _ = connect_to_name(&self.name);
+    }
+}
+
 pub struct Listener {
     name: Vec<u16>,
     pending: Option<HANDLE>,
 }
 
 impl Listener {
+    pub fn waker(&mut self) -> Result<Waker> {
+        Ok(Waker {
+            name: self.name.clone(),
+        })
+    }
+
     pub fn accept(&mut self) -> Result<Connection> {
         let handle = self
             .pending
@@ -211,6 +227,10 @@ pub fn bind(state: &Path) -> Result<Listener> {
 
 pub fn connect(state: &Path) -> Result<Connection> {
     let name = pipe_name(state).map_err(Error::Io)?;
+    connect_to_name(&name)
+}
+
+fn connect_to_name(name: &[u16]) -> Result<Connection> {
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         let handle = unsafe {

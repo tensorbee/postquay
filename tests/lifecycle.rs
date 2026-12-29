@@ -968,6 +968,56 @@ fn lifecycle_admin_commands_refuse_a_local_channel() {
 #[test]
 fn a_launcher_outlives_its_program() {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+
+    /// Keeps the launcher and its launched shell in one process group so a test
+    /// failure or abnormal launcher exit cannot leave the trap shell behind.
+    struct GroupGuard {
+        child: Child,
+        pgid: i32,
+        reaped: bool,
+    }
+
+    impl GroupGuard {
+        fn wait_and_clean(mut self) -> std::process::ExitStatus {
+            // Wait without reaping so `pgid` cannot be recycled before any
+            // stray descendant in the group is killed.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.pgid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+            }
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+            let status = self.child.wait().expect("wait");
+            self.reaped = true;
+            status
+        }
+    }
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                }
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
+        }
+    }
 
     let base = private_base();
     let mut service = start(&base, &["service", "start"]);
@@ -994,18 +1044,25 @@ fn a_launcher_outlives_its_program() {
             "-c",
             script,
         ],
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .expect("launch");
-    let mut shown = BufReader::new(launcher.stdout.take().expect("stdout")).lines();
+    );
+    launcher
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = launcher.spawn().expect("launch");
+    let pgid = child.id() as i32;
+    let mut launcher = GroupGuard {
+        child,
+        pgid,
+        reaped: false,
+    };
+    let mut shown = BufReader::new(launcher.child.stdout.take().expect("stdout")).lines();
     assert_eq!(shown.next().expect("a line").expect("text"), "ready");
-    let signal = |signal| unsafe { libc::kill(launcher.id() as i32, signal) };
+    let signal = |signal| unsafe { libc::kill(pgid, signal) };
     assert_eq!(signal(libc::SIGINT), 0);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(signal(libc::SIGTERM), 0);
-    let status = launcher.wait().expect("wait");
+    let status = launcher.wait_and_clean();
     assert_eq!(status.code(), Some(7), "{status:?}");
     let _ = run(&base, &["service", "stop"]);
     wait_exit(&mut service.child);

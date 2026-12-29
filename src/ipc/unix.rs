@@ -5,9 +5,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener as StdListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -168,18 +168,95 @@ fn unless_closed(set: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Wakes a blocked `Listener::accept` without needing the socket file on disk.
+pub struct Waker {
+    write: OwnedFd,
+}
+
+impl Waker {
+    pub fn wake(self) {
+        let byte = [1u8];
+        // SAFETY: `self.write` is a live non-blocking pipe descriptor.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+}
+
 pub struct Listener {
     listener: StdListener,
     endpoint: PathBuf,
     fallback_dir: Option<PathBuf>,
     owner: u32,
+    wake_read: Option<OwnedFd>,
 }
 
 impl Listener {
+    /// Prepare a self-pipe so `AcceptLoop::stop` can wake `accept` even if the
+    /// socket file or state directory was removed.
+    pub fn waker(&mut self) -> Result<Waker> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid two-element buffer.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `pipe` succeeded and returned two owned descriptors.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: `fd` is a live pipe descriptor owned above.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        self.listener.set_nonblocking(true)?;
+        self.wake_read = Some(read);
+        Ok(Waker { write })
+    }
+
     pub fn accept(&mut self) -> Result<Connection> {
+        if let Some(wake) = &self.wake_read {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                // SAFETY: both descriptors are owned by `self` and stay live for the call.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                if fds[1].revents != 0 {
+                    return Err(Error::Disconnected);
+                }
+                if fds[0].revents != 0 {
+                    break;
+                }
+            }
+        }
         let stream = match self.listener.accept() {
             Ok((stream, _)) => stream,
-            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
                 return Err(Error::Disconnected);
             }
             // The client waits in the queue until something is closed again.
@@ -194,6 +271,11 @@ impl Listener {
             }
             Err(error) => return Err(error.into()),
         };
+        // macOS lets an accepted socket inherit `O_NONBLOCK` from a non-blocking
+        // listener, so return it to blocking mode before setting read timeouts.
+        if self.wake_read.is_some() {
+            unless_closed(stream.set_nonblocking(false)).map_err(|_| Error::Disconnected)?;
+        }
         // From here on a failure is about this client only. macOS refuses to set
         // a timeout, for example, once the other side is gone.
         prepare(&stream, self.owner).map_err(|error| match error {
@@ -232,6 +314,7 @@ pub fn bind(state: &Path) -> Result<Listener> {
         endpoint,
         fallback_dir,
         owner,
+        wake_read: None,
     })
 }
 
@@ -290,6 +373,7 @@ pub fn bind_run(state: &Path) -> Result<Listener> {
         endpoint,
         fallback_dir: None,
         owner,
+        wake_read: None,
     })
 }
 
@@ -692,6 +776,7 @@ mod tests {
             endpoint: endpoint.clone(),
             fallback_dir: None,
             owner: process_owner(),
+            wake_read: None,
         };
         drop(UnixStream::connect(&endpoint).unwrap());
         assert!(matches!(
