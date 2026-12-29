@@ -1,0 +1,268 @@
+{
+  "summary": "Independent specialist audit (cycle 35, pass 6-cli-agents) of Postquay's CLI, onboarding, server admin CLI, skills manager, agent session launcher/signals, contract tables, bundled skills, prompts, README, docs/agents.md, and offline guides. All 16 earlier CLI/agent/session/IPC findings assigned to or touching this area (CLI-001 through CLI-012, CLI33-001, CLI34-001, PQ-090, PQ-091) were verified in code and found genuinely resolved, and a fresh full-surface audit across domains 4, 11, and 14 (CLI) found no remaining defects requiring code or documentation changes.",
+  "findings": [],
+  "strengths": [
+    "Single-source-of-truth contract enforcement: src/contract.rs drives agent context capabilities, CLI stdin field allowlists, and unknown-field error sanitization, while src/domain.rs::exit_code_for unifies CLI and daemon exit codes across all error codes.",
+    "Fail-closed operator/agent boundary: route() blocks every operator command family plus agent rename/assign whenever session::inherited().is_some() (even when the launcher socket did not answer), and agent capabilities are delivered only over FD 3 (sealed memfd on Linux, unlinked read-only POSIX shm on macOS) or a peer-UID and descendant-PID verified Unix socket.",
+    "Zero unwrap()/expect() calls in production paths across src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, and src/contract.rs.",
+    "Strong terminal and pipe hygiene: src/main.rs overrides print!/println!/eprint!/eprintln! to exit cleanly on BrokenPipe; JSON output escapes terminal control characters via printable(); human refusals sanitize untrusted strings via shown(); approval URLs are reconstructed locally from validated profile origins and UUIDs.",
+    "Project-local skills management (src/skills.rs) uses an advisory lock with 30 s wait, atomic temp-file writes with rename, preflight symlink/traversal checks before creating .postquay, SHA-256 manifest ownership proof, and leaves unmanaged roots of other hosts untouched.",
+    "Dekker SeqCst signal bitmask in src/session.rs::signals eliminates early-signal races and preserves concurrent SIGTERM/SIGHUP forwarding to the launched child process.",
+    "Automated guide and skill drift tests (tests/guide.rs) enforce that commands in docs/guide/, docs/*.md, README.md, deploy/, and skills/*/SKILL.md match postquay --help."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read all 81 lines: verified BrokenPipe-safe print!/println!/eprint!/eprintln! macros via write_out and UTF-8 argument validation entry point."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8,197 lines: audited routing, operator_forbidden boundary, flag parsing (parse_command_args, flags_are_clear, own_words), stdin/attachment validation, confirmation prompts, exit code mapping, stdout/stderr separation, help() text, and unit tests."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines: audited connect (link and --key-stdin), here, web, run, profile resolution, checked_profiles, interactive prompts, and subdirectory cwd preservation."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines: audited setup, invite, people, reset, remove, key create/list/revoke, approve link parsing, DB locking/WAL checks, and JSON/human output."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines: audited plan/install/update/uninstall, host-to-root mapping, canonical_project/safe_path/ensure_dir containment, advisory locking, atomic writes, manifest ownership, managed_roots filtering, and bounded diffs."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines: audited session grant lifecycle, FD 3 sealed memfd (Linux) and unlinked RO shm (macOS), launcher socket fallback, signals Dekker bitmask, and spawn/run_to_end cleanup."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines: verified COMMANDS, capability_block, limits, features, and all stdin field allowlists against CLI handlers and bundled skills."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,987 lines: verified ErrorBody constructors, SERVER_ERRORS, remote_pending read/write classification, queue_expired non-retryable wording, and unified exit_code_for table."
+    },
+    {
+      "module": "skills/postquay/SKILL.md",
+      "depth": "full",
+      "note": "Read all 37 lines plus agents/openai.yaml: checked every command, flag, and JSON payload field against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "skills/postquay-coordinator/SKILL.md",
+      "depth": "full",
+      "note": "Read all 40 lines plus agents/openai.yaml: checked every transition, preview, leave, and coordination command and field against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Read all 75 lines: checked all reusable prompts and referenced commands against the shipped surface."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "full",
+      "note": "Read all 217 lines (110,411 bytes): checked documented commands, flags, JSON shapes, exit codes, budgets, skills, wake, and legacy rules against implementation."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Read all 126 lines: checked install, local/team workflows, commands, and platform status against implementation."
+    },
+    {
+      "module": "docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read all 965 lines: checked server setup, installer, service/login, accounts/channels, TUI reference, coding-agent workflows, worked ask/answer/handover examples, updates, legacy, and exit codes against code."
+    },
+    {
+      "module": "docs/guide/index.html",
+      "depth": "partial",
+      "note": "Read all prose, command blocks, tables, and troubleshooting sections across lines 1-1813 (skipped embedded base64 images and inline SVG drawing primitives)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed CLI execution paths: inspected all public client IPC helpers, client_read_timeout, request_at_with, validate_response, and print_ready/print_skipped."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read lines 1-310 and 327-735: verified Listener::waker self-pipe, accept() macOS blocking restoration, bind_run/connect_run, peer_uid/peer_process/parent_of descendant verification, and fallback_dirs."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Inspected roster() (lines 1932-2035) to verify column order and JSON field mapping for CLI-002/LC-007."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "partial",
+      "note": "Inspected parse_credentials() (lines 269-370) to verify organisation_id and organisation_name extraction for CLI-010."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Inspected upsert_signed_in() and profile_values() (lines 170-260, 450-560) to verify profile fields returned to onboard.rs."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Checked SEND_FIELDS/REPLY_FIELDS/RESOLVE_FIELDS and requires_response validation against docs/guide/operator-reference.html and SKILL.md."
+    },
+    {
+      "module": "src/self_update.rs",
+      "depth": "partial",
+      "note": "Inspected version_json() and uninstall() (lines 172-212, 745-830) to verify --version --json and uninstall confirmation behavior."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "partial",
+      "note": "Inspected DoctorError::exit_code, Report::exit_code, Report::envelope, and print_human (lines 146-256)."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Inspected invite preview and credentials_json (lines 901-932, 1130-1190) to confirm organisation_id/organisation fields on script-key exchange."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Inspected create_key (lines 670-696) to verify lifetime bounds validation for server key create --expires."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Checked ErrorDetails::approval_url handling and test confirming approval_url is reconstructed from validated origin and UUID."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Read all 741 lines: verified guide/doc/skill command checking and skills_name_only_commands_that_exist regression test."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "partial",
+      "note": "Inspected CLI contract tests and a_reader_that_leaves_early_is_no_crash (lines 1840-1872)."
+    },
+    {
+      "module": "tests/skills.rs",
+      "depth": "partial",
+      "note": "Inspected update_and_uninstall_leave_another_programs_folder_alone and adjacent tests (lines 1060-1150)."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "partial",
+      "note": "Inspected subdirectory postquay run test (lines 255-285)."
+    },
+    {
+      "module": "tests/queue.rs",
+      "depth": "partial",
+      "note": "Inspected queue_expired test assertions (lines 805-828)."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "partial",
+      "note": "Inspected a_launcher_outlives_its_program and GroupGuard (lines 965-1060)."
+    },
+    {
+      "module": "CLI-001",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs::route blocks device (line 790) and agent rename|assign (lines 806-811) with operator_forbidden when has_session is true; unit test an_agent_session_cannot_change_computers_or_owners covers all three."
+    },
+    {
+      "module": "CLI-002",
+      "depth": "full",
+      "note": "Verified fixed (same as LC-007): src/bindings.rs::roster (lines 1973-2025) queries m.origin (col 9, String) and binding_count (col 10, i64) and destructures/serializes them into the matching JSON keys and types."
+    },
+    {
+      "module": "CLI-003",
+      "depth": "full",
+      "note": "Verified fixed: skills/postquay-coordinator/SKILL.md no longer references agent join-preview, action:\"join\", or operation_id on agent transition, directs users to postquay here for joining, and tests/guide.rs::skills_name_only_commands_that_exist guards bundled skill commands."
+    },
+    {
+      "module": "CLI-004",
+      "depth": "full",
+      "note": "Verified fixed: src/skills.rs::managed_roots (lines 525-540), used by update, uninstall, and preflight, selects only roots recorded in .postquay/skills.json when --host is omitted; regression tests update_and_uninstall_leave_another_programs_folder_alone and update_and_uninstall_do_not_look_at_folders_that_are_not_ours in tests/skills.rs cover sibling and symlinked unmanaged roots."
+    },
+    {
+      "module": "CLI-005",
+      "depth": "full",
+      "note": "Verified fixed in code: src/cli.rs::self_update_command (lines 4496-4531) returns a JSON envelope for current or confirmation_required when --json is given without --yes and prints no plain text to stdout. No dedicated regression test exists (as documented in findings.md)."
+    },
+    {
+      "module": "CLI-006",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs::service_exit_code (line 5581) and ErrorBody::exit_code (src/domain.rs:1497) both delegate to domain::exit_code_for; unit test every_error_exits_the_same_way_wherever_it_was_found verifies agreement."
+    },
+    {
+      "module": "CLI-007",
+      "depth": "full",
+      "note": "Verified fixed: src/cli/onboard.rs::run_agent (lines 940-960) passes the caller's canonical current_folder to session_launch, which runs the child in folder.unwrap_or(root) (src/cli.rs:5364); tests/onboard.rs (lines 262-265) verifies postquay run pwd from a subdirectory ends in /inner."
+    },
+    {
+      "module": "CLI-008",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs route_job (lines 2746-2750) and route_history status/cancel (lines 2483-2486, 2519-2522) return invalid_payload for malformed UUIDs when --json is supplied; unit test job_status_is_an_operator_json_route checks invalid_payload."
+    },
+    {
+      "module": "CLI-009",
+      "depth": "full",
+      "note": "Verified fixed: src/cli.rs::parse_command_args rejects duplicate flags and --flag values, flags_are_clear guards hand-written parsers, and wants_json/for_a_person use own_words while ignoring postquay run child args; covered by unit tests a_flag_is_given_once_and_never_swallows_the_next_one, a_flag_is_given_once_and_never_taken_for_a_value, and help_is_found_for_commands_of_three_words."
+    },
+    {
+      "module": "CLI-010",
+      "depth": "full",
+      "note": "Verified fixed in code: src/cli/onboard.rs::checked_profiles (lines 382-406) waits only on revocation/reauth codes from web_link, and free_profile (lines 410-446) matches on (origin, organisation_id) using credentials.organisation_id returned by POST /v1/auth/exchange. No dedicated regression test exists (as documented in findings.md)."
+    },
+    {
+      "module": "CLI-011",
+      "depth": "full",
+      "note": "Verified fixed in code: src/cli.rs::read_masked_line (lines 4700-4740) tracks too_long when non-whitespace characters exceed MAX_INVITATION (512 bytes) and returns InvalidInput, mapped to ErrorBody::input_too_large() by read_invitation. No dedicated regression test exists (as documented in findings.md)."
+    },
+    {
+      "module": "CLI-012",
+      "depth": "full",
+      "note": "Verified fixed: src/cli/server_admin.rs (lines 360-368) strips query/fragment and trailing slashes from pasted approval links before taking the final path segment; README.md, docs/agents.md, and src/cli.rs::help() align with implemented commands and flags."
+    },
+    {
+      "module": "CLI33-001",
+      "depth": "full",
+      "note": "Verified fixed: src/main.rs defines crate-wide print!/println!/eprint!/eprintln! macros routing through write_out() to ignore ErrorKind::BrokenPipe, and tests/cli.rs::a_reader_that_leaves_early_is_no_crash tests exit codes 0 and 2 with a closed pipe."
+    },
+    {
+      "module": "CLI34-001",
+      "depth": "full",
+      "note": "Verified fixed: src/domain.rs::ErrorBody::queue_expired (lines 1456-1463) sets retryable:false and instructs that the agent must send it again as a new message; tests/queue.rs (lines 811-820) asserts code queue_expired and retryable == false."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in src/ipc/unix.rs: Listener::waker creates a non-blocking O_CLOEXEC self-pipe, accept() polls [listener, wake] and restores blocking mode on accepted macOS sockets, and Waker::wake unblocks accept() without touching the socket path on disk."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified fixed in src/session.rs::signals: PENDING AtomicU32 bitmask with SeqCst Dekker store-load ordering between record_and_forward (fetch_or then CHILD.load) and watch_with (CHILD.store then PENDING.swap(0)) prevents lost early signals and preserves distinct SIGTERM/SIGHUP; unit test early_signals_are_all_forwarded_without_racing_watch and tests/lifecycle.rs::a_launcher_outlives_its_program (with process_group(0) + GroupGuard) verify it."
+    }
+  ],
+  "checks_run": [
+    "Read-only source audit of src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/contract.rs, src/domain.rs, and cross-module call targets in src/service.rs, src/ipc/unix.rs, src/bindings.rs, src/client/http.rs, src/profiles.rs, src/messages.rs, src/self_update.rs, src/doctor.rs, src/server/http.rs, src/server/people.rs, src/workers.rs, src/wake.rs.",
+    "Static cross-check of every IPC command sent by src/service.rs against client_read_timeout() and domain::ErrorBody::remote_pending().",
+    "Static cross-check of all CLI commands and flags documented in README.md, docs/agents.md, docs/guide/index.html, docs/guide/operator-reference.html, skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md, prompts/README.md, and src/cli.rs::help() against actual CLI routers.",
+    "Static scan for unwrap()/expect() in production paths and direct stdout/stderr writes bypassing src/main.rs BrokenPipe-safe macros.",
+    "Python JSON schema validation of the generated report against schema.json."
+  ],
+  "limitations": [
+    "Per review rules, Postquay was not built or executed and cargo test / clippy / scripts/verify.py were not run; runtime test pass evidence is taken from review-context/evidence.md and static inspection of regression tests.",
+    "Live coding-agent host runs (Codex, Claude Code, Antigravity, OpenCode, OMP), live interactive terminal transcripts, and live browser sessions were not executed in this static audit pass.",
+    "Windows is explicitly unsupported in release 0.1.0 (S11-O1) and was not audited for native execution."
+  ],
+  "release_blockers": []
+}

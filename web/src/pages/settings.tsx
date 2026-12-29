@@ -1,7 +1,7 @@
 import { Confirm } from '@/components/confirm'
 import { useState } from 'react'
 import { Page, Row, Rows, Section } from '@/components/layout'
-import { AccountName, PasswordField } from '@/components/password'
+import { AccountName, NotPrivate, PasswordField } from '@/components/password'
 import { useRecentSignIn } from '@/components/recent-sign-in'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
@@ -277,6 +277,7 @@ function PasswordSection({ me, onChanged }: { me: Me; onChanged: () => Promise<v
             />
           ) : null}
           <PasswordField kind="new" value={password} onChange={setPassword} />
+          <NotPrivate />
           <Problem>{error}</Problem>
           <Button type="submit" disabled={busy} className="justify-self-start">
             Save password

@@ -1541,6 +1541,8 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "attachment_not_found"
         | "channel_purged"
         | "content_unavailable"
+        | "account_not_found"
+        | "member_ambiguous"
         | "not_found" => 3,
         "session_required"
         | "session_invalid"
@@ -1550,6 +1552,9 @@ pub fn exit_code_for(code: &str) -> u8 {
         | "action_not_allowed"
         | "operator_forbidden"
         | "reauth_required"
+        | "invalid_token"
+        | "token_expired"
+        | "refresh_reuse"
         | "invitation_origin_mismatch"
         | "invite_wrong_account"
         | "org_membership_required"
@@ -1932,6 +1937,12 @@ mod tests {
             let body = ErrorBody::invite_error(code);
             assert_eq!((body.code, body.retryable), ("service_busy", true));
             assert_eq!(body.exit_code(), 4);
+        }
+        for code in ["invalid_token", "token_expired", "refresh_reuse"] {
+            assert_eq!(exit_code_for(code), 5, "{code}");
+        }
+        for code in ["account_not_found", "member_ambiguous"] {
+            assert_eq!(exit_code_for(code), 3, "{code}");
         }
         assert_eq!(ErrorBody::invite_error("new_code").code, "remote_error");
     }

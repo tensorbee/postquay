@@ -1,0 +1,243 @@
+{
+  "summary": "Independent static audit of src/service.rs lines 12949-22352 (local retention scheduling, history retrieval, lifecycle/coordination/claims/lease command dispatch, resolve_deferred, profile status/store-reopen helpers, background sync/purge/retirement/queue-reconcile schedulers, and IPC/wait/attachment helpers) plus traced callees in src/sync.rs, src/messages.rs, src/bindings.rs, src/workers.rs, src/profiles.rs, src/claims.rs, src/retention.rs, and src/domain.rs. All 14 earlier findings relevant to this slice (including LC34D-01/SC34-001/3SM34-01/ARCH34-001, LC33D-01, LC33D-02, LC34B-01, SC33-001/LC32-01, SC32-001, ARCH33-001, ARCH33-002, LC32D-01, LC31D-02, LC-005/SYNC-005, LC-008, SYNC-004/SYNC-006, SYNC-013, and SYNC-014) were verified as fixed in the current code and regression tests. Five new confirmed defects were found (four P3, one P4); none are release blockers.",
+  "findings": [
+    {
+      "id": "LC35D-01",
+      "title": "barrier_body omits thread_retired and channel_detached, returning not_resubmittable instead of the documented error code",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:21863-21880 (barrier_body); callers at src/service.rs:17043-17051 (resolve_deferred -> DeferredKind::Publish), src/service.rs:13965-13978 (queue_resubmit_command), src/service.rs:17280-17288 and 17320-17330 (resolve_deferred -> DeferredKind::Resubmit)",
+      "evidence": "crate::workers::held_reason (src/workers.rs:4746) maps a server 409 thread_retired refusal to Some((\"thread_retired\", false)), and messages::barrier_for (src/messages.rs:1910-1911) returns Some(\"channel_detached\") for a detached channel. In resolve_deferred for DeferredKind::Publish with allow_queue == true (src/service.rs:17043-17050), hold_refused stores the draft with reason \"thread_retired\" and immediately returns failure(request_id, barrier_body(reason)). Likewise, queue_resubmit_command (src/service.rs:13976) and DeferredKind::Resubmit (src/service.rs:17287, 17329) pass barrier_for/held_reason directly to barrier_body. However, barrier_body (src/service.rs:21863-21880) only matches \"grant_revoked\", \"membership_revoked\", \"profile_logged_out\", \"stale_generation\", and \"invalid_parent\", falling through to `_ => ErrorBody::new(\"not_resubmittable\", false, \"The queued write is held for review.\")` for both \"thread_retired\" and \"channel_detached\".",
+      "reproduction": "1. Send a reply with allow_queue: true to a thread that was retired on the server before this device applied the retirement feed. 2. Server returns 409 thread_retired. 3. DeferredKind::Publish (src/service.rs:17042-17050) moves the row to held_drafts with reason \"thread_retired\" and returns barrier_body(\"thread_retired\"), which yields error.code = \"not_resubmittable\" instead of \"thread_retired\" (contrasting with allow_queue: false at line 17066 and queue_resubmit_command at line 13956, both of which return \"thread_retired\"). Separately, run queue_resubmit on a held draft whose channel is detached: barrier_for returns Some(\"channel_detached\") and queue_resubmit_command returns barrier_body(\"channel_detached\"), yielding \"not_resubmittable\" instead of \"channel_detached\".",
+      "root_cause": "When F-039 added \"channel_detached\" to messages::barrier_for and F-047 added \"thread_retired\" to workers::held_reason, barrier_body was not updated with matching arms for ErrorBody::thread_retired() and ErrorBody::channel_detached().",
+      "impact": "Agents and operators sending a consented reply to a retired thread or resubmitting a draft on a detached channel receive the generic error code `not_resubmittable` and vague message \"The queued write is held for review.\" instead of the documented `thread_retired` (\"The thread was retired by a trim; start a new topic instead.\") or `channel_detached` contract, breaking machine-readable error handling and giving inconsistent error codes between allow_queue: true and allow_queue: false.",
+      "recommendation": "Add `\"thread_retired\" => ErrorBody::thread_retired()` and `\"channel_detached\" => ErrorBody::channel_detached()` arms to `barrier_body` in src/service.rs:21863-21880.",
+      "tradeoffs": "None; both ErrorBody constructors already exist in src/domain.rs with documented exit code 2 and no existing tests assert `not_resubmittable` from barrier_body for these two reasons.",
+      "verification": "Add unit tests in src/service.rs asserting that (1) DeferredKind::Publish with allow_queue: true receiving WorkerFailure::Remote(\"thread_retired\".into()) holds the draft as thread_retired and replies with error.code == \"thread_retired\", and (2) queue_resubmit on a detached channel's held draft replies with error.code == \"channel_detached\".",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35D-02",
+      "title": "background_queue_reconcile calls require_purge_check and require_retirement_check instead of want_replay, wiping 30s backoffs and re-queuing checks while in flight",
+      "category": "Resource lifecycle and concurrency",
+      "location": "src/service.rs:21630-21645 (background_queue_reconcile); src/sync.rs:609-637 and 686-690 (SyncRuntime::require_purge_check, want_replay, require_retirement_check)",
+      "evidence": "In background_queue_reconcile (src/service.rs:21630-21645), when a pending entry's channel has not yet completed both purge_checked and retirement_applied (and is not purge_held), lines 21636-21639 execute `if !sync_runtime.purge_checked(channel_id) { sync_runtime.require_purge_check(channel_id); } sync_runtime.require_retirement_check(channel_id);`. In src/sync.rs:609-614 and 686-690, `require_purge_check` removes `purge_retry_at` and inserts into `purge_due`, and `require_retirement_check` removes both `retirement_applied` and `retirement_retry_at` and inserts into `retirement_due` without checking `purge_inflight` or `retirement_inflight`. By contrast, `SyncRuntime::want_replay` (src/sync.rs:627-637, already used by PendingUpload at src/service.rs:5740) preserves `*_retry_at` backoffs, skips checks already in flight, and does not discard `retirement_applied` when only the purge check is missing.",
+      "reproduction": "1. Have a signed-in profile with two channels C1 and C2 that both have queued messages. 2. C2's tombstone probe or retirement feed fetch fails inconclusively (e.g., 503 or 429), so DeferredKind::Tombstone / DeferredKind::Retirements schedules a 30-second backoff in purge_retry_at[C2] / retirement_retry_at[C2]. 3. Any event that marks the profile reconcile_due (e.g., a send/reply or retry on C1, or reconcile_later firing) runs background_queue_reconcile. 4. Iterating C2's entry calls require_purge_check(C2) and require_retirement_check(C2), deleting purge_retry_at[C2] and retirement_retry_at[C2]. 5. On the next daemon loop tick, background_purge_checks / background_retirement_checks sees retry_ready == true and immediately sends another FetchTombstone / FetchRetirements request, defeating the 30-second backoff. Additionally, when purge_checked(C2) was cleared alone (e.g., ask_whether_removed or a single-agent membership_revoked refusal at line 17191), require_retirement_check unnecessarily clears retirement_applied(C2).",
+      "root_cause": "background_queue_reconcile invokes the reset-style helpers require_purge_check / require_retirement_check (meant for new reconnect/start/re-login triggers that intentionally invalidate earlier checks and backoffs) rather than the idempotent want_replay helper.",
+      "impact": "Under transient server errors or rate limiting (429/503) on one channel, queue activity on any other channel of the same profile repeatedly cancels the 30-second probe/retirement backoff and generates extra server requests; it also needlessly re-fetches already-applied retirement feeds whenever only a purge probe was requested.",
+      "recommendation": "Replace lines 21636-21639 in background_queue_reconcile with `sync_runtime.want_replay(channel_id);` (keeping the `reconcile_waiting.insert(...)` on lines 21642-21644).",
+      "tradeoffs": "None; want_replay already exists for this exact purpose and still guarantees both purge and retirement checks are scheduled when neither checked nor in flight.",
+      "verification": "Add a unit test in src/service.rs that sets a 30s purge_retry_at and retirement_retry_at on channel C2, runs background_queue_reconcile for the profile, and asserts that both retry deadlines remain intact (not cleared) and that an already-applied retirement_applied flag is preserved when only purge_checked is false.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35D-03",
+      "title": "DeferredKind::Resubmit and messages::resubmit_commit do not re-check thread_retired or outbox expiry after the async receipt lookup",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:17280-17319 (resolve_deferred -> DeferredKind::Resubmit -> WorkerOutcome::OperationMissing); src/messages.rs:3132-3195 (resubmit_commit)",
+      "evidence": "queue_resubmit_command (src/service.rs:13946-13985) evaluates source_expired and `source.held && source.reason.as_deref() == Some(\"thread_retired\")` before submitting the async WorkerRequest::FetchOperation (up to 75s). When WorkerOutcome::OperationMissing returns in DeferredKind::Resubmit (src/service.rs:17280-17296), the daemon re-checks messages::barrier_for (which only checks profile/channel state, not held_drafts.reason or outbox.expires_at) and calls messages::resubmit_commit(journal.connection_mut(), &source). Inside resubmit_commit (src/messages.rs:3132-3195): (1) for source.held == true, `DELETE FROM held_drafts WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3 RETURNING rowid` does not check `reason`, even though apply_retirements_page -> messages::hold_retired_in_transaction (src/messages.rs:2160-2180) updates existing held_drafts rows in-place to reason = 'thread_retired'; and (2) for source.held == false, `UPDATE outbox SET allow_queue = 1, ..., expires_at = strftime(..., 'now', '+24 hours') WHERE ... AND state = 'queued'` does not check `expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')`.",
+      "reproduction": "Scenario A (retired thread): 1. A reply is in held_drafts with a resubmittable reason such as 'grant_revoked'. 2. After re-login, the operator runs queue_resubmit; queue_resubmit_command passes initial checks and submits FetchOperation. 3. While FetchOperation is in flight, a retirement feed page lands and apply_retirements_page -> hold_retired_in_transaction updates that held_drafts row in-place to reason = 'thread_retired'. 4. FetchOperation returns OperationMissing. 5. DeferredKind::Resubmit sees barrier_for == Ok(None) and calls resubmit_commit, which deletes the 'thread_retired' row from held_drafts, re-inserts it into outbox as 'queued', replies ok: true state: 'queued', and schedules replay/upload of a reply to a retired thread. Scenario B (expired outbox row): 1. A non-held queued outbox row has expires_at just ahead of now. 2. queue_resubmit_command passes source_expired and submits FetchOperation. 3. While FetchOperation is in flight, expires_at passes without expire_queued running. 4. FetchOperation returns OperationMissing and resubmit_commit extends expires_at by +24 hours and queues the expired message for replay.",
+      "root_cause": "TOCTOU gap across the async FetchOperation round-trip: DeferredKind::Resubmit re-checks channel/profile barriers via barrier_for, and resubmit_commit guards against row deletion/settlement (PQ-063), but neither re-checks in-place held_drafts.reason changes to non-resubmittable reasons ('thread_retired', 'invalid_parent', 'stale_generation') nor outbox expiry.",
+      "impact": "Violates F-047/S8-R9 (a reply to a retired thread is moved back into outbox, reported as queued, and may upload attachments/attempt publish before the server rejects it) and violates queue expiry semantics (an expired outbox row has its deadline silently extended by 24 hours and is replayed late).",
+      "recommendation": "In DeferredKind::Resubmit (WorkerOutcome::OperationMissing) and atomically inside messages::resubmit_commit's transaction: (1) for held drafts, read or guard `reason` inside the transaction (refusing 'thread_retired' with ErrorBody::thread_retired(), 'invalid_parent' / 'stale_generation' with barrier_body(reason), or requiring `reason` to still be resubmittable before deleting from held_drafts); (2) for non-held outbox rows, check `expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')` inside the UPDATE/transaction and return ErrorBody::queue_expired() if elapsed.",
+      "tradeoffs": "Minimal: adds one column check inside an existing transaction and closes the race cleanly.",
+      "verification": "Add service-level unit tests that dispatch DeferredKind::Resubmit -> WorkerOutcome::OperationMissing after (1) updating a held_drafts row's reason in-place to 'thread_retired' and asserting ErrorBody::thread_retired() with the row kept in held_drafts, and (2) moving a queued outbox row's expires_at into the past and asserting ErrorBody::queue_expired() without extending expires_at.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35D-04",
+      "title": "DeferredKind::LifecycleAction overwrites observed_state = 'detached' on a detached channel via bindings::set_observed_lifecycle",
+      "category": "Functional correctness and contracts",
+      "location": "src/service.rs:18330-18369 (resolve_deferred -> DeferredKind::LifecycleAction); src/bindings.rs:958-991 (set_observed_lifecycle); impacted readers at src/messages.rs:1910 (barrier_for) and src/profiles.rs:459 (pause_profile_channels)",
+      "evidence": "channel_lifecycle_action_command (src/service.rs:13424-13495) uses resolve_lifecycle_channel (src/service.rs:11882-11906), which permits remote channels that are locally detached (detached_at IS NOT NULL, observed_state = 'detached'). When the server commits archive, restore, or purge, DeferredKind::LifecycleAction (src/service.rs:18331-18369) calls bindings::set_observed_lifecycle(journal.connection_mut(), &channel_id, \"archived\" | \"stopped\", generation). Unlike bindings::set_desired (src/bindings.rs:287: `WHEN detached_at IS NOT NULL AND ?1 = 'stopped' THEN 'detached'`) and messages::clear_membership_revoked (src/messages.rs:2046: `WHEN detached_at IS NOT NULL THEN 'detached'`), bindings::set_observed_lifecycle (src/bindings.rs:974-985) unconditionally executes `SET desired_state = 'stopped', observed_state = ?2, generation = MAX(generation, ?3), ... WHERE channel_id = ?1`, overwriting observed_state from 'detached' to 'archived' or 'stopped' while detached_at remains non-NULL.",
+      "reproduction": "1. Detach a remote channel locally on an admin workstation (channels.detached_at is set and channels.observed_state = 'detached'). 2. Run `channel archive` and then `channel restore` (or `channel restore` on a previously archived detached channel) from the same workstation. 3. DeferredKind::LifecycleAction invokes bindings::set_observed_lifecycle(..., \"stopped\", generation). 4. The channel row now has detached_at IS NOT NULL with observed_state = 'stopped'. 5. Subsequent channel listings show observed = 'stopped' instead of 'detached'; profiles::pause_profile_channels (src/profiles.rs:459, which only skips observed_state IN (..., 'detached', ...)) will overwrite its observed_state to 'reauth_required'/'locked' on a profile pause; and messages::barrier_for (src/messages.rs:1910, which checks `channel.0 == \"detached\"`) no longer sees the 'detached' observed_state.",
+      "root_cause": "bindings::set_observed_lifecycle updates observed_state unconditionally instead of preserving 'detached' when detached_at IS NOT NULL, inconsistent with bindings::set_desired and messages::clear_membership_revoked.",
+      "impact": "Local channel state becomes internally inconsistent (detached_at set, observed_state = 'stopped' or 'reauth_required'), causing misleading operator status output and bypassing observed_state == 'detached' guards in profile pause and barrier evaluation.",
+      "recommendation": "In bindings::set_observed_lifecycle (src/bindings.rs:974-984), preserve 'detached' when detached_at IS NOT NULL (at minimum when setting 'stopped', or for all non-purged transitions: `observed_state = CASE WHEN detached_at IS NOT NULL THEN 'detached' ELSE ?2 END`), and update the unit test at src/bindings.rs:2435-2465 to cover a genuinely detached row (detached_at IS NOT NULL).",
+      "tradeoffs": "If an operator wants to see both that a detached channel is archived on the server and detached locally, keeping observed_state = 'detached' matches channel_detach/set_desired/clear_membership_revoked, while channel_status still reports the server's live phase.",
+      "verification": "Add a unit test in src/bindings.rs and src/service.rs that detaches a remote channel (setting detached_at), runs DeferredKind::LifecycleAction for archive and restore, and asserts that detached_at remains set, generation advances, and observed_state stays 'detached'.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35D-05",
+      "title": "resolve_deferred returns reauth_required without operation_id instead of uncertain_outcome on WorkerOutcome::Panicked for non-Publish server mutations",
+      "category": "Reliability and recovery",
+      "location": "src/service.rs:17436 (Claim), 17488 (RenewLease), 17568 (ReleaseLease), 17633 (EffectRecord), 17731 (EffectResolve), 17828 (CoordinatorTransition), 17942 (AccountLeave), 18176 (HistoryTrim), 18216 (HistoryCancel), 18260 (HistoryPolicy), 18380 (LifecycleAction), 18422 (PurgeApprove), 18580 (TransitionApply), 18654 (DutyCreate), 18696 (CoordinatorOverride)",
+      "evidence": "All 15 of these DeferredKind arms carry an operation_id (also listed in operation_of at src/service.rs:18955-18975) and return `ErrorBody::uncertain_outcome().with_operation_id(operation_id)` on WorkerFailure::Uncertain, remote_timeout, and cut_off. In DeferredKind::Publish (src/service.rs:17083-17096), the code explicitly notes: \"A panic during a publish says nothing about whether the request committed; it is uncertain, not reauth_required.\" and returns `ErrorBody::uncertain_outcome()`. Yet all 15 other mutation arms still return `failure(request_id, ErrorBody::reauth_required())` on `WorkerOutcome::Panicked`, omitting `operation_id` and emitting exit code 5 instead of exit code 7.",
+      "reproduction": "1. Dispatch any of the 15 server-mutating commands (e.g., history_trim, channel archive/restore/purge, coordination_override, transition_apply, claim, effect_record). 2. Worker thread panics inside catch_unwind (returning WorkerReport::panicked()) or drops its reply sender before answering (DeferredRemote::poll synthesizes WorkerOutcome::Panicked). 3. resolve_deferred answers with error.code = \"reauth_required\" (exit 5) and no operation_id, even though the request may have committed on the server and credentials are valid.",
+      "root_cause": "The panic-to-uncertain_outcome fix applied to DeferredKind::Publish and DeferredKind::Resubmit was not propagated to the other server-mutating DeferredKind arms in resolve_deferred.",
+      "impact": "If a worker panics during a server mutation (such as history trim, channel purge/archive, or handover transition), the caller is falsely instructed to re-authenticate instead of receiving `uncertain_outcome` with the generated `operation_id` needed to inspect the server receipt before retrying.",
+      "recommendation": "Return `failure(request_id, ErrorBody::uncertain_outcome().with_operation_id(operation_id))` on `WorkerOutcome::Panicked` across all 15 server-mutating DeferredKind arms that carry an operation_id (and do not mark the profile reauth_required on a synthetic panic status if a worker thread actually panicked without an auth error).",
+      "tradeoffs": "None; aligns all receipt-backed server mutations with Publish, Resubmit, remote_timeout, and cut_off.",
+      "verification": "Add a unit test in src/service.rs feeding WorkerOutcome::Panicked into resolve_deferred for representative mutation kinds (e.g., LifecycleAction, HistoryTrim, TransitionApply, Claim) and asserting error.code == \"uncertain_outcome\" with details.operation_id equal to the command's operation_id.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent single-writer journal architecture: every worker thread is strictly isolated from SQLite writes and all journal mutations commit on the service thread inside resolve_deferred, drain_worker_events, or background schedulers.",
+    "Strong per-conversation ordering and backpressure controls in background_queue_reconcile, prepare_queue_entries, and note_queue_pass: unanswered messages move to the back with their thread, in-flight sends and uploads hold back later replies in the same thread, and failed journal writes back off cleanly instead of spinning.",
+    "Thorough retirement and purge fencing (F-042/F-047): events, snapshots, and HistoryRetrieve check retention_revision against local retirement_applied_revision before ingesting or rehydrating, preventing resurrection of server-retired content, and tombstone probes separate confirmed purges (200 removed) from uniform 404 revocations.",
+    "Careful lifecycle and auth state-machine guards in apply_worker_status, apply_worker_status_guarded, StoreCheck, and reopen_profile: stale Connected/Offline reports cannot clear a revoked grant, stream pause, or locked-store state, and sign-in counters prevent stale logout responses from logging out a newer sign-in."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:12949-22352",
+      "depth": "full",
+      "note": "Read in full from line 12949 through line 22350 (end of response_too_large; lines 22351-22352 are trailing lines before mod tests). Non-assigned lines 1-12948 and 22353-36714 were not read except specific callees and regression tests listed below."
+    },
+    {
+      "module": "src/service.rs (followed calls & tests outside 12949-22352)",
+      "depth": "partial",
+      "note": "Read daemon_loop/PendingRemote/give_up/settle_unanswered/finish_local_trim/history_policy_command/resolve_lifecycle_channel/DeferredRemote::poll (lines 697-780, 960-1120, 1330-1520, 3765-3809, 6720-6775, 11690-11725, 11882-11925, 12600-12790) and regression tests (lines 23795-23890, 33000-33100, 33965-34260)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Followed calls: SyncRuntime fields and methods (lines 1-970), target/purge_target/running_targets (lines 2746-2831), and test a_message_the_server_removed_stays_a_placeholder_after_a_retrieve (lines 5460-5540)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed calls: mark_refused, mark_unanswered, reconciliation_entries, barrier_for, clear_membership_revoked, hold_channel_drafts, hold_retired_in_transaction, hold_older_generation, mark_membership_revoked, resubmit_source, source_expired, refuse_before_older, resubmit_commit, accept_held."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Followed calls: set_desired, detach, set_observed_lifecycle, delete_pending_channel, channel_detached, remote_session_target, running_remote_targets, and unit tests around set_observed_lifecycle."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Followed calls: Refusal, SignIn, WorkerHandle, WorkerRegistry, run_worker, HistoryRetrieve, fetch_events, fetch_snapshot, remote_failure, reconcile_publish, not_answerable, held_reason, archived_refusal, queue_reconcile, logout, and tests what_stands_behind_a_held_message_is_not_sent / an_answer_that_is_refused_for_its_kind_is_not_set_aside."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Followed calls: pause_profile_channels, resume_profile_channels, reopen_profile_channels (lines 444-515)."
+    },
+    {
+      "module": "src/claims.rs",
+      "depth": "partial",
+      "note": "Followed calls: record_grant, find_lease, active_leases, set_state, end_lapsed, renew, record_effect, forget_effect, held_by_active_lease, drop_uncertain_effect, find_effect, set_effect_phase, resolve_effect, uncertain_effect (lines 1-360)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Followed calls: local_policy_due and local_policy_record_run (lines 1345-1400)."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "partial",
+      "note": "Followed calls: thread_retired, exit_code_for (lines 369-382, 1174-1189, 1500-1645)."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Followed calls: record_handled references, CLASS_MEMBERSHIP_REVOKED, channel/binding wake eligibility checks (lines 68-105, 1015-1052, 1363-1400)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Followed calls to transition_preview_operator and transition_operator (lines 6965-7030 and search of OperatorAction::TransitionPreview/TransitionApply)."
+    },
+    {
+      "module": "LC34D-01",
+      "depth": "full",
+      "note": "Verified fixed (also covers SC34-001, 3SM34-01, ARCH34-001). WorkerFailure::Remote now carries a single Refusal struct with optional ErrorDetails parsed from both top-level and error.* in src/workers.rs:3099-3134; not_answerable/held_reason (src/workers.rs:4726-4755) distinguishes invalid_parent with reason: not_answerable (failed, not held) from missing-parent invalid_parent (held). Regression tests what_stands_behind_a_held_message_is_not_sent and an_answer_that_is_refused_for_its_kind_is_not_set_aside in src/workers.rs:8346-8430 exercise both branches and would fail without the fix."
+    },
+    {
+      "module": "LC33D-01",
+      "depth": "full",
+      "note": "Verified fixed. drain_worker_events (src/service.rs:20819-20868) records profile_id in sync_runtime.unread when bindings::local_channel fails on Hint or Ready, and retries sync::running_targets at the top of subsequent drain_worker_events calls to call note_ready for all running channels of that profile. Regression test a_hint_for_the_servers_channel_id_schedules_the_local_channel (src/service.rs:33006-33090) renames the channels table to force failure and confirms recovery."
+    },
+    {
+      "module": "LC33D-02",
+      "depth": "full",
+      "note": "Verified fixed. channel_running (src/service.rs:19507-19520) returns Result<bool, ErrorBody>, and prepare_queue_entries (src/service.rs:21307-21317) treats Err(_) as again = true and inserts entry.thread_id into waiting rather than skipping it as stopped. Regression test a_queued_message_whose_channel_cannot_be_read_waits (src/service.rs:34039-34060) renames channels.desired_state and confirms the entry waits and recovers."
+    },
+    {
+      "module": "SC33-001",
+      "depth": "full",
+      "note": "Verified fixed (together with LC32-01 and LC34D-01). held_reason (src/workers.rs:4750-4751) only refuses to hold invalid_parent when the server explicitly returns reason: not_answerable; otherwise the reply is held in held_drafts with its payload intact, and DeferredKind::Publish/Resubmit/QueueReconcile all use held_reason."
+    },
+    {
+      "module": "SC32-001",
+      "depth": "full",
+      "note": "Verified fixed (with ARCH33-002). note_queue_pass (src/service.rs:21731-21764) only calls a_send_ended when settled (again.is_none() and no Uncertain/Retry outcomes), so a pass that leaves messages or requests backoff keeps held_back waiting for its scheduled time or the end of another send. Regression test a_queue_pass_keeps_the_order_of_a_conversation (src/service.rs:23801-23889) verifies both cases."
+    },
+    {
+      "module": "ARCH33-001",
+      "depth": "full",
+      "note": "Verified fixed. DeferredKind::QueueReconcile (src/service.rs:17165-17205) passes after_a_fault(again) (src/service.rs:21726-21728, at least QUEUE_BACKOFF = 30s) to note_queue_pass when either apply_worker_status_guarded or apply_queue_outcomes fails. Regression test a_pass_whose_result_cannot_be_written_rests (src/service.rs:33969-34018) uses SQLite triggers on profiles and outbox to verify backoff."
+    },
+    {
+      "module": "LC32D-01",
+      "depth": "full",
+      "note": "Verified fixed. set_profile_connected (src/service.rs:19300-19344) runs profiles::reopen_profile_channels before profiles::set_observed and before updating in-memory entry.status to CONNECTED, so a write failure leaves the profile not-yet-connected and re-runs reconnect work on the next attempt. Verified by a_reconnect_that_cannot_be_written_is_seen_again (src/service.rs:34063-34100)."
+    },
+    {
+      "module": "LC31D-02",
+      "depth": "full",
+      "note": "Verified fixed. DeferredKind::Publish (src/service.rs:17045-17082) inserts profile_id into sync_runtime.reconcile_due whenever hold_refused fails or messages::mark_refused fails/returns in_doubt. Regression test a_refused_answer_is_set_aside_with_its_text (src/service.rs:34102-34156) injects a SQLite trigger on held_drafts and verifies reconcile_due is set."
+    },
+    {
+      "module": "LC34B-01",
+      "depth": "full",
+      "note": "Verified fixed. history_membership_revoked (src/service.rs:13338-13351) checks both observed_state and last_error for 'membership_revoked', and profiles::pause_profile_channels / resume_profile_channels / reopen_profile_channels (src/profiles.rs:444-515) preserve last_error IN ('membership_revoked', 'channel_purged')."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed (with SYNC-005). Timed-out or cut-off DeferredKind::Publish goes through give_up -> settle_unanswered -> record_unanswered (src/service.rs:1445-1466, 6727-6748), marking the outbox row uncertain and inserting profile_id into sync_runtime.reconcile_due, while remote_timeout returns uncertain_outcome with operation_id. Verified by a_send_whose_answer_never_came_is_uncertain_and_checked_again (src/service.rs:34187-34224)."
+    },
+    {
+      "module": "LC-008",
+      "depth": "full",
+      "note": "Verified fixed. roster_remote_command (src/service.rs:16096-16102) stores local_channel_id: resolved.channel_id on DeferredKind::Roster, and resolve_deferred (src/service.rs:16724-16728) queries bindings::binding_count(journal.connection(), &local_channel_id, agent_id)."
+    },
+    {
+      "module": "SYNC-004",
+      "depth": "full",
+      "note": "Verified fixed (with SYNC-006). src/workers.rs:4080-4165 (reconcile_publish) renews closed sessions once without burning a repost and checks fetch_operation before returning a post-ambiguous remote refusal as definitive; DeferredKind::QueueReconcile and apply_queue_outcomes handle all outcomes consistently."
+    },
+    {
+      "module": "SYNC-013",
+      "depth": "full",
+      "note": "Verified fixed. DeferredKind::HistoryRetrieve (src/service.rs:18067-18125) checks channel refusal, detach, and retention_revision >= local_retirement_applied_revision before calling sync::rehydrate_thread, and workers.rs tracks the minimum retention_revision across retrieved pages; test a_message_the_server_removed_stays_a_placeholder_after_a_retrieve (src/sync.rs:5462-5512) verifies retired messages stay placeholders."
+    },
+    {
+      "module": "SYNC-014",
+      "depth": "full",
+      "note": "Verified fixed. DeferredKind::Tombstone (src/service.rs:18722-18785) and DeferredKind::Retirements (src/service.rs:18786-18848) both schedule a 30s retry on parse/protocol errors or inconclusive outcomes (with schedule_retirement_retry re-inserting retirement_due at src/sync.rs:733-737), and give_up does the same on timeout (src/service.rs:1453-1464)."
+    }
+  ],
+  "checks_run": [
+    "Static full-line read of src/service.rs lines 12949-22352 and targeted read-only inspection of traced callees and regression tests in src/service.rs, src/sync.rs, src/messages.rs, src/bindings.rs, src/workers.rs, src/profiles.rs, src/claims.rs, src/retention.rs, src/domain.rs, src/wake.rs, src/tui.rs, and docs/retention.md.",
+    "Read-only verification of earlier findings in review-context/findings.md against current snapshot source code and unit tests.",
+    "JSON schema validation of this report file against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3."
+  ],
+  "limitations": [
+    "Per review rules, did not build or run Postquay, cargo test, clippy, or runtime/integration/performance tests against the snapshot; all conclusions are from static code and test-source inspection.",
+    "Scope of this specialist pass was strictly src/service.rs lines 12949-22352 plus traced callees; other parts of src/service.rs and other modules are audited in separate passes."
+  ],
+  "release_blockers": []
+}

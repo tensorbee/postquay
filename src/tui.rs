@@ -10050,8 +10050,48 @@ mod tests {
         assert!(screen.contains("Eligible members  1-2 of 5"), "{screen}");
         let screen = shown(LiveView::Transfer);
         assert!(screen.contains("transfer  1-2 of 10"), "{screen}");
+        assert!(screen.contains("(+3 omitted)"), "{screen}");
+        let screen = shown(LiveView::Departure);
+        assert!(
+            screen.contains("Who takes over your work  1-1 of 4"),
+            "{screen}"
+        );
+        // Transfer and Departure previews also note items omitted past the 8-row cap.
+        let mut preview = PreviewView {
+            action: "transfer".into(),
+            preview_id: "00000000-0000-4000-8000-000000000011".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            agent_id: Some("a1".into()),
+            successor_agent_id: Some("a2".into()),
+            coordinator_disposition: Some("vacant".into()),
+            item_count: 10,
+            unassigned_count: 0,
+            items: (0..9)
+                .map(|i| PreviewItem {
+                    kind: "duty".into(),
+                    id: format!("item-{i}"),
+                    revision: 1,
+                    current_holder_agent_id: Some("a1".into()),
+                })
+                .collect(),
+            unassigned: Vec::new(),
+            required_approvals: Vec::new(),
+            warnings: Vec::new(),
+            proposal_id: None,
+        };
+        state.preview = Some(preview.clone());
+        state.view = LiveView::Transfer;
+        let screen = text(&render(&state, 120, 60, true));
+        assert!(screen.contains("+2 more of 10 items"), "{screen}");
+        preview.action = "leave".into();
+        state.departure = Some(preview);
+        state.view = LiveView::Departure;
+        let screen = text(&render(&state, 120, 60, true));
+        assert!(screen.contains("+2 more of 10 items"), "{screen}");
     }
 
+    /// `live_messages` must pass outer width to `Paragraph::line_count` so
+    /// borders and horizontal padding are not subtracted twice.
     #[test]
     fn a_failed_join_preview_drops_the_invitation() {
         let mut state = LiveState::default();

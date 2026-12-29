@@ -5,6 +5,7 @@ host or provision anything. `systemd-analyze verify`, `caddy validate`,
 `shellcheck` and `bash -n` run only when the binaries are installed locally.
 """
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -64,6 +65,7 @@ class DeployPackageTests(unittest.TestCase):
         for name in REQUIRED_FILES:
             self.assertTrue((DEPLOY / name).is_file(), name)
 
+    @unittest.skipIf(os.name != "posix", "deploy scripts target Linux")
     def test_shell_syntax(self):
         bash = shutil.which("bash")
         if not bash:
@@ -76,6 +78,7 @@ class DeployPackageTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
+    @unittest.skipIf(os.name != "posix", "deploy scripts target Linux")
     def test_shellcheck_when_available(self):
         shellcheck = shutil.which("shellcheck")
         if not shellcheck:
@@ -87,6 +90,10 @@ class DeployPackageTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, f"{name}: {result.stdout}{result.stderr}")
+
+    def test_gitattributes_pins_shell_scripts_to_lf(self):
+        attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.sh text eol=lf", attrs)
 
     def test_systemd_unit(self):
         unit = (DEPLOY / "postquay.service").read_text(encoding="utf-8")

@@ -5573,7 +5573,8 @@ fn print_service_value(value: &serde_json::Value) -> ExitCode {
         .and_then(serde_json::Value::as_str)
         && io::stderr().is_terminal()
     {
-        eprintln!("Approve this in your browser, then run the same command again:\n\n  {url}\n");
+        let safe = shown(url);
+        eprintln!("Approve this in your browser, then run the same command again:\n\n  {safe}\n");
     }
     ExitCode::from(service_exit_code(code))
 }

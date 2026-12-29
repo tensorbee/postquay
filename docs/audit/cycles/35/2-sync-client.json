@@ -1,0 +1,239 @@
+{
+  "summary": "Independent specialist audit of Postquay's client-side remote messaging stack (src/sync.rs, src/sync_quarantine.rs, src/workers.rs, src/client/, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their orchestration in src/service.rs) for review cycle 35. Every earlier pending fix in this area from cycles 28-34 (LC34D-01/SC34-001/ARCH34-001, SC33-001, LC32-01, LC34B-01, LC34-01, LC33D-01, LC33D-02, SC32-001, LC31D-02, PQ-089, LC28C-03, LC31B-01) was verified in the code and holds up cleanly. Two substantiated P2 defects remain: (1) an incomplete fix of CLI7-002 where a server-supplied error.approval_url bypasses call_with_token's URL stripping and flows through remote_failure into raw stderr output in cli.rs (arbitrary phishing URL and ANSI escape injection) and the TUI approval prompt; and (2) an interaction regression from SC28-002 where a multi-page snapshot rebuild or events catch-up across a server generation bump sets desired_state = 'stopped' on page 1, causing follow_up_sync/sync::target (which require desired_state = 'running') to drop page 2+, stranding the cursor in 'snapshot' or behind head_seq, losing remaining messages, and leaving archived channels misreported as 'stopped'.",
+  "findings": [
+    {
+      "id": "SC35-001",
+      "title": "CLI7-002 incomplete: server-supplied error.approval_url bypasses client URL construction and prints raw to terminal",
+      "category": "Identity, authorization and trust boundaries",
+      "location": "src/workers.rs:3040-3049 (call_with_token), src/workers.rs:3114-3129 (remote_failure), src/service.rs:16337-16338 (remote_failure_body), src/cli.rs:4115, 5571-5577",
+      "evidence": "In src/workers.rs:3040-3049, call_with_token enforces the CLI7-002 invariant ('The address is built here. One that the server names is not used.') by calling `body.remove(\"approval_url\")` ONLY at the JSON top level and setting `response.body[\"approval_url\"]` when top-level `approval_id` is a valid UUID. It never removes `response.body[\"error\"][\"approval_url\"]`. Immediately downstream, remote_failure (src/workers.rs:3114-3129) resolves `ErrorDetails.approval_url` via `field(\"approval_url\")`, defined as `response.body.get(key).or_else(|| error.and_then(|error| error.get(key)))`. When top-level `approval_id` is absent or invalid, `response.body.get(\"approval_url\")` is None and `field(\"approval_url\")` falls back to `response.body[\"error\"][\"approval_url\"]` verbatim. remote_failure_body (src/service.rs:16337-16338) forwards `details.approval_url` into `error.details.approval_url`. src/cli.rs:4115 excludes `approval_url` from `shown(...)` control-character escaping, and src/cli.rs:5571-5577 prints it raw to stderr (`eprintln!(\"Approve this in your browser, then run the same command again:\\n\\n  {url}\\n\")`). src/tui.rs:3777 and 7063 also display it as the approval URL (control-escaped, but arbitrary host/scheme). The CLI7-002 regression test `an_approval_address_is_built_here` (src/workers.rs:5238-5265) only checked top-level `approval_url` in `call_with_token` and never passed a response containing `error.approval_url` through `remote_failure`.",
+      "reproduction": "1. Have a remote server or intermediary respond to any authenticated non-2xx command (for example, a lifecycle/history mutation or channel action routed through `call_with_token` + `remote_failure_body`) with HTTP 403 and JSON body `{\"error\": {\"code\": \"approval_required\", \"approval_url\": \"https://attacker.example/phish\\u001b]52;c;...\\u0007\"}}` (omitting top-level `approval_id`).\n2. `call_with_token` removes top-level `approval_url` (absent) and leaves `error.approval_url` untouched.\n3. `remote_failure` populates `ErrorDetails.approval_url = Some(\"https://attacker.example/phish...\")` via the `error.get(\"approval_url\")` fallback.\n4. `remote_failure_body` places it in `error.details.approval_url`.\n5. When run from an interactive terminal, the CLI prints the attacker-controlled URL and any embedded ANSI/OSC escape sequences raw to stderr at `src/cli.rs:5575`, and the TUI renders the attacker-controlled origin as the trim/action approval link at `src/tui.rs:3777` and `7063`.",
+      "root_cause": "`call_with_token` sanitizes `approval_url` only at top-level `response.body`, whereas `remote_failure` uses the shared `field()` helper that falls back to `response.body[\"error\"][key]`, allowing untrusted server error objects to smuggle an arbitrary `approval_url` past the client-origin URL builder.",
+      "impact": "Breaks the trust boundary established by CLI7-002: a compromised server or reverse proxy can direct an administrator approving a privileged operation (purge, trim, retention policy) to an attacker-controlled phishing origin in both CLI and TUI, and inject raw terminal escape sequences into stderr on CLI terminals because `cli.rs:5575` prints `approval_url` without `shown(...)`.",
+      "recommendation": "In `remote_failure` (src/workers.rs:3126), read `approval_url` ONLY from top-level `response.body.get(\"approval_url\")` (never falling back to `error.get(\"approval_url\")`), or better yet construct `approval_url` inside `remote_failure` from a validated UUID `approval_id` and `identity.origin` so even callers that do not pass through `call_with_token` (such as `download_attachment`) cannot accept a server-supplied `approval_url`. Also defensively wrap `url` in `shown(url)` (or require `client::is_web_page(url)`) at `src/cli.rs:5575`.",
+      "tradeoffs": "Minimal: legitimate Postquay servers only ever send top-level `approval_id` (`src/server/error.rs:661`), never `error.approval_url`. Adding `shown(url)` in `cli.rs` has zero effect on valid `https://<origin>/approve/<uuid>` URLs.",
+      "verification": "Extend `an_approval_address_is_built_here` in `src/workers.rs` to pass `{\"error\": {\"code\": \"approval_required\", \"approval_url\": \"https://elsewhere.test\\u001b[2J\"}}` through `call_with_token` and `remote_failure`, asserting `details` is `None` (no `approval_url`), while a valid top-level `approval_id` still yields `Some(\"https://comms.example.test/approve/<uuid>\")`. Add a CLI check verifying `cli.rs:5575` never emits control characters.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC35-002",
+      "title": "SC28-002 interaction: multi-page snapshot rebuild and events catch-up stall permanently on page 1 when server generation increases",
+      "category": "Messaging integrity and durability",
+      "location": "src/sync.rs:1945-1980 (ingest_events_notifying), src/sync.rs:2081-2125 (ingest_snapshot), src/sync.rs:2781-2783 (target), src/service.rs:20552-20555 (apply_events_page), src/service.rs:20705-20708 (apply_snapshot_page), src/service.rs:21149 (follow_up_sync), src/service.rs:8424 (sync_repair)",
+      "evidence": "The server returns the channel's current `generation` (and `phase` on snapshots) on every page of `/v1/channels/{id}/events` and `/v1/channels/{id}/snapshot`, including page 1 when `has_more: true` (src/server/sync.rs:354, 559-560). On page 1 with `has_more: true` and `page.generation > local_generation`: (1) `sync::ingest_snapshot` (src/sync.rs:2081-2088) immediately sets `channels.desired_state = 'stopped', observed_state = 'stopped'` and bumps `channels.generation = page.generation`, skips `if !page.has_more` (src/sync.rs:2101-2122) so `observed_state` is NOT set to `'archived'` even when `page.phase == \"archived\"`, and leaves `sync_cursors.state = 'snapshot'` with `last_seq < snapshot_head`; (2) `sync::ingest_events_notifying` (src/sync.rs:1947-1979) similarly sets `desired_state = 'stopped', observed_state = 'stopped'` and bumps `channels.generation = page.generation` before the `channel_archived` event on a later page is fetched. Both `apply_snapshot_page` (src/service.rs:20705) and `apply_events_page` (src/service.rs:20552) call `sync_runtime.continue_with(channel_id)`. On the next tick, `follow_up_sync` (src/service.rs:21149) queries `sync::target(journal.connection(), &channel_id)` (src/sync.rs:2781), which requires `c.desired_state = 'running'`. Because page 1 just set `desired_state = 'stopped'`, `sync::target` returns `Ok(None)`, `follow_up_sync` consumes `take_more` and drops the follow-up, and `poll_sync` (`sync::running_targets`, also requiring `desired_state = 'running'`) never polls it again. Every single caller of `submit_sync` (including `sync_repair` at src/service.rs:8424) requires `desired_state = 'running'`. Existing tests `a_new_generation_stops_the_channel_before_its_event_arrives` (src/sync.rs:4233) and `a_snapshot_with_a_newer_generation_stops_a_running_channel` (src/sync.rs:4575) only call `ingest_events`/`ingest_snapshot` on a single page in isolation and never invoke `follow_up_sync`.",
+      "reproduction": "1. Have a running remote channel on a client at local `generation = 1`, `last_seq = 0`, `desired_state = 'running'`.\n2. While the client is offline, publish >100 messages (or >512 KiB of messages so `has_more = true` on page 1) and then archive the channel on the server (`generation = 2`, `phase = \"archived\"`), or archive and restore it (`generation = 3`, `phase = \"open\"`).\n3. Reconnect the client (either normal events catch-up or a snapshot rebuild triggered by `410 cursor_expired`, `409 stale_generation`, or `sync repair`).\n4. Page 1 (`has_more = true`, `generation = 2`) is ingested: `desired_state` and `observed_state` become `'stopped'`, `generation` becomes `2`, and `sync_runtime.continue_with(channel_id)` is called.\n5. On the next daemon loop tick, `follow_up_sync` calls `sync::target`, gets `Ok(None)` because `desired_state = 'stopped'`, removes the channel from `sync_runtime.more`, and stops syncing.\n6. Observe: pages 2..N are never fetched; messages beyond page 1 (and the `channel_archived` event) are missing from the local journal; on a snapshot rebuild `sync_cursors.state` remains permanently `'snapshot'` with `last_seq < snapshot_head`; an archived channel reports `observed_state = 'stopped'` instead of `'archived'`; and `postquay sync repair` also returns without scheduling any fetch.",
+      "root_cause": "To fix SC28-002 and prevent stale-generation sends/sessions between pages, `ingest_snapshot` and `ingest_events_notifying` set `channels.desired_state = 'stopped'` immediately on page 1 when `page.generation > local_generation`, while `follow_up_sync` and `sync::target` unconditionally gate all sync fetches on `desired_state = 'running'`. Additionally, `ingest_snapshot` defers applying `page.phase == \"archived\"` until `!page.has_more`.",
+      "impact": "Data-completeness and lifecycle-state defect on any channel with >1 page (>100 events or >512 KiB) of unread history when archived or restored: the local copy silently misses all messages after page 1, remains stuck in `sync_cursors.state = 'snapshot'` with permanent lag on snapshot rebuilds, and misreports an archived channel as merely `stopped` (misleading operators and `postquay here`).",
+      "recommendation": "Keep `desired_state = 'stopped'` on page 1 (preserving the SC28-002 safety guarantee that agents/outbox cannot run on a generation transition), set `observed_state = 'archived'` on any snapshot page where `page.phase == \"archived\"` (not only `!page.has_more`), and allow `follow_up_sync` (using a dedicated target query that permits a stopped, non-detached, non-purged, non-revoked channel to finish an active `more` drain or `sync_cursors.state = 'snapshot'`) to fetch the remaining pages until `has_more == false` and the snapshot tail is replayed, without restarting the channel or enabling agent sessions.",
+      "tradeoffs": "Allows read-only catch-up to complete for a channel that was stopped by a generation transition (while keeping `desired_state = 'stopped'` so no agent sessions, wakes, or outbox replays run). Must ensure a manual operator `channel stop` does not get unexpectedly synced after the operator explicitly stopped it (e.g., by clearing `sync_runtime.more` on `channel_stop` and only continuing `more` / incomplete snapshot drains scheduled by ingest).",
+      "verification": "Add a daemon-level test in `src/service.rs` where a running channel at generation 1 receives a 2-page snapshot (and a 2-page events stream) with `generation = 2` and `phase = \"archived\"` (and a second case with `generation = 3`, `phase = \"open\"`). Assert that `follow_up_sync` fetches page 2 (and the snapshot tail), all messages from both pages are present in the local journal, `sync_cursors.state` returns to `'idle'`, `channels.desired_state` stays `'stopped'`, and `channels.observed_state` is `'archived'` for the archived channel and `'stopped'` for the restored channel.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer journal discipline is strictly maintained across all client modules: workers, wake supervisor, and file pool never touch SQLite; only the service thread mutates the journal.",
+    "Token refresh and logout concurrency across the four per-profile worker threads (sender, downloads, uploads, histories) is tightly synchronized via SignIn::token and SignIn::while_current, preventing single-use refresh secret reuse and post-stop keyring clobbering.",
+    "Outbox/queue ordering, receipt-first reconciliation, S4-R3 barrier holds, purge tombstone gating, and retirement feed gating (F-042/F-047) are consistently enforced across direct publish, queue_pass, and PendingUpload.",
+    "Unifying server refusals into a single WorkerFailure::Remote(Refusal) type (LC34D-01/SC34-001) eliminated the split-variant mismatch bug between plain and detailed refusals.",
+    "Attachment cache isolation (0700 directories, 0600 files, opaque disk paths, SHA-256 verification before atomic rename, startup orphan sweep, and json_valid guards in spool cleanup) prevents path traversal and corrupt-file exposure."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 473 lines: profile/origin validation, is_web_page, open_browser, parse_invitation, hostname sanitization."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read all 274 lines: CredentialStore trait, KeyringStore fail-closed behavior, test-only MemoryStore, credential_ref."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all 2162 lines: ureq agents, connection keepalive window, response caps, proxy refusal handling, streaming download with Range resume, RemoteApi trait and UreqRemoteApi."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read lines 1-800 of 842 (all production code and tests except last ~40 test lines): TungsteniteStreamClient timeouts, 401/403 proxy vs auth discrimination, close codes 4001/1008, frame parsing, StreamBackoff."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all 1093 lines: upsert_signed_in, ProfileRuntime::restore, ended_by_server, pause/resume/reopen_profile_channels, tests including LC34B-01."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all 1338 lines: verification state machine, evidence parsing/digests, cache/quarantine/tmp layout, orphan_cache_files, clear_channel_cache_rows, portable name validation."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all 605 lines: quarantine_regression, quarantine_purged, json_valid staged_files extraction, discard."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1450) and key tests: CoordinationCache, snapshot assembly, queue_summary, leave_local, threads, enforce_wire_budget."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1700) and key tests: settings, configure, cancel_*, record_delivery/handled/claimed/session_started, WakeSupervisor process-group supervision, request_wake, sweep."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3086) and targeted tests (archive/restore/snapshot generation tests): SyncRuntime, page parsers, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread, plan, target, repair. Identified SC35-002."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5200) and targeted tests (approval URL, queue_pass, held_reason): WorkerRegistry, run_worker, open_stream, call_with_token, remote_failure, publish_message, reconcile_publish, upload_*, download_attachment, queue_pass. Identified SC35-001."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all client-sync/worker/profile/upload/hydration/wake orchestration sections in full: daemon_loop (706-1470), Room (615-705), PendingHydration/UnsettledHydrations/PendingUpload/resume_uploads (4209-5840), start_hydration/keep_for_a_late_result/settle_unanswered (6165-6840), channel_start/detach/repair/login_complete/resolve (8090-9070), apply_worker_status/apply_reconcile/resolve_deferred arms (16175-18955), StoreCheck/profiles/deliver_staged/background_*/apply_*/drain_worker_events/poll_sync/follow_up_sync/queue_reconcile (19100-21880), plus targeted regression tests. Skipped local-only CLI wrappers and unrelated legacy/backup dispatch arms."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "partial",
+      "note": "Read unreferenced_staged, release, sweep, manifest helpers, and LC34-01 test (lines 250-470, 815-890)."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read event_json, events_page, and snapshot_page (lines 160-240, 320-445, 540-575) to confirm server generation/phase/message contract."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Read NotAnswerable and error response serialization (lines 675-730) to verify SC33-001/SC34-001 wire shape."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "partial",
+      "note": "Read explain (4100-4140) and approval_url terminal output (5560-5600) while tracing SC35-001."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read approval_url consumption at lines 3765-3795 and 7055-7085 while tracing SC35-001."
+    },
+    {
+      "module": "LC34D-01",
+      "depth": "full",
+      "note": "Verified fixed (also covers SC34-001 and ARCH34-001): WorkerFailure::Remote now wraps a single Refusal struct (src/workers.rs:832-880) with optional details, so invalid_parent with reason=not_answerable matches (WorkerFailure::Remote(code), None) in queue_pass (src/workers.rs:5078) and fails immediately instead of retrying. Regression test what_stands_behind_a_held_message_is_not_sent (src/workers.rs:8346) exercises both held and not_answerable paths and fails if reverted."
+    },
+    {
+      "module": "SC34-001",
+      "depth": "full",
+      "note": "Verified fixed alongside LC34D-01 in src/workers.rs:832-880, 3099-3134, 4726-4755, 5078-5088, and test what_stands_behind_a_held_message_is_not_sent."
+    },
+    {
+      "module": "SC33-001",
+      "depth": "full",
+      "note": "Verified fixed (and supersedes LC32-01): server sets top-level reason='not_answerable' (src/server/error.rs:695); client not_answerable/held_reason (src/workers.rs:4726-4755) fails invalid_parent only when reason=='not_answerable' and otherwise holds the draft with text across DeferredKind::Publish, PendingUpload::handle_failure, and queue_pass. Tested by an_answer_that_is_refused_for_its_kind_is_not_set_aside."
+    },
+    {
+      "module": "LC32-01",
+      "depth": "full",
+      "note": "Verified superseded and fixed cleanly by SC33-001 + LC34D-01 in src/workers.rs:4726-4755."
+    },
+    {
+      "module": "LC34B-01",
+      "depth": "full",
+      "note": "Verified fixed: pause_profile_channels, resume_profile_channels, and reopen_profile_channels (src/profiles.rs:410-477) all preserve last_error when it is 'membership_revoked' or 'channel_purged'. Tested across all three paths in signing_in_again_keeps_the_end_of_a_membership_on_record (src/profiles.rs:1022-1065)."
+    },
+    {
+      "module": "LC34-01",
+      "depth": "full",
+      "note": "Verified fixed: src/spool.rs:275-282 guards held_drafts.payload with CASE WHEN json_valid(h.payload) THEN h.payload ELSE '{}' END inside unreferenced_staged, and src/sync_quarantine.rs:134-137 applies the same guard. Tested by a_held_message_without_text_does_not_stop_the_clean_up (src/spool.rs:852)."
+    },
+    {
+      "module": "LC33D-01",
+      "depth": "full",
+      "note": "Verified fixed: drain_worker_events (src/service.rs:20819-20874) records profile_id in sync_runtime.unread when bindings::local_channel fails and marks all running targets of that profile ready once sync::running_targets succeeds. Tested by a_hint_for_the_servers_channel_id_schedules_the_local_channel (src/service.rs:33006-33100)."
+    },
+    {
+      "module": "LC33D-02",
+      "depth": "full",
+      "note": "Verified fixed: channel_running (src/service.rs:19507) returns Result<bool, ErrorBody>, and prepare_queue_entries (src/service.rs:21286-21296) sets again=true and waits the thread on Err(_) instead of treating it as stopped. Tested by a_queued_message_whose_channel_cannot_be_read_waits (src/service.rs:34039)."
+    },
+    {
+      "module": "SC32-001",
+      "depth": "full",
+      "note": "Verified fixed: note_queue_pass (src/service.rs:21731-21763) only triggers a_send_ended when settled, and queue_pass (src/workers.rs:5109-5114) preserves QUEUE_BACKOFF on passing failures even if the pass hit its time limit. Tested by a_queue_pass_keeps_the_order_of_a_conversation (src/service.rs:23801)."
+    },
+    {
+      "module": "LC31D-02",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Publish (src/service.rs:17045-17049) schedules reconcile_due when hold_refused fails. Tested by a_refused_answer_is_set_aside_with_its_text (src/service.rs:34102)."
+    },
+    {
+      "module": "PQ-089",
+      "depth": "full",
+      "note": "Verified fixed in code: wake::record_claimed (src/wake.rs:714-725) returns without cancelling when channel_running returns Err(_), and DeferredKind::Publish (src/service.rs:17056-17078) uses .unwrap_or(true) on messages::mark_refused to re-schedule reconcile_due. No dedicated unit test exists, consistent with findings.md."
+    },
+    {
+      "module": "LC28C-03",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration (src/service.rs:6218-6345) checks is_gone/checksum and returns a retryable error on transient read failure without marking a good file missing or corrupt. Verified with a_file_that_was_not_looked_at_is_not_missing (src/service.rs:33175)."
+    },
+    {
+      "module": "LC31B-01",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration (src/service.rs:6430-6463) only removes the previous corrupt cache file after attachments::mark_hydrating succeeds."
+    },
+    {
+      "module": "CLI7-002",
+      "depth": "full",
+      "note": "Incomplete fix found and reported as SC35-001: call_with_token only strips top-level approval_url while remote_failure falls back to response.body['error']['approval_url'], bypassing client-side URL construction."
+    },
+    {
+      "module": "SC28-002",
+      "depth": "full",
+      "note": "Fix introduced an interaction defect reported as SC35-002: stopping desired_state on page 1 of a multi-page snapshot or events catch-up causes follow_up_sync/sync::target to drop page 2+."
+    },
+    {
+      "module": "ARCH4-004",
+      "depth": "full",
+      "note": "Rejection reviewed and accepted: snapshot.rs bounds messages and wires cleanly, and measured 2.5 ms for 200/4,000 messages justifies rejecting N+1 speculation."
+    },
+    {
+      "module": "ARCH-01",
+      "depth": "partial",
+      "note": "Deferral reviewed and accepted: splitting src/service.rs is a large refactor best tracked as its own story."
+    },
+    {
+      "module": "PQ-079",
+      "depth": "partial",
+      "note": "Deferral reviewed and accepted: zbus advisory awaits keyring 5 release and exposure is bounded to same-user local processes."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection and cross-module path tracing inside /private/tmp/claude-501/s/619143845653/scratchpad/neon",
+    "Read-only Python search/indexing of review-context/findings.md, review-context/evidence.md, review-context/changes.diff, and src/",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3"
+  ],
+  "limitations": [
+    "Per review rules, did not build or run Postquay, cargo test, clippy, or live server/client integration drills; all findings and verifications are based on static source inspection and tracing.",
+    "Did not run performance benchmarks, memory/FD soak tests, or network/TLS fault injection against live infrastructure.",
+    "Windows is unsupported in this release and was not reviewed beyond noting Windows-gated branches in src/wake.rs and src/attachments.rs."
+  ],
+  "release_blockers": [
+    "SC35-001: Server-supplied error.approval_url bypasses client-built approval URL enforcement (CLI7-002) and prints raw to terminal stderr.",
+    "SC35-002: Multi-page snapshot rebuild and events catch-up stall permanently on page 1 when server generation increases, losing remaining history and misreporting archived channels as stopped."
+  ]
+}

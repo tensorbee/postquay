@@ -1032,6 +1032,21 @@ pub fn redeem_link(
     if expires_at <= rfc3339_utc(now) {
         return Err(AuthError::InviteExpired);
     }
+    // Refuses anyone whose organisation membership is disabled or removed.
+    people::org_context(&transaction, &org_id, &account_id)?;
+    let device_active: bool = internal(transaction.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM devices d
+             JOIN device_org_grants g ON g.device_id = d.device_id AND g.org_id = ?2
+             WHERE d.device_id = ?1 AND d.account_id = ?3
+               AND d.revoked_at IS NULL AND g.state = 'active'
+         )",
+        params![&device_id, &org_id, &account_id],
+        |row| row.get::<_, i64>(0),
+    ))? != 0;
+    if !device_active {
+        return Err(AuthError::DeviceRevoked);
+    }
     let keeps = current.is_some_and(|session| {
         session.strong
             && session.context.account_id == account_id
@@ -1800,5 +1815,78 @@ mod tests {
             assert_eq!(one.len(), 1);
             assert_eq!(&one[0].org_id, org_id);
         }
+    }
+
+    #[test]
+    fn redeem_link_refuses_disabled_account_and_revoked_device() {
+        let (mut connection, outcome) = set_up();
+        let lifetimes = Lifetimes {
+            access: Duration::from_secs(900),
+            refresh: Duration::from_secs(900),
+        };
+        let device = people::DeviceInput {
+            requested_device_id: None,
+            hostname_label: "laptop".to_owned(),
+            platform: None,
+        };
+        let issued =
+            people::redeem_invite(&mut connection, &outcome.code, &device, lifetimes, at(1))
+                .expect("connect");
+        let auth = AuthContext {
+            org: people::org_context(&connection, &outcome.org_id, &outcome.account_id)
+                .expect("org"),
+            account_id: outcome.account_id.clone(),
+            device_id: issued.device_id.clone(),
+            credential_id: "credential".to_owned(),
+            token_hash: Some(hash_secret(&issued.access_token)),
+            expires_at: String::new(),
+        };
+        let link = create_link(&mut connection, &auth, at(2)).expect("link");
+        // Disable the account after the link was issued.
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled' WHERE org_id = ?1 AND account_id = ?2",
+                params![&outcome.org_id, &outcome.account_id],
+            )
+            .expect("disable");
+        let refused = redeem_link(&mut connection, &link, None, at(3));
+        assert!(matches!(refused, Err(AuthError::AccountDisabled)));
+        // Re-enable the account, then revoke the device: still refused.
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'active' WHERE org_id = ?1 AND account_id = ?2",
+                params![&outcome.org_id, &outcome.account_id],
+            )
+            .expect("enable");
+        let link2 = create_link(&mut connection, &auth, at(4)).expect("link2");
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'revoked' WHERE device_id = ?1",
+                params![&issued.device_id],
+            )
+            .expect("revoke");
+        let refused = redeem_link(&mut connection, &link2, None, at(5));
+        assert!(matches!(refused, Err(AuthError::DeviceRevoked)));
+        // Re-grant the device, create a link, and verify end_account_sessions deletes it.
+        connection
+            .execute(
+                "UPDATE device_org_grants SET state = 'active' WHERE device_id = ?1",
+                params![&issued.device_id],
+            )
+            .expect("regrant");
+        let link3 = create_link(&mut connection, &auth, at(6)).expect("link3");
+        {
+            let tx = connection.transaction().expect("tx");
+            tenancy::end_account_sessions(
+                &tx,
+                &outcome.org_id,
+                &outcome.account_id,
+                &rfc3339_utc(at(7)),
+            )
+            .expect("end");
+            tx.commit().expect("commit");
+        }
+        let gone = redeem_link(&mut connection, &link3, None, at(8));
+        assert!(matches!(gone, Err(AuthError::InviteNotFound)));
     }
 }

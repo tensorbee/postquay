@@ -1075,14 +1075,21 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             lines.push(line);
         }
         let targets = state.transfer_targets();
+        let omitted_eligible = state.coord.as_ref().map_or(0, |c| c.omitted.eligible);
         if let Some(target) = targets.get(state.transfer_target) {
+            let omitted_note = if omitted_eligible > 0 {
+                format!(" (+{omitted_eligible} omitted)")
+            } else {
+                String::new()
+            };
             lines.push(Line::from(vec![
                 "Target  ".fg(MUTED),
                 format!("@{} ({})", fit(&target.agent_name, 24), target.agent_id).fg(TEXT),
                 format!(
-                    "   {} of {} · T cycles",
+                    "   {} of {}{} · T cycles",
                     state.transfer_target + 1,
-                    targets.len()
+                    targets.len(),
+                    omitted_note
                 )
                 .fg(MUTED),
             ]));
@@ -1102,6 +1109,7 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(TEXT),
             ]));
+            let shown_items = preview.items.len().min(8);
             for item in preview.items.iter().take(8) {
                 lines.push(Line::from(vec![
                     "  ".fg(MUTED),
@@ -1114,6 +1122,16 @@ fn view_transfer(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     )
                     .fg(MUTED),
                 ]));
+            }
+            if preview.item_count > shown_items {
+                lines.push(Line::from(
+                    format!(
+                        "  +{} more of {} items",
+                        preview.item_count - shown_items,
+                        preview.item_count
+                    )
+                    .fg(MUTED),
+                ));
             }
             if !preview.unassigned.is_empty() {
                 lines.push(Line::from(
@@ -1235,6 +1253,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                     GOLD
                 }),
         ]));
+        let shown_items = preview.items.len().min(8);
         for item in preview.items.iter().take(8) {
             lines.push(Line::from(vec![
                 "  ".fg(MUTED),
@@ -1246,6 +1265,16 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 )
                 .fg(MUTED),
             ]));
+        }
+        if preview.item_count > shown_items {
+            lines.push(Line::from(
+                format!(
+                    "  +{} more of {} items",
+                    preview.item_count - shown_items,
+                    preview.item_count
+                )
+                .fg(MUTED),
+            ));
         }
         lines.push(Line::from(vec![
             "Coordinator  ".fg(MUTED),
@@ -1277,7 +1306,14 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             ));
         }
     } else if loaded {
-        lines.push(Line::from("Who takes over your work".fg(MUTED)));
+        let targets = state.transfer_targets();
+        let omitted_eligible = state.coord.as_ref().map_or(0, |c| c.omitted.eligible);
+        let window = list_window(state.selection.saturating_sub(1), targets.len(), 12);
+        lines.push(list_heading(
+            "Who takes over your work",
+            &window,
+            targets.len() + omitted_eligible,
+        ));
         let nobody = state.selection == 0;
         let mut line = Line::from(vec![
             tag(if nobody { "› " } else { "  " }, MINT),
@@ -1287,8 +1323,7 @@ fn view_departure(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
             line = line.bg(ACTIVE);
         }
         lines.push(line);
-        let targets = state.transfer_targets();
-        for index in list_window(state.selection.saturating_sub(1), targets.len(), 12) {
+        for index in window {
             let member = &targets[index];
             let active = index + 1 == state.selection;
             let mut line = Line::from(vec![
@@ -2927,6 +2962,9 @@ fn live_messages(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let paragraph = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false });
+    // `ratatui-widgets 0.3.2` `Paragraph::line_count(width)` passes `width`
+    // directly to `WordWrapper` (only adding `Block::vertical_space()`), so
+    // `inner_width` is the exact wrapping width used during render.
     let rows = paragraph.line_count(inner_width);
     let max_scroll = rows.saturating_sub(area.height as usize);
     state.message_rows.set(max_scroll);

@@ -1,0 +1,222 @@
+{
+  "summary": "Independent specialist audit (pass 7-web-tui, cycle 35) of the Postquay web app (web/src, web/dist), its server routes (src/server/web), the terminal interface (src/tui.rs, src/ui.rs), and the guides (docs/guide). Most earlier fixes in this area (WT-01 through WT-13, WT33-01, WT34-02, WT34-03, WT34-04, TESTA34-01, PQ-074) are verified in the current code. Four genuine defects remain: two P3 (disabled members in the People menu still expose link/reset actions that fail with an error telling the active administrator their own access is turned off; and WT34-01 is incomplete in the TUI Departure and Transfer views) and two P4 (double-subtracted card padding in live_messages line_count inflating max scroll; and missing unencrypted-connection warning in the Settings password dialog). No P0/P1/P2 defects or release blockers were found in this area.",
+  "findings": [
+    {
+      "id": "WT35-01",
+      "title": "People admin menu offers join/reset links for disabled accounts and misleads the active admin with 'Your access is turned off'",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "UI/UX & Error Handling",
+      "location": "web/src/pages/people.tsx:112-120, 61-76, 103; web/src/lib/api.ts:29; src/server/people.rs:433, 472-490",
+      "evidence": "In web/src/pages/people.tsx:112-120, the per-person Change menu renders 'Make a new join link' whenever `person.workload || !(person.has_computer || person.can_sign_in)` and 'Reset sign-in' whenever `person.workload || person.can_sign_in`, without checking `person.state === 'active'`. Clicking either sends `POST /web/api/people/{account_id}/link` (src/server/web/api.rs:943-956), where `people::create_invite` (src/server/people.rs:433) calls `require_active` (src/server/people.rs:487) and unconditionally returns `Err(AuthError::AccountDisabled)` (HTTP 403, code `account_disabled`). In web/src/lib/api.ts:29, `MESSAGES.account_disabled` maps this code to `'Your access is turned off. Ask an administrator.'`. Because no dialog was opened, `useAction` stores the message in `error` (not `late`), and `<Problem>` at people.tsx:103 renders it directly to the active administrator without naming the target.",
+      "reproduction": "1. Sign in to the web app as an active administrator.\n2. Open People (/people), open the Change menu for another member who has set a password/passkey (or has not joined yet), and click 'Turn off'.\n3. Open the Change menu for that same disabled member: 'Reset sign-in' (and/or 'Make a new join link') is still listed.\n4. Click 'Reset sign-in' (confirming your password if recent sign-in expired).\n5. Observe HTTP 403 `account_disabled` and the page alert reading: 'Your access is turned off. Ask an administrator.'",
+      "root_cause": "The People page menu gates link creation only on `workload`, `has_computer`, and `can_sign_in` rather than also requiring `person.state === 'active'` (unlike `Keys` in web/src/pages/computers.tsx:185). In addition, `MESSAGES.account_disabled` assumes the error always refers to the caller's own account rather than a disabled target of an admin operation.",
+      "impact": "An active administrator is offered menu actions that the server unconditionally refuses, may be forced through a recent-sign-in re-authentication prompt first, and is then shown a confusing error asserting that their own access is turned off and telling them to ask an administrator.",
+      "recommendation": "Gate both 'Make a new join link' and 'Reset sign-in' menu items in web/src/pages/people.tsx on `person.state === 'active'` (since turning a member back on is already in the same menu). Optionally, when `POST /people/{id}/link` fails with `account_disabled` (e.g. if another admin disabled the target concurrently), override the error text in `People` to say that this person is turned off and must be turned on first.",
+      "tradeoffs": "Hiding link/reset items for disabled people matches server policy and removes dead actions; if an admin wants to reset sign-in for a disabled person, they turn them on first or the race-condition message explains why.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Add a test in web/src/pages/pages.test.tsx verifying that a disabled member's Change menu omits 'Make a new join link' and 'Reset sign-in' (while retaining 'Turn on' and 'Remove'), and that a concurrent `account_disabled` refusal from `POST /people/{id}/link` displays a target-specific message rather than 'Your access is turned off'."
+    },
+    {
+      "id": "WT35-02",
+      "title": "Incomplete WT34-01 fix: TUI Departure and Transfer views still hide omitted eligible members and truncated preview items",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "TUI / Incomplete Fix (WT34-01)",
+      "location": "src/ui.rs:1077-1089, 1106-1122, 1138-1146, 1277-1305; src/tui.rs:1079; src/server/coordination.rs:1996-2002",
+      "evidence": "WT34-01 added `OmittedView` and `list_heading` to `view_coordinator`, `view_handover`, and `view_transfer`'s item list, but left three partial lists unmarked:\n1. In `view_departure` (src/ui.rs:1277-1305), the successor picker prints `'Who takes over your work'`, `'No successor'`, and `for index in list_window(state.selection.saturating_sub(1), targets.len(), 12)` without `list_heading` and without adding `coord.omitted.eligible`. When `targets.len() > 12` or `coord.omitted.eligible > 0`, only 12 rows appear with no count or omission indicator.\n2. In `view_transfer` (src/ui.rs:1077-1089 and 1138-1146), the target line (`'{} of {} · T cycles'`) and frame title (`'T · TRANSFER to @{} ({} of {})'`) display `targets.len()` and never mention `coord.omitted.eligible` when the server omitted eligible members (`src/server/coordination.rs:1996-2002`).\n3. In `view_transfer` (src/ui.rs:1106-1122), the preview renders `for item in preview.items.iter().take(8)` without printing `preview.item_count` or a '+N more' line when more than 8 items are in the preview.",
+      "reproduction": "1. Load a coordination snapshot in the TUI with >12 eligible members (or `omitted.eligible_members > 0`) and open `V` (Departure): observe 'Who takes over your work' lists at most 12 targets with no range or omitted count.\n2. Open `T` (Transfer) on the same channel: observe the target counter shows `1 of N` based only on the received slice, with no indication of `omitted.eligible_members`.\n3. Preview a transfer with >8 items in `preview.items` (or `preview.item_count > 8`): observe `view_transfer` displays only 8 items with no total count or '+N more' line.",
+      "root_cause": "The WT34-01 fix updated `view_coordinator`, `view_handover`, and the transferable-items list in `view_transfer`, but missed the successor list in `view_departure`, the target counter in `view_transfer`, and the `.take(8)` preview item slice in `view_transfer`.",
+      "impact": "Operators choosing a departure successor or transfer target in larger channels can believe no other eligible agents exist or see an incomplete transfer preview without knowing items or candidates were left out.",
+      "recommendation": "Use `list_heading` (with `targets.len() + coord.omitted.eligible`) for the successor list in `view_departure`; note omitted eligible members in `view_transfer`'s target line when `coord.omitted.eligible > 0`; and show `preview.item_count` (or a `'+N more'` line when `preview.item_count > 8`) in `view_transfer`'s preview block (and `'+N more'` in `view_departure` when `preview.item_count > preview.items.len().min(8)`).",
+      "tradeoffs": "Adds at most one short heading/count suffix per affected section with negligible layout cost.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Extend `a_shortened_list_says_so` in src/tui.rs to assert that `LiveView::Departure` displays the visible range including `omitted.eligible_members`, `LiveView::Transfer` notes omitted targets when `omitted.eligible_members > 0`, and a transfer preview with >8 items states how many items were not shown."
+    },
+    {
+      "id": "WT35-03",
+      "title": "TUI message pane double-subtracts border and padding width in Paragraph::line_count, over-counting scroll range",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "TUI / Scrolling",
+      "location": "src/ui.rs:2926-2935",
+      "evidence": "In `live_messages` (src/ui.rs:2926-2935):\n`let block = card(title, MUTED);`\n`let inner_width = block.inner(area).width.max(1);`\n`let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });`\n`let rows = paragraph.line_count(inner_width);`\n`let max_scroll = rows.saturating_sub(area.height as usize);`\nBecause `card(...)` (src/ui.rs:95-103) adds `Borders::ALL` and `Padding::horizontal(1)` (4 horizontal columns), `inner_width` is `area.width - 4`. However, `ratatui` 0.30's `Paragraph::line_count(width)` takes the widget's outer width and applies `self.block.inner(...)` internally, subtracting those 4 columns a second time so lines are measured as wrapping at `area.width - 8`. Every other scrolling helper in src/ui.rs (`draw_scrolled_popup:413-416`, `view_card:682-688`, `draw_scrolled_view:1653-1657`, `live_detail:2636-2639`) calls `.line_count(inside.width)` on a `Paragraph` without `.block(block)`.",
+      "reproduction": "1. Open `postquay tui` at 86x24 (right pane width 49, inner width 45) on a thread with several message lines of 42-45 characters each.\n2. Press `End` (or `PgDn` repeatedly) to scroll to the end of the messages.\n3. Observe `state.message_rows` is inflated because each 42-45 character line was counted as 2 wrapped rows at width 41 instead of 1 row at width 45, scrolling past the last message into blank rows.",
+      "root_cause": "Passing `inner_width` to `Paragraph::line_count` after attaching `.block(block)` causes Ratatui to subtract block borders and horizontal padding twice.",
+      "impact": "`End` and `PgDn` in the TUI message pane can scroll past the bottom of a conversation into empty rows, most noticeably in narrow terminals or two-pane mode at 86x24.",
+      "recommendation": "Pass `area.width` to `paragraph.line_count(area.width)` (or measure `Paragraph::new(lines).wrap(Wrap { trim: false }).line_count(inner_width)` before `.block(block)` and subtract `block.inner(area).height as usize`, matching `draw_scrolled_view`).",
+      "tradeoffs": "None; aligns `live_messages` with the rest of `src/ui.rs`.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Add a unit test in src/tui.rs that renders a thread with lines of length `inner_width` (between `area.width - 7` and `area.width - 4`) at 86x24 and asserts `state.message_rows.get()` equals the exact rendered overflow (0 when all lines fit)."
+    },
+    {
+      "id": "WT35-04",
+      "title": "Settings Change/Set password dialog omits the unencrypted-connection warning shown on all other password forms",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "category": "Web Security UX",
+      "location": "web/src/pages/settings.tsx:250-277; web/src/components/password.tsx:66-74, 106; docs/hld/17-keys-and-web-app.md:101",
+      "evidence": "docs/hld/17-keys-and-web-app.md:101 states 'The page warns when the connection is not encrypted.' `NotPrivate` (web/src/components/password.tsx:66-74) implements this warning when `!window.isSecureContext` and is rendered by `PasswordForm` (password.tsx:106, used in Join, Approve, and `useRecentSignIn`) and `SignIn` (welcome.tsx:388). `PasswordSection` in web/src/pages/settings.tsx:250-277 builds its own `<form>` with `<PasswordField kind=\"current\">` and `<PasswordField kind=\"new\">` inside a `<Dialog>` and does not render `<NotPrivate />`.",
+      "reproduction": "1. Open the web app over an unencrypted non-localhost `http://` address (where `window.isSecureContext === false`, e.g. `http://192.0.2.10:8787`).\n2. Sign in and navigate to Settings (/settings).\n3. Click 'Change password' (or 'Set a password').\n4. Observe the dialog prompts for the current and new passwords without rendering the `<NotPrivate />` unencrypted-connection warning.",
+      "root_cause": "`PasswordSection` uses `PasswordField` directly instead of `PasswordForm` (because it collects both current and new passwords) and omitted `<NotPrivate />`.",
+      "impact": "Users changing or setting a password over an unencrypted network connection do not receive the documented warning in Settings before transmitting both their current and new passwords in cleartext.",
+      "recommendation": "Import and render `<NotPrivate />` inside the `<form>` in `PasswordSection` (web/src/pages/settings.tsx:250-277), just before `<Problem>{error}</Problem>`.",
+      "tradeoffs": "None; on HTTPS and `localhost` (`window.isSecureContext === true`), `NotPrivate` returns `null` and adds no visual clutter.",
+      "effort": "small",
+      "regression_risk": "low",
+      "verification": "Add a unit test in web/src/pages/pages.test.tsx stubbing `window.isSecureContext` to `false`, opening the Change password dialog in `Settings`, and asserting the unencrypted-address warning is rendered."
+    }
+  ],
+  "strengths": [
+    "Strong browser session isolation: HttpOnly SameSite=Strict cookies with __Host- prefix over HTTPS, per-tab CSRF token pinning in web/src/lib/session.ts preventing cross-tab identity confusion, Origin verification on all non-GET /web/api routes, and strict CSP with per-request nonces and zero unsafe HTML/Markdown rendering.",
+    "Careful password and passkey security: Argon2id (19 MiB, 2 passes) bounded by a 2-permit semaphore that survives client disconnects, per-IP and per-person rate limiting with constant-behavior dummy verification for unknown names, WebAuthn origin/RP-ID/UV/sign-count checks, and 10-minute recent-sign-in enforcement for credential/privilege grants.",
+    "Robust web Channels synchronization: coalesced SSE catch-up, retention_revision consistency checks across paginated reads, on-demand thread-start fetching for long-lived threads, visibilitychange SSE teardown, and immediate removal of content when access is withdrawn.",
+    "Thoughtful web accessibility: Radix Dialog focus restoration fallback when triggering controls disappear or disable, keyboard focus management on narrow-screen channel/thread transitions, skip/heading structure across empty/error/normal states, and automated axe-core checks in vitest.",
+    "Comprehensive TUI safety model: strict mutation gating on connection/overflow/terminal-size/pending/reconcile state, immutable channel-ID pinning across refreshes, explicit typed confirmation phrases for destructive operations, masked invitation entry, plain-ASCII chrome mapping covering all non-ASCII UI glyphs, and deterministic PTY/snapshot test suites.",
+    "Automated guide-to-CLI drift verification in tests/guide.rs checking every copyable command and flag in docs/guide/index.html and docs/guide/operator-reference.html against `postquay --help`."
+  ],
+  "coverage": [
+    {
+      "module": "web/src/",
+      "depth": "full",
+      "note": "Read all production and test TypeScript/TSX/CSS files, index.html, package.json, vite.config.ts, and inspected web/dist/index.html and asset listing."
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Read mod.rs, api.rs, sessions.rs, passwords.rs, and passkeys.rs in full, plus relevant callers/helpers in src/server/mod.rs, src/server/people.rs, src/server/routes/uploads.rs, and src/server/coordination.rs."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3,375 lines covering live and demo rendering, overlays, popups, ASCII plain-mode mapping, and scrolling helpers."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read production state machine, views, forms, mutation gates, worker threads, action execution, and event loop (lines 600-1310, 2100-2260, 2895-7395) plus targeted regression tests (lines 8515-8620, 9975-10100)."
+    },
+    {
+      "module": "docs/guide/",
+      "depth": "partial",
+      "note": "Read tests/guide.rs in full, outlined all headings in index.html and operator-reference.html, and checked the web app, team setup, and TUI sections against the implementation."
+    },
+    {
+      "module": "WT-01",
+      "depth": "full",
+      "note": "Verified fixed: HistoryApply and WakeDisable are in OperatorAction::is_mutation() (src/tui.rs:647-668), UpdateApply/RollbackApply are gated by update_block() in block_for() (src/tui.rs:3380-3386), and every_change_waits_for_a_settled_view (src/tui.rs:8517) exercises offline, ready, and reconcile_required states."
+    },
+    {
+      "module": "WT-02",
+      "depth": "full",
+      "note": "Verified fixed: AuthRuntime::public_origin() (src/server/mod.rs:119) falls back to DB-saved people::public_origin, used by /web/api/state (src/server/web/api.rs:254) and require_origin (src/server/web/mod.rs:265); tested by the_web_app_knows_an_address_that_was_set_later (tests/web.rs:1018)."
+    },
+    {
+      "module": "WT-03",
+      "depth": "full",
+      "note": "Verified fixed: channel_action() and open_bind_form() (src/tui.rs:3465-3504) propagate selected channel's profile to StartChannel, StopChannel, and Bind; tested by channel_actions_name_the_profile_of_the_selected_channel (src/tui.rs:8546)."
+    },
+    {
+      "module": "WT-04",
+      "depth": "full",
+      "note": "Verified fixed: open_view(LiveView::Departure) submits CoordinationRead (src/tui.rs:4714-4739), selected_successor() indexes transfer_targets() after 'No successor' (src/tui.rs:5152-5166), and tests/tui_coordination.rs:1030-1041 covers choosing a successor and previewing."
+    },
+    {
+      "module": "WT-05",
+      "depth": "full",
+      "note": "Verified fixed: /web/api/channels/{id}/messages supports thread_id (src/server/web/api.rs:1318-1340, tests/web.rs:975), web/src/pages/channels.tsx fetches missing thread starts via threadsWithoutStart and only catches up on matching channel hints."
+    },
+    {
+      "module": "WT-06",
+      "depth": "full",
+      "note": "Verified fixed: /web/api/live uses pooled readers via runtime.read(), caps streams per account via state.stream().open(), and caches hidden channels with REAUTH_INTERVAL (src/server/web/api.rs:1460-1565)."
+    },
+    {
+      "module": "WT-07",
+      "depth": "full",
+      "note": "Verified fixed: LiveState::handle_key intercepts all keys while show_roster is true (src/tui.rs:6557-6567); tested by the_open_roster_takes_every_key (src/tui.rs:8564)."
+    },
+    {
+      "module": "WT-08",
+      "depth": "full",
+      "note": "Verified fixed: live_sidebar computes first = (selected_row + 2).saturating_sub(visible).min(selected_row) (src/ui.rs:2607-2609), keeping both lines of the selected channel on screen."
+    },
+    {
+      "module": "WT-09",
+      "depth": "full",
+      "note": "Verified fixed: draw_coord_form delegates to draw_popup which computes wrapped height via line_count(inside.width) + frame (src/ui.rs:400-430, 2453); tested by a_confirmation_shows_its_phrase_error_and_keys (src/tui.rs:8579)."
+    },
+    {
+      "module": "WT-10",
+      "depth": "full",
+      "note": "Verified fixed: bad setup code returns to step -1 keeping form answers (web/src/pages/welcome.tsx:94-101), and useAction().clear() isolates per-dialog and late errors in People/Computers/Settings (tested in web/src/pages/pages.test.tsx)."
+    },
+    {
+      "module": "WT-11",
+      "depth": "full",
+      "note": "Verified fixed: useLive starts in 'Connecting' until EventSource.onopen (web/src/lib/live.ts:10-25), Channels renders an <h1> in error/empty/withdrawn/normal states (web/src/pages/channels.tsx:238, 250, 263, 336), and Dialog omits aria-describedby when no description is passed (web/src/components/ui/dialog.tsx:55)."
+    },
+    {
+      "module": "WT-12",
+      "depth": "full",
+      "note": "Verified fixed: download_attachment sets X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment with bidi control stripping and RFC 5987 encoding (src/server/routes/uploads.rs:621-660)."
+    },
+    {
+      "module": "WT-13",
+      "depth": "full",
+      "note": "Verified fixed: History view_keys explains F local apply and T server trim (src/ui.rs:607-610), and Enter switches to Pane::Detail in Channels (src/tui.rs:6575-6578)."
+    },
+    {
+      "module": "WT33-01",
+      "depth": "full",
+      "note": "Verified fixed: Join classifies account_disabled under refused without 'Try again' (web/src/pages/welcome.tsx:184-187), mapped to 'Your access is turned off. Ask an administrator.' (web/src/lib/api.ts:29), with regression assertion in web/src/pages/pages.test.tsx:177-180."
+    },
+    {
+      "module": "WT34-01",
+      "depth": "full",
+      "note": "Incomplete fix (reported as WT35-02): view_coordinator, view_handover, and view_transfer's item list now display omitted/truncated counts (tested by a_shortened_list_says_so at src/tui.rs:10026), but view_departure's successor list and view_transfer's target counter and preview item slice still omit counts."
+    },
+    {
+      "module": "WT34-02",
+      "depth": "full",
+      "note": "Verified fixed: view_join shows 'Looking up the invitation…' while pending_join is set (src/ui.rs:1185), and transfer_preview/preview_leave set coord_loading and clear it on apply_action and action_refused (src/tui.rs:3953, 4401, 5672, 5729); tested by a_lookup_that_takes_time_is_seen (src/tui.rs:9994)."
+    },
+    {
+      "module": "WT34-03",
+      "depth": "full",
+      "note": "Verified fixed: view_updates renders 'Reading local update state…' only while update_loading is true and 'No update state read yet · R reads it.' otherwise (src/ui.rs:2046-2051); tested by a_lookup_that_takes_time_is_seen (src/tui.rs:10018-10023)."
+    },
+    {
+      "module": "WT34-04",
+      "depth": "full",
+      "note": "Verified fixed: ascii_cells maps '•' to '*' (src/ui.rs:61), static scan confirmed zero unmapped non-ASCII chrome glyphs in src/ui.rs and src/tui.rs production code, and tested by a_masked_invitation_is_ascii_in_plain_mode (src/tui.rs:9979)."
+    },
+    {
+      "module": "TESTA34-01",
+      "depth": "full",
+      "note": "Verified fixed: a_member_has_no_rights_of_an_administrator (tests/web.rs:561-630) tests all admin endpoints in src/server/web/api.rs (organisation rename, people add/link/patch/delete, keys create/delete, computers delete) and asserts HTTP 403 forbidden plus unchanged database state."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed: hanging_up_does_not_start_more_slow_work_than_allowed (src/server/web/passwords.rs:605-637) synchronizes via mpsc::channel rather than fixed wall-clock sleep."
+    }
+  ],
+  "checks_run": [
+    "Static code audit and cross-module execution-path tracing across web/src, src/server/web, src/tui.rs, src/ui.rs, src/server/people.rs, src/server/routes/uploads.rs, src/server/coordination.rs, docs/guide, and tests/web.rs, tests/tui_coordination.rs, tests/guide.rs",
+    "Read-only Python static scan verifying every non-ASCII chrome character literal in src/ui.rs and src/tui.rs production code is mapped by ascii_cells",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json"
+  ],
+  "limitations": [
+    "Per review rules, did not build or execute Postquay, cargo test, vitest, scripts/verify.py, a live browser, axe-core, or a live PTY terminal; dynamic test and visual/accessibility evidence is referenced only from review-context/evidence.md and direct inspection of the test source code.",
+    "Did not independently verify web/dist byte-for-byte reproducibility against web/src via vite build (prohibited by review rules; relied on review-context/evidence.md noting scripts/verify.py passed)."
+  ],
+  "release_blockers": []
+}

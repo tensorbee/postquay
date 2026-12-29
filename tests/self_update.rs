@@ -984,6 +984,7 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
     fs::write(&install, record.to_string()).expect("install record");
 
     let old = root.join("releases/0.1.0/postquay");
+    let started = Instant::now();
     let child = Command::new(&old)
         .args(["service", "start"])
         .env("POSTQUAY_HOME", state_dir(&directory))
@@ -1005,6 +1006,11 @@ fn a_start_that_finishes_an_update_runs_the_new_program() {
         assert!(Instant::now() < deadline, "the service never started");
         sleep(Duration::from_millis(25));
     }
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "service start recovery deadlocked on its own lock for {:?}",
+        started.elapsed()
+    );
     assert_eq!(current(), PathBuf::from("releases/0.1.1"));
     assert_eq!(read_json(&pending)["phase"].as_str(), Some("committed"));
     assert_eq!(read_json(&lifecycle)["paused"].as_bool(), Some(false));

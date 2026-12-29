@@ -390,7 +390,7 @@ fn run_daemon(
     // An interrupted hydration never claims `verified`: every `hydrating` row
     // returns to `remote` before any request is served, and unreferenced cache
     // temp files are removed. A retry starts a fresh temp file.
-    let _ = attachments::reconcile_hydrations(journal.connection());
+    at_start(attachments::reconcile_hydrations(journal.connection()))?;
     let _ = attachments::prepare_cache(&state);
     for path in attachments::cache_temp_files(&state).unwrap_or_default() {
         files.remove(&path);
@@ -475,13 +475,20 @@ fn run_daemon(
     };
     // Every running channel and every channel with pending rows owes a
     // tombstone probe before any replay on this start (F-042, S7-R8).
-    mark_purge_checks(&journal, &mut sync_runtime);
+    at_start(mark_purge_checks(&journal, &mut sync_runtime))?;
+    // Resume any multi-page snapshot rebuild that was stopped by a generation
+    // bump before the daemon restarted.
+    for channel_id in at_start(sync::snapshot_targets_in_progress(journal.connection()))? {
+        sync_runtime.continue_with(&channel_id);
+    }
     // Promote interrupted effect intents before any new claim can repeat the
     // external action. Leases that ran out long ago end here. The service loop
     // renews the others; a failed renewal marks one locally instead of reviving it.
-    let _ = crate::claims::mark_interrupted_uncertain(journal.connection());
+    at_start(crate::claims::mark_interrupted_uncertain(
+        journal.connection(),
+    ))?;
     let _ = crate::claims::end_lapsed(journal.connection(), SystemTime::now());
-    let _ = messages::doubt_queued(journal.connection());
+    at_start(messages::doubt_queued(journal.connection()))?;
     // Expire consented rows that passed their deadline before any replay, then
     // reconcile queued and uncertain rows once the ready line is out. This is
     // bounded per profile and never delays startup.
@@ -548,7 +555,7 @@ fn run_daemon(
     }
 
     // A trim that was cut off would keep its channel closed for an import.
-    let _ = retention::abandon_interrupted_trims(journal.connection());
+    at_start(retention::abandon_interrupted_trims(journal.connection()))?;
     // Run every due owner-approved local policy once at start (F-048). A
     // missed slot runs once and never once per slot.
     let _ = run_local_policy_due_at(&mut journal, &files, SystemTime::now(), &HashSet::new());
@@ -557,10 +564,15 @@ fn run_daemon(
     let _ = crate::wake::sweep(journal.connection());
     // F-055: a batch left `running` by a crash is abandoned before serving so a
     // resumed import skips the already-committed IDs and never duplicates one.
-    let _ = crate::legacy::import::abandon_running_batches(journal.connection(), None);
+    at_start(crate::legacy::import::abandon_running_batches(
+        journal.connection(),
+        None,
+    ))?;
     // F-056: keep the writer frozen for every cutover from its freeze on and the
     // attachment retired after activation, so a crash cannot resume publishing.
-    let _ = crate::legacy::cutover::reconcile_startup(journal.connection());
+    at_start(crate::legacy::cutover::reconcile_startup(
+        journal.connection(),
+    ))?;
     // One dedicated supervisor thread owns every fixed launcher spawn.
     let wake_supervisor = crate::wake::WakeSupervisor::start();
     // F-054: one supervisor thread owns every legacy share read and write. It
@@ -6453,20 +6465,25 @@ fn start_hydration(
             Err(error) => reply(error),
         };
     }
-    // A retry replaces the previous corrupt record. Only a corrupt row is
-    // cleaned here: a verified file is never removed because its state is not
-    // `corrupt`. Both a quarantined file and a changed file still inside the
-    // valid cache path are removed before the fresh download starts.
-    if row.state == attachments::VerificationState::Corrupt.as_str()
-        && let Some(previous) = row.cache_path.as_deref()
-        && Path::new(previous).starts_with(spool.state_dir().join(attachments::CACHE_DIR))
-    {
-        files.remove(Path::new(previous));
-    }
     let nonce = Uuid::new_v4().to_string();
     let temp = attachments::cache_temp_file(spool.state_dir(), &context.channel_id, &nonce);
     let final_path =
         attachments::cache_file(spool.state_dir(), &context.channel_id, message_id, file_id);
+    // A retry replaces the previous corrupt record. Only a corrupt row is
+    // cleaned here: a verified file is never removed because its state is not
+    // `corrupt`. If `previous == final_path`, remove it synchronously before
+    // submitting the download so an async `FilePool::remove` cannot race with
+    // `finalize_cache` on the same path.
+    if row.state == attachments::VerificationState::Corrupt.as_str()
+        && let Some(previous) = row.cache_path.as_deref()
+        && Path::new(previous).starts_with(spool.state_dir().join(attachments::CACHE_DIR))
+    {
+        if Path::new(previous) == final_path {
+            let _ = std::fs::remove_file(&final_path);
+        } else {
+            files.remove(Path::new(previous));
+        }
+    }
     let quarantine_path = attachments::quarantine_file(
         spool.state_dir(),
         &context.channel_id,
@@ -8679,7 +8696,7 @@ fn dispatch_async(
                 // uncertain rows after expiring overdue consented work. A
                 // tombstone probe precedes every replay (F-042, S7-R8).
                 let _ = messages::expire_queued(journal.connection());
-                mark_purge_checks(journal, sync_runtime);
+                mark_purge_checks(journal, sync_runtime)?;
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 sync_runtime.upload_retry_at.clear();
                 *sync_runtime
@@ -9718,28 +9735,9 @@ fn apply_legacy_events(
                 )
             }),
             // The channel may have been stopped or moved since, here and below.
-            Event::Frozen {
-                channel_id,
-                reason,
-                code,
-            } => write_legacy(
-                journal,
-                "UPDATE legacy_attachments
-                 SET state = 'frozen', freeze_reason = ?2, last_error = ?3,
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE channel_id = ?1 AND state IN ('running', 'frozen')
-                   AND freeze_reason IS NOT 'cutover'",
-                rusqlite::params![channel_id, reason, code],
-            ),
-            Event::Resumed { channel_id } => write_legacy(
-                journal,
-                "UPDATE legacy_attachments
-                 SET state = 'running', freeze_reason = NULL, last_error = NULL,
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE channel_id = ?1 AND state = 'frozen'
-                   AND freeze_reason IS NOT 'cutover'",
-                rusqlite::params![channel_id],
-            ),
+            Event::Frozen { .. } | Event::Resumed { .. } => {
+                apply_legacy_state_event(journal, &event)
+            }
             // The next one says the same, and what was read is looked at below.
             Event::Scanned { .. } | Event::Ingested { .. } => Ok(()),
         };
@@ -9836,6 +9834,42 @@ fn apply_legacy_events(
         }
     }
     legacy.keep(unwritten);
+}
+
+fn apply_legacy_state_event(
+    journal: &Journal,
+    event: &crate::legacy::adapter::Event,
+) -> Result<(), ErrorBody> {
+    use crate::legacy::adapter::Event;
+    match event {
+        Event::Frozen {
+            channel_id,
+            reason,
+            code,
+        } => write_legacy(
+            journal,
+            "UPDATE legacy_attachments
+             SET state = 'frozen', freeze_reason = ?2, last_error = ?3,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1
+               AND (SELECT desired_state FROM channels WHERE channel_id = ?1) = 'running'
+               AND state <> 'retired'
+               AND freeze_reason IS NOT 'cutover'",
+            rusqlite::params![channel_id, reason, code],
+        ),
+        Event::Resumed { channel_id } => write_legacy(
+            journal,
+            "UPDATE legacy_attachments
+             SET state = 'running', freeze_reason = NULL, last_error = NULL,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE channel_id = ?1
+               AND (SELECT desired_state FROM channels WHERE channel_id = ?1) = 'running'
+               AND state <> 'retired'
+               AND freeze_reason IS NOT 'cutover'",
+            rusqlite::params![channel_id],
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn write_legacy(
@@ -17333,7 +17367,10 @@ fn resolve_deferred(
                         remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                     )
                 }
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
+                WorkerOutcome::Panicked => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(&source.operation_id),
+                ),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17429,11 +17466,16 @@ fn resolve_deferred(
                         }),
                     )
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17481,11 +17523,16 @@ fn resolve_deferred(
                         ),
                     )
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17561,16 +17608,23 @@ fn resolve_deferred(
                         ),
                     )
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::EffectRecord {
-            effect_id, first, ..
+            effect_id,
+            first,
+            operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -17626,18 +17680,23 @@ fn resolve_deferred(
                         ),
                     )
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
         DeferredKind::EffectResolve {
             effect_id,
             resolution: wanted,
-            ..
+            operation_id,
         } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
@@ -17724,11 +17783,16 @@ fn resolve_deferred(
                         ),
                     )
                 }
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17817,15 +17881,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17931,15 +17996,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18165,15 +18231,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18205,15 +18272,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18249,15 +18317,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18369,15 +18438,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18411,15 +18481,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Lifecycle),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18569,15 +18640,16 @@ fn resolve_deferred(
                     coordination.note_transition(&channel_id, &operation_id, &action, &body);
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18643,15 +18715,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -18685,15 +18758,16 @@ fn resolve_deferred(
                     }
                     success(request_id, body)
                 }
-                WorkerOutcome::Failed(WorkerFailure::Uncertain) => failure(
-                    request_id,
-                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
-                ),
+                WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked => {
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
+                }
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -19200,7 +19274,7 @@ fn reopen_profile(
     sync_runtime.clear_stream_paused(profile_id);
     workers.ensure(WorkerIdentity::from_row(&row), None);
     let _ = messages::expire_queued(journal.connection());
-    mark_purge_checks(journal, sync_runtime);
+    mark_purge_checks(journal, sync_runtime)?;
     sync_runtime.reconcile_due.insert(profile_id.to_owned());
     sync_runtime.upload_retry_at.clear();
     Ok(())
@@ -19333,7 +19407,7 @@ fn set_profile_connected(
         // consented rows whose deadline passed while the profile was away. A
         // tombstone probe precedes every replay (F-042, S7-R8).
         let _ = messages::expire_queued(journal.connection());
-        mark_purge_checks(journal, sync_runtime);
+        mark_purge_checks(journal, sync_runtime)?;
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
         sync_runtime.upload_retry_at.clear();
     }
@@ -21146,7 +21220,7 @@ fn follow_up_sync(
             // capped backoff instead of spinning.
             continue;
         }
-        let target = sync::target(journal.connection(), &channel_id);
+        let target = sync::follow_up_target(journal.connection(), &channel_id);
         if let Ok(Some(target)) = &target
             && !room.has(&target.profile_id)
         {
@@ -21322,19 +21396,16 @@ fn prepare_queue_entries(
 /// Mark every running channel and every channel with pending rows as owing a
 /// purge tombstone probe. Called at start, reconnect and re-login (S7-R8). The
 /// same channels owe the retirement feed before replay (F-047).
-fn mark_purge_checks(journal: &Journal, sync_runtime: &mut SyncRuntime) {
-    if let Ok(targets) = sync::running_targets(journal.connection()) {
-        for target in targets {
-            sync_runtime.require_purge_check(&target.channel_id);
-            sync_runtime.require_retirement_check(&target.channel_id);
-        }
+fn mark_purge_checks(journal: &Journal, sync_runtime: &mut SyncRuntime) -> Result<(), ErrorBody> {
+    for target in sync::running_targets(journal.connection())? {
+        sync_runtime.require_purge_check(&target.channel_id);
+        sync_runtime.require_retirement_check(&target.channel_id);
     }
-    if let Ok(channels) = messages::channels_with_pending(journal.connection()) {
-        for channel_id in channels {
-            sync_runtime.require_purge_check(&channel_id);
-            sync_runtime.require_retirement_check(&channel_id);
-        }
+    for channel_id in messages::channels_with_pending(journal.connection())? {
+        sync_runtime.require_purge_check(&channel_id);
+        sync_runtime.require_retirement_check(&channel_id);
     }
+    Ok(())
 }
 
 /// Submit one purge tombstone probe per due channel. A probe is single-flight
@@ -21632,11 +21703,9 @@ fn background_queue_reconcile(
                 checked.push(entry);
             } else if !sync_runtime.purge_held(channel_id) {
                 // A held channel (membership_revoked) stays held until a new
-                // reconnect or re-login probes it again.
-                if !sync_runtime.purge_checked(channel_id) {
-                    sync_runtime.require_purge_check(channel_id);
-                }
-                sync_runtime.require_retirement_check(channel_id);
+                // reconnect or re-login probes it again. `want_replay` keeps
+                // existing backoffs and avoids re-queuing checks already in flight.
+                sync_runtime.want_replay(channel_id);
                 // Another channel of this profile may be ready now. This one
                 // brings the profile back once its own checks are done.
                 sync_runtime
@@ -21866,6 +21935,8 @@ fn barrier_body(reason: &str) -> ErrorBody {
         "membership_revoked" => ErrorBody::membership_revoked(),
         "profile_logged_out" => ErrorBody::profile_logged_out(),
         "stale_generation" => ErrorBody::stale_generation(),
+        "thread_retired" => ErrorBody::thread_retired(),
+        "channel_detached" => ErrorBody::channel_detached(),
         "invalid_parent" => ErrorBody::new(
             "invalid_parent",
             false,
@@ -36710,5 +36781,325 @@ mod tests {
             )
             .expect("audit");
         assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn barrier_body_preserves_thread_retired_and_channel_detached_codes() {
+        assert_eq!(barrier_body("thread_retired").code, "thread_retired");
+        assert_eq!(barrier_body("channel_detached").code, "channel_detached");
+    }
+
+    #[test]
+    fn background_queue_reconcile_preserves_purge_backoff_and_retirement_applied() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let grant = harness.sessions.authorize(&capability).expect("session");
+        let context = bindings::binding_context(harness.journal.connection(), &grant.binding_id)
+            .expect("context");
+        let profile_id = context.profile_id.clone().expect("profile");
+        let op = Uuid::new_v4().to_string();
+        let payload = json!({
+            "operation_id": op,
+            "to": "owner",
+            "kind": "question",
+            "subject": "queued",
+            "body": "queued",
+            "allow_queue": true,
+        });
+        messages::send_remote(
+            harness.journal.connection_mut(),
+            &context,
+            payload.as_object().unwrap(),
+        )
+        .unwrap();
+        let mut runtime = SyncRuntime::default();
+        runtime.mark_retirement_applied(&channel_id);
+        runtime.schedule_purge_retry(&channel_id, Duration::from_secs(30));
+        runtime.reconcile_due.insert(profile_id);
+        let jobs = background_queue_reconcile(
+            &mut harness.journal,
+            &harness.runtime,
+            &mut harness.workers,
+            &mut runtime,
+            Room::left(&[]),
+        );
+        assert!(jobs.is_empty());
+        assert!(
+            runtime.retirement_applied(&channel_id),
+            "reconcile must not wipe retirement_applied while waiting on purge check"
+        );
+        assert!(
+            !runtime.purge_retry_ready(&channel_id),
+            "reconcile must preserve the 30s purge retry backoff"
+        );
+    }
+
+    #[test]
+    fn mark_purge_checks_reports_unreadable_tables() {
+        let journal = Journal::open_in_memory().unwrap();
+        journal
+            .connection()
+            .execute_batch("DROP TABLE outbox;")
+            .unwrap();
+        let mut runtime = SyncRuntime::default();
+        assert!(mark_purge_checks(&journal, &mut runtime).is_err());
+    }
+
+    #[test]
+    fn legacy_frozen_and_resumed_events_update_idle_row_on_running_channel() {
+        let mut harness = Harness::new();
+        let created =
+            bindings::create_channel(harness.journal.connection_mut(), "leg", "infra").unwrap();
+        let channel_id = created["channel_id"].as_str().unwrap().to_owned();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running' WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO legacy_attachments
+                 (channel_id, share_root, role, role_map_json, legacy_channel_id,
+                  protocol_version, poll_interval_ms, state, attached_at, updated_at)
+                 VALUES (?1, '/tmp/share', 'INFRA', '{}', '00000000-0000-4000-8000-0000000000aa',
+                         1, 1000, 'idle', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        apply_legacy_state_event(
+            &harness.journal,
+            &crate::legacy::adapter::Event::Frozen {
+                channel_id: channel_id.clone(),
+                reason: "missing_mount",
+                code: "legacy_share_unavailable",
+            },
+        )
+        .unwrap();
+        let state: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state FROM legacy_attachments WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "frozen");
+
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE legacy_attachments SET state = 'idle' WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        apply_legacy_state_event(
+            &harness.journal,
+            &crate::legacy::adapter::Event::Resumed {
+                channel_id: channel_id.clone(),
+            },
+        )
+        .unwrap();
+        let state: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT state FROM legacy_attachments WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "running");
+    }
+
+    #[test]
+    fn non_publish_mutations_return_uncertain_outcome_with_operation_id_on_worker_panic() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::new();
+        let _capability = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT profile_id FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let op = "00000000-0000-4000-8000-000000000077";
+        for kind in [
+            DeferredKind::Claim {
+                channel_id: channel_id.clone(),
+                message_id: "m1".into(),
+                operation_id: op.into(),
+                binding_id: "b1".into(),
+                agent_id: agent_id.clone(),
+                device_id: "d1".into(),
+                generation: 1,
+                issued_at_millis: 1,
+            },
+            DeferredKind::EffectRecord {
+                effect_id: "e1".into(),
+                first: true,
+                operation_id: op.into(),
+            },
+            DeferredKind::LifecycleAction {
+                profile: "eng".into(),
+                profile_id: profile_id.clone(),
+                channel_id: channel_id.clone(),
+                channel: "pilot".into(),
+                action: "archive".into(),
+                operation_id: op.into(),
+            },
+            DeferredKind::CoordinatorOverride {
+                profile: "eng".into(),
+                profile_id: profile_id.clone(),
+                channel_id: channel_id.clone(),
+                channel: "pilot".into(),
+                operation_id: op.into(),
+            },
+        ] {
+            let (_tx, rx) = mpsc::channel();
+            let deferred = DeferredRemote {
+                request_id: "req-1".into(),
+                kind,
+                replies: vec![PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: rx,
+                    report: Some(WorkerReport {
+                        outcome: WorkerOutcome::Panicked,
+                        status: WorkerStatus::Connected,
+                        last_sync: None,
+                    }),
+                }],
+            };
+            let reply = resolve_deferred(
+                deferred,
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            )
+            .to_json();
+            assert_eq!(
+                reply["error"]["code"].as_str(),
+                Some("uncertain_outcome"),
+                "{reply}"
+            );
+            assert_eq!(reply["error"]["operation_id"].as_str(), Some(op), "{reply}");
+        }
+    }
+
+    /// Retrying a corrupt attachment whose `cache_path` equals `final_path`
+    /// deletes the corrupt file synchronously before submitting the download so
+    /// an async `FilePool::remove` cannot race with `finalize_cache`.
+    #[test]
+    fn start_hydration_removes_corrupt_final_path_synchronously_before_download() {
+        struct RecordingOps {
+            removed: Arc<Mutex<Vec<PathBuf>>>,
+        }
+        impl FileOps for RecordingOps {
+            fn inspect(
+                &self,
+                root: &Path,
+                relative: &str,
+            ) -> Result<crate::file_io::SourceInfo, crate::file_io::FileFailure> {
+                RealFs.inspect(root, relative)
+            }
+            fn copy(
+                &self,
+                source: &Path,
+                temp: &Path,
+                final_path: &Path,
+                expected: &crate::file_io::SourceInfo,
+            ) -> Result<crate::file_io::CopyResult, crate::file_io::FileFailure> {
+                RealFs.copy(source, temp, final_path, expected)
+            }
+            fn remove(&self, path: &Path) {
+                self.removed.lock().unwrap().push(path.to_path_buf());
+                RealFs.remove(path);
+            }
+            fn list(&self, dir: &Path) -> Result<Vec<PathBuf>, crate::file_io::FileFailure> {
+                RealFs.list(dir)
+            }
+        }
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut harness = Harness::with_ops(Arc::new(RecordingOps {
+            removed: Arc::clone(&removed),
+        }));
+        let capability = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let message_id = "00000000-0000-4000-8000-000000000099";
+        let final_path =
+            attachments::cache_file(harness.spool_dir.state_dir(), &channel_id, message_id, 1);
+        std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        std::fs::write(&final_path, b"corrupt-bytes").unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO messages (channel_id, message_id, thread_id, parent_id,
+                    sender_agent_id, kind, subject, body, requires_response, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'status', '', 'synthetic', 0, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id, message_id, &agent_id],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO message_attachments (channel_id, message_id, attachment_index,
+                    origin, name, size_bytes, sha256, blob_id, verification_state, error, cache_path, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'doc.txt', 13, ?3, ?4, 'corrupt', 'checksum mismatch', ?5, '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    &channel_id,
+                    message_id,
+                    "a".repeat(64),
+                    Uuid::new_v4().to_string(),
+                    final_path.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+        let grant = harness.sessions.authorize(&capability).expect("session");
+        let context = bindings::binding_context(harness.journal.connection(), &grant.binding_id)
+            .expect("context");
+        let result = start_hydration(
+            &mut harness.journal,
+            &harness.sync_runtime,
+            &harness.runtime,
+            &mut harness.workers,
+            &harness.files,
+            &harness.spool_dir,
+            "req-1".into(),
+            context,
+            grant,
+            message_id,
+            1,
+        );
+        assert!(matches!(result, DispatchResult::DeferredHydration(_)));
+        assert!(
+            !final_path.exists(),
+            "corrupt file at final_path must be removed synchronously before DownloadAttachment"
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !removed.lock().unwrap().contains(&final_path),
+            "FilePool::remove must not be queued asynchronously for final_path"
+        );
     }
 }

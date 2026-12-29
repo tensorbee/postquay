@@ -974,7 +974,8 @@ pub fn set_observed_lifecycle(
     let updated = transaction
         .execute(
             "UPDATE channels
-             SET desired_state = 'stopped', observed_state = ?2,
+             SET desired_state = 'stopped',
+                 observed_state = CASE WHEN detached_at IS NOT NULL THEN 'detached' ELSE ?2 END,
                  generation = MAX(generation, ?3),
                  last_error = CASE WHEN 'membership_revoked' IN (observed_state, last_error)
                                    THEN 'membership_revoked' END,
@@ -2463,6 +2464,22 @@ mod tests {
                     .unwrap();
                 assert_eq!((shown.0.as_str(), shown.1.as_deref()), (state, expected));
             }
+        }
+        // A genuinely detached channel keeps observed_state = 'detached'.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'detached', detached_at = '2026-01-01T00:00:00Z'",
+                [],
+            )
+            .unwrap();
+        for state in ["archived", "stopped"] {
+            set_observed_lifecycle(journal.connection_mut(), &channel_id, state, 2).unwrap();
+            let observed: String = journal
+                .connection()
+                .query_row("SELECT observed_state FROM channels", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(observed, "detached", "{state}");
         }
     }
 

@@ -555,8 +555,9 @@ fn end_device_sessions(
     Ok(())
 }
 
-/// End every open agent session of one account in one organisation.
-fn end_account_sessions(
+/// End every open agent session, browser session, and pending web link of one
+/// account in one organisation.
+pub(crate) fn end_account_sessions(
     transaction: &rusqlite::Transaction<'_>,
     org_id: &str,
     account_id: &str,
@@ -577,6 +578,12 @@ fn end_account_sessions(
         &[org_id, account_id],
         now_text,
     )?;
+    transaction
+        .execute(
+            "DELETE FROM web_links WHERE org_id = ?1 AND account_id = ?2",
+            params![org_id, account_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
 

@@ -1,0 +1,387 @@
+{
+  "summary": "Independent static audit of all 42 scoped server, web, sync, backup, operational, exit, support, and frontend test files in /private/tmp/claude-501/s/619143845653/scratchpad/neon (pass 8b-tests-server, cycle 35). All earlier fixes in scope (PQ-074, PQ-090, TESTA31-01, TESTA32-01, TESTA32-02, TESTA33-01, TESTA34-01, TESTA34-02, TESTA34-03, SC33-001, WT33-01, C34-OPS-002) were verified in the current snapshot and found intact and capable of failing on regression. Overall test isolation, secret-leak checks, environment scrubbing, and protocol/security assertions are strong. Two minor actionable test defects remain: (1) tests/backup.rs::restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target reuses a backup set whose manifest was already deleted when testing a non-empty restore target, so the CLI integration suite never exercises backup_target_not_empty; and (2) web/src/pages/pages.test.tsx leaks mutable window.history/location.pathname and globalThis.PublicKeyCredential across tests without resetting them in beforeEach/afterEach, making later <App /> tests order-dependent. No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTA35-01",
+      "title": "CLI backup restore test never exercises backup_target_not_empty because it reuses a set with its manifest deleted",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/tests/backup.rs:707-767 (restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target); checked against src/backup.rs:1075-1105 (restore)",
+      "evidence": "In tests/backup.rs:707-767, restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target creates one backup set (line 710), corrupts a blob (lines 713-721), deletes set.join(\"manifest.json\") (line 742), and then attempts to test a non-empty restore target under the comment `// A non-empty target is refused and left untouched.` (lines 752-765) using the same mutated `set`. It asserts `envelope(&refused)[\"error\"][\"code\"].as_str() == Some(\"backup_set_incomplete\")` with message `\"the missing manifest is checked first\"` (lines 756-760). In src/backup.rs:1091-1104, `restore` executes `read_manifest(set_dir)?` (line 1091) and `verify_checksums(set_dir, &stored)?` (line 1101) before `prepare_restore_target(&target)?` (line 1104). No other test in tests/backup.rs asserts `backup_target_not_empty`.",
+      "reproduction": "Inspect tests/backup.rs:752-765 and trace `postquay backup restore` into src/backup.rs:1075-1105. Because `manifest.json` was removed on line 742, `read_manifest(set_dir)` returns `BackupError::set_incomplete()` immediately on line 1091; `prepare_restore_target(&target)` on line 1104 is unreachable during this test. Removing or breaking the `backup_target_not_empty` check in the CLI restore path would not cause tests/backup.rs to fail.",
+      "root_cause": "The three negative cases (corrupt blob, missing manifest, non-empty target) share a single mutable backup set directory in destructive order, placing the non-empty-target check after the set has already been corrupted and stripped of its manifest.",
+      "impact": "The end-to-end CLI integration suite in tests/backup.rs has zero coverage of the `backup_target_not_empty` error contract (exit code 2, JSON error code `backup_target_not_empty`, untouched target directory) even though the test name and comment claim to verify it. Only the internal library unit test in src/backup.rs:3523 exercises `target_not_empty`.",
+      "recommendation": "Move the non-empty-target check in `restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target` before corrupting the blob or deleting `manifest.json` (while `set` is intact), assert exit code 2, `error.code == \"backup_target_not_empty\"`, and `keep.txt` unchanged, and then remove `restored_data` before proceeding to the corrupt-blob and missing-manifest checks.",
+      "tradeoffs": "Minimal: reordering the three assertions within the existing test adds no new server startup or backup creation overhead and keeps the test runtime unchanged.",
+      "verification": "Run `cargo test --test backup restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target` and verify it passes, and confirm by temporarily inverting `prepare_restore_target` that the test now fails.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA35-02",
+      "title": "Vitest page tests leak window.history pathname and PublicKeyCredential global stub across tests",
+      "category": "testing",
+      "location": "/private/tmp/claude-501/s/619143845653/scratchpad/neon/web/src/pages/pages.test.tsx:62-82 (beforeEach/afterEach), 525-549, 612-676, 824-840, 948-1020; checked against web/src/lib/router.ts:16-22 (usePath)",
+      "evidence": "In web/src/pages/pages.test.tsx:62-82, `beforeEach` stubs `EventSource` and `fetch` and `afterEach(cleanup)` only unmounts React trees; neither resets `window.location.pathname` nor calls `vi.unstubAllGlobals()`. Specifically: (1) `a form is not kept for another person, whoever finds out first` (lines 525-549) calls `history.replaceState(null, '', '/settings')` on line 526 and never resets the URL back to `'/'`; (2) `an administrator is asked before giving up their own rights` (lines 612-647), `a person is removed only after the question` (lines 649-676), and `nothing of a person is left after a sign-out when the server does not answer` (lines 977-991) mutate `history` to `/people` or `/settings` and only restore `'/'` on their final line, so an early assertion failure leaks the URL into subsequent tests; (3) `a passkey may confirm it as well, where there is one` (lines 824-840) calls `vi.stubGlobal('PublicKeyCredential', class {})` on line 828 without restoring it. Meanwhile `<App />` routes directly from `usePath()` (`() => location.pathname` in web/src/lib/router.ts:16-22), and later tests at lines 948-962 (`a page that cannot learn whom it acts for...`) and 993-1020 (`each conversation and each page opens at its beginning`) render `<App />` assuming `location.pathname === '/'`.",
+      "reproduction": "Run only the test at line 525 followed by the test at line 993 (or run the file with test shuffling or when line 612 fails before line 646): line 526 leaves `location.pathname` at `'/settings'`, so line 993 renders `<Settings>` instead of `<Channels>` and fails to find `'second words'`. Similarly, any test running after line 828 observes `PublicKeyCredential` defined in jsdom even when testing non-passkey environments.",
+      "root_cause": "Shared jsdom globals (`window.history` / `location.pathname` and `globalThis.PublicKeyCredential`) are mutated inside individual test bodies instead of being reset unconditionally in `beforeEach`/`afterEach` (unlike web/src/lib/clipboard.test.ts:4, which properly calls `afterEach(() => vi.unstubAllGlobals())`).",
+      "impact": "Tests in web/src/pages/pages.test.tsx are order-dependent: filtered runs (`vitest -t`), test reordering, or a failure in an earlier routing test can cause unrelated `<App />` tests to fail with misleading routing errors, and passkey-absence assertions after line 828 execute against a leaked `PublicKeyCredential` global.",
+      "recommendation": "Call `history.replaceState(null, '', '/')` in `beforeEach` (or `afterEach`) and call `vi.unstubAllGlobals()` in `afterEach` alongside `cleanup()`, and remove the fragile trailing manual `history.pushState`/`history.replaceState` cleanup lines from individual tests.",
+      "tradeoffs": "None; centralizing global reset in `beforeEach`/`afterEach` simplifies the test file and guarantees test isolation regardless of execution order or early failures.",
+      "verification": "Run `npx vitest run src/pages/pages.test.tsx --sequence.shuffle` (and run filtered subsets such as tests at lines 525 and 993 together) and confirm all tests pass in any order.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong process and credential isolation across all Rust integration suites: tests/support/scratch.rs, tests/support/host.rs, tests/support/server.rs, and tests/exit_s*.rs isolate HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR, and TMPDIR under private 0700 temp directories and scrub credential environment variables rather than touching real host data.",
+    "Systematic secret-leak detection via tests/support/leak.rs (`no_secrets`, `stored`, `bytes`) checks stdout, stderr, journals, and server SQLite databases for bearer tokens, refresh tokens, invite codes, and passkey secrets across exit and operational drills.",
+    "Deterministic concurrency and failure injection harnesses: tests/support/proxy.rs (TCP drop/stall/corrupt proxy), tests/support/agent.rs (controlled fake coding agents), and the channel-synchronized slow-work test in src/server/web/passwords.rs (PQ-074) avoid brittle wall-clock sleeps.",
+    "Comprehensive authorization, tenancy, and lifecycle invariants in tests/web.rs, tests/server_tenancy.rs, tests/server_lifecycle.rs, tests/server_purge.rs, tests/server_trim.rs, tests/server_transfers.rs, and tests/server_account_leave.rs, including explicit verification of state non-mutation on 403/409 refusals and TOCTOU role-demotion checks between preview and execution.",
+    "Accessibility checks via axe-core are embedded directly into web/src/pages/pages.test.tsx alongside keyboard navigation, focus management, race-condition handling for stale async responses, and confirmation-dialog checks."
+  ],
+  "coverage": [
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed in src/server/web/passwords.rs:605-638: hanging_up_does_not_start_more_slow_work_than_allowed uses std::sync::mpsc channels to block and release worker slots deterministically instead of racing wall-clock CPU speed."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s11.rs:50-56, 336-381, 419-435: TempHome::drop, ServiceGuard::drop, and stop_service all call stop_any_service(&home) and wait for service_lock_free(&state_dir(home)) before temp directory removal."
+    },
+    {
+      "module": "TESTA31-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:570-611, 649-676: asserts DELETE /keys/k1, DELETE /computers/d1, and DELETE /people/a2 are absent before confirmation and present after confirmation."
+    },
+    {
+      "module": "TESTA32-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_purge.rs:703-729: legal_hold enabled after preview refuses purge with 409 legal_hold and leaves the channel archived."
+    },
+    {
+      "module": "TESTA32-02",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:612-647, 842-880: role-change PATCH request bodies are parsed and asserted to contain { role: 'member' } and { role: 'admin' }."
+    },
+    {
+      "module": "TESTA33-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/exit_s09.rs:775-780, 1825-1840: channel join stdout/stderr is appended to captured output and secret sweeps inspect requester_home/journal.sqlite, handler_home/journal.sqlite, and server.database() via support::leak::stored."
+    },
+    {
+      "module": "TESTA34-01",
+      "depth": "full",
+      "note": "Verified fixed in tests/web.rs:572-648 (cross-checked against all routes in src/server/web/api.rs): a_member_has_no_rights_of_an_administrator tests all 9 admin web mutation routes as a non-admin member (403 forbidden + unchanged DB rows) and verifies an admin cannot create a script key for another human."
+    },
+    {
+      "module": "TESTA34-02",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_purge.rs:739-838: verifies self-approval returns 403 forbidden with 0 rows, a manually inserted self-approval row still refuses purge with 409 second_approver, a demoted second approver refuses purge with 409 second_approver, and restoring admin role allows purge to succeed."
+    },
+    {
+      "module": "TESTA34-03",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_lifecycle.rs:1425-1466, tests/server_purge.rs:841-876, and tests/server_trim.rs:960-986: all three verify demotion between preview and execution returns 403 forbidden before mutating state on archive, restore, purge, purge/approve, trim, and cancel."
+    },
+    {
+      "module": "SC33-001",
+      "depth": "full",
+      "note": "Verified fixed in tests/server_messages.rs:375, 685: verifies invalid_parent includes reason: 'not_answerable' for an existing unanswerable parent and omits reason when the parent does not exist."
+    },
+    {
+      "module": "WT33-01",
+      "depth": "full",
+      "note": "Verified fixed in web/src/pages/pages.test.tsx:176-180: verifies account_disabled on POST /invite renders 'This link does not work' and 'Your access is turned off. Ask an administrator.'."
+    },
+    {
+      "module": "C34-OPS-002",
+      "depth": "full",
+      "note": "Verified fixed in tests/backup.rs:1077-1100: an_encrypted_set_round_trips_through_an_external_tool verifies wrong/missing identity fails with exit code 2, decryption_failed, retryable: false, and no target directory created."
+    },
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read in full (11 lines); re-exports support modules cleanly."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read in full (30 lines); private 0700 temp directories."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read in full (15 lines); explicit skip helper for unsupported environments."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read in full (14 lines); secret-leak scanning helpers for text, bytes, and SQLite files."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read in full (54 lines); PTY helper for interactive terminal tests."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read in full (220 lines); fake coding-agent fixture with isolated env and script hooks."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read in full (191 lines); isolated local host/daemon harness scrubbing host env."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read in full (443 lines); deterministic TCP fault-injection proxy for reconnect, drop, and truncation drills."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read in full (480 lines); ephemeral localhost TestServer harness with isolated config, DB, and clean shutdown."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read in full (1383 lines); found TESTA35-01 in restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target; verified C34-OPS-002."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read in full (1061 lines); end-to-end Sprint 7 exit verification, lease/backup/trim/purge and leak checks."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read in full (1209 lines); end-to-end Sprint 8 exit verification, server streams, reconnect, and multi-agent flows."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read in full (1871 lines); end-to-end Sprint 9 exit verification; verified TESTA33-01."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read in full (528 lines); end-to-end Sprint 10 exit verification for web app and browser auth flows."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read in full (712 lines); end-to-end Sprint 11 self-update/uninstall/service-restart exit tests; verified PQ-090."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read in full (1329 lines); fault injection, recovery, backup/restore, and crash-point operational drills."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read in full (905 lines); server bootstrap, config, health, TLS/proxy, and auth baseline tests."
+    },
+    {
+      "module": "tests/server_account_leave.rs",
+      "depth": "full",
+      "note": "Read in full (968 lines); account departure, revocation, and sole-admin/last-member guards."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read in full (1035 lines); message claim, lease expiry, handoff, and conflict semantics."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read in full (1126 lines); coordination threads, answers, and multi-agent routing."
+    },
+    {
+      "module": "tests/server_deletions.rs",
+      "depth": "full",
+      "note": "Read in full (736 lines); independent deletion log export, verification, and replay protection."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read in full (1617 lines); channel leave, member removal, and re-join boundaries."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full (1812 lines); archive/restore preview, approval, and TOCTOU demotion checks (verified TESTA34-03)."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read in full (972 lines); invitations, device enrollment, role changes, and disable/revoke flows."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read in full (1690 lines); send, reply, parent validation, idempotency, pagination, and ordering (verified SC33-001)."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read in full (2093 lines); purge preview, dual-approval, legal hold, and demotion guards (verified TESTA32-01, TESTA34-02, TESTA34-03)."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read in full (737 lines); retention revisions, visibility floor, and deletion log markers."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read in full (494 lines); SSE/stream reconnect, replay cursor, and authorization revocation."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read in full (415 lines); server-side sync endpoints, cursor advancement, and gap handling."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read in full (766 lines); strict cross-organisation isolation across API, web, and channels."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read in full (2807 lines); attachment upload/download, byte-range, abort, quota, and checksum verification."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read in full (1373 lines); message/thread state machine transitions and illegal transition refusals."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read in full (989 lines); trim preview, execution, cancellation, and demotion guards (verified TESTA34-03)."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read in full (1557 lines); large streaming upload, expiry, maintenance lease, and cleanup tests."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read in full (1472 lines); local-daemon to remote-server sync, offline outbox, reconnect, and conflict handling."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full (1245 lines); browser sessions, CSRF, passkeys, passwords, invites, keys, and admin RBAC (verified TESTA34-01)."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read in full (33 lines); pure approval display/state helper tests."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read in full (17 lines); clipboard helper tests with proper afterEach(() => vi.unstubAllGlobals())."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read in full (156 lines); browser session/CSRF/EventSource state management tests."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read in full (85 lines); thread grouping, ordering, and unread state tests."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read in full (13 lines); bidi filename sanitization and clock formatting tests (cross-checked web/src/lib/utils.ts)."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read in full (1044 lines); found TESTA35-02 (leaked window.history pathname and PublicKeyCredential global stub); verified TESTA31-01, TESTA32-02, WT33-01."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "Followed restore() check order (lines 1074-1120), BackupError::target_not_empty() (lines 368-375), Lease::acquire (lines 530-600), and unit tests (lines 3523-3553) to verify TESTA35-01."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "partial",
+      "note": "Inspected router table and add_key handler to cross-check TESTA34-01 route coverage."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "partial",
+      "note": "Inspected lines 600-652 to verify PQ-074 deterministic channel synchronization."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Checked unit test inventory (lines 1132-1775) to confirm passkey, password, reset-link, and last-sign-in-method invariants are covered."
+    },
+    {
+      "module": "web/src/lib/router.ts",
+      "depth": "full",
+      "note": "Read in full (31 lines) to confirm App routes directly from location.pathname via usePath()."
+    },
+    {
+      "module": "web/src/lib/utils.ts",
+      "depth": "full",
+      "note": "Read in full (49 lines) to verify clock() and fileName() implementations against utils.test.ts."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read in full (121 lines) to verify documented web/auth/key promises against test coverage."
+    },
+    {
+      "module": "docs/retention.md",
+      "depth": "full",
+      "note": "Read in full (59 lines) to verify documented retention/purge/trim/legal-hold promises against test coverage."
+    },
+    {
+      "module": "review-context/findings.md",
+      "depth": "partial",
+      "note": "Read summary/recent sections and searched all test/server/web/backup/exit finding IDs to identify every earlier finding in scope."
+    },
+    {
+      "module": "review-context/evidence.md, baseline.md, coverage.md",
+      "depth": "full",
+      "note": "Read in full for prior verification context."
+    },
+    {
+      "module": "tests/* outside pass scope (e.g. cli, tui, daemon, retention_policy)",
+      "depth": "not_read",
+      "note": "Assigned to other specialist passes; only grepped tests/retention_policy.rs to confirm retention policy HTTP routes are covered there rather than missing."
+    }
+  ],
+  "checks_run": [
+    "Full static read of all 42 scoped files (27 tests/*.rs files, 9 tests/support/*.rs files, 6 web/src/**/*.test.* files) in /private/tmp/claude-501/s/619143845653/scratchpad/neon.",
+    "Cross-file read-only grep checks for environment/credential isolation, route coverage in src/server/web/api.rs, unit test coverage in src/server/web/sessions.rs and tests/retention_policy.rs, and global state mutations in web/src/pages/pages.test.tsx.",
+    "Trace of backup restore validation order in src/backup.rs:1074-1120 against tests/backup.rs:707-767.",
+    "Verification of all 12 earlier in-scope finding fixes against current code.",
+    "Python3 validation of the generated JSON report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json."
+  ],
+  "limitations": [
+    "Per audit rules, Postquay and its Rust and Vitest test suites were neither built nor executed; no live processes, network, git, or docker commands were run. All findings and verifications are based on static inspection of the exported snapshot.",
+    "Non-scoped test files (CLI, TUI, local daemon, unit tests outside followed call paths, and tests/retention_policy.rs) were not read in full as they belong to other specialist passes."
+  ],
+  "release_blockers": []
+}

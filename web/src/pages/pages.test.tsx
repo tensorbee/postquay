@@ -63,6 +63,7 @@ beforeEach(() => {
   asked.length = 0
   sent.length = 0
   answers = {}
+  history.replaceState(null, '', '/')
   vi.stubGlobal('EventSource', Feed)
   vi.stubGlobal(
     'fetch',
@@ -78,7 +79,11 @@ beforeEach(() => {
     },
   )
 })
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  history.replaceState(null, '', '/')
+})
 
 /** Colours need a real browser; everything else is checked here. */
 async function isAccessible() {
@@ -1041,4 +1046,51 @@ test('a late answer about a removed person asks about that person', async () => 
   press('Someone new')
   await screen.findByRole('dialog', { name: 'Send this link to Sam' })
   expect(sent.filter((body) => body.includes('"name":"Sam"'))).toHaveLength(2)
+})
+
+test('disabled people are not offered join or reset links and concurrent disable names them', async () => {
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'a-off',
+        handle: 'maya',
+        name: 'Maya',
+        role: 'member',
+        state: 'disabled',
+        has_computer: false,
+        can_sign_in: true,
+        workload: false,
+      },
+      {
+        account_id: 'a-on',
+        handle: 'sam',
+        name: 'Sam',
+        role: 'member',
+        state: 'active',
+        has_computer: false,
+        can_sign_in: true,
+        workload: false,
+      },
+    ],
+  })
+  answers['POST /people/a-on/link'] = () => new Refusal(403, 'account_disabled')
+  render(<People me={{ ...me, admin: true }} onChanged={async () => {}} />)
+  await screen.findByText('Maya')
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Change Maya' }), { key: 'Enter' })
+  await screen.findByRole('menuitem', { name: 'Turn on' })
+  expect(screen.queryByRole('menuitem', { name: 'Make a new join link' })).toBeNull()
+  expect(screen.queryByRole('menuitem', { name: 'Reset sign-in' })).toBeNull()
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Change Sam' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Reset sign-in' }))
+  await screen.findByText(/Sam is turned off\. Turn them on before making a link\./)
+})
+
+test('settings password dialog warns on an unencrypted connection', async () => {
+  vi.stubGlobal('isSecureContext', false)
+  answers['GET /passkeys'] = () => ({ passkeys: [] })
+  answers['GET /activity'] = () => ({ activity: [] })
+  render(<Settings me={me} state={state} onChanged={async () => {}} />)
+  press('Change password')
+  await screen.findByText(/This address is not encrypted/)
 })

@@ -1163,19 +1163,18 @@ pub struct UploadLocks {
     inner: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
-/// The held per-upload lock. Dropping it removes the map entry when no other
-/// holder or waiter remains.
-pub struct UploadLockGuard {
+/// Tracks one active waiter or holder of a per-upload mutex so dropping a
+/// cancelled waiter future still cleans up the map entry once no other holder
+/// or waiter remains.
+struct LockReservation {
     locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     upload_id: String,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-impl Drop for UploadLockGuard {
+impl Drop for LockReservation {
     fn drop(&mut self) {
-        // Release the mutex before deciding whether the entry is unused, so the
-        // map's own reference is the only one left for a finished upload.
-        self.guard.take();
+        self.mutex.take();
         let mut map = self
             .locks
             .lock()
@@ -1187,6 +1186,13 @@ impl Drop for UploadLockGuard {
             map.remove(&self.upload_id);
         }
     }
+}
+
+/// The held per-upload lock. Dropping `_guard` first releases the mutex and its
+/// `Arc` clone before `_reservation` checks whether the map entry is unused.
+pub struct UploadLockGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _reservation: LockReservation,
 }
 
 impl Default for UploadLocks {
@@ -1205,32 +1211,39 @@ impl UploadLocks {
     /// The lock for one upload. The returned guard serialises the truncate,
     /// append and fsync for that upload only.
     pub async fn lock(&self, upload_id: &str) -> UploadLockGuard {
-        let guard = self.entry(upload_id).lock_owned().await;
-        self.held(upload_id, guard)
+        let reservation = self.reserve(upload_id);
+        let mutex = Arc::clone(reservation.mutex.as_ref().expect("reserved"));
+        let guard = mutex.lock_owned().await;
+        UploadLockGuard {
+            _guard: guard,
+            _reservation: reservation,
+        }
     }
 
     /// The same lock for a thread that may wait, such as the sweep's.
     fn lock_blocking(&self, upload_id: &str) -> UploadLockGuard {
-        let guard = self.entry(upload_id).blocking_lock_owned();
-        self.held(upload_id, guard)
+        let reservation = self.reserve(upload_id);
+        let mutex = Arc::clone(reservation.mutex.as_ref().expect("reserved"));
+        let guard = mutex.blocking_lock_owned();
+        UploadLockGuard {
+            _guard: guard,
+            _reservation: reservation,
+        }
     }
 
-    fn entry(&self, upload_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn reserve(&self, upload_id: &str) -> LockReservation {
         let mut map = self
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        Arc::clone(
+        let mutex = Arc::clone(
             map.entry(upload_id.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
-
-    fn held(&self, upload_id: &str, guard: tokio::sync::OwnedMutexGuard<()>) -> UploadLockGuard {
-        UploadLockGuard {
+        );
+        LockReservation {
             locks: Arc::clone(&self.inner),
             upload_id: upload_id.to_owned(),
-            guard: Some(guard),
+            mutex: Some(mutex),
         }
     }
 
@@ -3143,6 +3156,31 @@ mod tests {
         assert_eq!(locks.tracked(), 1, "a live holder keeps its own entry");
         drop(third);
         assert_eq!(locks.tracked(), 0);
+    }
+
+    /// Cancelling a contending waiter after the previous holder releases must
+    /// still remove the per-upload entry from the map.
+    #[tokio::test]
+    async fn upload_locks_are_removed_when_a_contending_waiter_is_cancelled() {
+        let locks = UploadLocks::new();
+        let holder = locks.lock("u-cancel").await;
+        assert_eq!(locks.tracked(), 1);
+        let mut waiter = Box::pin(locks.lock("u-cancel"));
+        // Poll the waiter once so it reserves the entry and parks on lock_owned.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiter)
+                .await
+                .is_err()
+        );
+        // Holder drops while waiter is still alive (strong_count > 1).
+        drop(holder);
+        // Now cancel the waiter without polling it to completion.
+        drop(waiter);
+        assert_eq!(
+            locks.tracked(),
+            0,
+            "cancelled waiter must not leak the per-upload mutex entry"
+        );
     }
 
     /// A chunk commit carries no filesystem handle, so the write lock is free

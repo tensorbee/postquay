@@ -3127,24 +3127,49 @@ pub fn resubmit_commit(
         .map_err(|_| journal_error())?;
     let operation_id = source.operation_id.clone();
     let in_doubt = may_have_arrived(&transaction, &operation_id)?;
-    // The server was asked in between. If the row was discarded or settled
-    // meanwhile, writing it again would send a message nobody wants sent.
+    // The server was asked in between. If the row was discarded, retired,
+    // expired or settled meanwhile, writing it again would send a message
+    // nobody wants sent.
     let place: Option<i64> = if source.held {
-        transaction
+        let held_row: Option<(i64, String)> = transaction
             .query_row(
-                "DELETE FROM held_drafts
-                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-                 RETURNING rowid",
+                "SELECT rowid, reason FROM held_drafts
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
                 params![
                     &source.channel_id,
                     &source.sender_agent_id,
                     &source.operation_id
                 ],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|_| journal_error())?
+            .map_err(|_| journal_error())?;
+        match held_row {
+            None => None,
+            Some((_, reason)) if reason == "thread_retired" => {
+                return Err(ErrorBody::thread_retired());
+            }
+            Some((_, reason)) if reason == "invalid_parent" => {
+                return Err(ErrorBody::new(
+                    "invalid_parent",
+                    false,
+                    "The server does not have the message this answers, so this one cannot be sent. Its text is kept until it is discarded.",
+                ));
+            }
+            Some((_, reason)) if reason == "stale_generation" => {
+                return Err(ErrorBody::stale_generation());
+            }
+            Some((rowid, _)) => {
+                let deleted = transaction
+                    .execute("DELETE FROM held_drafts WHERE rowid = ?1", params![rowid])
+                    .map_err(|_| journal_error())?;
+                (deleted == 1).then_some(rowid)
+            }
+        }
     } else {
+        if source_expired(&transaction, source)? {
+            return Err(ErrorBody::queue_expired());
+        }
         None
     };
     let expiry = format!("+{QUEUE_EXPIRY_HOURS} hours");
@@ -3182,7 +3207,8 @@ pub fn resubmit_commit(
                  expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?4),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
-               AND state = 'queued'",
+               AND state = 'queued'
+               AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
             params![
                 &source.channel_id,
                 &source.sender_agent_id,
@@ -3264,18 +3290,21 @@ pub fn accept_held(
         )
         .optional()
         .map_err(|_| journal_error())?;
+    let insert_sql = format!(
+        "INSERT INTO outbox
+         (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+          digest, staged_files, state, allow_queue, remote_seq, result,
+          created_at, updated_at)
+         VALUES (COALESCE(?8, {NEXT_PLACE}), ?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE
+         SET state = 'accepted', remote_seq = excluded.remote_seq, result = NULL,
+             uncertain_since = NULL, payload = NULL, updated_at = excluded.updated_at"
+    );
     transaction
         .execute(
-            "INSERT INTO outbox
-             (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
-              digest, staged_files, state, allow_queue, remote_seq, result,
-              created_at, updated_at)
-             VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-             ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE
-             SET state = 'accepted', remote_seq = excluded.remote_seq, result = NULL,
-                 uncertain_since = NULL, payload = NULL, updated_at = excluded.updated_at",
+            &insert_sql,
             params![
                 &source.channel_id,
                 &source.sender_agent_id,
@@ -6191,10 +6220,10 @@ mod tests {
 
         // What answers a message is set aside with it.
         let entry = queue_entry(journal.connection(), &one).unwrap().unwrap();
-        hold_draft(journal.connection_mut(), &entry, "thread_retired").unwrap();
+        hold_draft(journal.connection_mut(), &entry, "membership_revoked").unwrap();
         assert_eq!(queued(&journal), [&*zero]);
         // Once more changes nothing.
-        hold_draft(journal.connection_mut(), &entry, "thread_retired").unwrap();
+        hold_draft(journal.connection_mut(), &entry, "membership_revoked").unwrap();
         let listed = queue_values(journal.connection(), None, None).unwrap();
         let held: Vec<_> = listed["held"].as_array().unwrap().iter().collect();
         let ids: Vec<_> = held
@@ -6509,7 +6538,7 @@ mod tests {
         let entry = queue_entry(journal.connection(), &operation_id)
             .unwrap()
             .expect("queued row");
-        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
 
         let (reason, payload): (String, String) = journal
             .connection()
@@ -6519,7 +6548,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("held draft");
-        assert_eq!(reason, "stale_generation");
+        assert_eq!(reason, "profile_logged_out");
         assert!(
             payload.contains(&spool_id),
             "the held draft keeps the manifest"
@@ -6875,7 +6904,7 @@ mod tests {
         let entry = queue_entry(journal.connection(), &operation_id)
             .unwrap()
             .expect("queued row");
-        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
         let source = resubmit_source(journal.connection(), &operation_id).unwrap();
         assert!(source.held);
         assert_eq!(source.message_id, staged.message_id);
@@ -7144,7 +7173,7 @@ mod tests {
         let entry = queue_entry(journal.connection(), &operation_id)
             .unwrap()
             .expect("queued row");
-        hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+        hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
         let source = resubmit_source(journal.connection(), &operation_id).unwrap();
         resubmit_commit(journal.connection_mut(), &source).unwrap();
         accept_held(journal.connection_mut(), &source, 13).unwrap();
@@ -7267,7 +7296,7 @@ mod tests {
             let entry = queue_entry(journal.connection(), &operation_id)
                 .unwrap()
                 .unwrap();
-            hold_draft(journal.connection_mut(), &entry, "stale_generation").unwrap();
+            hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
             assert_eq!(
                 may_have_arrived(journal.connection(), &operation_id).unwrap(),
                 doubted,
@@ -7414,6 +7443,102 @@ mod tests {
             plan.iter()
                 .any(|step| step.contains("outbox_due (state=?)")),
             "{plan:?}"
+        );
+    }
+
+    /// Discarding a held draft while its receipt lookup runs leaves `place = None`
+    /// in `accept_held`. Using `NEXT_PLACE` keeps its new outbox rowid disjoint
+    /// from unrelated drafts still in `held_drafts`.
+    #[test]
+    fn accept_held_after_concurrent_discard_does_not_collide_with_other_held_drafts() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let stage_held = |journal: &mut crate::journal::Journal, body: &str| {
+            let op = Uuid::new_v4().to_string();
+            send_remote(
+                journal.connection_mut(),
+                &context,
+                &send_fields(&op, true, body),
+            )
+            .expect("stage");
+            let entry = queue_entry(journal.connection(), &op).unwrap().unwrap();
+            hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
+            op
+        };
+        let op1 = stage_held(&mut journal, "first");
+        let op2 = stage_held(&mut journal, "second");
+        let source1 = resubmit_source(journal.connection(), &op1).unwrap();
+        let source2 = resubmit_source(journal.connection(), &op2).unwrap();
+        // op1 is discarded while its receipt lookup is in flight; outbox is empty
+        // and op2 holds rowid 1 in held_drafts.
+        discard(journal.connection_mut(), &op1).unwrap();
+        journal
+            .connection()
+            .execute(
+                "UPDATE held_drafts SET rowid = 1 WHERE operation_id = ?1",
+                params![&op2],
+            )
+            .unwrap();
+        accept_held(journal.connection_mut(), &source1, 10).unwrap();
+        // Unrelated held draft op2 must still move cleanly back to outbox.
+        assert_eq!(
+            resubmit_commit(journal.connection_mut(), &source2).unwrap(),
+            op2
+        );
+    }
+
+    /// Re-checking held reason and outbox expiry inside `resubmit_commit` closes
+    /// the TOCTOU window across the async receipt lookup.
+    #[test]
+    fn resubmit_commit_refuses_newly_retired_held_draft_and_expired_outbox_row() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let stage = |journal: &mut crate::journal::Journal, body: &str| {
+            let op = Uuid::new_v4().to_string();
+            send_remote(
+                journal.connection_mut(),
+                &context,
+                &send_fields(&op, true, body),
+            )
+            .expect("stage");
+            op
+        };
+        let held_op = stage(&mut journal, "held");
+        let entry = queue_entry(journal.connection(), &held_op)
+            .unwrap()
+            .unwrap();
+        hold_draft(journal.connection_mut(), &entry, "profile_logged_out").unwrap();
+        let held_source = resubmit_source(journal.connection(), &held_op).unwrap();
+        // Thread retires in-place while FetchOperation is in flight.
+        journal
+            .connection()
+            .execute(
+                "UPDATE held_drafts SET reason = 'thread_retired' WHERE operation_id = ?1",
+                params![&held_op],
+            )
+            .unwrap();
+        assert_eq!(
+            resubmit_commit(journal.connection_mut(), &held_source)
+                .unwrap_err()
+                .code,
+            "thread_retired"
+        );
+
+        let queued_op = stage(&mut journal, "queued");
+        let queued_source = resubmit_source(journal.connection(), &queued_op).unwrap();
+        // Outbox row expires while FetchOperation is in flight.
+        journal
+            .connection()
+            .execute(
+                "UPDATE outbox SET expires_at = '2000-01-01T00:00:00Z' WHERE operation_id = ?1",
+                params![&queued_op],
+            )
+            .unwrap();
+        assert_eq!(
+            resubmit_commit(journal.connection_mut(), &queued_source)
+                .unwrap_err()
+                .code,
+            "queue_expired"
         );
     }
 }

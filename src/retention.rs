@@ -801,11 +801,12 @@ fn local_preview_inner(
     }
 
     let mut attachments: Vec<RetentionAttachment> = Vec::new();
+    let mut threads_with_attachments: BTreeSet<String> = BTreeSet::new();
     {
         let mut statement = transaction
             .prepare(
                 "SELECT message_id, COALESCE(cache_path, spool_id), size_bytes,
-                        verification_state, spool_id
+                        verification_state, spool_id, origin, cache_path
                  FROM message_attachments
                  WHERE channel_id = ?1
                    AND (cache_path IS NOT NULL OR spool_id IS NOT NULL)",
@@ -819,22 +820,29 @@ fn local_preview_inner(
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })
             .map_err(|_| journal_error())?;
         for row in rows {
-            let (message_id, key, size_bytes, verification_state, spool_id) =
+            let (message_id, key, size_bytes, verification_state, spool_id, origin, cache_path) =
                 row.map_err(|_| journal_error())?;
             let Some(thread_id) = thread_of_message.get(&message_id) else {
                 continue;
             };
             if attachments_only {
-                if spool_id.is_some() || verification_state != "verified" {
+                if origin != "remote"
+                    || cache_path.is_none()
+                    || spool_id.is_some()
+                    || verification_state != "verified"
+                {
                     continue;
                 }
             } else if verification_state == "corrupt" {
                 continue;
             }
+            threads_with_attachments.insert(thread_id.clone());
             attachments.push(RetentionAttachment {
                 key,
                 size_bytes: size_bytes.max(0) as u64,
@@ -844,14 +852,24 @@ fn local_preview_inner(
     }
     transaction.commit().map_err(|_| journal_error())?;
 
-    Ok(evaluate(&RetentionInput {
+    let mut result = evaluate(&RetentionInput {
         scope: RetentionScope::Local,
         cutoff: cutoff.to_owned(),
         high_water_seq,
         threads,
         facts,
         attachments,
-    }))
+    });
+    if attachments_only {
+        result
+            .eligible_threads
+            .retain(|thread_id| threads_with_attachments.contains(thread_id));
+        result.counts.threads = result.eligible_threads.len() as i64;
+        result.counts.messages = 0;
+        result.digest = eligible_digest(&result.eligible_threads);
+        result.empty = result.eligible_threads.is_empty();
+    }
+    Ok(result)
 }
 
 /// One in-memory local preview ticket. It binds the profile, device, channel,
@@ -3359,5 +3377,72 @@ mod tests {
             local.ends_with(":00") || local.contains('+') || local.contains('-'),
             "{local}"
         );
+    }
+
+    #[test]
+    fn attachments_only_preview_excludes_attachmentless_threads_and_counts_zero_messages() {
+        let (mut journal, ch, agent_id) = remote_journal();
+        let connection = journal.connection_mut();
+        let now = "2026-01-01T00:00:00Z";
+        let m1 = "00000000-0000-4000-8000-0000000000a1";
+        let m2 = "00000000-0000-4000-8000-0000000000a2";
+        for (seq, mid) in [(1i64, m1), (2i64, m2)] {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent_id,
+                        now,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?2, NULL, ?3, 'status', 0, '', 'synthetic', ?4)",
+                    params![&ch, mid, &agent_id, now],
+                )
+                .unwrap();
+        }
+        // Without cached remote attachments, attachments_only preview must be empty.
+        let empty = local_preview(connection, &ch, "2026-06-01T00:00:00Z", true).unwrap();
+        assert!(empty.empty, "{empty:?}");
+        assert_eq!(empty.counts.threads, 0);
+        assert_eq!(empty.counts.messages, 0);
+        assert_eq!(empty.counts.attachments, 0);
+
+        // Add one verified cached remote attachment on m2.
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, origin, name, size_bytes,
+                  sha256, blob_id, cache_path, verification_state, created_at)
+                 VALUES (?1, ?2, 1, 'remote', 'log.txt', 128, ?3, ?4,
+                         '/tmp/cache/log.txt', 'verified', ?5)",
+                params![
+                    &ch,
+                    m2,
+                    "a".repeat(64),
+                    uuid::Uuid::new_v4().to_string(),
+                    now,
+                ],
+            )
+            .unwrap();
+        let preview = local_preview(connection, &ch, "2026-06-01T00:00:00Z", true).unwrap();
+        assert!(!preview.empty);
+        assert_eq!(preview.eligible_threads, vec![m2]);
+        assert_eq!(preview.counts.threads, 1);
+        assert_eq!(preview.counts.messages, 0);
+        assert_eq!(preview.counts.attachments, 1);
+        assert_eq!(preview.counts.bytes, 128);
     }
 }

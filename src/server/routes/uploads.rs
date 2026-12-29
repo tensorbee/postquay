@@ -333,6 +333,9 @@ async fn complete(state: AppState, context: AuthContext, upload_id: String) -> R
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if uuid::Uuid::parse_str(&upload_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
 
@@ -491,6 +494,9 @@ pub async fn cancel_upload(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if uuid::Uuid::parse_str(&upload_id).is_err() {
+        return AuthError::NotFound.into_response();
+    }
     let data_dir = data_dir(&runtime.database);
     let _guard = state.upload_locks().lock(&upload_id).await;
     let status = match read_status(&runtime.readers, context.clone(), upload_id.clone()).await {

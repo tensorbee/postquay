@@ -241,7 +241,12 @@ pub fn validate_reply(
     if state == ThreadState::Resolved {
         return Err(ReplyRuleError::ThreadResolved);
     }
-    let participant = caller_agent == requester_agent
+    let open_question = root.kind == QUESTION
+        && work_holder.is_none()
+        && root.recipient_agent_id.is_none()
+        && parent.recipient_agent_id.is_none();
+    let participant = open_question
+        || caller_agent == requester_agent
         || work_holder == Some(caller_agent)
         || root.recipient_agent_id.as_deref() == Some(caller_agent)
         || thread.iter().any(|message| {
@@ -950,6 +955,83 @@ mod tests {
                 "blocked"
             ),
             Ok(ThreadState::Blocked)
+        );
+        // A non-participant still cannot reply to a standalone status thread.
+        assert_eq!(
+            validate_reply(
+                STATUS,
+                "s1",
+                "b",
+                "account-b",
+                &status_thread,
+                None,
+                "blocked"
+            ),
+            Err(ReplyRuleError::NotRequester)
+        );
+    }
+
+    #[test]
+    fn non_requester_can_clarify_or_update_status_on_open_broadcast_question() {
+        let broadcast = vec![message("q1", None, "q1", "a", None, QUESTION, "account-a")];
+        assert_eq!(
+            validate_reply(CLARIFICATION, "q1", "b", "account-b", &broadcast, None, ""),
+            Ok(ThreadState::WaitingForClarification)
+        );
+        assert_eq!(
+            validate_reply(STATUS, "q1", "b", "account-b", &broadcast, None, "progress"),
+            Ok(ThreadState::Open)
+        );
+        // Once assigned to a work holder, an unrelated member is still refused.
+        assert_eq!(
+            validate_reply(
+                CLARIFICATION,
+                "q1",
+                "c",
+                "account-c",
+                &broadcast,
+                Some("b"),
+                ""
+            ),
+            Err(ReplyRuleError::NotRequester)
+        );
+        // A direct question or addressed clarification still restricts to participants.
+        let direct = vec![message(
+            "q2",
+            None,
+            "q2",
+            "a",
+            Some("b"),
+            QUESTION,
+            "account-a",
+        )];
+        assert_eq!(
+            validate_reply(CLARIFICATION, "q2", "c", "account-c", &direct, None, ""),
+            Err(ReplyRuleError::NotRequester)
+        );
+        let addressed_followup = vec![
+            message("q3", None, "q3", "a", None, QUESTION, "account-a"),
+            message(
+                "c1",
+                Some("q3"),
+                "q3",
+                "a",
+                Some("b"),
+                CLARIFICATION,
+                "account-a",
+            ),
+        ];
+        assert_eq!(
+            validate_reply(
+                CLARIFICATION,
+                "c1",
+                "c",
+                "account-c",
+                &addressed_followup,
+                None,
+                ""
+            ),
+            Err(ReplyRuleError::NotRequester)
         );
     }
 }

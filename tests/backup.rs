@@ -710,6 +710,21 @@ fn restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target() {
     let set = created_set(&backup_create(&pilot.config, output_dir.path(), &[]));
     let (_replacement_dir, restored_config, restored_data) = replacement_host();
 
+    // A non-empty target is refused and left untouched while the set is intact.
+    std::fs::create_dir(&restored_data).expect("target");
+    std::fs::write(restored_data.join("keep.txt"), b"keep").expect("keep file");
+    let refused = backup_restore(&restored_config, &set, &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        envelope(&refused)["error"]["code"].as_str(),
+        Some("backup_target_not_empty")
+    );
+    assert_eq!(
+        std::fs::read(restored_data.join("keep.txt")).expect("keep file"),
+        b"keep"
+    );
+    std::fs::remove_dir_all(&restored_data).expect("remove non-empty target");
+
     // Corrupt one blob.
     let blob_path = std::fs::read_dir(set.join("files").join(&pilot.channel_id))
         .expect("blob directory")
@@ -748,21 +763,6 @@ fn restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target() {
         Some("backup_set_incomplete")
     );
     assert!(!restored_data.exists());
-
-    // A non-empty target is refused and left untouched.
-    std::fs::create_dir(&restored_data).expect("target");
-    std::fs::write(restored_data.join("keep.txt"), b"keep").expect("keep file");
-    let refused = backup_restore(&restored_config, &set, &[]);
-    assert_eq!(refused.status.code(), Some(2));
-    assert_eq!(
-        envelope(&refused)["error"]["code"].as_str(),
-        Some("backup_set_incomplete"),
-        "the missing manifest is checked first"
-    );
-    assert_eq!(
-        std::fs::read(restored_data.join("keep.txt")).expect("keep file"),
-        b"keep"
-    );
     let _ = delete(pilot.server.address, "/v1/session", Some(&pilot.session_id));
 }
 

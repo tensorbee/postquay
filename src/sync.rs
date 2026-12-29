@@ -2097,21 +2097,24 @@ pub fn ingest_snapshot(
             page.generation,
         )?;
     }
+    // A snapshot page whose phase is `archived` stops and marks the channel
+    // archived immediately, even before the last page arrives.
+    if page.phase == "archived" {
+        transaction
+            .execute(
+                "UPDATE channels
+                 SET desired_state = 'stopped', observed_state = 'archived',
+                     last_error = NULL, updated_at = ?2
+                 WHERE channel_id = ?1",
+                params![channel_id, now_text()],
+            )
+            .map_err(|_| journal_error())?;
+    }
     // The final page carries the channel's lifecycle phase. A device that
     // rebuilt from a snapshot never saw the archive event, so the phase must
     // stop the channel and hold the older-generation work here (F-040).
     if !page.has_more {
-        if page.phase == "archived" {
-            transaction
-                .execute(
-                    "UPDATE channels
-                     SET desired_state = 'stopped', observed_state = 'archived',
-                         last_error = NULL, updated_at = ?2
-                     WHERE channel_id = ?1",
-                    params![channel_id, now_text()],
-                )
-                .map_err(|_| journal_error())?;
-        } else {
+        if page.phase != "archived" {
             // A channel restored while this device was offline: the snapshot
             // proves it reopened. Keep the binding stopped; only an explicit
             // `channel start` resumes it (F-040).
@@ -2780,6 +2783,51 @@ pub fn running_targets(connection: &Connection) -> Result<Vec<SyncTarget>, Error
 /// One running remote channel by local ID, when its profile is signed in.
 pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTarget>, ErrorBody> {
     target_where(connection, channel_id, "c.desired_state = 'running'")
+}
+
+/// One remote channel that may continue draining an active multi-page sync or
+/// snapshot rebuild even after page 1 raised the generation and stopped it.
+/// Manually stopped channels outside an active snapshot rebuild are excluded.
+pub fn follow_up_target(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Option<SyncTarget>, ErrorBody> {
+    target_where(
+        connection,
+        channel_id,
+        "(c.desired_state = 'running' OR EXISTS (
+             SELECT 1 FROM sync_cursors sc
+             WHERE sc.channel_id = c.channel_id
+               AND sc.device_id = p.device_id
+               AND sc.state = 'snapshot'
+         ))
+         AND c.detached_at IS NULL
+         AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')",
+    )
+}
+
+/// Remote channels whose cursor is mid-snapshot so a restart resumes draining
+/// even if page 1 already set `desired_state = 'stopped'`.
+pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT c.channel_id
+             FROM channels c
+             JOIN profiles p ON p.profile_id = c.profile_id
+             JOIN sync_cursors sc ON sc.channel_id = c.channel_id AND sc.device_id = p.device_id
+             WHERE sc.state = 'snapshot'
+               AND c.detached_at IS NULL
+               AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')
+               AND c.remote_channel_id IS NOT NULL
+               AND p.device_id IS NOT NULL
+               AND p.desired_state = 'signed_in'",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
 }
 
 /// The same for the question whether a channel was deleted, which is also asked
@@ -4610,6 +4658,77 @@ mod tests {
                 .unwrap();
             assert_eq!(state, (expected.to_owned(), generation), "{has_more}");
         }
+        // Page 1 of an archived snapshot marks observed_state = 'archived' right
+        // away and remains eligible for `follow_up_target` to finish remaining pages.
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "archived".to_owned(),
+                generation: 2,
+                snapshot_head: 6,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 3,
+                has_more: true,
+                retention_revision: 0,
+                own_agents: None,
+            },
+            true,
+        )
+        .unwrap();
+        let (desired, observed): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                [&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (desired.as_str(), observed.as_str()),
+            ("stopped", "archived")
+        );
+        assert!(target(journal.connection(), &channel_id).unwrap().is_none());
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            snapshot_targets_in_progress(journal.connection()).unwrap(),
+            vec![channel_id.clone()]
+        );
+        // Once the final page completes (`state = 'idle'`), a stopped archived
+        // channel is no longer returned by follow_up_target.
+        ingest_snapshot(
+            journal.connection_mut(),
+            &channel_id,
+            DEVICE,
+            &SnapshotPage {
+                channel_id: channel_id.clone(),
+                phase: "archived".to_owned(),
+                generation: 2,
+                snapshot_head: 6,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 6,
+                has_more: false,
+                retention_revision: 0,
+                own_agents: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

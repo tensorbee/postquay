@@ -62,20 +62,27 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
     )
   const link = (person: Person, purpose: 'person' | 'passkey') =>
     act(`Make a link for ${person.name}`, async () => {
-      const made = await recently(() =>
-        api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
-          purpose,
-        }),
-      )
-      setOpen({
-        kind: 'link',
-        title: `Send this link to ${person.name}`,
-        description:
-          purpose === 'passkey'
-            ? 'They choose a new password or passkey, and the old ones stop working. It works once and lasts 1 day.'
-            : 'It works once and lasts 7 days. Any earlier link stops working.',
-        link: made.link,
-      })
+      try {
+        const made = await recently(() =>
+          api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
+            purpose,
+          }),
+        )
+        setOpen({
+          kind: 'link',
+          title: `Send this link to ${person.name}`,
+          description:
+            purpose === 'passkey'
+              ? 'They choose a new password or passkey, and the old ones stop working. It works once and lasts 1 day.'
+              : 'It works once and lasts 7 days. Any earlier link stops working.',
+          link: made.link,
+        })
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.code === 'account_disabled') {
+          throw new Error(`${person.name} is turned off. Turn them on before making a link.`)
+        }
+        throw cause
+      }
     })
   // The answer may come late, when the form is about somebody else.
   const add = (person: NewPerson, returning?: 'restore' | 'new') =>
@@ -124,12 +131,13 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
               action={
                 manage ? (
                   <Menu label={`Change ${person.name}`}>
-                    {person.workload || !(person.has_computer || person.can_sign_in) ? (
+                    {person.state === 'active' &&
+                    (person.workload || !(person.has_computer || person.can_sign_in)) ? (
                       <MenuItem onSelect={() => link(person, 'person')}>
                         Make a new join link
                       </MenuItem>
                     ) : null}
-                    {person.workload || person.can_sign_in ? (
+                    {person.state === 'active' && (person.workload || person.can_sign_in) ? (
                       <MenuItem onSelect={() => link(person, 'passkey')}>Reset sign-in</MenuItem>
                     ) : null}
                     <MenuItem

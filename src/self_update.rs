@@ -2416,7 +2416,7 @@ fn run_update(
     write_pending(root, pending)?;
 
     let paused = prior == "paused";
-    if prior == "running" {
+    if spawn_service && prior == "running" {
         let _ = service::pause();
     }
     // A service that finishes the update while it starts holds the lock itself.
@@ -2452,20 +2452,33 @@ fn run_update(
         return Err(error);
     }
 
+    let already_active = resumed_with_target_active(root, resume, &manifest.version);
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
-        let _ = restore_current(root, &pending.from_version);
+        if !already_active {
+            let _ = restore_current(root, &pending.from_version);
+        }
         drop(held);
-        let _ = restart_prior_service(&prior, paused, spawn_service);
+        if !already_active {
+            let _ = restart_prior_service(&prior, paused, spawn_service);
+        }
         return Err(error);
     }
+    let phase_before_replace = pending.phase.clone();
     pending.phase = PHASE_REPLACED.to_owned();
     pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
     let recorded = write_pending(root, pending);
-    drop(held);
     if let Err(error) = recorded {
-        let _ = restart_prior_service(&prior, paused, spawn_service);
+        // Restore `current` while the service lock is still held so we never
+        // unpause or spawn an unverified new binary.
+        let restored =
+            restore_after_record_failure(root, pending, &phase_before_replace, already_active);
+        drop(held);
+        if restored {
+            let _ = restart_prior_service(&prior, paused, spawn_service);
+        }
         return Err(error);
     }
+    drop(held);
 
     finish_replacement(
         root,
@@ -2478,13 +2491,37 @@ fn run_update(
         staging,
         pending,
         spawn_service && (prior == "running" || prior == "paused"),
-        false,
+        already_active,
     )
     .map(|mut report| {
         report.paused = prior == "paused";
         report.service_state = prior;
         report
     })
+}
+
+/// True when a resumed `run_update` enters with `current` already pointing at
+/// the target release (for example after a crash between `activate_release` and
+/// `write_pending(PHASE_REPLACED)`).
+fn resumed_with_target_active(root: &Path, resume: bool, version: &str) -> bool {
+    resume && active_release(root).as_deref() == Some(version)
+}
+
+/// After `write_pending(PHASE_REPLACED)` fails, restore `current` to
+/// `from_version` while `held` is still owned. Returns `true` only when the
+/// previous release is back in place and safe to restart.
+fn restore_after_record_failure(
+    root: &Path,
+    pending: &mut PendingUpdate,
+    phase_before_replace: &str,
+    already_active: bool,
+) -> bool {
+    if !already_active && restore_current(root, &pending.from_version).is_ok() {
+        pending.phase = phase_before_replace.to_owned();
+        true
+    } else {
+        false
+    }
 }
 
 /// Read a rotation that was already fetched into the staging directory. Both
@@ -4927,5 +4964,87 @@ mod tests {
         }
         assert!(home.path().join(".zshrc").is_symlink());
         assert!(!remove_path_blocks(&edit).expect("nothing left"));
+    }
+
+    /// When `activate_release` already ran in an interrupted update, a resumed
+    /// `put_previous_back` must preserve newer writes on a higher schema instead
+    /// of blindly restoring the pre-update snapshot.
+    #[test]
+    fn resumed_replace_failure_preserves_newer_writes_on_higher_schema() {
+        let base = tempfile::tempdir().expect("base");
+        let root = base.path().join("install");
+        let state = base.path().join("state");
+        fs::create_dir_all(root.join("releases/0.1.0")).expect("old");
+        fs::create_dir_all(root.join("releases/0.1.1")).expect("new");
+        fs::create_dir_all(&state).expect("state");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("releases/0.1.1", root.join("current")).expect("link");
+        let journal = state.join(crate::ipc::JOURNAL_FILE);
+        let connection = Connection::open(&journal).expect("journal");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 21;
+                 CREATE TABLE probe (id INTEGER PRIMARY KEY);",
+            )
+            .expect("schema");
+        drop(connection);
+        let mut pending = PendingUpdate {
+            phase: PHASE_VERIFIED.to_owned(),
+            from_version: "0.1.0".to_owned(),
+            to_version: "0.1.1".to_owned(),
+            target: "aarch64-unknown-linux-gnu".to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 1,
+            local_schema_min: 1,
+            local_schema_max: 21,
+            protocol_major: 1,
+            snapshot_id: Some("snap-1".to_owned()),
+            from_limits: None,
+            prior_service_state: "running".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: None,
+            trust_rotation_seq: None,
+            new_journal: None,
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        // With `resumed = true` (because `current` was already 0.1.1 on entry),
+        // `put_previous_back` keeps 0.1.1 and returns `Ok(false)` instead of
+        // rolling back over unknown newer writes.
+        let went_back = put_previous_back(&root, &state, 20, &mut pending, Ok(None), true)
+            .expect("put_previous_back");
+        assert!(!went_back, "must keep the active release when resumed");
+        assert!(resumed_with_target_active(&root, true, "0.1.1"));
+        assert!(!resumed_with_target_active(&root, false, "0.1.1"));
+
+        // When `write_pending(PHASE_REPLACED)` fails on a fresh activation,
+        // `current` is restored to `from_version` and `pending.phase` reverts.
+        pending.phase = PHASE_REPLACED.to_owned();
+        assert!(restore_after_record_failure(
+            &root,
+            &mut pending,
+            PHASE_VERIFIED,
+            false
+        ));
+        assert_eq!(pending.phase, PHASE_VERIFIED);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(root.join("current")).expect("link"),
+            PathBuf::from("releases/0.1.0")
+        );
+        // When `already_active` is true, do not overwrite `current` or restart.
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("current")).expect("unlink");
+            std::os::unix::fs::symlink("releases/0.1.1", root.join("current")).expect("link");
+        }
+        pending.phase = PHASE_REPLACED.to_owned();
+        assert!(!restore_after_record_failure(
+            &root,
+            &mut pending,
+            PHASE_VERIFIED,
+            true
+        ));
+        assert_eq!(pending.phase, PHASE_REPLACED);
     }
 }

@@ -1,0 +1,181 @@
+{
+  "summary": "Independent specialist audit (pass 1c) of src/service.rs lines 4203-12949 covering PendingHydration, PendingWait, UnsettledHydrations, PendingUpload, PendingChecksums, resolution evidence checking, start_hydration, request dispatch, legacy share adapter/import/cutover state machines, channel create/join/leave/lifecycle commands, and local/server history preview/apply/policy commands. Verified 17 earlier findings affecting this range. Found two genuine defects: (1) P2 concurrency race in start_hydration (and LC31B-01's cleanup block) where asynchronous FilePool::remove(previous) on the 4-thread pool races with a concurrent DownloadAttachment finalize_cache targeting the same final_path whenever mark_corrupt preserved cache_path via COALESCE, allowing the newly verified cache file to be unlinked after mark_verified succeeds; (2) P4 incomplete fix for LC32C-01 in channel_start and apply_legacy_events where a write failure during legacy channel start leaves legacy_attachments.state at 'idle' while the channel and adapter run/retry, causing subsequent Event::Frozen and Event::Resumed updates to match zero rows.",
+  "findings": [
+    {
+      "id": "LC35C-01",
+      "title": "Async FilePool::remove in start_hydration races with concurrent DownloadAttachment finalize_cache when corrupt cache_path equals final_path (LC31B-01)",
+      "category": "Concurrency / Messaging Integrity and Durability",
+      "location": "src/service.rs:6459-6490 (start_hydration); interacts with src/attachments.rs:197-212 (mark_corrupt) and src/file_io.rs:19,321-334,489-556,752-765 (FILE_THREADS, finalize_cache, FilePool::remove)",
+      "evidence": "In src/service.rs:6459-6467, immediately after attachments::mark_hydrating succeeds on a row whose previous state was 'corrupt', start_hydration calls `files.remove(Path::new(previous))` whenever `previous` starts with `<state>/cache` (attachments::CACHE_DIR), and on line 6478 immediately submits `WorkerRequest::DownloadAttachment { final_path, ... }`. Meanwhile, attachments::mark_corrupt (src/attachments.rs:208) sets `cache_path = COALESCE(?5, cache_path)`. Every caller that passes `None` for cache_path—check_resolution_evidence (src/service.rs:6103), start_hydration (lines 6314, 6347, 6364), PendingHydration::apply (line 4393), and PendingHydration::fail_download (line 4431)—preserves `cache_path = <state>/cache/attachments/<channel>/<message>/<file_id>`, which is identical to `final_path`. FilePool runs with FILE_THREADS = 4 (src/file_io.rs:19, src/service.rs:381) and FilePool::remove (src/file_io.rs:752) enqueues Job::Remove asynchronously with no completion barrier before Job::CacheFinalize.",
+      "reproduction": "1. Hydrate a remote attachment once so verification_state = 'verified' and cache_path = final_path (<state>/cache/attachments/<ch>/<msg>/<file_id>). 2. Remove the cached file (or corrupt it and let RealFs.quarantine fail), then call `agent attachment` or `agent resolve` citing it as evidence; mark_corrupt(..., None) sets verification_state = 'corrupt' while preserving cache_path = final_path via COALESCE. 3. Call `agent attachment` again to re-hydrate: start_hydration marks the row 'hydrating', enqueues Job::Remove { path: final_path } onto the 4-thread FilePool, and immediately dispatches DownloadAttachment { final_path } to the download worker. 4. FilePool thread 0 pops Job::Remove(final_path) and is preempted or delayed while the download worker finishes streaming temp and FilePool thread 1 executes Job::CacheFinalize -> std::fs::rename(temp, final_path), returning Verified. 5. PendingHydration::apply marks the row 'verified' and returns final_path to the caller, after which FilePool thread 0 resumes and executes std::fs::remove_file(final_path), deleting the freshly verified file.",
+      "root_cause": "start_hydration (including LC31B-01's placement of the cleanup block after mark_hydrating) queues removal of `row.cache_path` asynchronously onto a multi-threaded FilePool without checking whether `previous == final_path` or synchronizing removal before starting DownloadAttachment on the same destination path.",
+      "impact": "A freshly downloaded, SHA-256-verified attachment file is unlinked right after mark_verified commits and the service returns `state: \"verified\"` with `path: final_path`. The caller receives ENOENT when opening the path it was just given, and subsequent `agent resolve` or `agent attachment` calls fail with evidence_unverified/attachment_not_verified (`missing_local_file`), potentially repeating the same race on retry.",
+      "recommendation": "Compute `final_path` before cleaning up `previous` in `start_hydration`. When `Path::new(previous) == final_path`, do not enqueue an asynchronous `files.remove(previous)` that can race with `finalize_cache`; instead unlink `previous` synchronously before `workers.submit` (as FilePool::remove's fallback comment already notes unlinking is a metadata operation) or rely on `finalize_cache`'s atomic rename over `final_path` on Unix. Keep asynchronous `files.remove(Path::new(previous))` only when `Path::new(previous) != final_path` (unique-nonce quarantine paths under `<state>/cache/quarantine/`).",
+      "tradeoffs": "A synchronous `std::fs::remove_file` for the single path `previous == final_path` adds one local unlink syscall on the service thread only on corrupt-row retries (never on normal hydrations), which is negligible and already done by FilePool::remove's fallback path.",
+      "verification": "Add a deterministic FileOps fault-injection unit test in src/service.rs with a 2-thread FilePool where `remove(final_path)` blocks on a barrier until `finalize_cache(..., final_path, ...)` has renamed the verified file into place, then releases `remove`. Before the fix, `final_path` is deleted after hydration returns `verified`; after the fix, `final_path` remains present and intact.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC35C-02",
+      "title": "Legacy channel_start write failure leaves legacy_attachments.state stuck at 'idle' while Event::Frozen and Event::Resumed ignore 'idle' rows (LC32C-01 incomplete)",
+      "category": "Reliability and Recovery",
+      "location": "src/service.rs:8045-8089 (dispatch_async \"channel_start\") and src/service.rs:9717-9736 (apply_legacy_events Event::Frozen / Event::Resumed)",
+      "evidence": "In channel_start (lines 8045-8089), `bindings::set_resolved_state(..., \"running\")` commits `channels.desired_state = 'running'` while `legacy_attachments.state` remains `'idle'`. If `runtime.start_channel` fails and reverting `set_resolved_state(..., \"stopped\")` also fails (lines 8055-8063, added for LC32C-01), `runtime.start_when_ready(request)` is called while `legacy_attachments.state` stays `'idle'`. Similarly, if `runtime.start_channel` succeeds and the subsequent `UPDATE legacy_attachments SET state = 'running'` (lines 8078-8087) fails, the channel and adapter are running while `legacy_attachments.state` stays `'idle'`. In apply_legacy_events, Event::Frozen (lines 9717-9727) updates only `WHERE channel_id = ?1 AND state IN ('running', 'frozen') AND freeze_reason IS NOT 'cutover'`, and Event::Resumed (lines 9728-9736) updates only `WHERE channel_id = ?1 AND state = 'frozen' AND freeze_reason IS NOT 'cutover'`. Neither predicate matches `'idle'`.",
+      "reproduction": "1. Attach a legacy share to a stopped local channel (`channels.desired_state = 'stopped'`, `legacy_attachments.state = 'idle'`). 2. Run `channel_start` when either (a) `runtime.start_channel` fails (e.g., share temporarily missing) and reverting `channels.desired_state = 'stopped'` fails on a transient journal write error, triggering `runtime.start_when_ready(request)`, or (b) `runtime.start_channel` succeeds and the follow-up `UPDATE legacy_attachments SET state = 'running'` fails. 3. When the legacy runtime subsequently emits `Event::Frozen` (missing share) or `Event::Resumed` (share recovered), `apply_legacy_events` executes the UPDATE with `WHERE state IN ('running', 'frozen')` / `WHERE state = 'frozen'`, updating 0 rows. `legacy status` permanently reports `state: \"idle\"` (and omits freeze_reason/last_error on freeze) until the service restarts.",
+      "root_cause": "channel_start updates `channels.desired_state` and `legacy_attachments.state` in separate transactions, and `apply_legacy_events` guards `Event::Frozen`/`Event::Resumed` on `legacy_attachments.state` (`'running'`/`'frozen'`) instead of checking that the channel is desired-running and not retired/cutover-frozen.",
+      "impact": "After a transient journal write error during `channel_start`, `legacy status` misreports an actively running or frozen legacy adapter as `'idle'` and drops freeze diagnostics until the daemon restarts (message hand-over on `Event::Resumed` still runs, so delivery is not lost).",
+      "recommendation": "In `apply_legacy_events` for `Event::Frozen` and `Event::Resumed`, guard on `(SELECT desired_state FROM channels WHERE channel_id = ?1) = 'running' AND state <> 'retired' AND freeze_reason IS NOT 'cutover'` (and/or update `legacy_attachments.state = 'running'` in the same transaction as `set_resolved_state(..., \"running\")` before `runtime.start_channel`, reverting both in one transaction on start failure).",
+      "tradeoffs": "Checking `channels.desired_state = 'running'` in the `Event::Frozen`/`Event::Resumed` UPDATE preserves protection against late events after `channel_stop` or `legacy_detach` while self-healing any `'idle'` state drift left by a failed write during `channel_start`.",
+      "verification": "Add a unit test in src/service.rs (filling the untested start half noted in LC32C-01) that triggers a write error on `legacy_attachments` or on the revert in `channel_start`, then delivers `Event::Frozen` and `Event::Resumed` through `apply_legacy_events` and asserts `legacy_attachments.state` transitions to `'frozen'` and then `'running'`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "PendingUpload enforces clean crash/restart durability and ordering: per-entry offsets are persisted before advancing, auth/keychain failures drop the in-memory upload without tight-looping or respawning workers, journal write errors back off via wait_for_journal without losing spool copies, and not_answerable invalid_parent refusals are cleanly distinguished from missing-parent holds.",
+    "PendingHydration and settle_hydration check channel detach and message eviction inside one BEGIN IMMEDIATE transaction and clean up late-arriving verified or corrupt files, with UnsettledHydrations retrying reset_hydration after transient journal write errors.",
+    "PendingImport and PendingCutover keep slow share scans, target validation, file copies, and rollback bundle writes off the single-threaded service loop while serializing per-channel mutations through active_imports and abandoning stale running batches in import_in_progress.",
+    "stop_legacy_share unifies legacy detach, channel stop, cutover freeze, and rollback export channel stops into a single transaction with automatic start_when_ready recovery on journal write failure.",
+    "Remote capacity checks (remote_full, downloads_full, imports_full) and local-vs-remote slot discrimination (needs_a_remote_slot) prevent a hung remote server from blocking local channels and reject overloaded work before mutating durable state."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4203-12949",
+      "depth": "full",
+      "note": "Read in full line-by-line (PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, handle_request, dispatch_async, legacy helpers/PendingIngest/PendingImport/PendingCutover, wake_after_delivery, remote_command, channel create/join/leave/lifecycle commands, history preview/apply/policy commands). Lines 1-4202 and 12950-22351 belong to other passes and were only consulted selectively to follow calls (daemon_loop lines 804-860, 1181-1334, 1381-1421, client_read_timeout lines 3199-3265, and targeted unit tests in mod tests)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Followed calls to mark_hydrating, mark_verified, mark_corrupt, reconcile_hydrations, reset_hydration, cache_file, quarantine_file, and orphan_cache_files."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "partial",
+      "note": "Followed calls to FILE_THREADS, FilePool::start, FilePool::remove, and RealFs::finalize_cache/hash_file/quarantine."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Followed calls to held_reason, not_answerable, WorkerReport::failed, and WorkerRequest::DownloadAttachment routing."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Followed calls to resolve_channel, resolve_legacy_channel, stop_legacy_channel, and pending_remote_channel."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Followed calls to pending_upload_operations, waiting_upload, and thread."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Followed call to SyncRuntime::a_send_ended."
+    },
+    {
+      "module": "LC-003",
+      "depth": "full",
+      "note": "Verified fixed in PendingUpload::poll (lines 4852-4858), handle_report (lines 5094-5099), handle_failure (lines 5399-5402), and resume_uploads (line 5740). Regression test an_upload_waits_for_a_new_sign_in_instead_of_trying_on (lines 28173-28182) verifies sign_in_lost and durable state preservation."
+    },
+    {
+      "module": "LC-004",
+      "depth": "full",
+      "note": "Verified fixed: resolve (lines 8996-9007) and attachment (lines 9112-9127) offload hashing to FilePool via PendingChecksums (lines 5846-5888), and check_resolution_evidence/start_hydration read cached checksums. Regression test files_are_checked_away_from_the_thread_that_answers (lines 34225-34263) asserts DeferredChecksums with matching request_id and future deadline."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed in keep_for_a_late_result (lines 6684-6707), record_unanswered (lines 6711-6723), and settle_unanswered (lines 6727-6750). Regression test a_send_whose_answer_never_came_is_uncertain_and_checked_again (lines 34187-34222) asserts state='uncertain', reconcile_due, and uncertain_outcome."
+    },
+    {
+      "module": "LC-006",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration checks downloads_full and prepare_cache/prepare_cache_channel before mark_hydrating (lines 6416-6434), and dispatch_async checks remote_full/imports_full before starting workers or cutovers (lines 6824-6829)."
+    },
+    {
+      "module": "LC-010",
+      "depth": "full",
+      "note": "Verified fixed: daemon_loop passes MAX_PENDING_ATTACHMENTS to resume_uploads (line 928), and resume_uploads checks pending_uploads.len() >= limit and per-profile has_upload_place (lines 5699, 5718, 5777)."
+    },
+    {
+      "module": "SYNC-010",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration checks preconditions before mark_hydrating and resets on workers.submit returning None (lines 6416-6515); settle_hydration checks evicted_at IS NULL and !channel_detached in BEGIN IMMEDIATE (lines 4592-4633), removing late files. Regression test a_download_that_ends_after_the_message_was_deleted_is_thrown_away (lines 33814-33875) verifies refusal and file deletion."
+    },
+    {
+      "module": "LC28C-03",
+      "depth": "full",
+      "note": "Verified fixed: is_gone (line 5923), checksum (lines 5958-5966), check_resolution_evidence (lines 6045, 6100), and start_hydration (lines 6226, 6322) return retryable files_unread() on transient read errors without marking corrupt. Regression test a_local_resolution_refuses_unverified_evidence_and_accepts_restored_bytes (lines 33299-33420) tests both local and remote unreadable paths."
+    },
+    {
+      "module": "LC29C-01",
+      "depth": "full",
+      "note": "Verified fixed: import_in_progress (lines 9412-9424) checks active_imports and abandons stale running batches in the journal, and is called at all channel mutation and cutover guards. Regression test only_an_import_that_runs_keeps_its_channel_closed (lines 25277-25312) verifies abandonment of non-active batches."
+    },
+    {
+      "module": "LC31B-01",
+      "depth": "full",
+      "note": "Partially verified and found new race (LC35C-01): start_hydration (lines 6459-6467) now removes row.cache_path only after mark_hydrating succeeds, but still calls async files.remove(previous) before workers.submit(DownloadAttachment { final_path }) when previous == final_path, racing with finalize_cache on the 4-thread FilePool."
+    },
+    {
+      "module": "LC32-01",
+      "depth": "full",
+      "note": "Verified in PendingUpload::handle_failure (lines 5339, 5403) together with workers::held_reason (src/workers.rs:4750): invalid_parent with reason=not_answerable returns None from held_reason and permanently fails the upload with invalid_parent, while missing-parent invalid_parent holds the draft."
+    },
+    {
+      "module": "SC33-001",
+      "depth": "full",
+      "note": "Verified in PendingUpload::handle_failure (lines 5339, 5403) via workers::held_reason/not_answerable: only explicit server not_answerable fails the upload; restored-server missing parents hold the draft and its files."
+    },
+    {
+      "module": "LC34D-01",
+      "depth": "full",
+      "note": "Verified in PendingUpload::handle_failure (line 5339) via workers::not_answerable (src/workers.rs:4726-4730): matches structured refusal details consistently so not_answerable invalid_parent fails immediately instead of retrying."
+    },
+    {
+      "module": "SC32-001",
+      "depth": "full",
+      "note": "Verified fixed in note_upload_end (lines 5799-5815): only UploadEnd::Settled calls sync_runtime.a_send_ended; UploadEnd::Waiting records UPLOAD_COOLDOWN without immediately triggering queue reconciliation."
+    },
+    {
+      "module": "LC32C-01",
+      "depth": "full",
+      "note": "Incomplete on the channel_start path (reported as LC35C-02): stop_legacy_share (lines 9554-9580) properly protects legacy_detach and channel_stop (verified with a_share_that_could_not_be_let_go_is_read_on, lines 25110-25188), but channel_start (lines 8045-8089) leaves legacy_attachments.state='idle' on write failure, which apply_legacy_events Event::Frozen/Event::Resumed (lines 9717-9736) fail to update."
+    },
+    {
+      "module": "LC33C-01",
+      "depth": "full",
+      "note": "Verified fixed: legacy_cutover_freeze (line 7651) and PendingCutover::poll CutoverPhase::Validate (line 10772) both use stop_legacy_share. Regression tests a_share_that_could_not_be_let_go_is_read_on (lines 25110-25188) and an_export_that_cannot_stop_the_share_leaves_it_running (lines 25191-25239) verify stop-and-reopen recovery."
+    },
+    {
+      "module": "C33-OPS-001",
+      "depth": "full",
+      "note": "Verified fixed in hand_over (lines 9533-9550) and apply_legacy_events (lines 9640-9642): pending_publish_jobs errors call legacy.missed(channel_id) and are retried via legacy.take_missed() on subsequent ticks."
+    },
+    {
+      "module": "LC34C-01",
+      "depth": "full",
+      "note": "Verified fixed in PendingCutover::stopped_error (lines 10697-10711): RollbackExport { active: false } instructs the operator that the channel stays frozen and to re-run the export rather than `channel start`. Regression test tests/legacy_cutover.rs::a_write_failure_before_the_activation_asks_for_no_start (lines 1380-1416) verifies the error text and subsequent recovery."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code audit of src/service.rs lines 4203-12949 in read-only snapshot",
+    "Cross-module call-path verification into src/attachments.rs, src/file_io.rs, src/workers.rs, src/bindings.rs, src/messages.rs, src/sync.rs, src/service.rs (daemon_loop/client_read_timeout/unit tests), and tests/legacy_cutover.rs",
+    "Verification of 17 earlier findings against current code and regression tests",
+    "JSON schema validation of report against schema.json using python3"
+  ],
+  "limitations": [
+    "Per review rules, did not compile or execute Postquay, cargo test, clippy, or any runtime benchmarks; all findings and verifications are based on static inspection of the read-only snapshot.",
+    "Scope of pass 1c was restricted to lines 4203-12949 of src/service.rs and directly called helpers; other lines of src/service.rs and other modules are covered by peer specialist passes."
+  ],
+  "release_blockers": []
+}

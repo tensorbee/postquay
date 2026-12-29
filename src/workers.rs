@@ -3040,6 +3040,9 @@ where
         // The address is built here. One that the server names is not used.
         if let Some(body) = response.body.as_object_mut() {
             body.remove("approval_url");
+            if let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) {
+                error.remove("approval_url");
+            }
         }
         if let Some(id) = response.body.get("approval_id").and_then(Value::as_str)
             && uuid::Uuid::parse_str(id).is_ok()
@@ -3123,7 +3126,13 @@ fn remote_failure(response: &HttpResponse) -> WorkerFailure {
                 earliest_purge_at: field("earliest_purge_at"),
                 phase: field("phase"),
                 job_id: field("job_id"),
-                approval_url: field("approval_url"),
+                // Never fall back to `error.approval_url`: only the client-built
+                // top-level `approval_url` from `call_with_token` is trusted.
+                approval_url: response
+                    .body
+                    .get("approval_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             };
             WorkerFailure::Remote(Refusal {
                 code: other.to_owned(),
@@ -4554,10 +4563,14 @@ fn download_attachment(
                     }
                     status => {
                         files.remove(temp);
+                        let mut body = meta.error;
+                        if let Some(object) = body.as_object_mut() {
+                            object.remove("approval_url");
+                        }
                         return Err(remote_failure(&HttpResponse {
                             status,
                             retry_after: None,
-                            body: meta.error,
+                            body,
                         }));
                     }
                 }
@@ -5252,8 +5265,14 @@ mod tests {
                 |_| {
                     Ok(HttpResponse {
                         status: 403,
-                        body: serde_json::json!({"approval_id": approval_id,
- "approval_url": "https://elsewhere.test"}),
+                        body: serde_json::json!({
+                            "approval_id": approval_id,
+                            "approval_url": "https://elsewhere.test",
+                            "error": {
+                                "code": "approval_required",
+                                "approval_url": "https://evil.example/phish"
+                            }
+                        }),
                         retry_after: None,
                     })
                 },
@@ -5261,7 +5280,36 @@ mod tests {
             .expect("answer");
             let url = answer.body["approval_url"].as_str().map(str::to_owned);
             assert_eq!(url, expected);
+            let WorkerFailure::Remote(refusal) = remote_failure(&answer) else {
+                panic!("expected remote refusal");
+            };
+            let got = refusal
+                .details
+                .as_ref()
+                .and_then(|d| d.approval_url.clone());
+            assert_eq!(got, expected);
         }
+        // Even calling `remote_failure` directly on a raw error object never
+        // extracts `error.approval_url`.
+        let WorkerFailure::Remote(refusal) = remote_failure(&HttpResponse {
+            status: 403,
+            body: serde_json::json!({
+                "error": {
+                    "code": "approval_required",
+                    "approval_url": "https://evil.example/raw"
+                }
+            }),
+            retry_after: None,
+        }) else {
+            panic!("expected remote refusal");
+        };
+        assert_eq!(
+            refusal
+                .details
+                .as_ref()
+                .and_then(|d| d.approval_url.as_deref()),
+            None
+        );
     }
 
     struct NoAuth;
