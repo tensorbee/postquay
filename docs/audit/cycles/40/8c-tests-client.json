@@ -1,0 +1,134 @@
+{
+  "summary": "Independent read-only audit of specialist pass 8c-tests-client across 38 client Rust integration test targets, 9 shared test support modules, 6 Python test suites, 8 repository scripts/tests, 2 GitHub Actions workflows, and .gitattributes. All 11 prior fixed-pending-review items in this area (TEST-01, BUILD-01, OPS-10, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTA38-001, TESTB39-001, TESTB39-002, TESTB39-003) were directly verified against the snapshot and hold in source; zero live 0 ms SQLite opens and zero free_port() races remain in client integration tests. Three concrete P4 test-harness cleanup defects were confirmed (orphan 300 s launcher process groups on panic in tests/wake.rs, unreaped child/undrained pipes on timeout in tests/support/terminal.rs, and unguarded spawned children on failure paths in tests/release.rs and tests/service.rs). No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB40-001",
+      "title": "tests/wake.rs leaks 300-second launcher process groups on assertion failure because support::agent::ServiceGuard::drop sends SIGKILL without graceful shutdown",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/wake.rs:25-36, tests/wake.rs:789-915, tests/wake.rs:1018-1079, tests/support/agent.rs:96-107",
+      "evidence": "src/wake.rs:1335-1342 spawns every wake launcher in its own process group (`command.process_group(0)`), and `supervise()` (src/wake.rs:1322-1328) only terminates running launcher process groups during graceful daemon shutdown. In tests/wake.rs, `a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher` (lines 797-810, 818-824) and `an_agent_at_work_is_neither_doubled_nor_forgotten` (lines 1027-1054) configure `--max-runtime 3600` and launch shell scripts executing `sleep 300`. `Harness` (tests/wake.rs:25-36) holds `_guard: support::agent::ServiceGuard` and has no `Drop` impl. `support::agent::ServiceGuard::drop` (tests/support/agent.rs:96-107) sends `SIGKILL` (`self.child.kill()`) directly to the daemon without requesting `service stop` first (unlike tests/tui_wake.rs:58-76).",
+      "reproduction": "1. Run `tests/wake.rs::a_channel_stop_and_a_session_revoke_kill_an_in_flight_launcher` or `an_agent_at_work_is_neither_doubled_nor_forgotten`. 2. Trigger any assertion failure while the synthetic launcher is in flight (e.g., lines 834-846, 878-899, or 1061-1075). 3. Stack unwinding drops `Harness._guard` (`ServiceGuard`), which immediately `SIGKILL`s `postquay service`. 4. Because `supervise()` cannot run its shutdown loop, the separate-pgid `sh` and `sleep 300` processes are reparented to PID 1 and continue running for up to 300 seconds after the test binary exits.",
+      "root_cause": "Sibling gap to TESTB39-002: long-running background child process groups launched by the daemon during wake tests rely solely on happy-path `channel stop` for cleanup, while `support::agent::ServiceGuard::drop` bypasses graceful shutdown with `SIGKILL` and neither `Harness` nor the test scripts have a sentinel or PGID `Drop` guard.",
+      "impact": "On a test failure or panic mid-flight, orphaned `sh` and `sleep 300` processes linger on the test runner for up to 5 minutes and `Harness`'s scratch `pq-agent-*` home directory is not removed.",
+      "recommendation": "Add a `Drop` impl on `tests/wake.rs::Harness` (or a per-test PGID/sentinel guard matching `SentinelFile` in tests/self_update.rs:971-977) that sends `service stop` and waits briefly for graceful daemon shutdown before `_guard` falls back to `SIGKILL` (as in tests/tui_wake.rs:58-76), kills any recorded launcher/agent process groups on unwind, and removes `self.home` after the daemon exits.",
+      "tradeoffs": "Requesting graceful `service stop` on drop adds a few milliseconds per wake test on unwind/exit, which is negligible compared to leaking 300 s processes.",
+      "verification": "Introduce a temporary panic after `wait_pids` in both tests (or run a focused unit/harness check) and verify via `ps` that no `in-flight.sh`, `agent.sh`, or `sleep 300` process survives test unwinding, and run `cargo test --locked --test wake`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB40-002",
+      "title": "tests/support/terminal.rs omits child.wait() on timeout and does not drain PTY/stdout buffers while polling try_wait()",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/support/terminal.rs:20-54",
+      "evidence": "In `tests/support/terminal.rs::run` (lines 33-53), `command` is spawned with `stdin(slave)`, `stdout(Stdio::piped())`, and (when `keys` is `Some`) `stderr` cloned from `slave`. The wait loop (lines 44-50) polls `child.try_wait()` without reading from `stdout` or `master`. On timeout (lines 46-48), it calls `let _ = child.kill();` and immediately panics without `child.wait()`. Because `command` is borrowed (`&mut Command`), `Stdio(slave)` also remains open inside `command` for the duration of `run`.",
+      "reproduction": "1. Invoke `terminal::at_a_terminal` or `terminal::typing` with a command that hangs until the 20 s deadline: `child.kill()` runs without `child.wait()`, leaving a zombie child process until the test runner exits. 2. Invoke `terminal::typing` with a command that emits more than the kernel PTY buffer (~4 KiB) to stderr or more than the OS pipe buffer (~16-64 KiB) to stdout before exiting: the child blocks on write while `run` spins in `try_wait()` until the 20 s timeout fires and reports a false hang (`still waiting for an answer`).",
+      "root_cause": "The helper relies on `wait_with_output()` only after `try_wait()` observes exit, omits reaping on the timeout panic path, and never drains the PTY master side.",
+      "impact": "Latent test-harness deadlock if any prompted CLI command produces large output/diagnostics, plus unreaped zombie processes on timeout failures in `tests/onboard.rs` and `tests/wake.rs`.",
+      "recommendation": "Call `let _ = child.wait();` after `child.kill()` on timeout (or wrap `child` in a `Drop` guard), drain `stdout` and `master` concurrently on reader threads (or non-blocking reads) during the wait loop, and drop the parent's `slave` clone after spawning.",
+      "tradeoffs": "Adding reader threads or non-blocking polling adds ~15 lines to a small Unix-only test helper with zero production impact.",
+      "verification": "Add a focused unit test in `tests/support/terminal.rs` (or a caller test) exercising >64 KiB output and a short-timeout hang, and run `cargo test --locked --test onboard --test wake`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB40-003",
+      "title": "Unguarded spawned child processes on assertion failure in tests/release.rs and tests/service.rs",
+      "category": "Testing / Resource lifecycle and concurrency",
+      "location": "tests/release.rs:978-996, tests/service.rs:2191-2258",
+      "evidence": "In `tests/release.rs::uninstall_purge_requires_confirmation` (lines 978-996), `lock` (`service.lock`) is declared before `uninstall` (a bare `std::process::Child` running `uninstall --purge-data --yes --json`). If either `assert!(uninstall.try_wait()...is_none())` (line 991) or `assert!(binary.exists() && state.join(\"journal.sqlite\").exists())` (line 992) panics, `uninstall` is dropped without `kill()`/`wait()`, then `lock` drops and releases `service.lock`, allowing the orphaned `uninstall` process to wake up and purge `state` concurrently during unwind. In `tests/service.rs::pending_waits_are_bounded_and_report_service_busy` (lines 2208-2257), `waits: Vec<Child>` holds 8 spawned `session launch ... agent wait --timeout 120` processes without a `Drop` guard; if the `ninth` assertions panic before lines 2251-2254, all 8 children are dropped unreaped (leaving zombies after `ServiceGuard` kills the daemon).",
+      "reproduction": "1. Trigger a panic at `tests/release.rs:991-992`: `uninstall` is not killed before `lock` drops, so it proceeds asynchronously after unwind begins and is never reaped. 2. Trigger a panic at `tests/service.rs:2241-2249`: the manual kill/wait loop at lines 2251-2254 is skipped, leaving 8 unreaped child processes until test-binary exit.",
+      "root_cause": "Sibling gap to TESTB39-002: `ChildGuard` was added to `tests/self_update.rs` and `Drop for PtyRun` to `tests/profiles.rs`, while these two spawned-child tests retained bare `Child` handles and manual post-assertion cleanup.",
+      "impact": "Unreaped zombie processes on failure paths and an uncoordinated concurrent `uninstall --purge-data` execution during stack unwinding in `tests/release.rs`.",
+      "recommendation": "Wrap `uninstall` in `tests/release.rs` in a `ChildGuard` declared after `lock` (matching `tests/self_update.rs:997-1025`), and wrap `waits` in `tests/service.rs` in a small `Drop` guard that kills and reaps every `Child` on unwind.",
+      "tradeoffs": "Minimal test-only boilerplate (~15 lines per file) with no change to assertions or runtime.",
+      "verification": "Run `cargo test --locked --test release --test service` and verify clean unwind behavior.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All 38 client integration test files and shared support modules consistently set a 5 s SQLite busy_timeout on every live-server and live-daemon DB open (verifying TESTB39-001 and TESTA38-001) and bind ephemeral loopback port 0 or pre-bound TcpListeners with zero free_port() TOCTOU races (verifying TESTB37-003).",
+    "Cycle 39 process-cleanup and PTY UTF-8 fixes (TESTB39-002 in tests/self_update.rs and tests/profiles.rs; TESTB39-003 in tests/native_macos.rs) are cleanly implemented with deterministic lock synchronization, sentinel+iteration caps, and a focused split-UTF-8 regression unit test.",
+    "Release and CI workflows (.github/workflows/preview.yml and release.yml) pin every GitHub Action by commit SHA, pin manylinux container images by digest, checksum-verify rustup-init and cargo-deny, gate release builds on full preview.yml checks (including web dist drift and npm audit), check tag-vs-binary version parity, and enforce least-privilege permissions.",
+    "tests/guide.rs provides genuine drift prevention by parsing every copyable command across docs/guide/*.html, README.md, deploy/*.md, docs/*.md, and skills/*/SKILL.md against real `postquay --help` output, backed by negative meta-tests proving bogus verbs and missing `--json` fail.",
+    "tests/test_release.py directly executes the embedded shell logic from .github/workflows/release.yml (rotation preservation, idempotent rerun after push, monotonic release_seq refusal, and tamper refusal) without touching any network."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/mod.rs, server.rs, scratch.rs, agent.rs, leak.rs, proxy.rs, skip.rs, host.rs, terminal.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-003 and TESTA38-001 in tests/support/server.rs:106-152,513-520 (`open_db` sets 5 s busy_timeout; `pin_origin`/`pin_origin_as` asserts fs::write/db.execute and replaces existing public_origin). Verified `DroppingProxy::from_listener` in proxy.rs and strict `POSTQUAY_REQUIRE_SECRET_SERVICE` enforcement in skip.rs. Found TESTB40-002 in terminal.rs:20-54 and SIGKILL-only ServiceGuard::drop interaction in agent.rs:96-107 (TESTB40-001)."
+    },
+    {
+      "module": "tests/self_update.rs, tests/profiles.rs, tests/native_macos.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-004 (tests/self_update.rs:985-1035 deterministic service.lock hold until verified), TESTB39-002 (tests/self_update.rs:940-977,997-1025,1147-1168,1471-1556 ChildGuard after lock + SentinelFile + i -lt 1500 cap; tests/profiles.rs:382-389 Drop for PtyRun), TESTB39-003 (tests/native_macos.rs:972-978,1068-1072,1114-1130 Pty::raw_len, raw_since, decode_lossy_since, and split-UTF-8 unit test), and TESTB39-001 (open_db 5 s busy_timeout)."
+    },
+    {
+      "module": "tests/onboard.rs, tests/lifecycle.rs, tests/lifecycle_admin.rs, tests/local_trim.rs, tests/journal_schema.rs, tests/installer.rs, tests/release.rs",
+      "depth": "full",
+      "note": "Verified TESTB39-001 and TESTB37-003 across all seven suites (live DBs use support::server::open_db or 5 s busy_timeout open_db; journal_schema.rs opens only while service is stopped; zero free_port()). Traced tests/onboard.rs:621-632 against src/cli/onboard.rs:170-217 (`ensure_service`/`service_answers`) and confirmed no stop/start race. Found unguarded `uninstall` child before `lock` drop in tests/release.rs:978-996 (TESTB40-003)."
+    },
+    {
+      "module": "tests/tui.rs, tests/tui_coordination.rs, tests/tui_retention.rs, tests/tui_wake.rs, tests/tui_lifecycle.rs",
+      "depth": "full",
+      "note": "Verified TESTB39-001 and TESTB37-003 across all five TUI PTY suites, verified all `Pty` helpers implement `Drop` (kill+wait) and decode raw byte buffers safely without string byte-offset slicing, and verified `ServiceGuard` in tui_wake.rs performs graceful `service stop` before kill."
+    },
+    {
+      "module": "tests/cli.rs, tests/queue.rs, tests/claims.rs, tests/skills.rs, tests/deploy.rs, tests/auth.rs, tests/attribution.rs, tests/detach.rs, tests/coordination.rs, tests/threads.rs, tests/sync.rs, tests/guide.rs",
+      "depth": "full",
+      "note": "Verified TESTB39-001 and TESTB37-003 across all twelve suites (all live DB opens set 5 s busy_timeout; ephemeral port 0 + pre-bound proxy listeners; zero free_port()). Verified tests/guide.rs command-drift and self-containment checks against docs/guide, README, deploy/, docs/, and skills/."
+    },
+    {
+      "module": "tests/wake.rs, tests/service.rs, tests/session.rs, tests/attachments.rs, tests/doctor.rs, tests/agent_wait.rs, tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Verified TESTB39-001 across all seven suites (all live DB opens use 5 s busy_timeout, plus intentional 2 s timeout in tests/attachments.rs:681-684). Traced src/wake.rs:1322-1342 and found TESTB40-001 in tests/wake.rs:25-36,789-915,1018-1079 and TESTB40-003 in tests/service.rs:2191-2258."
+    },
+    {
+      "module": "tests/legacy_inventory.rs, tests/legacy_adapter.rs, tests/legacy_import.rs, tests/legacy_cutover.rs",
+      "depth": "full",
+      "note": "Verified TESTB39-001 (`journal()` sets 5 s busy_timeout in adapter, import, and cutover suites), snapshot read-only share invariants, bounded concurrency checks, and non-UTF-8 Linux-gated checks."
+    },
+    {
+      "module": "tests/test_portable.py, tests/test_deploy.py, tests/test_installer.py, tests/test_pipe_install.py, tests/test_release.py, tests/test_preview.py, .gitattributes",
+      "depth": "full",
+      "note": "Verified TESTB33-001 (tests/test_portable.py:10-43 AST check enforcing explicit encoding across git-tracked scripts/*.py, tests/*.py, *.py; all inspected files pass) and TESTB35-001 (.gitattributes:5 `*.sh text eol=lf`, tests/test_deploy.py:67,79 POSIX skip guards, and line 92-94 gitattributes test)."
+    },
+    {
+      "module": "scripts/verify.py, scripts/release.py, scripts/host_pilot.py, scripts/test_host_pilot.py, scripts/sync_agent_skills.py, scripts/test_sync_agent_skills.py, scripts/sprint_workflow.py, scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Verified TEST-01 in scripts/verify.py:11-36 (`check_web()` runs `npm test` and `web_changed_the_build()` compares `web/dist` before/after `npm run build`), verified explicit `encoding=\"utf-8\"` across all text I/O (TESTB33-001), verified reproducible tar/gzip construction and key-mode/rotation checks in scripts/release.py, and verified `require_service` ordering in scripts/host_pilot.py."
+    },
+    {
+      "module": ".github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Verified BUILD-01, OPS-10, and TEST-01: release.yml:15-17 gates `build` on `preview.yml` (`check`), pins all actions by SHA and manylinux containers by digest (lines 26,29), pins `RUST_VERSION: '1.98.1'`, checksum-verifies `rustup-init` (lines 43-49) and `cargo-deny` (preview.yml:98-103), enforces `npm audit --omit=dev --audit-level=high` and `web/dist` parity (preview.yml:86-91), sets `POSTQUAY_REQUIRE_SECRET_SERVICE=1` on Linux, sets `safe.directory` and `SOURCE_DATE_EPOCH` (release.yml:56-59), and uses default `https://tensorbee.github.io/postquay` (lines 90,206)."
+    },
+    {
+      "module": "src/wake.rs, src/cli/onboard.rs, packaging/install.sh, Cargo.toml",
+      "depth": "partial",
+      "note": "Read targeted slices solely to verify end-to-end execution paths referenced by client tests and scripts (wake process-group spawn/shutdown, `ensure_service` shutdown handoff, `DEFAULT_BASE_URL` markers, and workspace dev-dependencies)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit of 38 client tests/*.rs files, 9 tests/support/*.rs files, 6 tests/*.py files, 8 scripts/*.py files, 2 .github/workflows/*.yml files, and .gitattributes inside /tmp/pq-audit/neon.",
+    "Direct line-by-line verification of all 11 prior fixed-pending-review finding IDs in this area (TEST-01, BUILD-01, OPS-10, TESTB33-001, TESTB35-001, TESTB37-003, TESTB37-004, TESTA38-001, TESTB39-001, TESTB39-002, TESTB39-003) against /tmp/pq-audit/neon.",
+    "Cross-file trace of SQLite busy_timeout usage, TCP port reservation patterns, spawned process/PTY Drop guards, Python text encoding hygiene, and workflow job/script invariants."
+  ],
+  "limitations": [
+    "Strictly read-only audit with no shell, compiler, test runner, or network access: no `cargo test`, `unittest`, `npm`, `shellcheck`, or GitHub Actions runs were executed; verification of runtime behavior relies on static code inspection plus review-context/evidence.md.",
+    "Without directory-listing shell tools, file discovery relied on review-context files, Cargo.toml, module imports, and exhaustive filename probing; all 38 client tests/*.rs targets, 9 tests/support/*.rs modules, 6 tests/*.py suites, 8 scripts/*.py files, and 2 workflow files were read in full.",
+    "macOS native tests (tests/native_macos.rs) and Windows CI jobs (`python-reference` on windows-latest, TESTB33-001, TESTB35-001) could not be executed on live macOS or Windows hosts in this read-only audit."
+  ],
+  "release_blockers": []
+}

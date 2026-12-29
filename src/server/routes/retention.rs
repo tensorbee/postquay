@@ -75,7 +75,35 @@ pub async fn preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime.writer.try_retention_preview(context, input) {
+    let readers = runtime.readers.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let read_context = context.clone();
+    let read_input = input.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        crate::server::retention::prepare_preview(
+            &connection,
+            &read_context,
+            &read_input,
+            now,
+            &lifecycle,
+        )
+    })
+    .await;
+    let prepared = match prepared {
+        Ok(Ok(crate::server::retention::PreviewPreparation::Empty(mut result))) => {
+            merge_backup_observations(&state, &runtime.database, &mut result).await;
+            return Json(result).into_response();
+        }
+        Ok(Ok(crate::server::retention::PreviewPreparation::Ready(prepared))) => Some(*prepared),
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return AuthError::Internal.into_response(),
+    };
+    let receiver = match runtime
+        .writer
+        .try_retention_preview(context, input, prepared)
+    {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };
@@ -394,7 +422,26 @@ pub async fn trim(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
-    let receiver = match runtime.writer.try_trim_request(context, input) {
+    let readers = runtime.readers.clone();
+    let lifecycle = runtime.lifecycle.clone();
+    let now = state.clock().now();
+    let read_context = context.clone();
+    let read_input = input.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let connection = readers.get().map_err(|_| AuthError::Internal)?;
+        crate::server::retention::prepare_trim_request(
+            &connection,
+            &read_context,
+            &read_input,
+            now,
+            &lifecycle,
+        )
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
+    let receiver = match runtime.writer.try_trim_request(context, input, prepared) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),
     };

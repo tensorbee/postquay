@@ -612,10 +612,15 @@ fn two_concurrent_demotions_leave_exactly_one_human_administrator() {
     let address = server.address;
     let b_path = format!("/v1/admin/members/{b_account}");
     let f_path = format!("/v1/admin/members/{f_account}");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b1 = std::sync::Arc::clone(&barrier);
     let first = std::thread::spawn(move || {
+        b1.wait();
         patch(address, &f_path, &json!({"role": "member"}), Some(&b_token))
     });
+    let b2 = std::sync::Arc::clone(&barrier);
     let second = std::thread::spawn(move || {
+        b2.wait();
         patch(address, &b_path, &json!({"role": "member"}), Some(&f_token))
     });
     let first = first.join().expect("thread");

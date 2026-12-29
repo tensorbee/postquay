@@ -1,0 +1,176 @@
+{
+  "summary": "Specialist pass 2-sync-client audited the remote-messaging client surface (src/sync.rs, src/sync_quarantine.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/file_io.rs, and their integration in src/service.rs, plus traced paths in src/messages.rs, src/bindings.rs, and src/server/{stream,auth,error,lifecycle}.rs) against the read-only snapshot at /tmp/pq-audit/neon. Most Cycle 39 and earlier fixes hold up cleanly, including LC39-01, LC39B-001, LC39B-002, LC39C-02/SC39-002, LC39C-03, LC39D-02, LC39D-03, and LC39D-04. However, the audit uncovered four confirmed actionable defects: one P1 S4-R3 revocation-hold bypass where settle_unanswered ignores revocation_epoch on daemon shutdown and LATE_RESULT_TIMEOUT give_up for in-flight Publish and QueueReconcile (reopening LC39D-01/SC39-001); one P2 S4-R3 bypass where transient SQLite errors while holding revoked in-flight PendingUpload, Publish, or QueueReconcile drop the in-memory revocation_epoch (reopening LC39C-01/LC39D-01); one P2 S4-R3 bypass where TungsteniteStreamClient::connect discards Postquay 401/403 error codes on /v1/events upgrade and collapses revocation codes (device_revoked, grant_revoked, account_disabled) to invalid_token; and one P3 attachment download bug where a 200 OK fallback on a resumed Range request streams the entire body at the stale offset before discarding it and ignores FileFailure::Io on truncation.",
+  "findings": [
+    {
+      "id": "SC40-001",
+      "title": "settle_unanswered ignores revocation_epoch for in-flight Publish and QueueReconcile on shutdown and give_up timeout, bypassing S4-R3 revocation hold after re-login (LC39D-01/SC39-001 incomplete)",
+      "category": "messaging-integrity",
+      "location": "src/service.rs:6990-7012 (settle_unanswered), src/service.rs:6975-6986 (record_unanswered), src/service.rs:1479-1499 (give_up), src/service.rs:1048-1050 and 1387-1396 (daemon_loop)",
+      "evidence": "DeferredKind::Publish and DeferredKind::QueueReconcile capture revocation_epoch (LC39D-01), and resolve_deferred checks hold_publish_after_revocation / hold_after_revocation when worker replies arrive (src/service.rs:17429-17467, 17529-17543, 17654-17729). However, settle_unanswered (src/service.rs:6990-7012) takes &Journal and pattern-matches DeferredKind::QueueReconcile { profile_id, operation_ids, .. } and DeferredKind::Publish { channel_id, agent_id, operation_id, .. } (via record_unanswered), discarding revocation_epoch and allow_queue. Both give_up on LATE_RESULT_TIMEOUT expiry (src/service.rs:1048-1050 -> 1498) and daemon shutdown (src/service.rs:1387-1396) call settle_unanswered. By contrast, PendingUpload::stop_on_shutdown (src/service.rs:5691-5703) explicitly runs stop_unanswered_with_revocation on shutdown.",
+      "reproduction": "1. Stage and submit a consented send (allow_queue: true, operation O) as DeferredKind::Publish (or include O in DeferredKind::QueueReconcile) with revocation_epoch = 0 while its worker HTTP request hangs. O is in sync_runtime.being_sent (src/service.rs:7015-7022). 2. Server revokes the device grant (device_revoked): apply_worker_status bumps revocation_epoch to 1 and calls messages::hold_profile_drafts(..., &sync_runtime.being_sent), which skips O because O is in being_sent (src/messages.rs:2401). 3. Operator re-logs in (login_complete, src/service.rs:8891-8970): hold_profile_drafts again skips O, profiles.observed_state becomes connected with last_error = NULL (clearing the DB barrier), and revocation_epoch becomes 2. 4. Before the hung worker finishes, either shut down the daemon (src/service.rs:1387-1396) or let LATE_RESULT_TIMEOUT expire (src/service.rs:1048-1050 -> give_up -> settle_unanswered). 5. settle_unanswered calls mark_unanswered / doubt_operation, leaving O in outbox with state = 'uncertain' (or 'queued', may_have_arrived = 1) and allow_queue = 1, and schedules reconcile_due / reconcile_soon without moving O to held_drafts. 6. On the next background_queue_reconcile (or after daemon restart), barrier_for returns Ok(None), GET /v1/operations/O returns 404, and queue_pass (src/workers.rs:5094-5140) automatically replays and publishes pre-revocation draft O under the new sign-in.",
+      "root_cause": "Cycle 39 (LC39D-01/SC39-001) wired revocation_epoch checks into resolve_deferred and PendingUpload::stop_on_shutdown, but left settle_unanswered taking an immutable &Journal and ignoring revocation_epoch for DeferredKind::Publish and DeferredKind::QueueReconcile.",
+      "impact": "Violates S4-R3 (an administrator grant revocation must hold all pending pre-revocation drafts for explicit human resubmit and never silently replay them under a new sign-in). Any consented Publish or QueueReconcile whose HTTP attempt hangs across revocation + re-login and hits timeout or daemon shutdown will automatically send under the new sign-in without human review.",
+      "recommendation": "Change settle_unanswered and give_up to take &mut Journal. After record_unanswered (for Publish) or doubt_operation (for QueueReconcile) marks may_have_arrived / uncertain, invoke hold_publish_after_revocation (when allow_queue is true) for DeferredKind::Publish and hold_after_revocation for DeferredKind::QueueReconcile, preserving may_have_arrived = 1 on the resulting held_drafts row. Only schedule reconcile_due / reconcile_soon when rows remain in outbox unheld.",
+      "tradeoffs": "Adds one short SQLite transaction per revoked in-flight operation on timeout or shutdown; non-revoked operations take the existing fast path with zero extra DB writes.",
+      "verification": "Add two unit tests in src/service.rs::tests: (1) an in-flight consented DeferredKind::Publish and DeferredKind::QueueReconcile survive grant revocation + login_complete, then hit daemon shutdown / settle_unanswered and move to held_drafts with reason = 'grant_revoked' and may_have_arrived = 1; (2) the same scenario via give_up timeout prevents a subsequent background_queue_reconcile pass from replaying the pre-revocation draft.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC40-002",
+      "title": "Transient SQLite errors while holding revoked in-flight PendingUpload, Publish, or QueueReconcile discard in-memory revocation_epoch and allow post-re-login replay (LC39C-01/LC39D-01 incomplete)",
+      "category": "reliability",
+      "location": "src/service.rs:5035-5038, 5479-5482, 5556-5567, 5583-5586, 5663-5674, 5855-5881 (PendingUpload); src/service.rs:17355-17367, 17429-17443, 17456-17467, 17529-17543, 17654-17660, 17691-17697, 17713-17729 (resolve_deferred)",
+      "evidence": "After grant revocation + re-login, login_complete clears profiles.last_error = NULL, so the only record that an in-flight operation predated revocation is the in-memory revocation_epoch on PendingUpload or DeferredKind::{Publish,QueueReconcile}. (1) In PendingUpload, self.hold(journal, \"grant_revoked\", false) converts any SQLite error in messages::queue_entry or messages::hold_draft into self.wait_for_journal() (phase = UploadPhase::Done, end = UploadEnd::Waiting) and returns, while all callers (poll at line 5037, handle_report at line 5481, handle_failure at lines 5558/5565/5585, commit_uncertain_with_revocation at line 5673) return true. daemon_loop (src/service.rs:899-917) removes the PendingUpload, permanently losing its revocation_epoch; for commit_uncertain_with_revocation, outbox.state is already 'uncertain' with complete uploads so background_queue_reconcile replays it, and for earlier phases resume_uploads (src/service.rs:6036-6044) creates a fresh PendingUpload 60 s later stamped with the new post-re-login revocation_epoch. (2) In resolve_deferred for DeferredKind::Publish, a SQLite error in apply_worker_status_guarded (line 17365, which skips hold_publish_after_revocation entirely) or in hold_publish_after_revocation (lines 17440, 17464, 17540) drops the DeferredRemote and inserts profile_id into reconcile_due. Likewise, DeferredKind::QueueReconcile ignores hold_after_revocation errors (lines 17654, 17691, 17713) or returns failure (line 17722), dropping revocation_epoch while scheduling reconcile_later.",
+      "reproduction": "1. Start an attachment upload (PendingUpload) or consented Publish / QueueReconcile with revocation_epoch = 0 while its worker job is in flight. 2. Trigger grant revocation and complete login_complete so profiles.observed_state = 'connected', last_error = NULL, and revocation_epoch = 2. 3. Inject a transient SQLite write error on held_drafts (for example a BEFORE INSERT trigger raising ABORT, matching the Cycle 39 regression harness). 4. Let PendingUpload::poll (or resolve_deferred) finish the in-flight operation. 5. Drop the fault trigger. 6. Observe that PendingUpload / DeferredRemote has already been removed with the row still in outbox (queued or uncertain) and no revocation marker; the next resume_uploads or background_queue_reconcile pass stamps it with revocation_epoch = 2 and replays/publishes the pre-revocation draft under the new sign-in.",
+      "root_cause": "Revocation provenance for operations skipped by being_sent lives only on the transient PendingUpload / DeferredRemote instance, with no retry state (comparable to UploadPhase::MarkUncertain, UploadPhase::MarkAccepted, or SyncRuntime::pending_stream_auth) when the SQLite hold transaction fails transiently.",
+      "impact": "A transient SQLite lock or I/O failure at the moment a post-re-login revocation hold commits silently drops the S4-R3 hold barrier, allowing pre-revocation drafts (with or without attachments) to automatically publish under the new sign-in.",
+      "recommendation": "Track operations awaiting a durable revocation hold in SyncRuntime (e.g., pending_revoked_holds: HashSet<String>, included in being_sent / excluded from resume_uploads and background_queue_reconcile and retried on every daemon_loop tick until messages::hold_draft succeeds, and drained on shutdown) or add UploadPhase::HoldRevoked for PendingUpload plus pending_revoked_holds for Publish/QueueReconcile (including when apply_worker_status_guarded fails on DeferredKind::Publish).",
+      "tradeoffs": "Adds a small in-memory HashSet on SyncRuntime that is empty in the normal path and retried on WORKER_RETRY_BACKOFF only after a transient SQLite error during a post-revocation hold.",
+      "verification": "Extend cycle39_local_service_regressions in src/service.rs with transient BEFORE INSERT ON held_drafts triggers during: (1) PendingUpload::commit_uncertain_with_revocation and PendingUpload::poll after revocation + re-login, (2) DeferredKind::Publish apply_worker_status_guarded and hold_publish_after_revocation errors, and (3) DeferredKind::QueueReconcile hold_after_revocation errors; assert that once the trigger is dropped, the pre-revocation operation moves to held_drafts ('grant_revoked') and is never replayed by resume_uploads or background_queue_reconcile.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC40-003",
+      "title": "TungsteniteStreamClient::connect discards Postquay 401/403 error codes on /v1/events upgrade, collapsing revocations to invalid_token and bypassing S4-R3 draft holding and wake cancellation",
+      "category": "security",
+      "location": "src/client/ws.rs:274-297 (TungsteniteStreamClient::connect, names_an_error), src/workers.rs:1703-1731 (open_stream), src/service.rs:21520-21559 (drain_worker_events), src/service.rs:16614-16622 (apply_worker_status), src/profiles.rs:106-112 (is_revoked)",
+      "evidence": "On GET /v1/events WebSocket upgrade, the server's AuthContext extractor (src/server/auth/extractor.rs:51-54) calls lookup_context (src/server/auth/tokens.rs:501-518), which returns HTTP 401/403 JSON with error.code in {\"device_revoked\", \"grant_revoked\", \"account_disabled\"}. In src/client/ws.rs:274-282, TungsteniteStreamClient::connect checks names_an_error(response.body().as_deref()) (which confirms body[\"error\"][\"code\"].is_string()) and then discards the code, unconditionally returning StreamError::auth(ClientError::InvalidToken, \"invalid_token\"). In src/workers.rs:1703-1731, open_stream only retries via acquire_token/refresh when !renewed && code == \"invalid_token\". If an initial connect got 401 (expired token), open_stream refreshes (setting renewed = cache.renewed = true) and retries connect; if the admin revokes the device/grant or disables the account before the retried upgrade completes, the second connect returns 401/403 with device_revoked/grant_revoked/account_disabled, which ws.rs collapses to \"invalid_token\". Because renewed is now true, open_stream returns Auth { code: \"invalid_token\" } without calling refresh again. drain_worker_events (src/service.rs:21520-21559) applies WorkerStatus::ReauthRequired { error: \"invalid_token\" } and stops the worker (workers.stop(&profile_id)). Because profiles::is_revoked(Some(\"invalid_token\")) (src/profiles.rs:106-112) is false, apply_worker_status does not cancel wakes (src/service.rs:19857), does not bump revocation_epoch, and does not call hold_profile_drafts; on re-login (src/service.rs:8891-8899), was_revoked is false and all pre-revocation queued drafts automatically replay.",
+      "reproduction": "1. Sign in profile P with a queued consented draft D in outbox and/or an active wake binding. 2. Let P's cached access token expire; open_stream gets 401 token_expired on GET /v1/events, clears cache, calls POST /v1/auth/refresh (which succeeds and sets renewed = true), and initiates the second GET /v1/events handshake. 3. Before the second GET /v1/events upgrade executes on the server, an admin revokes the device grant (device_revoked) or disables the account (account_disabled). 4. Server responds 401/403 with {\"error\":{\"code\":\"device_revoked\"}} (or \"grant_revoked\" / \"account_disabled\"). 5. TungsteniteStreamClient::connect collapses the code to \"invalid_token\"; open_stream returns it because renewed == true; drain_worker_events records profiles.last_error = 'invalid_token' and stops the worker without holding D or cancelling wakes. 6. Re-login via login_complete sees was_revoked == false and automatically replays pre-revocation draft D.",
+      "root_cause": "names_an_error in src/client/ws.rs only tests for the presence of error.code as a boolean instead of parsing and mapping Postquay revocation codes (\"device_revoked\", \"grant_revoked\", \"refresh_reuse\", \"account_disabled\") to StreamFailure::Auth { code: \"grant_revoked\" } (consistent with workers::remote_failure at src/workers.rs:3146-3150).",
+      "impact": "An administrator revocation or account disablement observed on a retried WebSocket upgrade fails to trigger S4-R3 draft holding, leaves pending wake launchers running (violating F-051), stops the worker so no HTTP job can rediscover the revocation, and causes automatic replay of pre-revocation drafts after re-login. On first-attempt revocations it also causes an unnecessary refresh HTTP round-trip.",
+      "recommendation": "Replace names_an_error in src/client/ws.rs with a helper error_code(body: Option<&[u8]>) -> Option<String> that parses body[\"error\"][\"code\"]. For HTTP 401/403: if None, keep StreamError::transport(ClientError::ServiceUnavailable) (proxy refusal, SC25-001); if the code is \"device_revoked\" | \"grant_revoked\" | \"refresh_reuse\" | \"account_disabled\", return StreamError::auth(ClientError::InvalidToken, \"grant_revoked\") directly (which open_stream immediately surfaces without an extra refresh and profiles::is_revoked recognises); otherwise return StreamError::auth(ClientError::InvalidToken, \"invalid_token\").",
+      "tradeoffs": "Minimal code change; preserves proxy-403 resilience (SC25-001) and quiet token-expiry refresh on \"token_expired\" / \"invalid_token\".",
+      "verification": "Add unit tests in src/client/ws.rs verifying that HTTP 401/403 upgrade responses with error.code in {device_revoked, grant_revoked, account_disabled} map to StreamFailure::Auth { code: \"grant_revoked\" } while token_expired/invalid_token map to \"invalid_token\" and non-Postquay 403 maps to Transport; add a worker/service test verifying that a revocation on the post-refresh connect attempt holds queued drafts as grant_revoked and cancels wakes.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC40-004",
+      "title": "download_attachment ignores FileFailure::Io when truncating temp on a 200 OK Range fallback and streams the entire 200 body at the stale offset before discarding it",
+      "category": "reliability",
+      "location": "src/workers.rs:4575-4665 (download_attachment), src/client/http.rs:951-996 (bearer_download_with)",
+      "evidence": "In src/workers.rs:4642-4663, when a resumed Range download (written > 0) receives HTTP 200 OK because the server or intermediary ignored Range: (1) bearer_download_with (src/client/http.rs:958-996) does not notify the sink of the 200 status before streaming, so it streams the entire 200 OK response body into the closure at offset next starting from written (writing up to 256 MiB at [written..written+size], doubling temp disk usage up to 512 MiB and sending DownloadProgress events with offset > expected_size into message_attachments.download_offset), and then download_attachment discards the entire valid response, truncates temp, and restarts from byte 0; (2) on line 4653, `if receiver.recv().is_err()` checks only channel disconnect and silently ignores `Ok(Err(FileFailure::Io))` from `files.append_cache_blocking(temp, 0, Vec::new())` (compare line 4593 and line 4727, which both check `Ok(Ok(()))`).",
+      "reproduction": "1. Begin downloading a remote attachment whose first attempt drops after writing W > 0 bytes to the temp cache file. 2. On retry with `Range: bytes=W-`, have an intermediary or server ignore Range and return HTTP 200 OK with the full N-byte file body. 3. Observe that the temp file grows to W + N bytes, DownloadProgress reports offsets up to W + N (exceeding N), and after receiving all N bytes download_attachment truncates the file and requests the full N bytes a second time. 4. If `append_cache(temp, 0, &[])` returns `Err(FileFailure::Io)`, `receiver.recv().is_err()` evaluates to false and the worker proceeds with a redundant network request instead of failing immediately.",
+      "root_cause": "bearer_download_with streams 200 and 206 bodies identically into a status-unaware chunk sink, and download_attachment checks only mpsc::RecvError instead of nested Result<(), FileFailure> when truncating the temp file.",
+      "impact": "When a resumed download encounters a 200 OK response (e.g., behind a Range-stripping proxy), Postquay doubles temporary disk usage (up to 512 MiB per attachment), writes out-of-range download_offset values (> size_bytes) to the journal, wastes a full-file transfer, and misses immediate FileFailure::Io detection on truncation.",
+      "recommendation": "Pass the response status (or a reset-to-zero signal when status == 200 && range.is_some()) into the download sink in bearer_download_with so download_attachment resets next = 0 and truncates on the first chunk (consuming the valid 200 body directly without a redundant transfer or >256 MiB temp file), and check `matches!(receiver.recv(), Ok(Ok(())))` on any explicit truncation call.",
+      "tradeoffs": "Slightly changes the RemoteApi::download_attachment callback signature (or adds a status parameter to the sink) across the trait and test stubs, but eliminates wasted bandwidth, 2x temp disk amplification, out-of-range progress offsets, and the unchecked FileFailure::Io.",
+      "verification": "Add a unit test in src/workers.rs where a stub RemoteApi drops mid-stream and then returns HTTP 200 with the full payload on the Range retry; assert that the temp file never exceeds expected_size, DownloadProgress offsets stay <= expected_size, the attachment verifies in one 200 transfer without a second request, and a FileFailure::Io on offset-0 truncation aborts cleanly.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clean process/thread architecture: all remote HTTP and WebSocket I/O stays off the single service thread on per-profile worker threads with separate dedicated transfer threads (downloads, uploads, histories) sharing a mutex-guarded SharedToken (SYNC-007/CONC-03) and pooled keep-alive HTTP agents with a dedicated 605 s completion agent (PERF-02, ARCH36-003).",
+    "Strong fail-closed synchronization and lifecycle invariants: sync::ingest_events_notifying and sync::ingest_snapshot enforce monotonic cursors, regression quarantine, generation fencing, multi-page catching_up/snapshot resumption after generation stops (SC35-002/SC36-002), retirement-revision gating before ingest/replay, and preservation of terminal purged/detached/membership_revoked states across all five lifecycle UPDATE statements (SC38-001).",
+    "Well-structured durable upload and hydration crash-recovery state machines: UploadPhase::MarkUncertain and UploadPhase::MarkAccepted (LC38C-01, LC39C-02, LC39C-03) protect in-doubt and server-committed publishes against expire_queued_excluding and daemon shutdown; deterministic cache paths are unlinked synchronously to prevent FilePool races (LC35C-01, LC36C-01); attachment downloads verify exact size and SHA-256 into quarantine before exposing verified paths.",
+    "Strong credential and secret isolation: refresh secrets stay in the OS credential store with zero plaintext fallback and Zeroizing wrappers in worker memory; PendingAttach revalidates revocation_epoch, profile status, and sendability after async FilePool copy (LC39-01); PendingStreamAuth retries transient SQLite failures (LC39D-03); WakeSupervisor cancels launchers on remote_peer demotion and revocation (SC38-003)."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-23200) and Cycle 38/39 regression tests (38900-39782). Verified fixed pending review findings: LC39-01 (PendingAttach::poll revalidates revocation_epoch/is_revoked/remote_profile/may_wait/profile_sendable at lines 4084-4140), LC39C-02/SC39-002 (MarkUncertain/MarkAccepted in operations_being_sent at 7023-7030, stop_on_shutdown at 1399-1406 & 5691-5703, expire_queued_excluding at all live call sites), LC39C-03 (UploadPhase::MarkAccepted & commit_accepted at 4800-4803, 5024-5026, 5605-5635), LC39D-02 (apply_tombstone 404 atomic stop + remote_self demotion at 21035-21065), LC39D-03 (pending_stream_auth retry at 21439-21464, 21520-21559, cleared at 8967), LC39D-04 (Rename/Assign uncertain_outcome with operation_id), LC-003/SYNC-001 (5041-5047, 5094-5098, 5578-5587), LC-004/SYNC-008/CONC-02 (PendingChecksums at 6140-6240), LC-005/SYNC-005 (keep_for_a_late_result at 6952-6971), LC-006/SYNC-010 (capacity before mark_hydrating & evicted_at guard in settle_hydration), LC-008 (DeferredKind::Roster local_channel_id at 16493), LC-010 (resume_uploads limit at 5963-5975), LC-012 (graceful shutdown drain at 1375-1445), SYNC-009 (DownloadProgress local channel_id at 21560-21576), SYNC-014 (Tombstone/Retirements 30 s retry on parse errors at 19272-19380 & 20938-20960), LC35-02/LC36-01/LC36D-01 (collect_purge_checks before state mutation at 8900-8906, 19816-19825, 19917-19933), LC35C-01/LC36C-01 (synchronous remove_file on deterministic cache paths), LC36C-02 (wait_for_journal on DB errors in PendingUpload::poll at 5055-5115), LC35D-05/LC36D-05 (WorkerOutcome::Panicked returns uncertain_outcome with operation_id), LC36D-04 (stop_departed_channel on leave at 19090-19130), LC38C-01 (UploadPhase::MarkUncertain at 5645-5662). Reopened incomplete gaps in LC39D-01/SC39-001 (SC40-001, SC40-002) and LC39C-01 (SC40-002)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5215) and skimmed tests. Verified fixed pending review findings: LC39D-04 (RenameAgent and AssignAgent routed through mutation_with_recovery at 1843-1884), SYNC-002 (401 token refresh in download_attachment at 4663-4685), SYNC-004 (queue_pass renews session on session_closed at 5145-5180), SYNC-006 (reconcile_publish checks receipt before definitive failure at 4370-4410), SYNC-007/CONC-03 (per-profile profile/downloads/uploads/histories threads with SharedToken at 1244-1280), SYNC-013 (read_thread bounded by RETRIEVE_TIME and MAX_RETRIEVE_BYTES at 4959-4983). Identified SC40-003 interaction in open_stream (1703-1731) and SC40-004 in download_attachment (4575-4665)."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-520) and tests (521-800). Verified proxy-403 resilience (SC25-001) and bounded frame/message limits. Identified SC40-003 in TungsteniteStreamClient::connect (274-282) and names_an_error (294-297) collapsing Postquay 401/403 revocation codes to invalid_token."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-2181). Verified PERF-02 (pooled ureq::Agent with keep-alive), ARCH36-003 (COMPLETION_READ_TIMEOUT = 605 s completion_agent), SYNC-002 (bearer_download_with keeps non-200/206 error bodies out of chunk sink at 957-972), and SC26-001 (decided_elsewhere proxy error filtering). Identified bearer_download_with status-unaware streaming contributing to SC40-004 (951-996)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-489). Verified origin/profile validation, invitation URL parsing, and is_web_page hardening (CLI36-001)."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-274). Verified OS credential store abstraction, no plaintext fallback, and Zeroizing secret handling."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3292). Verified SYNC-013 (rehydrate_thread preserves server-retired placeholders at 2652-2750), SC35-002/SC36-002 (snapshot & catching_up multi-page drain via follow_up_target/snapshot_targets_in_progress at 2945-2985), SC38-001 (all five lifecycle UPDATE channels queries preserve membership_revoked/purged/detached), and SC38-003 (demotion wake cancellation & own-agent delivery gating)."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-605). Verified SYNC-011 (staged_files preserved from held_drafts into sync_quarantine, +channel_id planner hints)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-600) and tests (601-800). Verified LC-001 (pause/reopen preserves purged/membership_revoked/archived/detached/provisioning states), LC38D-02 (atomic IMMEDIATE set_observed_and_pause_channels/reopen_channels), and profiles::is_revoked (106-112)."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1455) and skimmed tests. Verified SC38-002 (preloaded all_channel_bindings + wake::channel_summary_for_bindings), ARCH38-002 (single-query all_outbox_summary + +channel_id hints), and wire-budget truncation retaining counts without leaking message content."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-840) and tests (841-960). Verified portable name/path validation, NFC/case-fold collision checks, verification state transitions, and cache path helpers."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1715). Verified SC38-003 (WakeSupervisor::stop_closed joins memberships origin <> 'remote_peer', cancel_agent/cancel_profile/cancel_channel), coalescing, rate limiting, and bounded record sweep."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-828) and tests (829-960). Verified bounded FilePool with import reservation, symlink/FIFO-safe copy, append_cache truncation on offset == 0 (296-298), and finalize_cache hash/size verification into quarantine."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3450 covering staging, outbox/upload_progress lifecycle, expire_queued_excluding (LC39C-02, lines 1770-1850), doubt_operation, barrier_for, hold_draft, hold_profile_drafts (2393-2405), mark_archived_in_transaction / mark_membership_revoked (LC35D-04/LC36D-03, lines 2140-2165 & 2407-2425), discard, and resubmit_commit. Remaining lines (read/thread/inbox queries and tests) not read in this pass."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 covering channel resolution, detach/reattach, apply_purged, set_observed_lifecycle, binding/session validation, and pending_remote_channel. Verified LC-002 (519-525), LC35D-04/LC36D-03 (set_observed_lifecycle at 943-973), LC39B-001/ARCH39-001 (PENDING_COUNTS_SQL +channel_id at 347-351), LC39B-002 (validate_session_context preserving journal_error at 1174-1180), and LC36C-01 (synchronous remove_file on cache files at 514-525). Lines 1601-2939 not read in full."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/auth/{mod,extractor,tokens}.rs, src/server/error.rs, src/server/lifecycle.rs",
+      "depth": "partial",
+      "note": "Traced server-side WebSocket upgrade authentication and error responses to prove SC40-003 end-to-end against real server behavior (src/server/auth/extractor.rs:51-54, src/server/auth/tokens.rs:480-530, src/server/stream.rs:1-600, src/server/error.rs:1-200 & 420-600, src/server/lifecycle.rs:1-400)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path audit across all assigned sync/client modules and traced interactions in src/service.rs, src/messages.rs, src/bindings.rs, and src/server/.",
+    "Direct code verification of all Cycle 39 and earlier 'fixed pending review' findings in the 2-sync-client area against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Read-only sandbox without network or shell execution: could not compile, run cargo test / python3 scripts/verify.py, execute live daemon/server fault-injection tests, or measure runtime latency/memory.",
+    "Review concentrated on client-side remote messaging (domains 1, 2, 5, 9, 10); CLI, web UI, TUI, packaging/self-update, and non-auth server routes belong to other specialist passes and were not audited."
+  ],
+  "release_blockers": [
+    "SC40-001 (P1): settle_unanswered ignores revocation_epoch on daemon shutdown and LATE_RESULT_TIMEOUT give_up for in-flight Publish and QueueReconcile, allowing pre-revocation drafts to automatically replay under a post-revocation sign-in (S4-R3 bypass, incomplete LC39D-01)."
+  ]
+}

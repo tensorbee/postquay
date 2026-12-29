@@ -1588,10 +1588,18 @@ fn referenced_blobs(connection: &Connection) -> rusqlite::Result<Vec<BlobEntry>>
         );
     }
     if table_exists(connection, "uploads") {
-        references.push(
-            "EXISTS (SELECT 1 FROM uploads u
-                     WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id)",
-        );
+        if column_exists(connection, "uploads", "retired_at") {
+            references.push(
+                "EXISTS (SELECT 1 FROM uploads u
+                         WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+                           AND u.retired_at IS NULL)",
+            );
+        } else {
+            references.push(
+                "EXISTS (SELECT 1 FROM uploads u
+                         WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id)",
+            );
+        }
     }
     if references.is_empty() {
         return Ok(Vec::new());
@@ -1618,6 +1626,18 @@ fn table_exists(connection: &Connection, table: &str) -> bool {
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             params![table],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+        .unwrap_or(false)
+}
+
+fn column_exists(connection: &Connection, table: &str, column: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
             |_| Ok(()),
         )
         .optional()
@@ -4440,5 +4460,104 @@ mod tests {
             }
         }
         panic!("the backup never came to an end");
+    }
+
+    #[test]
+    fn cycle40_backup_excludes_retired_uploads() {
+        // C40-OPS-001: `referenced_blobs` must exclude uploads whose
+        // `retired_at IS NOT NULL`, so backup creation neither copies retired
+        // bytes nor fails with `backup_source_corrupt` once the file is gone.
+        let connection = crate::server::test_support::migrated_connection();
+        let channel_id = crate::server::test_support::fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let live_blob = uuid::Uuid::new_v4().to_string();
+        let retired_blob = uuid::Uuid::new_v4().to_string();
+        let digest = "a".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub-b', 'bob', ?2, ?2)",
+                params![&account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &account_id, now],
+            )
+            .unwrap();
+        for blob in [&live_blob, &retired_blob] {
+            connection
+                .execute(
+                    "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                     VALUES (?1, ?2, 12, ?3, ?4)",
+                    params![blob, &channel_id, &digest, now],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at, retired_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'live.bin', 12, ?6, 'complete',
+                         12, ?7, ?8, ?8, ?8, NULL)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    &channel_id,
+                    &agent_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    &digest,
+                    &live_blob,
+                    now
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at, retired_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'deleted', 12, ?6, 'complete',
+                         12, ?7, ?8, ?8, ?8, ?8)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    &channel_id,
+                    &agent_id,
+                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "0".repeat(64),
+                    &retired_blob,
+                    now
+                ],
+            )
+            .unwrap();
+        let blobs = referenced_blobs(&connection).expect("referenced blobs");
+        assert_eq!(
+            blobs.len(),
+            1,
+            "retired upload blob must be excluded: {blobs:?}"
+        );
+        assert_eq!(blobs[0].blob_id, live_blob);
     }
 }

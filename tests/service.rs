@@ -2160,6 +2160,15 @@ fn pending_waits_are_bounded_and_report_service_busy() {
     );
 
     // Eight waits occupy every pending slot, longer than this test needs.
+    struct WaitsGuard(Vec<Child>);
+    impl Drop for WaitsGuard {
+        fn drop(&mut self) {
+            for wait in &mut self.0 {
+                let _ = wait.kill();
+                let _ = wait.wait();
+            }
+        }
+    }
     let long_wait = || {
         command(
             &home,
@@ -2172,7 +2181,7 @@ fn pending_waits_are_bounded_and_report_service_busy() {
         .spawn()
         .expect("spawn wait")
     };
-    let mut waits: Vec<_> = (0..8).map(|_| long_wait()).collect();
+    let mut waits = WaitsGuard((0..8).map(|_| long_wait()).collect());
 
     // Until all of them are there, the ninth finds a place and times out.
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -2191,7 +2200,7 @@ fn pending_waits_are_bounded_and_report_service_busy() {
             break ninth;
         }
         // The ninth may have taken the place of one of them, which then ended.
-        for wait in &mut waits {
+        for wait in &mut waits.0 {
             if wait.try_wait().expect("wait status").is_some() {
                 *wait = long_wait();
             }
@@ -2208,10 +2217,7 @@ fn pending_waits_are_bounded_and_report_service_busy() {
         Some("service_busy")
     );
 
-    for mut wait in waits {
-        let _ = wait.kill();
-        let _ = wait.wait();
-    }
+    drop(waits);
     child.kill().expect("kill the service");
     wait_exit(&mut child);
     cleanup(&home);

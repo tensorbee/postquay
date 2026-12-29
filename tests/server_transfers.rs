@@ -2657,6 +2657,7 @@ fn two_simultaneous_accepts_commit_exactly_once() {
         &bundle.proposal_id,
     );
 
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let mut handles = Vec::new();
     for _ in 0..2 {
         let address = server.address;
@@ -2664,7 +2665,9 @@ fn two_simultaneous_accepts_commit_exactly_once() {
         let session = world.member_session.clone();
         let channel = channel_id.clone();
         let body = accept_body(&accept_preview_id, &session, &bundle.proposal_id);
+        let barrier = std::sync::Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
+            barrier.wait();
             apply_at(address, &token, &channel, &body)
         }));
     }
@@ -2785,7 +2788,7 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 20, "a new server migration must update this check");
+    assert_eq!(version, 21, "a new server migration must update this check");
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

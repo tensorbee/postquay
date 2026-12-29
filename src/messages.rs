@@ -2017,12 +2017,14 @@ pub fn hold_draft(
             hold_answer(&transaction, &answer, &mut held, reason)?;
         }
     }
-    // Only this agent was refused. Another one of the same person may still be
-    // there, and then stands for them.
+    // Only this agent was refused. Demote it unconditionally so a later rejoin
+    // never inherits a stale `remote_self` row (LC40D-002), and if no other
+    // agent of this account remains, mark the channel `membership_revoked` and
+    // stopped.
     if reason == "membership_revoked" {
-        if has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)? {
-            give_up_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
-        } else {
+        let has_other = has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
+        give_up_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
+        if !has_other {
             mark_membership_revoked(&transaction, &entry.channel_id)?;
         }
     }
@@ -2394,12 +2396,23 @@ pub fn hold_profile_drafts(
     profile_id: &str,
     being_sent: &std::collections::HashSet<String>,
 ) -> Result<(), ErrorBody> {
+    hold_profile_drafts_with_reason(connection, profile_id, being_sent, "grant_revoked")
+}
+
+/// Move queued or attachment-staged rows of one profile to `held_drafts` under
+/// an explicit S4-R3 barrier reason (`grant_revoked` or `profile_logged_out`).
+pub fn hold_profile_drafts_with_reason(
+    connection: &mut Connection,
+    profile_id: &str,
+    being_sent: &std::collections::HashSet<String>,
+    reason: &str,
+) -> Result<(), ErrorBody> {
     let entries = reconciliation_entries(connection, profile_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     for entry in &entries {
         let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
         if (entry.allow_queue || waits_for_files) && !being_sent.contains(&entry.operation_id) {
-            move_to_held(&transaction, entry, "grant_revoked")?;
+            move_to_held(&transaction, entry, reason)?;
         }
     }
     transaction.commit().map_err(|_| journal_error())
@@ -2412,7 +2425,8 @@ fn mark_membership_revoked(
     transaction
         .execute(
             "UPDATE channels
-             SET observed_state = CASE
+             SET desired_state = 'stopped',
+                 observed_state = CASE
                      WHEN detached_at IS NOT NULL THEN 'detached'
                      ELSE 'membership_revoked'
                  END,

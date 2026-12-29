@@ -567,9 +567,12 @@ fn duplicate_names_have_exactly_one_winner() {
     let address = server.address;
 
     // Two concurrent channel creations with the same (org, name).
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = a_token.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 "/v1/channels",
@@ -580,7 +583,9 @@ fn duplicate_names_have_exactly_one_winner() {
     };
     let second = {
         let token = b_token.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 "/v1/channels",
@@ -604,10 +609,13 @@ fn duplicate_names_have_exactly_one_winner() {
         &json!({"name": "open-race", "agent": "infra", "visibility": "team_open"}),
     );
     let open_id = open["channel_id"].as_str().expect("channel id").to_owned();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = b_token.clone();
         let path = format!("/v1/channels/{open_id}/join");
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -619,7 +627,9 @@ fn duplicate_names_have_exactly_one_winner() {
     let second = {
         let token = c_token.clone();
         let path = format!("/v1/channels/{open_id}/join");
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -648,11 +658,14 @@ fn duplicate_names_have_exactly_one_winner() {
         .to_owned();
     let b_account = account(&b);
     let c_account = account(&c);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let first = {
         let token = a_token.clone();
         let path = format!("/v1/channels/{private_id}/invitations");
         let intended = b_account.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,
@@ -665,7 +678,9 @@ fn duplicate_names_have_exactly_one_winner() {
         let token = a_token.clone();
         let path = format!("/v1/channels/{private_id}/invitations");
         let intended = c_account.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
         std::thread::spawn(move || {
+            barrier.wait();
             post(
                 address,
                 &path,

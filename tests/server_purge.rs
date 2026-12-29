@@ -491,9 +491,13 @@ fn remove_lease(directory: &Path, id: &str) {
 }
 
 fn tombstone(database: &Path, channel_id: &str) -> Option<(String, i64, String, String)> {
+    use rusqlite::OptionalExtension;
     let connection =
         rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("read database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     connection
         .query_row(
             "SELECT outcome, generation, purge_requested_at, purged_at
@@ -501,7 +505,8 @@ fn tombstone(database: &Path, channel_id: &str) -> Option<(String, i64, String, 
             rusqlite::params![channel_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .ok()
+        .optional()
+        .expect("query tombstone")
 }
 
 #[test]
@@ -601,6 +606,9 @@ fn purge_is_blocked_before_the_deadline_and_completes_with_a_tombstone() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("read database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let channels: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM channels WHERE channel_id = ?1",
@@ -1552,10 +1560,19 @@ fn an_unremovable_channel_file_fails_honestly_and_resumes_after_a_restart() {
 
     // A channel payload directory the server cannot empty: unlinking inside a
     // directory without write permission fails for an unprivileged server.
+    struct UnlockOnDrop(std::path::PathBuf);
+    impl Drop for UnlockOnDrop {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
     let locked = directory.join("files").join(&channel_id).join("locked");
     std::fs::create_dir_all(&locked).expect("locked directory");
     std::fs::write(locked.join("residual.bin"), b"synthetic residual bytes")
         .expect("residual file");
+    let _unlock_guard = UnlockOnDrop(locked.clone());
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
         .expect("lock the directory");
 

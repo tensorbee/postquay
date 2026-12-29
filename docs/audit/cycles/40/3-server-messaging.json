@@ -1,0 +1,83 @@
+{
+  "summary": "Independent read-only Round 40 specialist audit (`3-server-messaging`) of `/tmp/pq-audit/neon` covering server messaging, sync, sessions, agents, claims, coordination, transitions, duties, account leave, uploads, roster, lifecycle, retention, purge, SQLite writer/reader concurrency, schema migrations (v1-v20), HTTP routes, WebSocket hint streaming, and SSE live streaming. All prior `fixed pending review` items in this area (`3SM39-01`, `3SM39-02`, `ARCH38-003`, `ARCH39-002`, and Cycle 1 `OPS-11`, `PERF-03`, `CONC-04`) were verified directly against the snapshot code and confirmed complete with no regressions or parallel gaps. Adversarial end-to-end tracing across all server messaging paths yielded zero actionable new defects (`findings: []`) and zero release blockers.",
+  "findings": [],
+  "strengths": [
+    "Strict single-writer/pooled-reader SQLite architecture (`src/server/db.rs`): dedicated `Writer` thread with bounded queue (`WRITER_QUEUE_CAPACITY = 64`), `BEGIN IMMEDIATE` transactions, `synchronous = FULL`, `foreign_keys = ON`, `busy_timeout = 5s`, and WAL `TRUNCATE` checkpoint on shutdown; `Readers` pool (`IDLE_READERS = 8`) enforces `READ_ONLY` + `query_only = ON`, drops non-autocommit handles on return, and drains before writer shutdown.",
+    "Database-enforced messaging and lifecycle invariants (`src/server/schema/001`-`020`, `src/server/migrate.rs`): contiguous per-channel sequence triggers (`events_contiguous`, `channels_head_monotonic`), immutability triggers on `events`, `messages`, `blobs`, and `message_attachments` narrowly scoped to `purging` or active `retiring`/`reclaiming` trim items, partial unique indexes (`claims_one_active`, `coordinator_leases_one_active`, `purge_jobs_one_active`, `trim_jobs_one_active`, `uploads_in_flight`, `uploads_retired_pending`), and `every_index_belongs_to_the_schema_check` preventing schema drift.",
+    "Idempotent, content-free mutation receipts and atomic handover state machine (`src/server/messages.rs`, `claims.rs`, `coordination.rs`, `transitions.rs`, `account_leave.rs`): SHA-256 request-digest replay detection, monotonic claim and coordinator fencing counters surviving message retirement, automatic abandoned-effect promotion to `uncertain` blocking transfers/leaves until resolved, and `whole_result` expansion in `GET /v1/operations/{operation_id}`.",
+    "Bounded live-event delivery and slow-consumer isolation (`src/server/stream.rs`, `src/server/web/api.rs`, `src/server/routes/uploads.rs`): per-org bounded broadcast queues (`HINT_CAPACITY = 64`), per-account connection cap (`MAX_STREAMS_PER_ACCOUNT = 100`), `SEND_TIMEOUT = 10s`, distinct close codes (`1013` lagged, `4001` token expired, `1008` policy lapse, `1012` restart, `1011` unavailable), chunked `ready` frames (`READY_CHUNK = 100`), periodic and membership-triggered reauthorization, and slow-download timeout (`PATIENCE = 4 x 30s`) with `DownloadTracker` coordination during channel purge.",
+    "Scalable, lease-safe background reclamation (`src/server/uploads.rs`, `retention.rs`, `purge.rs`, `server/mod.rs`): `sweep_plan` scans only bounded partial indexes (`uploads_in_flight`, `uploads_retired_pending`) without touching historical rows, `apply_sweep` reuses a single pooled reader with `prepare_cached` across stage and blob cleanup while rechecking maintenance leases, and `retire_thread` redacts upload metadata and stamps `retired_at` before deleting `message_attachments`."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/uploads.rs + src/server/schema/019_upload_published.sql + src/server/schema/020_upload_retired.sql + src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Verified 3SM39-01, ARCH38-003, and ARCH39-002 end-to-end: `020_upload_retired.sql` (lines 1-26) adds `uploads.retired_at`, backfills/redacts existing retired completed uploads, and creates partial index `uploads_retired_pending`; `uploads.rs::reserve` (line 326) clears `published_at` and `retired_at` on reuse; `uploads.rs::sweep_plan` (lines 1364-1470) queries `INDEXED BY uploads_in_flight` and `INDEXED BY uploads_retired_pending` excluding purging channels and active `trim_jobs` (`retiring`/`reclaiming`) and redacts/expires retired uploads; `uploads.rs::apply_sweep` (lines 1495-1585), `remove_expired_stage_files` (lines 1590-1635), `stage_is_over` (lines 1638-1650, `prepare_cached`), and `reclaim_disk_blobs` (lines 1665-1760, checking `NOT EXISTS message_attachments` first) share one pooled reader connection; unit tests `check_quota_uses_uploads_in_flight_partial_index`, `repeated_sweeps_do_not_rescan_historical_expired_uploads_or_reclaimed_blobs`, and `sweep_reclaims_published_then_retired_uploads_and_reuses_pooled_reader` (lines 4100-4361) cover query plans and archived-channel retired blob cleanup; `routes/uploads.rs` verified for upload locking, chunk validation, `DownloadTracker` acquisition before `File::open`, and slow-reader timeout."
+    },
+    {
+      "module": "src/server/lifecycle.rs + src/tui.rs + src/ui.rs",
+      "depth": "partial",
+      "note": "Full read of `src/server/lifecycle.rs` (lines 1-1446) and targeted reads of `src/tui.rs` (lines 1-1950) and `src/ui.rs` (lines 1-1600). Verified 3SM39-02 end-to-end: `lifecycle.rs::residual_from_report` returns `None` for empty `{}` reports and preserves `Value::Null` (never `0`) for unobserved numeric fields (with unit test `residual_from_report_preserves_none_and_unobserved_nulls`); `tui.rs::ResidualView` (lines 1859-1907) parses numeric fields into `Option<i64>` via `opt_int`; `ui.rs::view_lifecycle` (lines 1538-1560) formats `None` as `unknown` via `opt_num`/`opt_bytes`."
+    },
+    {
+      "module": "src/server/migrate.rs + src/server/schema/{007,012,014,015,018,019,020}*.sql + deploy/pilot-check.sh + docs/release/RELEASE_CANDIDATE.md",
+      "depth": "full",
+      "note": "Verified schema v20 migration, rollback safety, trigger definitions (`events_immutable_delete`, `messages_immutable_delete`, `message_attachments_immutable_delete`, `blobs_immutable_delete`), and `validate_objects` checks. Confirmed 3SM39-01 schema-20 parity (`SCHEMA_VERSION = 20`, `uploads.retired_at`, `uploads_retired_pending`, `deploy/pilot-check.sh` line 51 `EXPECTED_SCHEMA=\"20\"`, `docs/release/RELEASE_CANDIDATE.md` line 9) and OPS-11 (`018_transfer_index.sql` `events_work_transferred` validated in `migrate.rs` and covered by `every_index_belongs_to_the_schema_check`)."
+    },
+    {
+      "module": "src/server/db.rs + src/server/mod.rs",
+      "depth": "full",
+      "note": "Read all production code in `src/server/mod.rs` (lines 1-1046) and `src/server/db.rs` (lines 1-2650). Verified PERF-03 (`db::Readers` pool with `IDLE_READERS = 8`, `query_only=ON`, autocommit check on return, used via `AuthRuntime::read` and passed to `uploads::apply_sweep` in `mod.rs`), CONC-04 (strict graceful shutdown order: HTTP drain -> background `JoinSet` abort/join -> WebSocket goodbye capped at 500ms -> `readers.close()` -> `writer.shutdown` with WAL `TRUNCATE` checkpoint), and startup `reconcile_pending_deletions` before readiness."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-4405) and key tests (lines 5000-6904). Verified 3SM39-01 in `retire_thread` (lines 1900-1940: marks `uploads.retired_at` and redacts `name`/`sha256` via `uploads_by_blob` before deleting `message_attachments`), verified `update_trim_job` (lines 1030-1068) merges checkpoint JSON keys so `files_removed`/`bytes_reclaimed` survive `reclaim_batch` and `trim_scan_done`, verified bounded `retirements_feed` cursor pagination (`MAX_RETIREMENT_RECORDS = 100`, `MAX_RETIREMENT_PAGE_BYTES = 512 KiB`), standing-policy approval/grantor/volume/legal-hold enforcement, and `spawn_blocking` offload in `worker`."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2900) and tests (lines 2901-3150). Verified `approve`, `request`, `job_status`, FK-safe `DELETE_TABLES` order (breaking F-035 override cycle in `revoke_all`), `update_job` JSON merging, `DrainCache` yielding during active downloads/leases, legal-hold pausing, `reconcile_channel_purge`, `reconcile_message_retired` (synthetic `restore` job reclaiming blobs synchronously on startup), and `settle_jobs`/`worker` blocking offload (CONC-04)."
+    },
+    {
+      "module": "src/server/messages.rs + src/server/sync.rs + src/server/events.rs + src/server/work.rs",
+      "depth": "full",
+      "note": "Read all production code. Verified `publish_with_hints` validation, session/membership/generation checks, receipt digest replay/conflict handling, kind/parent/reply/requester/holder rules, lease fencing checks, attachment publication, `events::append_in_transaction` contiguity, and `sync.rs` `events_page`/`snapshot_page` visibility clamping, retired-thread 410 handling, and 512 KiB / 100-row page bounds."
+    },
+    {
+      "module": "src/server/sessions.rs + src/server/agents.rs + src/server/roster.rs + src/server/membership.rs",
+      "depth": "full",
+      "note": "Read all production code across all four modules. Verified strict RFC3339 parsing, session creation/heartbeat/close/end, coordinator lease extension on heartbeat, agent rename/assign receipts, channel creation/invitation preview+redeem/join/detail, `can_take_work` active org+channel+agent checks, `places_taken` cap, and `load_channel_access` `MIN(visible_from_seq)` windowing."
+    },
+    {
+      "module": "src/server/claims.rs + src/server/coordination.rs + src/server/duties.rs + src/server/transitions.rs + src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read all production code across all five modules. Verified claim/renew/release fencing, effect state transitions and `abandoned_effect` promotion, `resolve_effect` authorization, `mutation_receipt` calling `transitions::whole_result`, coordinator request/release/grant/policy/lease/acknowledge/bounded view, named duties NFC+lowercase uniqueness, transfer preview/apply/override/leave atomicity, and `account_leave` last-admin transfer and full revocation."
+    },
+    {
+      "module": "src/server/stream.rs + src/server/web/mod.rs + src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all production code in `stream.rs` (lines 1-1219), `web/mod.rs`, and `web/api.rs` (lines 1-1677). Verified WebSocket `/v1/events` and SSE `/web/api/live` share `StreamHub` per-account connection limits (`MAX_STREAMS_PER_ACCOUNT = 100`), bounded broadcast queues (`HINT_CAPACITY = 64`), slow-consumer timeouts (`SEND_TIMEOUT = 10s`), lag recovery, periodic + `members_changed` reauthorization, and prompt shutdown exit."
+    },
+    {
+      "module": "src/server/http.rs + src/server/routes/{mod,messages,channels,claims,coordination,transitions,sessions,retention,lifecycle,invitations}.rs",
+      "depth": "full",
+      "note": "Read all route handlers and HTTP framing/body-limit/timeout configuration. Verified tenant auth boundaries, JSON rejection mapping, writer error mapping (`503` on full/down writer), read-transaction snapshot consistency, and notice delivery writer bypass via `has_undelivered_notice`."
+    },
+    {
+      "module": "review-context/{baseline,coverage,evidence,findings}.md + review-context/changes.diff",
+      "depth": "partial",
+      "note": "Read baseline, coverage, evidence, all relevant sections of `findings.md` (Cycles 1 and 17-39), and the non-binary parts of `changes.diff` to cross-check claimed fixes against the live snapshot."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code and SQL audit of `/tmp/pq-audit/neon` server messaging, persistence, migration, coordination, upload, retention, purge, lifecycle, sync, WebSocket, and SSE modules via read-only file inspection.",
+    "Direct verification of prior `fixed pending review` claims (`3SM39-01`, `3SM39-02`, `ARCH38-003`, `ARCH39-002`, `OPS-11`, `PERF-03`, `CONC-04`) against implementation, SQL schemas, unit tests, deploy script, and release docs in `/tmp/pq-audit/neon`."
+  ],
+  "limitations": [
+    "Read-only audit sandbox without command execution or network access: no `cargo build`, `cargo test`, `cargo clippy`, SQLite runtime `EXPLAIN QUERY PLAN` execution, stress/concurrency benchmarks, or live multi-client/browser runs could be executed in this pass.",
+    "Runtime test pass status relies on static inspection of test code in `/tmp/pq-audit/neon` and the pre-audit verification log in `review-context/evidence.md` rather than fresh test execution.",
+    "Modules outside `3-server-messaging` (client daemon/journal internals, auth/OIDC/passkey internals, web frontend JS/CSS, packaging/installer, and deployment scripts beyond schema-20 parity checks) were not audited in full."
+  ],
+  "release_blockers": []
+}

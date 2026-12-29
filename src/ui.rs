@@ -949,7 +949,7 @@ fn view_handover(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
                 .fg(TEXT),
             ]));
         } else if let Some((operation_id, kind)) = state
-            .coordination_block()
+            .pinned_coordination_block()
             .and_then(|block| block.last_transition.clone())
         {
             lines.push(Line::from(vec![
@@ -2163,19 +2163,25 @@ fn view_updates(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
 fn view_wake(f: &mut Frame, state: &crate::tui::LiveState, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut chosen = None;
-    let channel = state.selected_channel();
+    let channel = state.pinned_wake_channel();
+    let title_name = channel
+        .map(|channel| fit(&channel.name, 32))
+        .or_else(|| state.wake_target.as_ref().map(|(_, name, _)| fit(name, 32)))
+        .unwrap_or_else(|| "no channel".to_owned());
     lines.push(Line::from(vec![
         tag("W · WAKE", MINT),
         "   ".into(),
-        channel
-            .map(|channel| fit(&channel.name, 32))
-            .unwrap_or_else(|| "no channel".to_owned())
-            .fg(TEXT),
+        title_name.fg(TEXT),
         "   ".into(),
         "local notification by default · host wake is opt-in".fg(MUTED),
     ]));
     let Some(channel) = channel else {
-        lines.push(Line::from("Select a channel first.".fg(MUTED)));
+        let missing = if state.wake_target.is_some() {
+            "The pinned channel is no longer in the snapshot · press Esc to return."
+        } else {
+            "Select a channel first."
+        };
+        lines.push(Line::from(missing.fg(MUTED)));
         f.render_widget(
             Paragraph::new(lines)
                 .block(card("W · WAKE".into(), MINT))
@@ -2464,7 +2470,15 @@ fn draw_coord_form(
         }
         crate::tui::CoordFormKind::WakeDisableConfirm { binding_id } => {
             let binding = state
-                .selected_channel()
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == form.channel_id)
+                })
+                .or_else(|| state.pinned_wake_channel())
                 .and_then(|channel| channel.wake.as_ref())
                 .and_then(|wake| {
                     let mut bindings = wake.bindings.iter();

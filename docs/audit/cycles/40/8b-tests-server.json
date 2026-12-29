@@ -1,0 +1,327 @@
+{
+  "summary": "Completed a full read-only audit of all 41 test and test-support files in pass 8b-tests-server (tests/server*.rs, tests/exit_*.rs, tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, tests/support/, and web/src/**/*.test.*) against /tmp/pq-audit/neon. Most prior Cycle 35-39 fixes in this area are verified complete (TESTA35-01, TESTA35-02, WT35-01, TESTA36-01 through TESTA36-06, TESTA37-01, TESTA37-02, TESTB37-003, TESTA38-001 through TESTA38-003, WT36-01, WT36-02, WT37-01, WT38-01). Four actionable defects remain: TESTA39-001 is incomplete because four live-server/live-daemon SQLite open sites still omit busy_timeout (TESTA40-001, P3); tests/server.rs::a_signal_right_after_the_ready_line_still_exits_cleanly uses unbounded child.wait() with no Drop guard (TESTA40-002, P3); tests/server_purge.rs chmods a TempDir subdirectory to 0o500 without a Drop guard (TESTA40-003, P4); and five concurrent-race test blocks across three server suites still lack std::sync::Barrier synchronization (TESTA40-004, P4, parallel gap to TESTA22-01). No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTA40-001",
+      "title": "Incomplete TESTA39-001: four live-server and live-daemon SQLite open sites still use 0 ms busy_timeout",
+      "category": "testing",
+      "location": "tests/server.rs:224-230,490; tests/server_purge.rs:490-502,572,579-583; tests/operational_drills.rs:444-518",
+      "evidence": "TESTA39-001 (Cycle 39, fixed pending review) claimed all live-server and live-daemon SQLite opens were migrated to a 5 s busy_timeout and zero live 0 ms opens remain. Four live opens still omit busy_timeout: (1) tests/server.rs:224-230 journal_mode() opens the database read-write via rusqlite::Connection::open(database) with default 0 ms busy_timeout and is called at tests/server.rs:490 while `server` is live (stop_gracefully is at line 498) and startup background tasks (purge::worker, retention::worker, retention::policy_scheduler, uploads::sweep in src/server/mod.rs:582-720) are running; (2) tests/server_purge.rs:490-502 tombstone() uses rusqlite::Connection::open_with_flags(database, SQLITE_OPEN_READ_ONLY) with 0 ms busy_timeout and `.ok()`, called live at line 572 before server stop; (3) tests/server_purge.rs:579-583 opens `&database` via SQLITE_OPEN_READ_ONLY with 0 ms busy_timeout while `server` is live and runs seven SQL assertions; (4) tests/operational_drills.rs:444-518 local_upload_state() (line 444) and server_upload_state() (line 500) open the live local journal.sqlite and server.sqlite3 via SQLITE_OPEN_READ_ONLY with 0 ms busy_timeout and `.unwrap_or_default()`/`.ok()` right below server_message_count() (lines 428-442) which explicitly sets busy_timeout(Duration::from_secs(5)).",
+      "reproduction": "Run tests/server.rs::serve_refuses_a_second_writer_for_the_same_data_directory, tests/server_purge.rs::purge_is_blocked_before_the_deadline_and_completes_with_a_tombstone, or a failing run of tests/operational_drills.rs under CPU/I/O load so the live server writer or local daemon holds a SQLite WAL-index/checkpoint or write lock at the instant the 0 ms connection executes its first query. SQLite returns SQLITE_BUSY immediately instead of waiting.",
+      "root_cause": "The TESTA39-001 sweep converted `Connection::open` call sites across tests/ that performed writes or used support::server::open_db, but missed read-only `Connection::open_with_flags(..., SQLITE_OPEN_READ_ONLY)` helpers and the `journal_mode` helper in tests/server.rs (which does not import tests/support).",
+      "impact": "Transient SQLITE_BUSY contention flakes tests/server.rs (panic in journal_mode) and tests/server_purge.rs (tombstone() converts SQLITE_BUSY via `.ok()` into `None` and panics at `.expect(\"tombstone\")`, or line 579 panics on query_row). In tests/operational_drills.rs, local_upload_state() and server_upload_state() silently swallow SQLITE_BUSY via `.unwrap_or_default()` / `.ok()` and emit blank empty arrays in failure diagnostic output while investigating an upload timeout.",
+      "recommendation": "Set `connection.busy_timeout(Duration::from_secs(5)).expect(\"busy timeout\")` on all four live open sites (or add a shared `support::server::open_db_readonly` helper with 5 s busy_timeout and use it in tests/server_purge.rs and tests/operational_drills.rs, and set busy_timeout in tests/server.rs::journal_mode). In tombstone(), distinguish rusqlite::Error::QueryReturnedNoRows (via `.optional().expect(...)`) so SQLITE_BUSY or schema errors are not silently masked as missing rows.",
+      "tradeoffs": "Adds negligible setup overhead (one PRAGMA per open) with zero behavioral downside; makes test failures deterministic and diagnostic output trustworthy.",
+      "verification": "Audit all remaining `rusqlite::Connection::open` and `open_with_flags` calls in tests/ against live server/daemon processes and run `cargo test --test server --test server_purge --test operational_drills`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA40-002",
+      "title": "a_signal_right_after_the_ready_line_still_exits_cleanly uses unbounded child.wait() and has no Drop guard",
+      "category": "testing",
+      "location": "tests/server.rs:636-658 (a_signal_right_after_the_ready_line_still_exits_cleanly)",
+      "evidence": "Inside a 40-iteration loop, tests/server.rs:642-657 spawns `postquay serve` directly as a raw `std::process::Child` without wrapping it in `Server` (which implements `Drop` at lines 137-144) or a `ChildGuard`. After sending `SIGTERM` at line 655, line 656 calls `child.wait().expect(\"exit\")` with no timeout, even though `wait_timeout(&mut self.child, WAIT)` is already defined in the same file at lines 146-162. If `read_line` (line 652), `assert!(line.contains(\"\\\"ready\\\":true\"))` (line 654), or `assert_eq!(libc::kill(...), 0)` (line 655) panics, the spawned `postquay serve` child is never killed or reaped.",
+      "reproduction": "Trigger the exact regression this test is designed to detect (e.g., `postquay serve` misses `SIGTERM` immediately after printing readiness or stalls during shutdown) -> line 656 `child.wait()` blocks the test binary indefinitely instead of failing after `WAIT`. Alternatively, cause readiness output to differ while the process stays alive -> line 654 panics, `directory` (TempDir) drops while the unguarded `postquay serve` process remains running orphaned.",
+      "root_cause": "The test bypassed the file's own `Server` RAII wrapper and `wait_timeout` helper to send `SIGTERM` immediately after reading stdout, omitting both bounded waiting and unwind cleanup.",
+      "impact": "A signal-handling regression hangs CI until the global job timeout rather than failing fast with diagnostic context, and an early assertion failure leaks a live `postquay serve` background process bound to a deleted temporary data directory.",
+      "recommendation": "Wrap `child` in a small RAII guard (declared after `directory` so the child is killed/reaped before `TempDir` removal on unwind) and replace `child.wait()` at line 656 with `wait_timeout(&mut guard.child, WAIT).expect(\"server exited after SIGTERM\")`.",
+      "tradeoffs": "Minimal (~10 lines of test code); preserves the exact microsecond-after-readiness `SIGTERM` timing while guaranteeing bounded failure and clean teardown.",
+      "verification": "Inspect tests/server.rs::a_signal_right_after_the_ready_line_still_exits_cleanly to confirm the Drop guard declaration order and bounded `wait_timeout`, then run `cargo test --test server a_signal_right_after_the_ready_line_still_exits_cleanly`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA40-003",
+      "title": "0o500 directory in tests/server_purge.rs lacks a Drop guard and leaks TempDir on assertion failure",
+      "category": "testing",
+      "location": "tests/server_purge.rs:1554-1624 (an_unremovable_channel_file_fails_honestly_and_resumes_after_a_restart)",
+      "evidence": "Lines 1554-1560 create `directory/files/<channel_id>/locked/residual.bin` inside `TestServer`'s `TempDir` and set `locked` permissions to `0o500`. Permissions are only restored to `0o700` at line 1621 inside `restart_with`. There is no `Drop` guard restoring write permissions on unwind.",
+      "reproduction": "If any assertion or `wait_for_phase` timeout between lines 1560 and 1620 panics, `TestServer` drops and its `TempDir::drop` calls `std::fs::remove_dir_all`. On Unix, unlinking `residual.bin` inside a `0o500` directory fails with `EACCES`; `TempDir::drop` ignores removal errors and leaves the entire temporary server directory behind in `/tmp`.",
+      "root_cause": "Permission restoration was placed only on the happy-path restart closure instead of an RAII guard.",
+      "impact": "Failing runs leave undeletable read-only temporary directories and SQLite files behind in `/tmp` until manually chmodded and cleaned up.",
+      "recommendation": "Introduce a small `UnlockOnDrop(PathBuf)` guard (restoring `0o700` if the path still exists) declared after `server` (so it drops before `TestServer`'s `TempDir` on unwind) immediately after setting `0o500`.",
+      "tradeoffs": "Five lines of test code; no downside.",
+      "verification": "Review drop order relative to `server` (which owns the `TempDir`) and run `cargo test --test server_purge an_unremovable_channel_file_fails_honestly_and_resumes_after_a_restart`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTA40-004",
+      "title": "Parallel gap to TESTA22-01: five concurrent-race test blocks spawn threads without std::sync::Barrier",
+      "category": "testing",
+      "location": "tests/server_tenancy.rs:604-610; tests/server_membership.rs:549-568,586-611,649-676; tests/server_transfers.rs:2659-2671",
+      "evidence": "Cycle 22 fixed four unsynchronized server race tests in TESTA22-01 by adding `std::sync::Barrier::new(2)` (verified present in tests/server_claims.rs:249, tests/server_coordination.rs:425, tests/server_leave.rs:1463, tests/server_purge.rs:943). Five other concurrent-race test blocks still spawn thread 1 and immediately let it send its loopback HTTP request before thread 2 is spawned: (1) tests/server_tenancy.rs:604-610 `two_concurrent_demotions_leave_exactly_one_human_administrator`; (2-4) tests/server_membership.rs:549-568, 586-611, and 649-676 `duplicate_names_have_exactly_one_winner` (concurrent channel creation, team-open join, and invitation reservation); (5) tests/server_transfers.rs:2659-2671 `two_simultaneous_accepts_commit_exactly_once`.",
+      "reproduction": "Under normal OS thread-spawn latency (~50-200 us) or scheduler preemption between the two `std::thread::spawn` calls, thread 1 can complete its loopback HTTP request and commit before thread 2 begins executing, reducing the test to a sequential duplicate-request test rather than exercising concurrent request handling and writer serialization.",
+      "root_cause": "TESTA22-01 updated the newer race suites (claims, coordination, leave, purge) but left the earlier tenancy, membership, and transfer race tests without a launch barrier.",
+      "impact": "Weakens concurrency regression detection for last-admin demotion races, duplicate channel/agent/invite uniqueness races, and simultaneous transfer accepts.",
+      "recommendation": "Use `std::sync::Arc::new(std::sync::Barrier::new(2))` (or `std::thread::scope` with `std::sync::Barrier::new(2)`) in all five blocks so both threads call `barrier.wait()` immediately before issuing their HTTP request.",
+      "tradeoffs": "Trivial local change; makes concurrent arrival substantially more reliable without introducing flakiness (all five assertions already accept either thread winning).",
+      "verification": "Run `cargo test --test server_tenancy --test server_membership --test server_transfers`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All 41 integration and Vitest suites exercise the real `postquay` / `postquay serve` binaries and real SQLite/HTTP/WebSocket/PTY boundaries with strictly synthetic fixtures and zero external network dependencies.",
+    "Elimination of racy bind-and-drop `free_port()` helpers (TESTA36-03 / TESTB37-003) is 100% complete across the entire assigned area: every suite binds `127.0.0.1:0` and pins origins via `TestServer::pin_origin`/`pin_origin_as` or `DroppingProxy::from_listener`.",
+    "TESTA38-001 (`TestServer::pin_origin_as` and sibling origin-pinning helpers in exit_s07/s08/s09 and operational_drills) is thoroughly fixed with 5 s SQLite busy_timeout, checked file/DB writes, and in-place `public_origin` replacement.",
+    "TESTA36-02 / TESTA37-01 / TESTA38-002 in tests/exit_s11.rs replace polling races with deterministic `SIGSTOP` + `ResumeOnDrop` (Kill Point 1) and a sentinel-bounded gated wrapper (`&& [ -e '{hit}' ]`) + `KillChildOnDrop` (Kill Point 2), asserting exact `pending.json` phases and recovery branches.",
+    "TESTA38-003 in tests/web.rs (`web_approvals_attachments_and_setup_security_surfaces`) exercises approvals, attachment downloads (Content-Disposition, nosniff, cross-org 404), and PTY-emitted one-time setup links with strict `StopChild` drop ordering before `TempDir` cleanup.",
+    "Vitest frontend suite (6 files, 88 tests) maintains clean test isolation (`cleanup()`, `vi.restoreAllMocks()`, `vi.unstubAllGlobals()`, history reset in `afterEach`) and verifies all WT35-01, TESTA35-02, TESTA36-01, TESTA36-04, WT36-01, WT36-02, WT37-01, and WT38-01 fixes."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/mod.rs",
+      "depth": "full",
+      "note": "Read in full (11 lines). Module exports only."
+    },
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read in full (538 lines). Verified TESTA38-001 fixed (pin_origin_as at lines 116-149 uses self.open_db() with 5 s busy_timeout, asserts writes, replaces existing public_origin); verified TESTB37-003 fixed (zero free_port); verified TESTA39-001 helper open_db (lines 497-504) and TestServer::open_db (lines 106-109); verified schema_version == 20 assertion (line 244, 3SM39-01)."
+    },
+    {
+      "module": "tests/support/scratch.rs",
+      "depth": "full",
+      "note": "Read in full (30 lines). Verified atexit cleanup of scratch directories."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read in full (220 lines). Verified ServiceGuard Drop cleanup and bounded waits."
+    },
+    {
+      "module": "tests/support/leak.rs",
+      "depth": "full",
+      "note": "Read in full (14 lines). Verified secret-leak helper."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read in full (443 lines). Verified DroppingProxy::from_listener ephemeral binding (TESTA36-03/TESTB37-003) and fault injection."
+    },
+    {
+      "module": "tests/support/skip.rs",
+      "depth": "full",
+      "note": "Read in full (15 lines). Verified CI-required Secret Service failure gate."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read in full (191 lines). Verified release host test helper."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read in full (905 lines). Verified schema_version == 20 (lines 88, 430). Found TESTA40-001 (journal_mode at lines 224-230 called live at line 490 with 0 ms busy_timeout) and TESTA40-002 (a_signal_right_after_the_ready_line_still_exits_cleanly at lines 636-658 lacks Drop guard and bounded wait_timeout)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read in full (765 lines). Verified TESTA39-001 open_db migration in audit_count/active_human_admins (lines 108-131). Found TESTA40-004 (two_concurrent_demotions_leave_exactly_one_human_administrator at lines 604-610 lacks std::sync::Barrier)."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read in full (971 lines). Verified TESTB37-003/TESTA39-001 fixes. Found TESTA40-004 (three concurrent race blocks in duplicate_names_have_exactly_one_winner at lines 549-568, 586-611, 649-676 lack std::sync::Barrier)."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read in full (1686 lines). Verified TESTA36-03 fixed (zero free_port) and TESTA36-05 fixed (an_events_page_marks_only_the_callers_notices_delivered asserts member_before.len() == 1 and admin_before.len() == 1)."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read in full (415 lines). Verified sync HTTP endpoints and TESTB37-003/TESTA39-001 compliance."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read in full (494 lines). Verified WebSocket hint stream auth, close codes, and frame bounds."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read in full (1672 lines). Verified TESTA36-06 fixed (revoked device download asserts 401 and error.code == \"device_revoked\") and 3SM38-02 coverage (oversized_or_eof_chunk_does_not_corrupt_stage_before_complete)."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read in full (1034 lines). Verified TESTA22-01 Barrier usage (line 249) and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read in full (1123 lines). Verified TESTA22-01 Barrier usage (line 425) and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_transitions.rs",
+      "depth": "full",
+      "note": "Read in full (1373 lines). Verified transition preview/override oracles and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read in full (2802 lines). Verified TESTA36-03 fixed (zero free_port) and TESTA39-001 open_db migration. Found TESTA40-004 (two_simultaneous_accepts_commit_exactly_once at lines 2659-2671 lacks std::sync::Barrier)."
+    },
+    {
+      "module": "tests/server_leave.rs",
+      "depth": "full",
+      "note": "Read in full (1617 lines). Verified TESTA22-01 Barrier usage (line 1463) and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read in full (1807 lines). Verified lifecycle archive/restore oracles and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read in full (2091 lines). Verified TESTA22-01 Barrier usage (line 943) and 3SM39-02 assertion (line 1588 failed[\"report\"][\"live_rows\"].is_null()). Found TESTA40-001 (tombstone at lines 490-502 and live read-only open at lines 579-583 omit busy_timeout) and TESTA40-003 (0o500 directory at lines 1554-1624 lacks Drop guard)."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read in full (736 lines). Verified retention preview/eligibility oracles and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/server_trim.rs",
+      "depth": "full",
+      "note": "Read in full (988 lines). Verified trim job oracles and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read in full (1073 lines). Verified TESTA36-03 fixed (zero free_port), TESTA38-001 fixed (lines 413-434 busy_timeout 5 s + checked writes), and TESTA39-001 compliance."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read in full (1218 lines). Verified TESTA36-03 fixed (zero free_port), TESTA38-001 fixed (lines 700-721 busy_timeout 5 s + checked writes), and TESTA39-001 compliance."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read in full (1873 lines). Verified TESTA36-03 fixed (zero free_port), TESTA38-001 fixed (lines 733-743 busy_timeout 5 s + checked writes), and TESTA39-001 compliance."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read in full (572 lines). Verified TESTA37-02 fixed (verify_bundle checks expected counts, state.json processed parity, and 24-byte millisecond timestamps)."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read in full (851 lines). Verified TESTA36-02 / TESTA37-01 / TESTA38-002 fixed (Kill Point 1 SIGSTOP + ResumeOnDrop + KillChildOnDrop + pending.json phase verified; Kill Point 2 gated wrapper with `&& [ -e '{hit}' ]` + KillChildOnDrop + phase replaced -> committed)."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read in full (1641 lines). Verified TESTA38-003 fixed (web_approvals_attachments_and_setup_security_surfaces covers /web/api/approvals*, /web/api/channels/.../attachments/..., and PTY /web/api/setup with StopChild declared after setup_dir)."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read in full (1464 lines). Verified TESTB37-003 and TESTA39-001 compliance, ServiceGuard cleanup, and sync/reconcile oracles."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read in full (1342 lines). Verified TESTA36-03 fixed (zero free_port), TESTA38-001 fixed (lines 647-664 busy_timeout 5 s + checked writes), and TESTA24-01 sample gating. Found TESTA40-001 (local_upload_state at line 444 and server_upload_state at line 500 omit busy_timeout and swallow SQLITE_BUSY)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read in full (1383 lines). Verified TESTA35-01 fixed (restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target tests backup_target_not_empty against intact backup first) and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read in full (501 lines). Verified ServiceGuard cleanup, pin_origin, and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read in full (805 lines). Verified retention policy oracles and TESTA39-001 open_db migration."
+    },
+    {
+      "module": "web/src/lib/clipboard.test.ts",
+      "depth": "full",
+      "note": "Read in full (17 lines, 1 test). Clean clipboard fallback test."
+    },
+    {
+      "module": "web/src/lib/session.test.ts",
+      "depth": "full",
+      "note": "Read in full (156 lines, 17 tests). Verified session/auth/CSRF/reauth helper tests."
+    },
+    {
+      "module": "web/src/lib/threads.test.ts",
+      "depth": "full",
+      "note": "Read in full (85 lines, 17 tests). Verified thread grouping/ordering tests."
+    },
+    {
+      "module": "web/src/lib/utils.test.ts",
+      "depth": "full",
+      "note": "Read in full (13 lines, 2 tests). Clean utility tests."
+    },
+    {
+      "module": "web/src/lib/approvals.test.ts",
+      "depth": "full",
+      "note": "Read in full (33 lines, 6 tests). Clean approval formatting tests."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read in full (1247 lines, 45 tests). Verified WT35-01, TESTA35-02, TESTA36-01, TESTA36-04, WT36-01, WT36-02, WT37-01, and WT38-01 fixes and afterEach isolation (cleanup, vi.restoreAllMocks, vi.unstubAllGlobals, history.replaceState)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to trace live startup background workers (purge::worker, retention::worker, retention::policy_scheduler, uploads::sweep) contending on SQLite in TESTA40-001."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-250, 1400-1600, 2960-3161 to verify WAL checkpointing, Readers pool, and BUSY_TIMEOUT (5 s)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Read lines 380-520, 900-1200, 1350-1550 to verify purge worker write transactions and completion flow."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1580-1760 to verify apply_sweep SQLite reader access."
+    },
+    {
+      "module": "review-context/{findings.md,evidence.md,baseline.md,coverage.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read findings.md, evidence.md, baseline.md, and coverage.md in full; skimmed changes.diff lines 1-1600. Verified every prior fixed-pending-review item in pass 8b-tests-server directly against source files in /tmp/pq-audit/neon."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit only; no cargo, vitest, python, or shell commands were executed per read-only sandbox rules.",
+    "Cross-checked all 41 assigned test/support files directly against /tmp/pq-audit/neon/review-context/findings.md and /tmp/pq-audit/neon/review-context/evidence.md."
+  ],
+  "limitations": [
+    "Strictly read-only static inspection: no tests (cargo test, vitest, Linux Secret Service acceptance suites, or macOS/Windows targets) were compiled or executed.",
+    "Client-side Rust test suites outside pass 8b-tests-server (e.g., tests/self_update.rs, tests/profiles.rs, tests/native_macos.rs, tests/tui*.rs, tests/agent_*.rs) were intentionally not read because they belong to pass 8a-tests-client; TESTB39-001, TESTB39-002, and TESTB39-003 were not audited outside this pass's assigned file set.",
+    "Unit tests inside src/ (e.g., src/server/web/passwords.rs) were outside the assigned test file set."
+  ],
+  "release_blockers": []
+}

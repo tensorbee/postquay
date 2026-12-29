@@ -1901,11 +1901,14 @@ fn restored_reclaimable_blobs(
     let mut statement = transaction
         .prepare(
             "SELECT DISTINCT b.blob_id
-             FROM blobs b
-             JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+             FROM uploads u INDEXED BY uploads_retired_pending
+             JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
              JOIN message_retirements r ON r.channel_id = u.channel_id
                                        AND r.message_id = u.message_id
-             WHERE b.channel_id = ?1
+             WHERE u.channel_id = ?1
+               AND u.state = 'complete'
+               AND u.retired_at IS NOT NULL
+               AND u.blob_id IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM message_attachments a
                    WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
@@ -2038,9 +2041,68 @@ fn reconcile_message_retired(
             params![synthetic_job_id, thread_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    // FK-safe order: effects, claims, the root's work assignment, attachments,
-    // then replies before the root (the trim routine's order).
+    // FK-safe order: effects, claims, the root's work assignment, mark
+    // completed uploads retired (matching `retire_thread` so `uploads_retired_pending`
+    // indexes them without full-channel `blobs` scans — ARCH40-001), delete
+    // attachments, then replies before the root.
     let message_ids = messages_of_thread(&transaction, channel_id, thread_id)?;
+    let mut retired_blobs = Vec::new();
+    {
+        let mut lookup = transaction
+            .prepare_cached(
+                "SELECT blob_id FROM message_attachments
+                 WHERE channel_id = ?1 AND message_id = ?2",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for local_message_id in &message_ids {
+            let rows = lookup
+                .query_map(params![channel_id, local_message_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                retired_blobs.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        }
+    }
+    if !retired_blobs.is_empty() {
+        let mut mark_upload = transaction
+            .prepare_cached(
+                "UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, ?3),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE blob_id = ?1 AND channel_id = ?2 AND state = 'complete'",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for blob_id in &retired_blobs {
+            mark_upload
+                .execute(params![blob_id, channel_id, retired_at])
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
+    // Also stamp any completed upload keyed directly by message_id in case its
+    // message_attachments row was already removed before this restore replay.
+    {
+        let mut mark_by_message = transaction
+            .prepare_cached(
+                "UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, ?3),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE channel_id = ?1 AND message_id = ?2
+                   AND state = 'complete' AND retired_at IS NULL",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for local_message_id in &message_ids {
+            mark_by_message
+                .execute(params![channel_id, local_message_id, retired_at])
+                .map_err(|_| AuthError::Internal)?;
+        }
+        mark_by_message
+            .execute(params![channel_id, message_id, retired_at])
+            .map_err(|_| AuthError::Internal)?;
+    }
     for sql in [
         "DELETE FROM claim_effects WHERE channel_id = ?1 AND message_id = ?2",
         "DELETE FROM claims WHERE channel_id = ?1 AND message_id = ?2",
@@ -4785,5 +4847,128 @@ mod scan_tests {
         .await
         .expect("cached drain check yields immediately");
         writer.shutdown(Duration::from_secs(5)).expect("shutdown");
+    }
+
+    #[test]
+    fn cycle40_reconcile_message_retired_stamps_uploads_retired_at() {
+        // ARCH40-001: reconcile_message_retired must stamp uploads.retired_at
+        // and redact metadata so restored_reclaimable_blobs (driven from
+        // uploads_retired_pending) reclaims retired blobs without scanning blobs.
+        let mut connection = crate::server::test_support::migrated_connection();
+        let channel_id = crate::server::test_support::fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let account_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let message_id = Uuid::new_v4().to_string();
+        let blob_id = Uuid::new_v4().to_string();
+        let upload_id = Uuid::new_v4().to_string();
+        let digest = "b".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, username, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub-r', 'rita', ?2, ?2)",
+                params![&account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &account_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, subject, body, requires_response, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'status', 's', 'b', 0, ?4)",
+                params![&channel_id, &message_id, &agent_id, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO blobs (blob_id, channel_id, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 4, ?3, ?4)",
+                params![&blob_id, &channel_id, &digest, now],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO uploads
+                 (upload_id, channel_id, sender_agent_id, generation, operation_id,
+                  message_id, manifest_index, name, size_bytes, sha256, state,
+                  durable_offset, blob_id, created_at, expires_at, completed_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'secret.txt', 4, ?6, 'complete',
+                         4, ?7, ?8, ?8, ?8)",
+                params![
+                    &upload_id,
+                    &channel_id,
+                    &agent_id,
+                    Uuid::new_v4().to_string(),
+                    &message_id,
+                    &digest,
+                    &blob_id,
+                    now
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_attachments
+                 (channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+                 VALUES (?1, ?2, 1, ?3, 'secret.txt', 4, ?4, ?5)",
+                params![&channel_id, &message_id, &blob_id, &digest, now],
+            )
+            .unwrap();
+        let path = crate::server::uploads::blob_path(dir.path(), &channel_id, &blob_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"data").unwrap();
+
+        reconcile_message_retired(
+            &mut connection,
+            dir.path(),
+            &channel_id,
+            &org_id,
+            &message_id,
+            &message_id,
+            1,
+            now,
+            &Uuid::new_v4().to_string(),
+        )
+        .expect("reconcile_message_retired");
+
+        assert!(
+            !path.exists(),
+            "retired blob file must be deleted on restore"
+        );
+        let (state, blob_after, name, retired_at): (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = connection
+            .query_row(
+                "SELECT state, blob_id, name, retired_at FROM uploads WHERE upload_id = ?1",
+                params![&upload_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "expired");
+        assert_eq!(blob_after, None);
+        assert_eq!(name, "deleted");
+        assert_eq!(retired_at.as_deref(), Some(now));
+        let blobs_left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs_left, 0);
     }
 }

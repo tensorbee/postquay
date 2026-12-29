@@ -297,6 +297,7 @@ pub enum WriteRequest {
     RetentionPreview {
         context: AuthContext,
         input: crate::server::retention::HistoryPreviewInput,
+        prepared: Option<crate::server::retention::PreparedPreview>,
         reply: oneshot::Sender<Result<serde_json::Value, AuthError>>,
     },
     /// Grant, update or revoke one standing server policy (F-048).
@@ -308,6 +309,7 @@ pub enum WriteRequest {
     /// Run one due standing policy inside the writer (F-048).
     PolicyRun {
         channel_id: String,
+        prepared: Option<crate::server::retention::PreparedPolicyRun>,
         reply: oneshot::Sender<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
     },
     /// Archive one channel (F-040).
@@ -376,6 +378,7 @@ pub enum WriteRequest {
     TrimRequest {
         context: AuthContext,
         input: crate::server::retention::TrimRequest,
+        prepared: Option<crate::server::retention::PreparedTrim>,
         reply: oneshot::Sender<Result<crate::server::retention::TrimOutcome, AuthError>>,
     },
     /// Cancel one trim job (F-046).
@@ -1195,14 +1198,16 @@ impl Writer {
                         WriteRequest::RetentionPreview {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::retention::preview(
+                            let result = crate::server::retention::preview_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
+                                prepared,
                             );
                             let _ = reply.send(result);
                         }
@@ -1221,13 +1226,18 @@ impl Writer {
                             let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
                         }
-                        WriteRequest::PolicyRun { channel_id, reply } => {
-                            let result = crate::server::retention::policy_run(
+                        WriteRequest::PolicyRun {
+                            channel_id,
+                            prepared,
+                            reply,
+                        } => {
+                            let result = crate::server::retention::policy_run_with_prepared(
                                 &mut connection,
                                 &channel_id,
                                 clock.now(),
                                 &lifecycle,
                                 hints.as_deref(),
+                                prepared,
                             );
                             let _ = reply.send(result);
                         }
@@ -1371,15 +1381,17 @@ impl Writer {
                         WriteRequest::TrimRequest {
                             context,
                             input,
+                            prepared,
                             reply,
                         } => {
-                            let result = crate::server::retention::trim_request(
+                            let result = crate::server::retention::trim_request_with_prepared(
                                 &mut connection,
                                 &context,
                                 &input,
                                 clock.now(),
                                 &lifecycle,
                                 hints.as_deref(),
+                                prepared,
                             );
                             let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
@@ -2479,6 +2491,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::retention::HistoryPreviewInput,
+        prepared: Option<crate::server::retention::PreparedPreview>,
     ) -> Result<oneshot::Receiver<Result<serde_json::Value, AuthError>>, WriterError> {
         if !self.is_up() {
             return Err(WriterError::WriterDown);
@@ -2489,6 +2502,7 @@ impl WriterClient {
             WriteRequest::RetentionPreview {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;
@@ -2521,6 +2535,7 @@ impl WriterClient {
     pub fn try_policy_run(
         &self,
         channel_id: String,
+        prepared: Option<crate::server::retention::PreparedPolicyRun>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::retention::PolicyRunOutcome, AuthError>>,
         WriterError,
@@ -2529,7 +2544,14 @@ impl WriterClient {
             return Err(WriterError::WriterDown);
         }
         let (reply, receiver) = oneshot::channel();
-        send_request(&self.sender, WriteRequest::PolicyRun { channel_id, reply })?;
+        send_request(
+            &self.sender,
+            WriteRequest::PolicyRun {
+                channel_id,
+                prepared,
+                reply,
+            },
+        )?;
         Ok(receiver)
     }
 
@@ -2747,6 +2769,7 @@ impl WriterClient {
         &self,
         context: AuthContext,
         input: crate::server::retention::TrimRequest,
+        prepared: Option<crate::server::retention::PreparedTrim>,
     ) -> Result<
         oneshot::Receiver<Result<crate::server::retention::TrimOutcome, AuthError>>,
         WriterError,
@@ -2760,6 +2783,7 @@ impl WriterClient {
             WriteRequest::TrimRequest {
                 context,
                 input,
+                prepared,
                 reply,
             },
         )?;

@@ -1,0 +1,134 @@
+{
+  "summary": "Independent read-only architecture, performance, concurrency, scalability, and build/ops audit (Pass 8, Round 40) of Postquay at `/tmp/pq-audit/neon`. All prior `fixed pending review` architecture and performance fixes in this area—including Cycle 39 fixes `ARCH39-001`/`LC39B-001`, `ARCH39-002`, and `3SM39-01`/`ARCH38-003`, as well as Cycles 36–38 fixes (`ARCH36-001..004`, `ARCH37-002..005`, `ARCH38-001..002`, `CONC-01..04`, `PERF-02..03`, `TEST-01`, `BUILD-01`)—were verified directly against the snapshot source and confirmed implemented. Two new confirmed P2 server-side SQLite scalability and single-writer-contention defects were identified in `src/server/retention.rs`: (1) `ARCH40-001`: server trim reclamation and verification perform unindexed server-wide full-table scans of `message_retirements` by `job_id` and scan all live channel `blobs` twice per 100-blob batch (ignoring schema 20's `uploads_retired_pending` partial index) inside the single server writer's `BEGIN IMMEDIATE` transaction; and (2) `ARCH40-002`: `retention::preview`, `retention::trim_request`, and the automated hourly `retention::policy_run` run full-channel `load_input(..., None)` (including `json_extract` over all historical `message_published` events, even retired ones) and `retention::evaluate` while holding the single server writer thread and `BEGIN IMMEDIATE` lock across all organisations.",
+  "findings": [
+    {
+      "id": "ARCH40-001",
+      "title": "Server trim reclamation and verification perform unindexed server-wide `message_retirements` scans and full-channel `blobs` scans inside the single writer transaction",
+      "category": "Performance / SQLite Indexing / Scalability",
+      "location": "src/server/retention.rs:1497-1505 (`trim_committed`), src/server/retention.rs:2144-2175 (`reclaimable_blobs`, `reclaim_batch`), src/server/retention.rs:2224-2245 (`trim_live_rows`), src/server/retention.rs:2273-2278 (`verify_trim`), src/server/retention.rs:2538-2540 (`trim_files_done`), src/server/schema/014_retention_jobs.sql:107-120 (`message_retirements`), src/server/purge.rs:2010-2040 (`reconcile_message_retired`)",
+      "evidence": "1. Schema 014 (`src/server/schema/014_retention_jobs.sql:107-120`) defines `message_retirements` with only `PRIMARY KEY (channel_id, message_id)`, `message_retirements_by_thread(channel_id, thread_id)`, and `message_retirements_by_revision(channel_id, retention_revision, message_id)`. Verified across migrations 014–020 (`src/server/migrate.rs:175-181`, `015_retention_policy.sql` through `020_upload_retired.sql`) that no index on `job_id` exists. Three queries filter `message_retirements` solely by `job_id = ?1` without narrowing `channel_id`: `trim_committed` (`src/server/retention.rs:1500`: `SELECT COUNT(*) FROM message_retirements WHERE job_id = ?1`, called inside `BEGIN IMMEDIATE` in `trim_cancel:1665` and `announce_early_end:1583`, and on `GET /v1/admin/jobs/{job_id}` in `trim_job_status:2734`), `trim_live_rows` (`src/server/retention.rs:2225-2232`: `SELECT COUNT(*) FROM message_attachments a JOIN message_retirements r ON r.channel_id = a.channel_id AND r.message_id = a.message_id WHERE r.job_id = ?1`, inside `BEGIN IMMEDIATE` in `verify_trim:2264` and policy `trim_cancel:1671`), and `verify_trim` (`src/server/retention.rs:2273-2278`: `SELECT COUNT(*) FROM message_retirements WHERE job_id = ?1`, inside `BEGIN IMMEDIATE`). Because single-table `WHERE job_id = ?1` cannot use an automatic index, SQLite must full-scan every row of `message_retirements` across all channels and organisations.\n2. `reclaimable_blobs` (`src/server/retention.rs:2144-2167`) queries `FROM blobs b JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id JOIN message_retirements r ON r.channel_id = u.channel_id AND r.message_id = u.message_id WHERE b.channel_id = ?1 AND NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id) ORDER BY b.blob_id LIMIT ?2`, and `trim_live_rows` (`src/server/retention.rs:2233-2244`) runs `SELECT COUNT(*) FROM blobs b WHERE b.channel_id = ?1 AND EXISTS (SELECT 1 FROM uploads u JOIN message_retirements r ...)`. Neither query filters `u.state = 'complete' AND u.retired_at IS NOT NULL`, so SQLite cannot use schema 20's partial index `uploads_retired_pending` (`src/server/schema/020_upload_retired.sql:24-26`), which `retire_thread` (`src/server/retention.rs:1933-1944`) already stamps and `uploads::sweep_plan` (`src/server/uploads.rs:1424-1445`) already uses. Moreover, `reclaimable_blobs` is executed twice per 100-blob batch inside `BEGIN IMMEDIATE`—once in `reclaim_batch` (`src/server/retention.rs:2174`) and again in `trim_files_done` (`src/server/retention.rs:2538`, with `limit = TRIM_BATCH_BLOBS` only to check `.is_empty()`). The test comment at `src/server/retention.rs:4702-4703` explicitly confirms `reclaimable_blobs` scans all files of the channel on each call.",
+      "reproduction": "1. Populate a server SQLite database with multiple channels/organisations holding tens of thousands of historical `message_retirements` rows (accumulated over past trims) and a target channel holding 50,000 live `blobs` plus 1,000 newly retired blobs.\n2. Run `EXPLAIN QUERY PLAN` on `trim_committed`, `trim_live_rows`, `verify_trim`, and `reclaimable_blobs`.\n3. Observe `SCAN message_retirements` on the server-wide table in `trim_committed`, `trim_live_rows`, and `verify_trim`, and a channel-wide `SEARCH b USING INDEX sqlite_autoindex_blobs_2 (channel_id=?)` scan across all 50,000 live blobs twice per 100-blob batch (20 full-channel blob scans for 1,000 retired blobs) while holding the single server writer's `BEGIN IMMEDIATE` lock.",
+      "root_cause": "`message_retirements` was indexed for thread and revision-feed reads in schema 014 (`channel_id, thread_id` and `channel_id, retention_revision, message_id`), omitting `job_id`, while `trim_committed`/`trim_live_rows`/`verify_trim` filter by `job_id` alone. Separately, Cycle 39's `3SM39-01` introduced `uploads.retired_at` and the `uploads_retired_pending` partial index for `uploads::sweep_plan`, but did not update `retention::reclaimable_blobs`, `retention::trim_live_rows`, or `purge::reconcile_message_retired` to drive from `uploads_retired_pending`.",
+      "impact": "Technical & scalability: `message_retirements` is durable and append-only across all channels and organisations, so trim verification, cancellation, failure handling, and job status polling degrade linearly with lifetime server-wide retirement history (`O(N_all_retirements)`). During reclamation, `reclaim_batch` + `trim_files_done` do `O(B_live * ceil(B_retired / 100))` work inside the single server writer thread's `BEGIN IMMEDIATE` transactions, stalling concurrent message publishes, session heartbeats, token refreshes, and upload chunk commits across all organisations on the server.",
+      "recommendation": "1. Add a server migration creating `CREATE INDEX message_retirements_by_job ON message_retirements(job_id, channel_id, message_id)` (or `(channel_id, job_id)` if all callers pass `channel_id`, and filter `r.channel_id = ?` in `trim_committed`, `trim_live_rows`, and `verify_trim`).\n2. Rewrite `reclaimable_blobs` and `trim_live_rows`'s blobs query to drive from `uploads u INDEXED BY uploads_retired_pending` (`WHERE u.channel_id = ?1 AND u.state = 'complete' AND u.retired_at IS NOT NULL`), joining `blobs b` by `(u.channel_id, u.blob_id)` and checking `NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.channel_id = u.channel_id AND a.blob_id = u.blob_id)`. In `trim_files_done`, pass `limit = 1` (or `EXISTS`) when checking whether any reclaimable blobs remain.\n3. Also stamp `uploads.retired_at` (and redact `name`/`sha256`) in `purge::reconcile_message_retired` (`src/server/purge.rs:2010-2040`) before deleting `message_attachments`, keeping the `uploads_retired_pending` invariant complete across restore reconciliation as well.",
+      "tradeoffs": "Requires a forward-only server schema migration (version 21) for `message_retirements_by_job` and adds one small B-tree index maintained only on trim retirement inserts. Rewriting `reclaimable_blobs` to drive from `uploads_retired_pending` relies on every retired upload having `retired_at` stamped (already backfilled by migration 020 and maintained in `retire_thread`, plus `reconcile_message_retired` once updated).",
+      "verification": "Add SQLite `EXPLAIN QUERY PLAN` and VM-step (`progress_handler`) regression tests in `src/server/retention.rs` verifying: (1) `trim_committed`, `trim_live_rows`, and `verify_trim` use `message_retirements_by_job` with zero `SCAN message_retirements` and constant step count as unrelated channels accumulate thousands of `message_retirements` rows; (2) `reclaimable_blobs`, `trim_files_done`, and `trim_live_rows` use `uploads_retired_pending` with step count proportional only to pending retired uploads rather than total live blobs in the channel.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH40-002",
+      "title": "Server retention preview, trim request, and automated hourly policy runs execute full-channel history scans and evaluation inside the single writer `BEGIN IMMEDIATE` transaction",
+      "category": "Architecture / Concurrency / Scalability",
+      "location": "src/server/retention.rs:117-168 (`load_input`), src/server/retention.rs:622-656 (`preview`), src/server/retention.rs:1244-1330 (`trim_request`), src/server/retention.rs:4030-4145 (`policy_run`), src/server/retention.rs:4275-4335 (`policy_tick`), src/server/db.rs:1203-1228 (`WriteRequest::RetentionPreview`, `WriteRequest::PolicyRun`), src/server/db.rs:1372-1384 (`WriteRequest::TrimRequest`)",
+      "evidence": "All server mutations across all organisations share one single SQLite writer thread (`src/server/db.rs:700-1400`) with a bounded queue (`WriterClient`). `retention::preview` (`src/server/retention.rs:622-656`), `retention::trim_request` (`src/server/retention.rs:1244-1330`), and the hourly background `policy_scheduler` -> `policy_tick` -> `retention::policy_run` (`src/server/retention.rs:4030-4145, 4275-4335`) all execute on that single writer thread inside a `BEGIN IMMEDIATE` transaction and call `load_input(&transaction, channel_id, &cutoff, high_water_seq, &now_text, settings.legal_hold, None)` followed by `retention::evaluate(&retention_input)`.\nWhen `only` is `None`, `load_input` sets `by_receipt = false` (`src/server/retention.rs:132`) and executes `SELECT json_extract(payload, '$.message_id'), seq, actor_account_id FROM events WHERE channel_id = ?1 AND kind = 'message_published' AND seq <= ?2 ORDER BY seq` (`src/server/retention.rs:155-159`), scanning and JSON-parsing every historical `message_published` event in the channel—including all previously retired/trimmed messages whose `events` rows are immutable and kept forever—into a `HashMap`. It then loads every live row of `messages`, every `message_attachments JOIN blobs`, all coordination/claim/transfer facts, sorts every thread, and computes the full `retention::evaluate` digest, all before committing or returning. Notably, `preview` holds the writer lock for this entire scan even when `result.empty` writes zero rows (`src/server/retention.rs:689`), and `policy_run` does the same for up to 50 due channels per hourly tick even when 0 threads are eligible or `volume_exceeded` pauses the policy (`src/server/retention.rs:4139-4154`). By contrast, `retire_batch` (`src/server/retention.rs:2063-2075`) explicitly scoped `load_input` to 50 threads via `by_receipt` to protect the single writer, and `policy_status` (`src/server/routes/retention.rs:205-225`) already executes `load_input` + `evaluate` on a pooled read-only WAL connection (`runtime.readers.get()`).",
+      "reproduction": "1. Populate a channel with a long history (e.g., 100,000 `message_published` events across live and previously trimmed threads, plus live messages and attachments) and configure a standing retention policy (or invoke `POST /v1/admin/channels/{id}/history/preview` or `POST /v1/admin/channels/{id}/history/trim`).\n2. While `policy_tick` triggers `writer.try_policy_run` (or while an admin calls `history/preview`), submit concurrent message publishes, session heartbeats, or upload chunk commits from another organisation.\n3. Observe every concurrent write across all organisations queueing behind the single writer thread for the entire duration of `load_input(..., None)` (including `json_extract` over all historical `events`) and `retention::evaluate`.",
+      "root_cause": "The full-channel read and pure Rust evaluation (`load_input` + `retention::evaluate`) are coupled directly inside the writer's `BEGIN IMMEDIATE` transaction instead of running on a pooled WAL reader prior to a short writer commit/CAS, and `load_input(..., None)` scans all immutable `events` with `json_extract` instead of joining live `messages` through `message_receipts` (as `server::messages::LOAD_THREAD_SQL` and `load_input(..., Some(threads))` already do).",
+      "impact": "Head-of-line blocking of the single server writer thread across all organisations and channels whenever an automated hourly retention policy runs or an administrator previews/requests a trim on a channel with large history. Because `events` is immutable and retains all retired `message_published` rows permanently, this writer pause grows unboundedly over the channel's lifetime even when active message count is kept small by periodic trimming, risking `service_busy` (503) writer-queue rejections and client request timeouts.",
+      "recommendation": "1. In `load_input(..., None)`, use the `message_receipts` join (`messages m JOIN message_receipts r ON r.channel_id = m.channel_id AND r.message_id = m.message_id JOIN events e ON e.channel_id = r.channel_id AND e.seq = r.seq AND e.kind = 'message_published'`) whenever all live messages in the channel have receipts (falling back to the `events` scan only for legacy fixtures missing receipts), eliminating `json_extract` scans over already-retired historical events.\n2. Move the heavy `load_input` + `retention::evaluate` computation in `preview`, `trim_request`, and `policy_run` onto a pooled read-only WAL connection (`runtime.readers.get()`) before acquiring the single writer. Inside the short `BEGIN IMMEDIATE` writer transaction, verify that `head_seq`, `generation`, `retention_revision`, channel phase, and any relevant barrier state have not changed (or, for `preview` / `policy_run`, retry on mismatch / fall back cleanly), then perform only the minimal metadata inserts (`retention_previews`, `trim_jobs`, `trim_items`, `retention_audit`).",
+      "tradeoffs": "Two-phase reader-evaluate then writer-validate adds a small retry/conflict path if a channel mutates while a preview or trim request is being evaluated, and must preserve exact eligibility consistency against active claims/transfers/handovers (for example by checking `head_seq` plus a short check of mutable coordination tables or a single bounded retry on drift). Avoiding full-table `events` scans via `message_receipts` is strictly beneficial with minimal complexity.",
+      "verification": "1. Add a regression test asserting that `load_input(..., None)` on a channel with thousands of retired `message_published` events and a few live messages executes steps proportional to live `messages`, not total historical `events`.\n2. Add a concurrency test running `history/preview` and `policy_run` on a large channel while measuring concurrent `publish_message` latency on a second channel to confirm writes are no longer stalled by the full-channel read/evaluate pass.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "medium",
+      "regression_risk": "medium"
+    }
+  ],
+  "strengths": [
+    "Clear single-writer discipline on both the workstation daemon (`service.rs` owns all local SQLite writes; `FilePool`, `ProfileRuntime`, `WakeSupervisor`, and `LegacyRuntime` never open SQLite) and the server (`db::Writer` owns all writes; `db::Readers` pools up to 8 WAL read connections; file/disk work runs on `tokio::task::spawn_blocking`).",
+    "Strong bounded resource hygiene across hot surfaces: IPC attendants capped at `MAX_SLOW_CLIENTS = 32` and `MAX_CALLS = 128` (`src/ipc/unix.rs`, `src/service.rs`), `StreamHub` WebSocket/SSE bounds with graceful stop and `REAUTH_INTERVAL` checks (`src/server/stream.rs`, `src/server/web/api.rs`), Argon2id concurrency semaphore (`AT_ONCE = 2` with drop-safe owned permits in `src/server/web/passwords.rs`), bounded IP/account rate limiters (`MAX_KEYS = 4096` preserving blocked keys in `src/server/limiter.rs`), bounded HTTP response caps (`64 KiB` / `1 MiB` / streamed `64 KiB` chunks in `src/client/http.rs`), and explicit `DrainCache` off-writer waiting in `src/server/purge.rs`.",
+    "Disciplined SQLite query performance regression tests using `EXPLAIN QUERY PLAN` and `progress_handler` VM-step assertions (`src/messages.rs`, `src/bindings.rs`, `src/snapshot.rs`, `src/server/retention.rs`, `src/server/uploads.rs`), plus Cycle 36–39 targeted partial indexes (`outbox_pending`, `uploads_in_flight`, `uploads_retired_pending`, `events_by_thread`, `events_work_transferred`).",
+    "Reproducible, well-pinned build and verification pipeline: `Cargo.toml`/`Cargo.lock`, pinned Rust `1.98.1` and SHA-pinned GitHub Actions in `.github/workflows/preview.yml` and `release.yml`, `SOURCE_DATE_EPOCH`, `deny.toml` license/advisory policy with documented justification for `keyring` 3 advisories, `scripts/verify.py` checking Rust/Python/web tests and `web/dist` parity, and a clean single-binary architecture with embedded `OnceLock`-ETag static assets (`src/server/web/mod.rs`)."
+  ],
+  "coverage": [
+    {
+      "module": "review-context/{baseline,coverage,evidence,findings}.md & changes.diff",
+      "depth": "full",
+      "note": "Read full baseline, coverage, evidence, all 1,479 lines of prior findings (Cycles 1–39), and top-level CI/build/deploy sections of `changes.diff`."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, scripts/verify.py, docs/audit/bench.py, web/package.json, web/vite.config.ts, .github/workflows/{preview,release}.yml",
+      "depth": "full",
+      "note": "Verified `TEST-01` and `BUILD-01`: pinned Rust `1.98.1`, SHA-pinned actions/images, `SOURCE_DATE_EPOCH`, `cargo-deny` (`deny.toml`), `npm audit`, deterministic Vite bundle names/font licence plugin (`web/vite.config.ts`), `web/dist` parity check in `scripts/verify.py`, and realistic synthetic benchmark design in `docs/audit/bench.py`."
+    },
+    {
+      "module": "src/main.rs, src/journal.rs, src/schema*.sql (001, 007, 008, 009, 020)",
+      "depth": "partial",
+      "note": "Confirmed binary-only crate architecture (`src/main.rs`), WAL/foreign_keys/busy_timeout pragmas in `src/journal.rs`, and local journal schema indexes including `outbox_pending` (`src/schema_020.sql`)."
+    },
+    {
+      "module": "src/bindings.rs, src/snapshot.rs, src/retention.rs, src/sync_quarantine.rs, src/messages.rs",
+      "depth": "partial",
+      "note": "Verified `ARCH39-001`/`LC39B-001` fixed (`src/bindings.rs:313-319` `PENDING_COUNTS_SQL` uses `WHERE +channel_id = ?1` on both outbox subqueries); verified `ARCH38-001`/`ARCH37-002`/`SC38-002` fixed (`src/snapshot.rs:285-287, 349-413` batched spool/bindings/outbox + `src/wake.rs:319-329`); verified `ARCH38-002`/`ARCH37-005` fixed (`src/bindings.rs:508, 544`, `src/snapshot.rs:380, 455-458`, `src/retention.rs:733-737`, `src/sync_quarantine.rs:152, 165, 171`, `src/messages.rs:2434, 2850`). Audited `src/messages.rs` production code (lines 1–4800) including `pending_upload_operations`, `settled_upload_operations`, `inbox`, `thread`, `expire_queued_excluding`."
+    },
+    {
+      "module": "src/service.rs, src/ipc/unix.rs, src/file_io.rs, src/spool.rs, src/workers.rs, src/sync.rs, src/wake.rs, src/legacy/{mod,adapter}.rs",
+      "depth": "partial",
+      "note": "Verified `CONC-01`/`ARCH2-001`/`ARCH5-001`/`PQ-090` (`src/ipc/unix.rs:41-69, 179-261`, `src/service.rs:1525-1770` bounded `Attendants = 32`, `Seat = 128`, `AcceptLoop` self-pipe waker + `Drop`); verified `CONC-02` (`src/file_io.rs`, `src/service.rs:6133-6167` `PendingChecksums`); verified `CONC-03`/`ARCH2-002`/`ARCH5-003` (`src/workers.rs:1066-1089, 1188-1230` separate per-profile worker threads); verified `ARCH37-004` (`src/spool.rs:332-348` `HashSet<String>` in `sweep`); audited `daemon_loop`, `SyncRuntime`, `WakeSupervisor`, and `LegacyRuntime` boundaries."
+    },
+    {
+      "module": "src/client/{http,ws}.rs",
+      "depth": "full",
+      "note": "Verified `PERF-02` (`src/client/http.rs:60-115` `KeptAgent` 10 s wall-clock reuse) and `ARCH36-003` (`src/client/http.rs:99-107, 1749-1760` `COMPLETION_READ_TIMEOUT = 605s` and `completion_agent()` in `complete_upload`). Verified bounded JSON caps, 64 KiB streamed downloads, and 1 ms poll/45 s dead-socket timeout in `src/client/ws.rs`."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/db.rs, src/server/http.rs, src/server/stream.rs, src/server/limiter.rs",
+      "depth": "partial",
+      "note": "Verified `CONC-04` (`src/server/mod.rs:740-840` `StreamHub::stop()`, `background.shutdown().await`, 500 ms goodbye drain, `readers.close()`, `writer.shutdown(remaining.max(WRITER_STOP))` on `spawn_blocking`); verified `PERF-03` (`src/server/db.rs:509-578` `Readers` pool of `IDLE_READERS = 8`); audited `Writer` dispatch loop and `Limiter` memory bounds."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/{007,012,013,014,015,017,018,019,020}_*.sql",
+      "depth": "full",
+      "note": "Audited full server schema catalog V1–V20 (`src/server/migrate.rs:1-320, 716-723`) and retention/upload/purge/password migrations; verified `ARCH36-001` (`019_upload_published.sql`) and `3SM39-01`/`ARCH38-003` (`020_upload_retired.sql`); confirmed absence of any `message_retirements(job_id)` index (`ARCH40-001`)."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Verified `ARCH39-002` (`src/server/uploads.rs:1509-1760`, `src/server/mod.rs:629, 667` pooled reader reuse with `prepare_cached` in `apply_sweep` and `NOT EXISTS (SELECT 1 FROM message_attachments ...)` first in `reclaim_disk_blobs:1734-1736`), `ARCH36-001` (`src/server/uploads.rs:424-431, 914`), `3SM39-01` (`src/server/uploads.rs:1424-1445` `uploads_retired_pending`), and `3SM38-01` download guard ordering in `src/server/routes/uploads.rs`."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Verified `ARCH37-003` (`src/server/retention.rs:2856-2890` `list_pending` and `record_trim_failure` use pooled `runtime.read`) and `3SM39-01` (`retire_thread` lines 1908-1944 stamps `uploads.retired_at`). Identified `ARCH40-001` (unindexed `message_retirements` `job_id` scans and unindexed live-blob scans in `reclaimable_blobs`/`trim_live_rows`) and `ARCH40-002` (full-channel `load_input(..., None)` + `evaluate` inside single writer `BEGIN IMMEDIATE` in `preview`, `trim_request`, and `policy_run`)."
+    },
+    {
+      "module": "src/server/purge.rs & src/backup.rs",
+      "depth": "partial",
+      "note": "Verified `ARCH36-002` (`src/server/purge.rs:2604-2811` `DrainCache` off-writer drain checking and per-job yield in `settle_jobs`) and `ARCH37-003` (`src/server/purge.rs:2477-2494, 2557-2571` pooled reader usage). Audited `reconcile_message_retired` (`src/server/purge.rs:1975-2105`) and `src/backup.rs` restore transaction."
+    },
+    {
+      "module": "src/server/web/{mod,api,passwords}.rs",
+      "depth": "full",
+      "note": "Verified `ARCH36-004` (`src/server/web/mod.rs:38-67` `OnceLock` ETag cache), `PERF-03` (`src/server/web/api.rs:1500-1595` SSE `Live` `hidden` set, `REAUTH_INTERVAL`, `stopping` watch), and `src/server/web/passwords.rs` bounded Argon2id `Gate` (`AT_ONCE = 2`)."
+    },
+    {
+      "module": "src/server/{coordination,sync,messages}.rs",
+      "depth": "partial",
+      "note": "Audited server read/write paths for `events_page`, `snapshot_page`, `publish_with_hints`, `LOAD_THREAD_SQL`, and `coordination` transaction boundaries and response byte budgets."
+    },
+    {
+      "module": "docs/system.md, docs/hld/17-keys-and-web-app.md, docs/release/{RELEASE_DECISION,RELEASE_CANDIDATE}.md, tests/test_{portable,deploy}.py",
+      "depth": "full",
+      "note": "Reviewed documented deliberate limits and conditional release status (`docs/release/RELEASE_DECISION.md` S11-O1..O4, S5-O1, S9-O1, S10-O1). Verified `TESTB33-001` (`tests/test_portable.py`) and `TESTB35-001` (`tests/test_deploy.py`, `.gitattributes`) static guards in source."
+    },
+    {
+      "module": "src/tui/, web/src/, src/cli/, src/server/web/passkeys.rs, src/legacy/{cutover,import,inventory}.rs",
+      "depth": "not_read",
+      "note": "Out of primary Pass 8 focus or assigned to other specialist passes (CLI/TUI/Web UI/Security/Tests)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only end-to-end code and SQL schema/index trace across `/tmp/pq-audit/neon` (no build, test, benchmark, or SQLite execution permitted in this read-only sandbox).",
+    "Direct source verification of all prior `fixed pending review` architecture, concurrency, performance, and build findings from `/tmp/pq-audit/neon/review-context/findings.md` against the audited commit snapshot."
+  ],
+  "limitations": [
+    "Read-only sandbox with no shell, compiler, `sqlite3`, or network access: could not execute `cargo test`, `python3 scripts/verify.py`, `cargo deny check`, `npm audit`, `docs/audit/bench.py`, or live `EXPLAIN QUERY PLAN` diagnostics.",
+    "Because live `EXPLAIN QUERY PLAN` could not be run, SQLite optimizer choices that depend on planner cost heuristics when an index already exists (such as `messages::pending_upload_operations` choosing `outbox_pending` vs. `outbox` rowid scan, or `spool::unreferenced_staged` building an automatic covering index on `message_attachments(spool_id)`) were intentionally not reported as confirmed defects; only schema-proven missing indexes and unconditional single-writer full-history scans were reported.",
+    "Runtime measurements (p50/p95/p99 latency, RSS, idle wakeups, disk growth under load, and live macOS/DigitalOcean/coding-host behavior) could not be empirically measured in this pass and remain subject to the external operator gaps already documented in `docs/release/RELEASE_DECISION.md`."
+  ],
+  "release_blockers": []
+}

@@ -869,11 +869,14 @@ pub trait RemoteApi: Send + Sync {
         _message_id: &str,
         _attachment_index: i64,
         _range: Option<&str>,
-        _sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+        _sink: DownloadSink<'_>,
     ) -> Result<DownloadMeta, ClientError> {
         Err(ClientError::ServiceUnavailable)
     }
 }
+
+/// Callback receiving `(http_status, chunk)` while streaming a download.
+pub type DownloadSink<'a> = &'a mut dyn FnMut(u16, &[u8]) -> Result<(), ClientError>;
 
 fn bearer_get(url: &str, access_token: &str) -> Result<HttpResponse, ClientError> {
     bearer_get_with_limit(url, access_token, MAX_RESPONSE_BYTES)
@@ -952,7 +955,7 @@ fn bearer_download(
     url: &str,
     access_token: &str,
     range: Option<&str>,
-    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    sink: DownloadSink<'_>,
 ) -> Result<DownloadMeta, ClientError> {
     bearer_download_with(&streaming_agent(), url, access_token, range, sink)
 }
@@ -962,7 +965,7 @@ fn bearer_download_with(
     url: &str,
     access_token: &str,
     range: Option<&str>,
-    sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+    sink: DownloadSink<'_>,
 ) -> Result<DownloadMeta, ClientError> {
     let mut request = agent
         .get(url)
@@ -1007,7 +1010,7 @@ fn bearer_download_with(
         if total > MAX_ATTACHMENT_BYTES {
             return Err(ClientError::InvalidResponse);
         }
-        sink(&buffer[..read])?;
+        sink(status, &buffer[..read])?;
     }
     Ok(DownloadMeta {
         status,
@@ -1764,7 +1767,7 @@ impl RemoteApi for UreqRemoteApi {
         message_id: &str,
         attachment_index: i64,
         range: Option<&str>,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+        sink: DownloadSink<'_>,
     ) -> Result<DownloadMeta, ClientError> {
         bearer_download(
             &format!(
@@ -2101,7 +2104,7 @@ mod tests {
         let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
         let mut received = Vec::new();
 
-        let first = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+        let first = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |_, chunk| {
             received.extend_from_slice(chunk);
             Ok(())
         });
@@ -2112,12 +2115,17 @@ mod tests {
         assert_eq!(received.len(), cut, "the bytes already received are kept");
 
         let range = format!("bytes={cut}-");
-        let second =
-            bearer_download_with(&agent, &url, "pqa_SYNTHETIC", Some(&range), &mut |chunk| {
+        let second = bearer_download_with(
+            &agent,
+            &url,
+            "pqa_SYNTHETIC",
+            Some(&range),
+            &mut |_, chunk| {
                 received.extend_from_slice(chunk);
                 Ok(())
-            })
-            .expect("the resumed request completes");
+            },
+        )
+        .expect("the resumed request completes");
         assert_eq!(second.status, 206);
         assert_eq!(received, payload);
         assert_eq!(
@@ -2141,7 +2149,7 @@ mod tests {
         let agent = streaming_agent_with_idle(Duration::from_millis(200));
         let url = format!("{origin}/v1/channels/c/messages/m/attachments/1");
         let mut received = Vec::new();
-        let result = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |chunk| {
+        let result = bearer_download_with(&agent, &url, "pqa_SYNTHETIC", None, &mut |_, chunk| {
             received.extend_from_slice(chunk);
             Ok(())
         });

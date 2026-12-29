@@ -451,6 +451,9 @@ fn local_upload_state(home: &Path, channel_id: &str) -> String {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("open local journal read-only");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let outbox: Vec<(String, String)> = connection
         .prepare("SELECT channel_id, state FROM outbox")
         .and_then(|mut statement| {
@@ -501,6 +504,9 @@ fn server_upload_state(database: &Path, channel_id: &str) -> String {
     let connection =
         rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open server database read-only");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let rows: Vec<(String, i64, i64)> = connection
         .prepare("SELECT state, durable_offset, size_bytes FROM uploads WHERE channel_id = ?1")
         .and_then(|mut statement| {

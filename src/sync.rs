@@ -320,6 +320,13 @@ pub struct SyncRuntime {
     /// StreamAuth transitions whose SQLite write failed transiently and must be
     /// retried on subsequent `drain_worker_events` ticks (LC39D-03).
     pub pending_stream_auth: HashMap<String, String>,
+    /// Most recent S4-R3 barrier reason per profile (`grant_revoked` vs
+    /// `profile_logged_out`) paired with `revocation_epochs` (LC40D-003).
+    pub revocation_reasons: HashMap<String, &'static str>,
+    /// Operations whose S4-R3 post-revocation/logout hold failed transiently on
+    /// SQLite and must remain excluded from replay until durably moved to
+    /// `held_drafts` (LC40C-001, SC40-002, LC40D-001).
+    pub pending_revoked_holds: HashMap<String, &'static str>,
     /// The highest hinted head per channel, coalescing repeated hints.
     pub hint_heads: HashMap<String, i64>,
     pub hint_generations: HashMap<String, i64>,
@@ -422,7 +429,9 @@ impl Default for SyncRuntime {
             upload_retry_at: HashMap::new(),
             sign_ins: HashMap::new(),
             revocation_epochs: HashMap::new(),
+            revocation_reasons: HashMap::new(),
             pending_stream_auth: HashMap::new(),
+            pending_revoked_holds: HashMap::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
             poll_due: HashMap::new(),
@@ -532,11 +541,51 @@ impl SyncRuntime {
         self.revocation_epochs.get(profile_id).copied().unwrap_or(0)
     }
 
+    pub fn revocation_reason(&self, profile_id: &str) -> &'static str {
+        self.revocation_reasons
+            .get(profile_id)
+            .copied()
+            .unwrap_or("grant_revoked")
+    }
+
     pub fn bump_revocation_epoch(&mut self, profile_id: &str) {
+        self.bump_revocation_epoch_with_reason(profile_id, "grant_revoked");
+    }
+
+    pub fn bump_revocation_epoch_with_reason(&mut self, profile_id: &str, reason: &'static str) {
         *self
             .revocation_epochs
             .entry(profile_id.to_owned())
             .or_insert(0) += 1;
+        self.revocation_reasons
+            .insert(profile_id.to_owned(), reason);
+    }
+
+    /// Invalidate all in-memory sync state for a channel when it detaches or
+    /// reattaches so in-flight pages cannot clobber a reset cursor or keep
+    /// draining a stopped channel (LC40B-001).
+    pub fn reset_channel(&mut self, channel_id: &str) {
+        self.bump_epoch(channel_id);
+        self.stop_follow_up(channel_id);
+        self.clear_gap(channel_id);
+        self.clear_refusal(channel_id);
+        self.hint_heads.remove(channel_id);
+        self.hint_generations.remove(channel_id);
+        self.poll_due.remove(channel_id);
+        self.last_activity.remove(channel_id);
+        self.ready_due.remove(channel_id);
+        self.heads.remove(channel_id);
+        self.failed_fetches.remove(channel_id);
+        self.own_wait.remove(channel_id);
+        self.reconcile_waiting.remove(channel_id);
+        self.purge_due.remove(channel_id);
+        self.purge_checked.remove(channel_id);
+        self.purge_held.remove(channel_id);
+        self.purge_retry_at.remove(channel_id);
+        self.retirement_due.remove(channel_id);
+        self.retirement_applied.remove(channel_id);
+        self.retirement_cursor.remove(channel_id);
+        self.retirement_retry_at.remove(channel_id);
     }
 
     pub fn is_inflight(&self, channel_id: &str) -> bool {
@@ -1802,26 +1851,32 @@ pub fn ingest_events_notifying(
         return Ok(result);
     }
     if page.events.is_empty() {
-        mark_state(
-            connection,
-            channel_id,
-            device_id,
-            "idle",
-            None,
-            current.last_seq,
-        )?;
+        // Defense-in-depth (LC40B-001): never let an empty events page clobber
+        // a cursor that requires a full snapshot rebuild back to `idle`.
+        if current.state != "snapshot" {
+            mark_state(
+                connection,
+                channel_id,
+                device_id,
+                "idle",
+                None,
+                current.last_seq,
+            )?;
+        }
         return Ok(IngestResult::Duplicate);
     }
     if page.next_after_seq <= current.last_seq {
         // A page already applied. Nothing is stored and the cursor stays put.
-        mark_state(
-            connection,
-            channel_id,
-            device_id,
-            "idle",
-            None,
-            current.last_seq,
-        )?;
+        if current.state != "snapshot" {
+            mark_state(
+                connection,
+                channel_id,
+                device_id,
+                "idle",
+                None,
+                current.last_seq,
+            )?;
+        }
         return Ok(IngestResult::Duplicate);
     }
     // Never advance past a missing sequence: every event must continue the
@@ -6529,5 +6584,58 @@ mod tests {
             .unwrap();
         assert_eq!(obs, "membership_revoked");
         assert_eq!(err.as_deref(), Some("membership_revoked"));
+    }
+
+    #[test]
+    fn cycle40_snapshot_state_and_reset_channel_regressions() {
+        // LC40B-001: ingest_events_notifying on an empty/duplicate page while
+        // `sync_cursors.state == "snapshot"` must NOT clobber state to "idle".
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO sync_cursors
+                 (channel_id, device_id, last_seq, state, updated_at)
+                 VALUES (?1, ?2, 0, 'snapshot', '2026-01-01T00:00:00Z')",
+                params![&channel_id, DEVICE],
+            )
+            .unwrap();
+        let empty_page = EventsPage {
+            head_seq: 0,
+            generation: 1,
+            visible_from_seq: 1,
+            events: Vec::new(),
+            next_after_seq: 0,
+            has_more: false,
+            retention_revision: 0,
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &empty_page).unwrap();
+        let state: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM sync_cursors WHERE channel_id = ?1 AND device_id = ?2",
+                params![&channel_id, DEVICE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            state, "snapshot",
+            "empty/duplicate catch-up page must preserve snapshot state"
+        );
+
+        // LC40B-001: reset_channel clears follow-up/hint/head/gap flags and bumps epoch.
+        let mut rt = SyncRuntime::default();
+        let e0 = rt.epoch(&channel_id);
+        rt.continue_with(&channel_id);
+        rt.note_hint("p1", &channel_id, 5, 1);
+        rt.require_purge_check(&channel_id);
+        rt.gap_attempt(&channel_id);
+        rt.reset_channel(&channel_id);
+        assert!(rt.epoch(&channel_id) > e0);
+        assert!(!rt.take_more(&channel_id));
+        assert!(!rt.hint_heads.contains_key(&channel_id));
+        assert!(!rt.purge_due.contains(&channel_id));
+        assert_eq!(rt.gap_attempts.get(&channel_id), None);
     }
 }

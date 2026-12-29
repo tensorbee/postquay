@@ -1,0 +1,147 @@
+{
+  "summary": "Independent read-only audit pass 4-server-security (Audit Round 40) of Postquay server identity, authorization, web authentication/session security, browser sign-in/message rendering, and data deletion/retention across `/tmp/pq-audit/neon`. All Cycle 39 and earlier `fixed pending review` findings in this area (`3SM39-01`, `3SM39-02`, `ARCH39-002`, `PQ-074`, `WT-02`, `WT-06`, `WT-10`, `WT-11`, `WT-12`, `WT35-01`) were independently verified against the snapshot source code, and prior security fixes (`4SS35-001`, `4SS36-001`, `4SS36-002`, `4SS38-001`, `3SM38-01`, `3SM38-02`) remain intact. No new actionable security, authorization, or data-deletion defects were identified.",
+  "findings": [],
+  "strengths": [
+    "Consistent fail-closed identity and tenant isolation: every tenant API route resolves resources scoped to `context.org.org_id` with uniform 404 responses for unknown and cross-org IDs, re-verifies active `org_memberships`, unrevoked `devices`, and active `device_org_grants` on every request and inside write transactions, and prevents workload/script keys from performing human-only administrative or destructive actions.",
+    "Strong browser authentication and CSRF/XSS defense-in-depth: `src/server/web/mod.rs` enforces per-response random CSP nonces (`default-src 'none'; script-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`), `Origin` matching on all non-GET routes, constant-time per-session `X-Postquay-CSRF` header verification, `__Host-` cookie prefix on HTTPS (`HttpOnly; SameSite=Lax; Secure`), strong-session enforcement (passkey or Argon2id password with bounded concurrency and timing equalization) for all mutating web endpoints, and plain-text JSX rendering across `web/src/` with zero `dangerouslySetInnerHTML` or dynamic URL sinks.",
+    "Atomic, audited, and content-free data deletion: channel purge (`src/server/purge.rs`) revokes access, drains active downloads/streams, records content-free inventory, deletes every channel-scoped table (including `approvals` quoting channel names and `channels` cascading `channel_retention`, `retention_previews`, and `retention_policies`) in FK-safe order, verifies zero residual rows and files before writing `channel_tombstones`, and preserves `null` for unobserved report fields (`3SM39-02`).",
+    "Closed-loop attachment retention and cleanup: schema migration 020 (`src/server/schema/020_upload_retired.sql`), `retention::retire_thread`, and `uploads::sweep_plan`/`apply_sweep` ensure published-then-retired uploads are redacted (`name='deleted'`, zeroed `sha256`), indexed via `uploads_retired_pending`, and reclaimed off the writer using a single pooled `db::Readers` connection (`3SM39-01`, `ARCH39-002`).",
+    "Filesystem and operational hardening: `src/server/fs.rs` enforces `umask(0o077)`, `0700` owner-only data/state directories without silent `chmod`, `O_NOFOLLOW` symlink/reparse refusal, exclusive `flock` locking, and strictly read-only 100-byte SQLite header inspection in `src/server/check.rs`."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Audited `AppState`, `AuthRuntime::public_origin` DB fallback (verified `WT-02` at lines 106-112), `DownloadTracker`, `reconcile_pending_deletions`, background sweep wiring passing `readers` pool to `uploads::apply_sweep` (verified `ARCH39-002` at lines 642-676), and shutdown ordering."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Audited `ROUTES`, `router`, body draining (`drain_unread_body`), `/v1/auth/exchange`, `/v1/auth/refresh`, `/v1/auth/logout`, `/v1/auth/web-link`, `/v1/invites/view`, strict `parse_exchange` validation (`4SS38-001`), and redacted request logging (`log_requests`)."
+    },
+    {
+      "module": "src/server/error.rs",
+      "depth": "partial",
+      "note": "Audited lines 1-800 covering all `AuthError` variants, HTTP status codes, error codes, retryable flags, generic descriptions, and `IntoResponse` (unit tests after line 800 not read)."
+    },
+    {
+      "module": "src/server/context.rs",
+      "depth": "full",
+      "note": "Audited `AuthContext`, `OrgContext`, `OrgRole`, `OrgKind`, and human/admin predicates."
+    },
+    {
+      "module": "src/server/limiter.rs",
+      "depth": "full",
+      "note": "Audited token-bucket rate limiter, memory bounds, and IPv6 `/64` / trusted-proxy source bucketing."
+    },
+    {
+      "module": "src/server/config.rs",
+      "depth": "full",
+      "note": "Audited TOML config parsing, `LifecycleConfig` bounds, trusted-proxy rules, and `public_origin` validation."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Audited bearer token extraction, SHA-256 token lookup, TTL bounds, device/grant/org-membership validation, single-use refresh rotation, and reuse family revocation (implementation lines 1-1000 of `tokens.rs` plus full `mod.rs`, `config.rs`, `extractor.rs`)."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "full",
+      "note": "Audited initial setup, person/computer/reset invite creation and single-use redemption, script key (`pqk_`) issuance/revocation/verification, and `public_origin` persistence."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "full",
+      "note": "Audited org membership addition/patching/disabling/removal, last-human-admin protection, device revocation, and `end_account_sessions` (verified `4SS36-001` web_sessions revocation and `4SS36-002` removed-member refusal; lines 1-1200 covering full implementation)."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "partial",
+      "note": "Audited full implementation (lines 1-2100) of channel creation, invitation creation/preview/redemption, open join, listing, roster/access queries, `require_channel_admin`, `can_take_work`, and agent insertion (unit tests lines 2101-3882 not read)."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Audited 256-bit invitation secret generation, SHA-256 hashing, and constant-time comparison."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Audited destructive-action approval records, actor/org/digest binding, 15-minute expiry, one-use consumption, and web approval recording."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "partial",
+      "note": "Audited full implementation (lines 1-800) of agent rename and reassignment authorization and `mutation_receipts` recording (unit tests not read)."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Audited self-service channel departure, last-admin guard, and active work/session cleanup."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Audited archive/restore/purge previews, actor-bound tickets, fresh-approval gating, and `residual_from_report` (verified `3SM39-02` at lines 1079-1086, 1207-1208, 1347-1373: empty `{}` returns `None` and unobserved numeric fields stay `Value::Null`)."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "partial",
+      "note": "Audited full implementation (lines 1-2900) of second-approver enforcement, `DELETE_TABLES` FK-safe ordering (cross-checked against schemas 001-020 including `approvals` and `ON DELETE CASCADE` on `channel_retention`/`retention_previews`/`retention_policies`), `revoke_all`, `verify`, atomic tombstone + `message_retirements` cleanup, file scan/deletion, `DrainCache`, and worker loop (unit tests lines 2901-4789 not read)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Audited full implementation (lines 1-4600) of trim preview/request/cancel, `retire_thread` (verified `3SM39-01` at lines 1906-1944 stamping `retired_at` and redacting `name='deleted'`/`sha256` before deleting `message_attachments`), `retire_batch` re-authorization, `reclaim_batch`, `verify_trim`, retirement feed, and standing policy grant/update/revoke/scheduler (unit tests lines 4601-6904 not read)."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "partial",
+      "note": "Audited full implementation (lines 1-1900) of `reserve`, `check_quota`, `load_owned`, `commit_chunk`, `complete`, `cancel`, `download_record`, `recheck_stream`, `UploadLocks`, `sweep_plan` (verified `3SM39-01` at lines 1414-1474 scanning `uploads_retired_pending`), and `apply_sweep` / `remove_expired_stage_files` / `reclaim_disk_blobs` (verified `ARCH39-002` at lines 1495-1546, 1610-1635, 1748-1765 reusing one pooled reader and checking `message_attachments` first; unit tests lines 1901-4361 not read)."
+    },
+    {
+      "module": "src/server/web/{mod,api,passkeys,passwords,sessions}.rs",
+      "depth": "full",
+      "note": "Audited web router, CSP nonce/headers, `require_origin`, `require_session`, `/join/:code` script validation, all `/web/api/*` endpoints (verified `WT-02` at `api.rs:277` and `WT-06` at `api.rs:1289-1305`), WebAuthn origin/RP-ID/challenge/UV verification, Argon2id password auth and concurrency limiter test synchronization (verified `PQ-074` at `passwords.rs:584-621`), and web session/link redemption (`4SS35-001`; lines 1-1400 of `sessions.rs`)."
+    },
+    {
+      "module": "src/server/routes/{mod,org,admin,channels,invitations,lifecycle,retention,sessions,messages,claims,coordination,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Audited every server HTTP route handler, request parser (`4SS38-001`), body size limit, attachment download `X-Content-Type-Options: nosniff` + sanitized `Content-Disposition` with bidi stripping and RFC 5987 encoding (verified `WT-12` at `routes/uploads.rs:647-653, 665-692`), and early `DownloadTracker` registration (`3SM38-01`)."
+    },
+    {
+      "module": "src/server/{db,stream,migrate,fs,check,sync,messages,sessions,roster}.rs",
+      "depth": "partial",
+      "note": "Audited pooled `db::Readers` and writer dispatch (`WT-06` at `db.rs:480-544`), `StreamHub` per-account limit (`WT-06` at `stream.rs:133-147`), schema migrations 001-020 and object validator (`3SM39-01` at `migrate.rs:14,35,738-745`), filesystem permissions/locking (`fs.rs` full), read-only config/header diagnostics (`check.rs` lines 1-400), visibility floor and retired message redaction (`sync.rs` lines 1-700), publish/reply/session auth (`messages.rs` lines 1-700, `sessions.rs` lines 1-400), and roster isolation (`roster.rs` lines 1-300)."
+    },
+    {
+      "module": "src/server/schema/{004,006,007,008,009,010,011,012,013,014,015,016,017,019,020}_*.sql",
+      "depth": "full",
+      "note": "Audited foreign keys, `ON DELETE CASCADE` rules, immutability triggers, CHECK constraints, and partial indexes across server schemas, including `020_upload_retired.sql:1-26` (verified `3SM39-01`)."
+    },
+    {
+      "module": "web/index.html & web/src/{main.tsx,lib/*,components/*,pages/*}",
+      "depth": "full",
+      "note": "Audited browser sign-in, session/CSRF handling, SSE live updates, approval flow, people/computers/settings/channels pages, and dialog/copy/link/layout components. Verified `WT-10` (`welcome.tsx:100-108`, `people.tsx:53-57`, `computers.tsx:76-78`, `api.ts:138-167`), `WT-11` (`live.ts:10`, `channels.tsx:221,341`, `dialog.tsx:55`), and `WT35-01`/`WT37-01` (`people.tsx:72-86,146-153`, `computers.tsx`). Confirmed message text and untrusted names render strictly via React text nodes with no `dangerouslySetInnerHTML` or `javascript:` URL sinks."
+    },
+    {
+      "module": "review-context/{baseline,coverage,evidence,findings}.md & changes.diff",
+      "depth": "partial",
+      "note": "Read baseline, coverage, evidence, and full `findings.md` (Cycles 1-39); skimmed `changes.diff` lines 1-800."
+    },
+    {
+      "module": "Local client, CLI, TUI, adapters, backup/self-update (src/{cli,tui,ui,service,sync,messages,profiles,bindings,retention,self_update,backup,cutover,adapter}.rs)",
+      "depth": "not_read",
+      "note": "Outside the assigned `4-server-security` scope; audited by other specialist passes."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path and SQL/schema audit via read-only file inspection inside `/tmp/pq-audit/neon` only; no build, test, or shell commands executed."
+  ],
+  "limitations": [
+    "Read-only audit environment without shell execution or network access: could not run `cargo test`, `cargo audit`, `cargo deny`, `npm audit`, Vitest, or live HTTP/browser security tests against the snapshot.",
+    "Dependency vulnerability advisories for Cargo.lock and web/package-lock.json could not be queried online.",
+    "Unit test tails of very large server modules (`purge.rs`, `retention.rs`, `uploads.rs`, `membership.rs`, `tenancy.rs`, `messages.rs`, `sync.rs`, `sessions.rs`, `roster.rs`, `agents.rs`) and modules outside `4-server-security` were not read in full."
+  ],
+  "release_blockers": []
+}

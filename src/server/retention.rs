@@ -127,24 +127,30 @@ fn load_input(
     } else {
         "?2 IS NULL"
     };
-    // For a few threads the receipt of each message names its event. If one has
-    // none, the events themselves are read below, as they are for all threads.
+    let m_threads_wanted = if only.is_some() {
+        "m.thread_id IN (SELECT value FROM json_each(?2))"
+    } else {
+        "?2 IS NULL"
+    };
+    // Every published message records a receipt pointing to its event, so both
+    // full-channel and per-thread reads join `messages -> message_receipts ->
+    // events` without scanning retired historical events (ARCH40-002). Fall
+    // back to scanning `events` only if a legacy fixture lacks a receipt.
     const BY_RECEIPT: &str = "message_receipts r
          CROSS JOIN events e
               ON e.channel_id = r.channel_id AND e.seq = r.seq AND e.kind = 'message_published'
          WHERE r.channel_id = m.channel_id AND r.message_id = m.message_id";
-    let by_receipt = only.is_some()
-        && !transaction
-            .query_row(
-                &format!(
-                    "SELECT EXISTS (SELECT 1 FROM messages m
-                     WHERE m.channel_id = ?1 AND m.{threads_wanted}
-                       AND NOT EXISTS (SELECT 1 FROM {BY_RECEIPT}))"
-                ),
-                params![channel_id, only],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|_| AuthError::Internal)?;
+    let by_receipt = !transaction
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM messages m
+                 WHERE m.channel_id = ?1 AND {m_threads_wanted}
+                   AND NOT EXISTS (SELECT 1 FROM {BY_RECEIPT}))"
+            ),
+            params![channel_id, only],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
     // Read the published events once in sequence order, bounded by the
     // high-water mark, rather than joining every message to the event payload.
     // The event carries the server-assigned commit time and actor.
@@ -155,7 +161,7 @@ fn load_input(
                 format!(
                     "SELECT m.message_id, e.seq, e.actor_account_id
                      FROM messages m CROSS JOIN {BY_RECEIPT}
-                       AND m.channel_id = ?1 AND m.{threads_wanted} AND e.seq <= ?3"
+                       AND m.channel_id = ?1 AND {m_threads_wanted} AND e.seq <= ?3"
                 )
             } else {
                 "SELECT json_extract(payload, '$.message_id'), seq, actor_account_id
@@ -562,15 +568,343 @@ fn counts_json(result: &crate::retention::RetentionResult) -> String {
     .to_string()
 }
 
+/// Channel-scoped snapshot stamp captured on a WAL reader and re-verified
+/// inside the writer's `BEGIN IMMEDIATE` transaction so full-channel retention
+/// evaluation never holds the single writer lock (ARCH40-002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChannelStamp {
+    channel_name: String,
+    head_seq: i64,
+    generation: i64,
+    state: String,
+    phase: String,
+    retention_revision: i64,
+    active_claims: (i64, i64, String, String),
+    open_effects: (i64, i64, String, String),
+    open_proposals: (i64, String, String, String),
+    open_previews: (i64, String, String),
+    overrides: i64,
+    active_duties: (i64, String),
+    memberships: (i64, i64, String),
+    trim_jobs: (i64, String),
+}
+
+impl ChannelStamp {
+    fn load(
+        transaction: &Transaction<'_>,
+        channel_id: &str,
+        now_text: &str,
+    ) -> Result<Option<Self>, AuthError> {
+        let channel: Option<(String, i64, i64, String)> = transaction
+            .query_row(
+                "SELECT name, head_seq, generation, state FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| AuthError::Internal)?;
+        let Some((channel_name, head_seq, generation, state)) = channel else {
+            return Ok(None);
+        };
+        let phase = load_phase(
+            transaction,
+            channel_id,
+            crate::server::membership::ChannelState::parse(&state)
+                .unwrap_or(crate::server::membership::ChannelState::Open),
+        )?
+        .phase;
+        let retention_revision = retention_revision(transaction, channel_id)?;
+        let active_claims: (i64, i64, String, String) = transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(fencing), 0),
+                        COALESCE(MIN(lease_id), ''), COALESCE(MAX(lease_id), '')
+                 FROM claims WHERE channel_id = ?1 AND state = 'active'",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let open_effects: (i64, i64, String, String) = transaction
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN resolution IS NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(MAX(updated_at), ''),
+                        COALESCE(MAX(effect_id), '')
+                 FROM claim_effects
+                 WHERE channel_id = ?1 AND phase IN ('intent', 'started', 'uncertain')",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let open_proposals: (i64, String, String, String) = transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(proposal_id), ''),
+                        COALESCE(MAX(created_at), ''), COALESCE(MIN(expires_at), '')
+                 FROM transfer_proposals
+                 WHERE channel_id = ?1 AND state IN ('pending', 'approved')
+                   AND expires_at > ?2",
+                params![channel_id, now_text],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let open_previews: (i64, String, String) = transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(preview_id), ''), COALESCE(MIN(expires_at), '')
+                 FROM transition_previews
+                 WHERE channel_id = ?1 AND consumed_at IS NULL AND expires_at > ?2",
+                params![channel_id, now_text],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let overrides: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM override_audit WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let active_duties: (i64, String) = transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '')
+                 FROM named_duties WHERE channel_id = ?1 AND state = 'active'",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let memberships: (i64, i64, String) = transaction
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END), 0),
+                        COALESCE(MAX(joined_at), '')
+                 FROM channel_memberships WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        let trim_jobs: (i64, String) = transaction
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '')
+                 FROM trim_jobs WHERE channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        Ok(Some(Self {
+            channel_name,
+            head_seq,
+            generation,
+            state,
+            phase,
+            retention_revision,
+            active_claims,
+            open_effects,
+            open_proposals,
+            open_previews,
+            overrides,
+            active_duties,
+            memberships,
+            trim_jobs,
+        }))
+    }
+}
+
+/// Precomputed retention preview from a WAL reader (ARCH40-002).
+#[derive(Debug, Clone)]
+pub struct PreparedPreview {
+    stamp: ChannelStamp,
+    cutoff: String,
+    result: crate::retention::RetentionResult,
+    impact_counts: Value,
+    devices: Vec<Value>,
+}
+
+/// Reader-side outcome of preparing a retention preview. An empty candidate set
+/// returns directly without acquiring the writer lock.
+#[derive(Debug, Clone)]
+pub enum PreviewPreparation {
+    Empty(Value),
+    Ready(Box<PreparedPreview>),
+}
+
+/// Precomputed trim-request evaluation from a WAL reader (ARCH40-002).
+#[derive(Debug, Clone)]
+pub struct PreparedTrim {
+    stamp: ChannelStamp,
+    preview_id: String,
+    cutoff: String,
+    high_water_seq: i64,
+    result: crate::retention::RetentionResult,
+    sizes: BTreeMap<String, i64>,
+}
+
+/// Precomputed policy-run evaluation from a WAL reader (ARCH40-002).
+#[derive(Debug, Clone)]
+pub struct PreparedPolicyRun {
+    stamp: ChannelStamp,
+    cutoff: String,
+    head_seq: i64,
+    result: crate::retention::RetentionResult,
+    sizes: BTreeMap<String, i64>,
+}
+
+fn thread_sizes(input: &RetentionInput) -> BTreeMap<String, i64> {
+    let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
+    for attachment in &input.attachments {
+        *sizes.entry(attachment.thread_id.clone()).or_insert(0) +=
+            attachment.size_bytes.min(i64::MAX as u64) as i64;
+    }
+    sizes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_preview_body(
+    channel_id: &str,
+    channel_name: &str,
+    generation: i64,
+    revision: i64,
+    cutoff: &str,
+    high_water_seq: i64,
+    result: &crate::retention::RetentionResult,
+    devices_list: Vec<Value>,
+    legal_hold: bool,
+    impact_counts: &Value,
+) -> Value {
+    let reason_counts = result
+        .reasons
+        .iter()
+        .map(|(reason, count)| ((*reason).to_owned(), json!(count)))
+        .collect::<serde_json::Map<String, Value>>();
+    json!({
+        "scope": "server",
+        "channel_id": channel_id,
+        "channel": channel_name,
+        "generation": generation,
+        "retention_revision": revision,
+        "cutoff": cutoff,
+        "high_water_seq": high_water_seq,
+        "empty": result.empty,
+        "counts": {
+            "threads": result.counts.threads,
+            "messages": result.counts.messages,
+            "attachments": result.counts.attachments,
+            "bytes": result.counts.bytes,
+        },
+        "reasons": reason_counts,
+        "estimated_delay_seconds": retention::estimated_delay_seconds(&result.counts),
+        "devices": devices_list,
+        "held_backups": 0,
+        "backup_expiry": Value::Null,
+        "backup_expiry_known": false,
+        "legal_hold": legal_hold,
+        "active_claims": impact_counts.get("active_claims").cloned().unwrap_or(json!(0)),
+        "active_effects": impact_counts.get("active_effects").cloned().unwrap_or(json!(0)),
+        "pending_proposals": impact_counts.get("pending_proposals").cloned().unwrap_or(json!(0)),
+        "unexpired_previews": impact_counts.get("unexpired_previews").cloned().unwrap_or(json!(0)),
+        "active_duties": impact_counts.get("active_duties").cloned().unwrap_or(json!(0)),
+        "preview_id": Value::Null,
+        "expires_at": Value::Null,
+        "phrase": Value::Null,
+        "digest": &result.digest,
+    })
+}
+
+/// Evaluate a retention preview on a read-only WAL connection inside a single
+/// deferred snapshot transaction (ARCH40-002). Empty previews return directly
+/// without ever queueing on the writer thread.
+pub fn prepare_preview(
+    connection: &Connection,
+    context: &AuthContext,
+    input: &HistoryPreviewInput,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<PreviewPreparation, AuthError> {
+    validate(input)?;
+    let now_text = rfc3339_utc(now);
+    let presence_cutoff = rfc3339_utc(
+        now.checked_sub(Duration::from_secs(STALE_SECONDS as u64))
+            .unwrap_or(UNIX_EPOCH),
+    );
+    let cutoff = cutoff(input, now);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    require_active_member(&transaction, context)?;
+    require_human_member(&transaction, context)?;
+    let channel = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
+        .ok_or(AuthError::NotFound)?;
+    require_channel_admin(&transaction, context, &channel.channel_id)?;
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != "open" {
+        return Err(AuthError::ChannelNotOpen);
+    }
+    if settings.legal_hold {
+        return Err(AuthError::RetentionBlocked {
+            reason: "legal_hold",
+        });
+    }
+    let stamp = ChannelStamp::load(&transaction, &channel.channel_id, &now_text)?
+        .ok_or(AuthError::NotFound)?;
+    let high_water_seq = channel.head_seq;
+    let revision = stamp.retention_revision;
+    let (retention_input, impact_counts) = load_input(
+        &transaction,
+        &channel.channel_id,
+        &cutoff,
+        high_water_seq,
+        &now_text,
+        settings.legal_hold,
+        None,
+    )?;
+    let result = retention::evaluate(&retention_input);
+    let devices_list = devices(&transaction, &channel.channel_id, &presence_cutoff)?;
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    if result.empty {
+        let body = build_preview_body(
+            &channel.channel_id,
+            &channel.name,
+            channel.generation,
+            revision,
+            &cutoff,
+            high_water_seq,
+            &result,
+            devices_list,
+            settings.legal_hold,
+            &impact_counts,
+        );
+        return Ok(PreviewPreparation::Empty(body));
+    }
+    Ok(PreviewPreparation::Ready(Box::new(PreparedPreview {
+        stamp,
+        cutoff,
+        result,
+        impact_counts,
+        devices: devices_list,
+    })))
+}
+
 /// Mint one server preview ticket inside a single immediate transaction. The
 /// ticket binds the actor, channel, generation, retention revision, high-water
 /// mark, cutoff and eligible digest. An empty candidate set writes nothing.
+#[cfg(test)]
 pub fn preview(
     connection: &mut Connection,
     context: &AuthContext,
     input: &HistoryPreviewInput,
     now: SystemTime,
     settings: &LifecycleConfig,
+) -> Result<Value, AuthError> {
+    preview_with_prepared(connection, context, input, now, settings, None)
+}
+
+/// Mint one server preview ticket inside a short immediate transaction, reusing
+/// `prepared` from a WAL reader whenever the channel stamp still matches
+/// (ARCH40-002).
+pub fn preview_with_prepared(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &HistoryPreviewInput,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+    prepared: Option<PreparedPreview>,
 ) -> Result<Value, AuthError> {
     validate(input)?;
     let now_text = rfc3339_utc(now);
@@ -601,53 +935,42 @@ pub fn preview(
     }
     let high_water_seq = channel.head_seq;
     let revision = retention_revision(&transaction, &channel.channel_id)?;
-    let (retention_input, impact_counts) = load_input(
-        &transaction,
+    let matched = match prepared {
+        Some(prepared) if prepared.cutoff == cutoff => {
+            let current = ChannelStamp::load(&transaction, &channel.channel_id, &now_text)?;
+            (current.as_ref() == Some(&prepared.stamp)).then_some(prepared)
+        }
+        _ => None,
+    };
+    let (result, impact_counts, devices_list) = match matched {
+        Some(prepared) => (prepared.result, prepared.impact_counts, prepared.devices),
+        None => {
+            let (retention_input, impact_counts) = load_input(
+                &transaction,
+                &channel.channel_id,
+                &cutoff,
+                high_water_seq,
+                &now_text,
+                settings.legal_hold,
+                None,
+            )?;
+            let result = retention::evaluate(&retention_input);
+            let devices_list = devices(&transaction, &channel.channel_id, &presence_cutoff)?;
+            (result, impact_counts, devices_list)
+        }
+    };
+    let mut body = build_preview_body(
         &channel.channel_id,
+        &channel.name,
+        channel.generation,
+        revision,
         &cutoff,
         high_water_seq,
-        &now_text,
+        &result,
+        devices_list,
         settings.legal_hold,
-        None,
-    )?;
-    let result = retention::evaluate(&retention_input);
-    let reason_counts = result
-        .reasons
-        .iter()
-        .map(|(reason, count)| ((*reason).to_owned(), json!(count)))
-        .collect::<serde_json::Map<String, Value>>();
-    let mut body = json!({
-        "scope": "server",
-        "channel_id": &channel.channel_id,
-        "channel": &channel.name,
-        "generation": channel.generation,
-        "retention_revision": revision,
-        "cutoff": &cutoff,
-        "high_water_seq": high_water_seq,
-        "empty": result.empty,
-        "counts": {
-            "threads": result.counts.threads,
-            "messages": result.counts.messages,
-            "attachments": result.counts.attachments,
-            "bytes": result.counts.bytes,
-        },
-        "reasons": reason_counts,
-        "estimated_delay_seconds": retention::estimated_delay_seconds(&result.counts),
-        "devices": devices(&transaction, &channel.channel_id, &presence_cutoff)?,
-        "held_backups": 0,
-        "backup_expiry": Value::Null,
-        "backup_expiry_known": false,
-        "legal_hold": settings.legal_hold,
-        "active_claims": impact_counts.get("active_claims").cloned().unwrap_or(json!(0)),
-        "active_effects": impact_counts.get("active_effects").cloned().unwrap_or(json!(0)),
-        "pending_proposals": impact_counts.get("pending_proposals").cloned().unwrap_or(json!(0)),
-        "unexpired_previews": impact_counts.get("unexpired_previews").cloned().unwrap_or(json!(0)),
-        "active_duties": impact_counts.get("active_duties").cloned().unwrap_or(json!(0)),
-        "preview_id": Value::Null,
-        "expires_at": Value::Null,
-        "phrase": Value::Null,
-        "digest": &result.digest,
-    });
+        &impact_counts,
+    );
     if result.empty {
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(body);
@@ -1245,10 +1568,104 @@ fn load_preview(
     })
 }
 
+/// Precompute a trim request's candidate evaluation on a WAL reader so the
+/// writer's `BEGIN IMMEDIATE` transaction only checks the channel stamp and
+/// writes the job metadata (ARCH40-002). Returns `Ok(None)` when a replay
+/// receipt or precondition should be resolved directly on the writer.
+pub fn prepare_trim_request(
+    connection: &Connection,
+    context: &AuthContext,
+    input: &TrimRequest,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<Option<PreparedTrim>, AuthError> {
+    validate_trim(input)?;
+    let now_text = rfc3339_utc(now);
+    let expected_digest = trim_digest(input);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    let org: Option<String> = transaction
+        .query_row(
+            "SELECT org_id FROM channels WHERE channel_id = ?1",
+            params![&input.channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if org.as_deref() != Some(context.org.org_id.as_str()) {
+        return Ok(None);
+    }
+    if stored_receipt(
+        &transaction,
+        &input.channel_id,
+        &context.account_id,
+        &input.operation_id,
+        &expected_digest,
+        &["trim"],
+    )?
+    .is_some()
+    {
+        return Ok(None);
+    }
+    if require_active_member(&transaction, context).is_err()
+        || require_human_member(&transaction, context).is_err()
+    {
+        return Ok(None);
+    }
+    let Some(channel) = resolve_channel_any(&transaction, &context.org.org_id, &input.channel_id)?
+    else {
+        return Ok(None);
+    };
+    if require_channel_admin(&transaction, context, &channel.channel_id).is_err() {
+        return Ok(None);
+    }
+    let phase = load_phase(&transaction, &channel.channel_id, channel.state)?;
+    if phase.phase != "open" || settings.legal_hold {
+        return Ok(None);
+    }
+    let Ok(preview) = load_preview(&transaction, context, input) else {
+        return Ok(None);
+    };
+    if preview.consumed_at.is_some()
+        || preview.expires_at.as_str() <= now_text.as_str()
+        || channel.generation != preview.generation
+    {
+        return Ok(None);
+    }
+    let Some(stamp) = ChannelStamp::load(&transaction, &channel.channel_id, &now_text)? else {
+        return Ok(None);
+    };
+    if stamp.retention_revision != preview.retention_revision {
+        return Ok(None);
+    }
+    let (retention_input, _counts) = load_input(
+        &transaction,
+        &channel.channel_id,
+        &preview.cutoff,
+        preview.high_water_seq,
+        &now_text,
+        settings.legal_hold,
+        None,
+    )?;
+    let result = retention::evaluate(&retention_input);
+    let sizes = thread_sizes(&retention_input);
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(Some(PreparedTrim {
+        stamp,
+        preview_id: input.preview_id.clone(),
+        cutoff: preview.cutoff,
+        high_water_seq: preview.high_water_seq,
+        result,
+        sizes,
+    }))
+}
+
 /// Request one authorised server trim. One `BEGIN IMMEDIATE` transaction binds
 /// the preview, rechecks the candidate set at its cutoff and high-water mark,
 /// compares the phrase, records the job and items and writes one content-free
 /// audit row and one account-keyed receipt. Nothing is deleted here.
+#[cfg(test)]
 pub fn trim_request(
     connection: &mut Connection,
     context: &AuthContext,
@@ -1256,6 +1673,21 @@ pub fn trim_request(
     now: SystemTime,
     settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
+) -> Result<TrimOutcome, AuthError> {
+    trim_request_with_prepared(connection, context, input, now, settings, hints, None)
+}
+
+/// Commit a trim request inside a short immediate transaction, reusing
+/// `prepared` from a WAL reader whenever the channel stamp still matches
+/// (ARCH40-002).
+pub fn trim_request_with_prepared(
+    connection: &mut Connection,
+    context: &AuthContext,
+    input: &TrimRequest,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+    hints: Option<&StreamHub>,
+    prepared: Option<PreparedTrim>,
 ) -> Result<TrimOutcome, AuthError> {
     validate_trim(input)?;
     let now_text = rfc3339_utc(now);
@@ -1317,16 +1749,34 @@ pub fn trim_request(
     if revision != preview.retention_revision {
         return Err(stale_preview("revision_changed"));
     }
-    let (retention_input, _counts) = load_input(
-        &transaction,
-        &channel.channel_id,
-        &preview.cutoff,
-        preview.high_water_seq,
-        &now_text,
-        settings.legal_hold,
-        None,
-    )?;
-    let result = retention::evaluate(&retention_input);
+    let matched = match prepared {
+        Some(prepared)
+            if prepared.preview_id == input.preview_id
+                && prepared.cutoff == preview.cutoff
+                && prepared.high_water_seq == preview.high_water_seq =>
+        {
+            let current = ChannelStamp::load(&transaction, &channel.channel_id, &now_text)?;
+            (current.as_ref() == Some(&prepared.stamp)).then_some(prepared)
+        }
+        _ => None,
+    };
+    let (result, sizes) = match matched {
+        Some(prepared) => (prepared.result, prepared.sizes),
+        None => {
+            let (retention_input, _counts) = load_input(
+                &transaction,
+                &channel.channel_id,
+                &preview.cutoff,
+                preview.high_water_seq,
+                &now_text,
+                settings.legal_hold,
+                None,
+            )?;
+            let result = retention::evaluate(&retention_input);
+            let sizes = thread_sizes(&retention_input);
+            (result, sizes)
+        }
+    };
     if result.digest != preview.eligible_digest {
         return Err(stale_preview("candidate_changed"));
     }
@@ -1380,12 +1830,6 @@ pub fn trim_request(
         return Err(stale_preview("consumed"));
     }
 
-    // Per-thread reclaimable sizes, one row per unique blob.
-    let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
-    for attachment in &retention_input.attachments {
-        *sizes.entry(attachment.thread_id.clone()).or_insert(0) +=
-            attachment.size_bytes.min(i64::MAX as u64) as i64;
-    }
     let job_id = Uuid::new_v4().to_string();
     let counts_json = json!({
         "threads": result.counts.threads,
@@ -2154,8 +2598,8 @@ fn retire_batch(
 
 /// The blobs a `reclaiming` job may hand to the file pool: one row per unique
 /// blob that belongs to a retired message through its completed upload and has
-/// no committed attachment reference any more. This is exactly the set the
-/// `reclaiming` delete trigger permits.
+/// no committed attachment reference any more. Driving from
+/// `uploads_retired_pending` avoids full-channel `blobs` scans (ARCH40-001).
 fn reclaimable_blobs(
     transaction: &Transaction<'_>,
     channel_id: &str,
@@ -2164,11 +2608,14 @@ fn reclaimable_blobs(
     let mut statement = transaction
         .prepare(
             "SELECT DISTINCT b.blob_id, b.size_bytes
-             FROM blobs b
-             JOIN uploads u ON u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+             FROM uploads u INDEXED BY uploads_retired_pending
+             JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
              JOIN message_retirements r ON r.channel_id = u.channel_id
                                        AND r.message_id = u.message_id
-             WHERE b.channel_id = ?1
+             WHERE u.channel_id = ?1
+               AND u.state = 'complete'
+               AND u.retired_at IS NOT NULL
+               AND u.blob_id IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM message_attachments a
                    WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
@@ -2242,12 +2689,16 @@ fn trim_live_rows(transaction: &Transaction<'_>, job: &TrimJobRow) -> Result<i64
         .map_err(|_| AuthError::Internal)?;
     let blobs: i64 = transaction
         .query_row(
-            "SELECT COUNT(*) FROM blobs b
-             WHERE b.channel_id = ?1 AND EXISTS (
-                 SELECT 1 FROM uploads u
+            "SELECT COUNT(*) FROM (
+                 SELECT DISTINCT u.blob_id
+                 FROM uploads u INDEXED BY uploads_retired_pending
+                 JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
                  JOIN message_retirements r ON r.channel_id = u.channel_id
                                            AND r.message_id = u.message_id
-                 WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id
+                 WHERE u.channel_id = ?1
+                   AND u.state = 'complete'
+                   AND u.retired_at IS NOT NULL
+                   AND u.blob_id IS NOT NULL
              )",
             params![&job.channel_id],
             |row| row.get(0),
@@ -2544,8 +2995,9 @@ pub fn trim_files_done(
             + report.handled.len() as i64;
         // Stay `reclaiming` while a failed or newly appeared batch remains; a
         // deferred lease and a completed batch both leave no candidate because
-        // the owning uploads no longer name the blob.
-        let remaining = reclaimable_blobs(&transaction, &job.channel_id, TRIM_BATCH_BLOBS)?;
+        // the owning uploads no longer name the blob. Only one probe row is
+        // needed to decide the next phase (ARCH40-001).
+        let remaining = reclaimable_blobs(&transaction, &job.channel_id, 1)?;
         let next = if remaining.is_empty() {
             "verifying"
         } else {
@@ -4029,16 +4481,117 @@ fn policy_pause(
     Ok(())
 }
 
+/// Precompute a due standing policy's candidate evaluation on a WAL reader so
+/// the hourly policy tick never runs full-channel scans inside the writer
+/// transaction (ARCH40-002).
+pub fn prepare_policy_run(
+    connection: &Connection,
+    channel_id: &str,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+) -> Result<Option<PreparedPolicyRun>, AuthError> {
+    if !is_uuid(channel_id) {
+        return Ok(None);
+    }
+    let now_text = rfc3339_utc(now);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| AuthError::Internal)?;
+    let Some(policy) = load_policy(&transaction, channel_id)? else {
+        return Ok(None);
+    };
+    if policy.enabled != 1
+        || policy.revoked_at.is_some()
+        || policy.pause_reason.is_some()
+        || policy.next_due_at.as_str() > now_text.as_str()
+        || settings.legal_hold
+        || policy.expires_at.as_str() <= now_text.as_str()
+    {
+        return Ok(None);
+    }
+    let Some(stamp) = ChannelStamp::load(&transaction, channel_id, &now_text)? else {
+        return Ok(None);
+    };
+    let org_id: Option<String> = transaction
+        .query_row(
+            "SELECT org_id FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if org_id.as_deref() != Some(policy.org_id.as_str()) || stamp.phase != "open" {
+        return Ok(None);
+    }
+    if !operator_qualifies(
+        &transaction,
+        &policy.org_id,
+        channel_id,
+        &policy.granted_by_account_id,
+    )? {
+        return Ok(None);
+    }
+    let active: Option<String> = transaction
+        .query_row(
+            "SELECT job_id FROM trim_jobs
+             WHERE channel_id = ?1 AND phase NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at LIMIT 1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if active.is_some() {
+        return Ok(None);
+    }
+    let cutoff = retention::cutoff_from_age(now, policy.min_age_seconds.max(1) as u64);
+    let head_seq = stamp.head_seq;
+    let (retention_input, _counts) = load_input(
+        &transaction,
+        channel_id,
+        &cutoff,
+        head_seq,
+        &now_text,
+        settings.legal_hold,
+        None,
+    )?;
+    let result = retention::evaluate(&retention_input);
+    let sizes = thread_sizes(&retention_input);
+    transaction.commit().map_err(|_| AuthError::Internal)?;
+    Ok(Some(PreparedPolicyRun {
+        stamp,
+        cutoff,
+        head_seq,
+        result,
+        sizes,
+    }))
+}
+
 /// One scheduler decision in one immediate transaction (F-048). A due policy
 /// re-checks its grantor (S8-R4), pauses on volume, expiry or an unavailable
 /// channel, and otherwise creates one system-issued trim job bound to the
 /// current retention revision. A missed slot runs once, never once per slot.
+#[cfg(test)]
 pub fn policy_run(
     connection: &mut Connection,
     channel_id: &str,
     now: SystemTime,
     settings: &LifecycleConfig,
     hints: Option<&StreamHub>,
+) -> Result<PolicyRunOutcome, AuthError> {
+    policy_run_with_prepared(connection, channel_id, now, settings, hints, None)
+}
+
+/// Commit a standing policy run inside a short immediate transaction, reusing
+/// `prepared` from a WAL reader whenever the channel stamp still matches
+/// (ARCH40-002).
+pub fn policy_run_with_prepared(
+    connection: &mut Connection,
+    channel_id: &str,
+    now: SystemTime,
+    settings: &LifecycleConfig,
+    hints: Option<&StreamHub>,
+    prepared: Option<PreparedPolicyRun>,
 ) -> Result<PolicyRunOutcome, AuthError> {
     if !is_uuid(channel_id) {
         return Ok(PolicyRunOutcome::Skipped);
@@ -4153,16 +4706,30 @@ pub fn policy_run(
         return Ok(PolicyRunOutcome::Skipped);
     }
     let cutoff = retention::cutoff_from_age(now, policy.min_age_seconds.max(1) as u64);
-    let (retention_input, _counts) = load_input(
-        &transaction,
-        channel_id,
-        &cutoff,
-        head_seq,
-        &now_text,
-        settings.legal_hold,
-        None,
-    )?;
-    let result = retention::evaluate(&retention_input);
+    let matched = match prepared {
+        Some(prepared) if prepared.cutoff == cutoff && prepared.head_seq == head_seq => {
+            let current = ChannelStamp::load(&transaction, channel_id, &now_text)?;
+            (current.as_ref() == Some(&prepared.stamp)).then_some(prepared)
+        }
+        _ => None,
+    };
+    let (result, sizes) = match matched {
+        Some(prepared) => (prepared.result, prepared.sizes),
+        None => {
+            let (retention_input, _counts) = load_input(
+                &transaction,
+                channel_id,
+                &cutoff,
+                head_seq,
+                &now_text,
+                settings.legal_hold,
+                None,
+            )?;
+            let result = retention::evaluate(&retention_input);
+            let sizes = thread_sizes(&retention_input);
+            (result, sizes)
+        }
+    };
     if result.counts.threads > policy.max_batch_threads
         || result.counts.bytes > policy.max_batch_bytes as u64
     {
@@ -4238,11 +4805,6 @@ pub fn policy_run(
         )
         .map_err(|_| AuthError::Internal)?;
     let job_id = Uuid::new_v4().to_string();
-    let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
-    for attachment in &retention_input.attachments {
-        *sizes.entry(attachment.thread_id.clone()).or_insert(0) +=
-            attachment.size_bytes.min(i64::MAX as u64) as i64;
-    }
     transaction
         .execute(
             "INSERT INTO trim_jobs
@@ -4354,7 +4916,17 @@ pub async fn policy_tick(state: &crate::server::AppState, database: &Path) {
         }
     };
     for channel_id in due {
-        let receiver = match runtime.writer.try_policy_run(channel_id.clone()) {
+        let now = state.clock().now();
+        let lifecycle = runtime.lifecycle.clone();
+        let channel_for_read = channel_id.clone();
+        let prepared = runtime
+            .read(move |connection| {
+                prepare_policy_run(connection, &channel_for_read, now, &lifecycle)
+            })
+            .await
+            .ok()
+            .flatten();
+        let receiver = match runtime.writer.try_policy_run(channel_id.clone(), prepared) {
             Ok(receiver) => receiver,
             Err(_) => {
                 tracing::warn!("retention policy tick could not queue a run");
@@ -5408,16 +5980,16 @@ mod tests {
                 "INSERT INTO uploads
                  (upload_id, channel_id, sender_agent_id, generation, operation_id,
                   message_id, manifest_index, name, size_bytes, sha256, state,
-                  durable_offset, blob_id, created_at, expires_at, completed_at)
-                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'report.bin', 4, ?6, 'complete',
-                         4, ?7, ?8, ?8, ?8)",
+                  durable_offset, blob_id, created_at, expires_at, completed_at, retired_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1, 'deleted', 4, ?6, 'complete',
+                         4, ?7, ?8, ?8, ?8, ?8)",
                 params![
                     Uuid::new_v4().to_string(),
                     channel_id,
                     AGENT,
                     Uuid::new_v4().to_string(),
                     message_id,
-                    "d".repeat(64),
+                    "0".repeat(64),
                     blob_id,
                     now_text
                 ],
@@ -6900,5 +7472,217 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cycle40_trim_indexes_and_reader_prepare_regressions() {
+        let (mut connection, channel_id, org_id, context, now) = fixture();
+        let now_text = rfc3339_utc(now);
+
+        // ARCH40-001: message_retirements_by_job and uploads_retired_pending
+        // are used by EXPLAIN QUERY PLAN (no full table SCAN on message_retirements
+        // or blobs).
+        let plan = |conn: &Connection, sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.join(" | ")
+        };
+        let p_job = plan(
+            &connection,
+            "SELECT COUNT(*) FROM message_retirements WHERE job_id = '00000000-0000-4000-8000-000000000001'",
+        );
+        assert!(
+            p_job.contains("message_retirements_by_job"),
+            "expected message_retirements_by_job index: {p_job}"
+        );
+        let p_reclaim = plan(
+            &connection,
+            "SELECT DISTINCT b.blob_id, b.size_bytes
+             FROM uploads u INDEXED BY uploads_retired_pending
+             JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
+             JOIN message_retirements r ON r.channel_id = u.channel_id AND r.message_id = u.message_id
+             WHERE u.channel_id = 'c' AND u.state = 'complete' AND u.retired_at IS NOT NULL
+               AND u.blob_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id)
+             ORDER BY b.blob_id LIMIT 100",
+        );
+        assert!(
+            p_reclaim.contains("uploads_retired_pending") && !p_reclaim.contains("SCAN blobs"),
+            "expected uploads_retired_pending without SCAN blobs: {p_reclaim}"
+        );
+
+        // ARCH40-002 part A: full-channel load_input(..., None) uses message_receipts
+        // join rather than scanning all events with json_extract.
+        let old_at = rfc3339_utc(now - Duration::from_secs(10 * 86_400));
+        let msg_id = Uuid::new_v4().to_string();
+        let ev_id = Uuid::new_v4().to_string();
+        let seq: i64 = connection
+            .query_row(
+                "SELECT head_seq + 1 FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO events (channel_id, seq, event_id, kind, payload, created_at, actor_account_id)
+                 VALUES (?1, ?2, ?3, 'message_published', ?4, ?5, ?6)",
+                params![
+                    &channel_id,
+                    seq,
+                    &ev_id,
+                    json!({"message_id": msg_id}).to_string(),
+                    &old_at,
+                    ACCOUNT
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE channels SET head_seq = ?2 WHERE channel_id = ?1",
+                params![&channel_id, seq],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  kind, subject, body, requires_response, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, 'status', 'done', 'ok', 0, ?4)",
+                params![&channel_id, &msg_id, AGENT, &old_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_receipts
+                 (channel_id, sender_agent_id, operation_id, digest, message_id, seq, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &channel_id,
+                    AGENT,
+                    Uuid::new_v4().to_string(),
+                    "0".repeat(64),
+                    &msg_id,
+                    seq,
+                    &old_at
+                ],
+            )
+            .unwrap();
+        let p_receipt = plan(
+            &connection,
+            "SELECT m.message_id, e.seq, e.actor_account_id
+             FROM messages m CROSS JOIN message_receipts r
+             CROSS JOIN events e
+                  ON e.channel_id = r.channel_id AND e.seq = r.seq AND e.kind = 'message_published'
+             WHERE r.channel_id = m.channel_id AND r.message_id = m.message_id
+               AND m.channel_id = 'c' AND NULL IS NULL AND e.seq <= 10",
+        );
+        assert!(
+            !p_receipt.contains("SCAN events"),
+            "full-channel receipt join must not SCAN events: {p_receipt}"
+        );
+
+        // ARCH40-002 part B: prepare_preview -> preview_with_prepared,
+        // prepare_trim_request -> trim_request_with_prepared, and stale ChannelStamp
+        // fallback when a concurrent mutation lands between reader and writer.
+        let settings = LifecycleConfig::default();
+        let empty_input = HistoryPreviewInput {
+            channel_id: channel_id.clone(),
+            scope: "server".to_owned(),
+            before: Some("1970-01-01T00:00:01Z".to_owned()),
+            older_than_seconds: None,
+        };
+        let empty_prep =
+            prepare_preview(&connection, &context, &empty_input, now, &settings).expect("empty");
+        assert!(
+            matches!(empty_prep, PreviewPreparation::Empty(ref v) if v["empty"] == true),
+            "empty preview must short-circuit on reader without writer: {empty_prep:?}"
+        );
+
+        let full_input = HistoryPreviewInput {
+            channel_id: channel_id.clone(),
+            scope: "server".to_owned(),
+            before: None,
+            older_than_seconds: Some(86_400),
+        };
+        let prepared = match prepare_preview(&connection, &context, &full_input, now, &settings)
+            .expect("prepare")
+        {
+            PreviewPreparation::Ready(prepared) => *prepared,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let mut forged = prepared.clone();
+        let forged_digest = "f".repeat(64);
+        forged.result.digest = forged_digest.clone();
+        // When stamp matches, writer uses the precomputed reader result (proving
+        // it did not re-run load_input inside BEGIN IMMEDIATE).
+        let fast = preview_with_prepared(
+            &mut connection,
+            &context,
+            &full_input,
+            now,
+            &settings,
+            Some(forged.clone()),
+        )
+        .expect("fast preview");
+        assert_eq!(fast["digest"].as_str(), Some(forged_digest.as_str()));
+        // When the channel mutates concurrently (stamp mismatch), writer safely
+        // falls back and recomputes the true digest.
+        let mut stale_prep = forged;
+        stale_prep.stamp.head_seq -= 1;
+        let recomputed = preview_with_prepared(
+            &mut connection,
+            &context,
+            &full_input,
+            now,
+            &settings,
+            Some(stale_prep),
+        )
+        .expect("fallback preview");
+        assert_eq!(
+            recomputed["digest"].as_str(),
+            Some(prepared.result.digest.as_str())
+        );
+
+        // Policy prepare + commit fast path.
+        let policy_due = rfc3339_utc(now - Duration::from_secs(60));
+        let policy_exp = rfc3339_utc(now + Duration::from_secs(86_400));
+        connection
+            .execute(
+                "INSERT INTO retention_policies
+                 (channel_id, org_id, enabled, min_age_seconds, max_batch_threads,
+                  max_batch_bytes, interval_seconds, granted_by_account_id, granted_at,
+                  expires_at, next_due_at, last_report_json, updated_at)
+                 VALUES (?1, ?2, 1, 86400, 100, 1048576, 3600, ?3, ?4, ?5, ?6, '{}', ?4)",
+                params![
+                    &channel_id,
+                    &org_id,
+                    ACCOUNT,
+                    &now_text,
+                    &policy_exp,
+                    &policy_due
+                ],
+            )
+            .unwrap();
+        let prep_policy = prepare_policy_run(&connection, &channel_id, now, &settings)
+            .expect("prepare policy")
+            .expect("some prepared policy");
+        let outcome = policy_run_with_prepared(
+            &mut connection,
+            &channel_id,
+            now,
+            &settings,
+            None,
+            Some(prep_policy),
+        )
+        .expect("policy commit");
+        assert!(matches!(
+            outcome,
+            PolicyRunOutcome::Created { threads: 1, .. }
+        ));
     }
 }

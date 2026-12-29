@@ -983,23 +983,47 @@ fn uninstall_purge_requires_confirmation() {
     assert!(state.join("journal.sqlite").exists());
 
     // A service that starts or ends does not answer, but it holds its lock.
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
     let lock = fs::File::create(state.join("service.lock")).expect("lock file");
     lock.lock().expect("lock");
-    let mut uninstall = Command::new(&binary)
-        .args(["uninstall", "--purge-data", "--yes", "--json"])
-        .env("POSTQUAY_HOME", &state)
-        .env("HOME", &state)
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("uninstall");
+    let mut uninstall = ChildGuard(Some(
+        Command::new(&binary)
+            .args(["uninstall", "--purge-data", "--yes", "--json"])
+            .env("POSTQUAY_HOME", &state)
+            .env("HOME", &state)
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("uninstall"),
+    ));
     std::thread::sleep(std::time::Duration::from_secs(1));
-    assert!(uninstall.try_wait().expect("still waiting").is_none());
+    assert!(
+        uninstall
+            .0
+            .as_mut()
+            .expect("uninstall")
+            .try_wait()
+            .expect("still waiting")
+            .is_none()
+    );
     assert!(binary.exists() && state.join("journal.sqlite").exists());
     drop(lock);
-    let output = uninstall.wait_with_output().expect("uninstall");
+    let output = uninstall
+        .0
+        .take()
+        .expect("uninstall")
+        .wait_with_output()
+        .expect("uninstall");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let value = envelope(&output);
     assert_eq!(value["data"]["data_purged"].as_bool(), Some(true));

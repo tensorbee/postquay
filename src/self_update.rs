@@ -2893,9 +2893,13 @@ fn finish_replacement(
         next.previous_archive_sha256 = state.previous_archive_sha256.clone();
     }
     write_update_state(root, &next)?;
+    let previous = next
+        .previous_version
+        .as_deref()
+        .unwrap_or(&pending.from_version);
     update_install_record(
         root,
-        &record.release_version,
+        previous,
         &manifest.version,
         manifest.release_seq,
         &compiled,
@@ -2915,7 +2919,7 @@ fn finish_replacement(
     let (queued, held) = journal_counts(state_dir)?;
     Ok(UpdateReport {
         outcome: "updated".to_owned(),
-        from_version: record.release_version.clone(),
+        from_version: previous.to_owned(),
         to_version: manifest.version.clone(),
         release_seq: manifest.release_seq,
         current_version: compiled,
@@ -5443,5 +5447,145 @@ mod tests {
             );
             assert_eq!(active_release(&root).as_deref(), Some("0.1.1"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycle40_finish_replacement_recovery_preserves_previous_release() {
+        // C40-OPS-002: crashing after `update_install_record` wrote 0.1.1 as
+        // `release_version` (with `previous_release = "0.1.0"`) and before
+        // `write_pending(PHASE_COMMITTED)` must preserve `previous_release = "0.1.0"`
+        // in `install.json` and report `from_version = "0.1.0"` on recovery.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().join("install");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(root.join("releases/0.1.0")).unwrap();
+        fs::create_dir_all(root.join("releases/0.1.1")).unwrap();
+        fs::create_dir_all(root.join("trust")).unwrap();
+        fs::create_dir_all(root.join(UPDATE_DIR)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let bin_010 = root.join("releases/0.1.0").join(BIN_NAME);
+        let bin_011 = root.join("releases/0.1.1").join(BIN_NAME);
+        let script_010 = "#!/bin/sh\necho postquay 0.1.0\n";
+        let script_011 = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo postquay 0.1.1; exit 0; fi\nprintf '{\"ok\":true,\"data\":{\"ok\":true,\"protocol_major\":1,\"schema_version\":20,\"checks\":[{\"name\":\"journal\",\"status\":\"ok\"}]}}\\n'\n";
+        fs::write(&bin_010, script_010).unwrap();
+        fs::write(&bin_011, script_011).unwrap();
+        fs::set_permissions(&bin_010, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_011, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("releases/0.1.1", root.join("current")).unwrap();
+        let _j = crate::journal::Journal::open(state_dir.join(crate::ipc::JOURNAL_FILE)).unwrap();
+
+        let digest_010 = release::sha256_file(&bin_010).unwrap();
+        let digest_011 = release::sha256_file(&bin_011).unwrap();
+        let install_json = json!({
+            "format_version": 1,
+            "install_root": root,
+            "version": "0.1.1",
+            "release_version": "0.1.1",
+            "release_seq": 2,
+            "previous_release": "0.1.0",
+            "target": env!("POSTQUAY_TARGET"),
+            "channel": "stable",
+            "install_id": "test-install-1",
+            "owned_files": [
+                {"path": format!("releases/0.1.0/{BIN_NAME}"), "sha256": digest_010},
+                {"path": format!("releases/0.1.1/{BIN_NAME}"), "sha256": digest_011}
+            ],
+            "trust_store": {
+                "path": root.join("trust/keys.json"),
+                "expires_at": "2030-01-01T00:00:00Z"
+            }
+        });
+        fs::write(
+            root.join(INSTALL_RECORD),
+            serde_json::to_vec(&install_json).unwrap(),
+        )
+        .unwrap();
+        let record = read_install_record(&root).unwrap();
+        let state = UpdateState {
+            last_release_seq: 2,
+            current_version: "0.1.1".to_owned(),
+            current_seq: 2,
+            current_schema_min: 1,
+            current_schema_max: 20,
+            current_protocol_major: 1,
+            previous_version: Some("0.1.0".to_owned()),
+            previous_seq: 1,
+            previous_schema_min: 1,
+            previous_schema_max: 20,
+            previous_protocol_major: 1,
+            previous_archive_sha256: Some(digest_010),
+            trust_rotation_seq: 0,
+            snapshot_id: None,
+            journal_fingerprint: None,
+            last_service_state: "stopped".to_owned(),
+            last_outcome: "committed".to_owned(),
+        };
+        write_update_state(&root, &state).unwrap();
+        let staging = root.join(UPDATE_DIR).join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let manifest = release::Manifest {
+            format_version: 1,
+            release_seq: 2,
+            channel: "stable".to_owned(),
+            version: "0.1.1".to_owned(),
+            target: env!("POSTQUAY_TARGET").to_owned(),
+            archive: "postquay.tar.gz".to_owned(),
+            size_bytes: 1,
+            sha256: "0".repeat(64),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            expires_at: "2030-01-01T00:00:00Z".to_owned(),
+            key_id: "test-key".to_owned(),
+            local_schema_min: 1,
+            local_schema_max: 20,
+            protocol_major: 1,
+            notes: String::new(),
+        };
+        let mut pending = PendingUpdate {
+            phase: PHASE_HEALTH_CHECKED.to_owned(),
+            from_version: "0.1.0".to_owned(),
+            to_version: "0.1.1".to_owned(),
+            target: env!("POSTQUAY_TARGET").to_owned(),
+            archive_sha256: "0".repeat(64),
+            archive_size: 1,
+            local_schema_min: 1,
+            local_schema_max: 20,
+            protocol_major: 1,
+            snapshot_id: None,
+            from_limits: None,
+            prior_service_state: "stopped".to_owned(),
+            prior_channel_states: Vec::new(),
+            staging: Some(staging.to_string_lossy().into_owned()),
+            trust_rotation_seq: Some(0),
+            new_journal: None,
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let report = finish_replacement(
+            &root,
+            &state_dir,
+            &record,
+            &state,
+            &manifest,
+            &[],
+            &[],
+            &staging,
+            &mut pending,
+            false,
+            true,
+        )
+        .expect("finish_replacement recovery");
+        assert_eq!(
+            report.from_version, "0.1.0",
+            "recovered UpdateReport must report original from_version"
+        );
+        let raw: Value =
+            serde_json::from_slice(&fs::read(root.join(INSTALL_RECORD)).unwrap()).unwrap();
+        assert_eq!(
+            raw["previous_release"].as_str(),
+            Some("0.1.0"),
+            "recovered install.json must preserve previous_release 0.1.0, not overwrite with 0.1.1"
+        );
     }
 }

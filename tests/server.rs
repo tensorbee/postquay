@@ -87,7 +87,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(20),
+        Some(21),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -227,6 +227,9 @@ fn assert_refused(output: &Output, exit_code: i32, code: &str) {
 
 fn journal_mode(database: &Path) -> String {
     let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     let mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("journal mode");
@@ -465,7 +468,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(20));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(21));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));
@@ -636,24 +639,47 @@ fn serve_sigterm_exits_cleanly() {
 #[test]
 fn a_signal_right_after_the_ready_line_still_exits_cleanly() {
     use std::io::BufRead;
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
     for _ in 0..40 {
         let directory = private_tempdir();
         let config = write_config(directory.path(), "127.0.0.1:0");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-            .args(["serve", "--config"])
-            .arg(&config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn");
+        let mut child = ChildGuard(Some(
+            Command::new(env!("CARGO_BIN_EXE_postquay"))
+                .args(["serve", "--config"])
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn"),
+        ));
         let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut line)
-            .expect("ready line");
+        std::io::BufReader::new(
+            child
+                .0
+                .as_mut()
+                .expect("child")
+                .stdout
+                .take()
+                .expect("stdout"),
+        )
+        .read_line(&mut line)
+        .expect("ready line");
         assert!(line.contains("\"ready\":true"), "{line}");
-        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        assert_eq!(child.wait().expect("exit").code(), Some(0));
+        let pid = child.0.as_ref().expect("child").id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = wait_timeout(child.0.as_mut().expect("child"), WAIT)
+            .expect("server did not exit within timeout after SIGTERM");
+        child.0 = None;
+        assert_eq!(status.code(), Some(0));
     }
 }
 
@@ -684,6 +710,9 @@ fn check_item<'a>(report: &'a Value, name: &str) -> &'a Value {
 
 fn user_version(database: &Path) -> i64 {
     let connection = rusqlite::Connection::open(database).expect("open database");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
     connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version")

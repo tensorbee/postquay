@@ -1,0 +1,132 @@
+{
+  "summary": "Independent read-only audit of Postquay operations and supply chain (Round 40, pass 5-operations) against /tmp/pq-audit/neon. Verified all prior fixed-pending-review operations findings (OPS-01..OPS-12, BUILD-01, TEST-01, TESTB33-001, TESTB35-001, C37-OPS-003, C37-OPS-004, C38-OPS-001, C39-OPS-001, C39-OPS-002, C39-OPS-003, TESTB39-002, and 3SM39-01 schema-20 ops alignment) directly in source. Found two concrete defects: (1) C40-OPS-001 (P2), a backup/retention interaction where src/backup.rs::referenced_blobs selects trim-retired uploads via uploads.blob_id without excluding retired_at IS NOT NULL, causing backup create to fail with non-retryable backup_source_corrupt during trim file reclamation (or after a crash before trim_files_done commits) and to copy retired attachment bytes into fresh backups after cancelled/failed/in-progress trims; and (2) C40-OPS-002 (P3), a self-update crash-recovery bug where finish_replacement overwrites install.json previous_release with manifest.version (and misreports UpdateReport.from_version) when resuming a crash between update_install_record and write_pending(PHASE_COMMITTED).",
+  "findings": [
+    {
+      "id": "C40-OPS-001",
+      "title": "backup::referenced_blobs selects trim-retired uploads via uploads.blob_id, causing backup_source_corrupt during trim reclamation and copying retired attachment bytes into fresh backups",
+      "category": "reliability",
+      "location": "src/backup.rs:1573-1615 (referenced_blobs); interacts with src/server/retention.rs:1904-1945 (retire_thread), src/server/retention.rs:2846-2925 (delete_trim_files, run_trim_job), and src/server/retention.rs:2485-2525 (trim_files_done)",
+      "evidence": "src/backup.rs:1589-1603 selects every blob matching `EXISTS (SELECT 1 FROM message_attachments a WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id) OR EXISTS (SELECT 1 FROM uploads u WHERE u.channel_id = b.channel_id AND u.blob_id = b.blob_id)`. In schema 20 (src/server/schema/020_upload_retired.sql:6-22 and src/server/retention.rs:1927-1942), `retire_thread` sets `uploads.retired_at = COALESCE(retired_at, ?3)`, redacts `uploads.name = 'deleted'` and `uploads.sha256 = 000...0`, and deletes `message_attachments` and `messages`, while leaving `uploads.state = 'complete'` and `uploads.blob_id` non-NULL so `reclaim_batch` or `uploads::sweep_plan` can reclaim the disk blob. Unlike `purge` (src/server/purge.rs:943-947) and `uploads::sweep_plan` (src/server/uploads.rs:1460-1479), which clear `uploads.blob_id = NULL` before unlinking files, `run_trim_job` (src/server/retention.rs:2892-2925) checks `lease_state`, unlinks `files/<channel_id>/<blob_id>` in `delete_trim_files`, and only afterward commits `trim_files_done` (src/server/retention.rs:2485-2500) to null `uploads.blob_id` and delete `blobs`. Neither `backup::create` nor `delete_trim_files` coordinates across that window.",
+      "reproduction": "Failure mode 1 (backup_source_corrupt): (1) Run a server trim on a channel containing an attachment blob B. (2) `retire_thread` deletes `message_attachments` and sets `uploads.retired_at`, keeping `uploads.blob_id = B`. (3) `run_trim_job` sees 0 leases and `delete_trim_files` unlinks `files/<channel_id>/<B>`. (4) Before `trim_files_done` commits (or after a server crash in that window, which `src/server/retention.rs:2204-2207` expects to resume), run `postquay backup create`. (5) `backup::create` acquires a lease, snapshots SQLite via `hold_snapshot`, runs `referenced_blobs` (which still returns B via `uploads.blob_id`), and calls `copy_file` (src/backup.rs:1066, 2453), which fails with ENOENT and aborts the backup with non-retryable `backup_source_corrupt`. Failure mode 2 (retired bytes backed up): (1) Retire a thread with an attachment and cancel or fail the trim before `reclaiming` (or run `backup create` while `retiring` or before the 24h `uploads::sweep_plan` runs). (2) `backup create` sees `uploads.blob_id = B` with `retired_at IS NOT NULL` and copies the retired attachment file into the new backup set and `manifest.blobs` even though `messages` and `message_attachments` were already deleted and `uploads` metadata was redacted.",
+      "root_cause": "`src/backup.rs::referenced_blobs` includes every `uploads` row with non-NULL `blob_id` instead of excluding uploads whose owning message has been retired (`u.retired_at IS NULL`) or already published (`u.published_at IS NULL`, since live published attachments are already referenced by `message_attachments`).",
+      "impact": "Live server backups taken concurrently with trim file reclamation—or while recovering from a crash between `delete_trim_files` and `trim_files_done`—fail with non-retryable `backup_source_corrupt`, misleading operators into suspecting database/storage corruption. Separately, backups taken while retired blobs await reclamation or the 24h sweep copy already-retired attachment bytes into new off-host backup sets contrary to retention intent and the function's own documented contract.",
+      "recommendation": "In `src/backup.rs::referenced_blobs`, inspect whether `uploads` has the `retired_at` column (schema >= 20) via `PRAGMA table_info(uploads)` and filter the `uploads` EXISTS clause with `AND u.retired_at IS NULL` (and optionally `AND u.published_at IS NULL` when `published_at` exists, since live published blobs are already selected by `message_attachments`). Preserve the existing predicate on schema <= 19 so older backup sets still pass `verify_snapshot` during restore.",
+      "tradeoffs": "Adding a `column_exists` check in `referenced_blobs` adds one trivial `PRAGMA table_info(uploads)` read per backup/restore. On restore of a schema-20 backup taken mid-trim, `delete_trim_files` already treats absent blob files (`NotFound`) as `handled` (src/server/retention.rs:2875-2877), so resumed trims cleanly clear `uploads.blob_id` and delete the `blobs` rows without error. Existing schema-20 backup sets created before this fix that happened to capture a mid-trim retired blob would fail `verify_snapshot` on restore unless `verify_snapshot` tolerates or schema-gates them, though schema 20 was just introduced in Cycle 39 and has not shipped.",
+      "verification": "Add unit/integration tests in `src/backup.rs` / `tests/backup.rs`: (1) with a schema-20 DB having a retired upload (`state = 'complete'`, `blob_id = B`, `retired_at = <ts>`, `message_attachments` removed) and `files/<ch>/<B>` already unlinked, verify `backup::create` succeeds (does not return `backup_source_corrupt`) and excludes B from `manifest.blobs`; (2) with `files/<ch>/<B>` still present on disk (e.g., cancelled trim), verify `backup::create` excludes B from the set and `backup::restore` succeeds and verifies cleanly.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "C40-OPS-002",
+      "title": "self_update::finish_replacement overwrites install.json previous_release with the target version when recovering a crash after update_install_record",
+      "category": "reliability",
+      "location": "src/self_update.rs:3021-3056 (finish_replacement)",
+      "evidence": "In `src/self_update.rs:3021-3031`, `finish_replacement` explicitly handles resuming an update that crashed after already updating `updates/state.json` and `install.json` (before `write_pending(PHASE_COMMITTED)` at line 3044): when `record.release_version == manifest.version`, it restores `next.previous_version = state.previous_version.clone()`, `next.previous_seq`, `next.previous_schema_*`, and `next.previous_archive_sha256`, and writes `next` to `updates/state.json` (line 3032). Immediately afterward, line 3035 calls `update_install_record(root, &record.release_version, &manifest.version, ...)` passing `&record.release_version` (which is already `manifest.version` on this resumed path) instead of `next.previous_version.as_deref().unwrap_or(&pending.from_version)`. Line 3054 likewise sets `UpdateReport.from_version` to `record.release_version.clone()` instead of `pending.from_version.clone()`.",
+      "reproduction": "(1) Update a managed install from `0.1.0` to `0.1.1`. (2) Crash or fail `write_pending(root, pending)` at `src/self_update.rs:3044` after `write_update_state` (line 3032) and `update_install_record` (line 3033) succeeded, leaving `install.json` with `release_version = \"0.1.1\"`, `previous_release = \"0.1.0\"`, and `updates/pending.json` at `phase = \"health_checked\"`, `from_version = \"0.1.0\"`, `to_version = \"0.1.1\"`. (3) Run `postquay self update` or `postquay service start` to recover. (4) `recover_pending_steps` reads `record.release_version == \"0.1.1\"` and invokes `finish_replacement`, which rewrites `install.json` with `previous_release = \"0.1.1\"` (self-referential) while `updates/state.json` keeps `previous_version = \"0.1.0\"`.",
+      "root_cause": "`finish_replacement` corrected `next.previous_version` for the post-record crash window at lines 3021-3024, but passed the stale `&record.release_version` to `update_install_record` (line 3035) and `UpdateReport.from_version` (line 3054) instead of `next.previous_version` / `pending.from_version`.",
+      "impact": "After recovering a crash or transient disk error between `update_install_record` and `write_pending(PHASE_COMMITTED)`, `install.json` records `previous_release == release_version`, breaking rollback availability if `updates/state.json` is absent or rebuilt via `UpdateState::from_record` (which `rollback()` rejects at line 3102 because `previous == state.current_version`) and causing `UpdateReport` to misreport `from_version`.",
+      "recommendation": "At `src/self_update.rs:3035`, pass `next.previous_version.as_deref().unwrap_or(&pending.from_version)` to `update_install_record` (matching `record_release` at line 2331), and at line 3054 set `from_version: pending.from_version.clone()`.",
+      "tradeoffs": "None; aligns `install.json` and `UpdateReport` with `updates/state.json` and `pending.json` across the already-handled crash window.",
+      "verification": "Add a unit test in `src/self_update.rs` staging `install.json` and `updates/state.json` at `0.1.1` with `previous_release = \"0.1.0\"` and `updates/pending.json` at `PHASE_HEALTH_CHECKED` (`from_version = \"0.1.0\"`, `to_version = \"0.1.1\"`), invoking `recover_pending_steps`, and asserting `read_install_record(&root).previous_release.as_deref() == Some(\"0.1.0\")` and `finish_replacement` returns `from_version == \"0.1.0\"`.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Self-update and rollback state machine (src/self_update.rs) is thoroughly hardened across crash points: signature/expiry/rotation verification precedes the `current` no-op check (OPS-03), health checks validate `data.*` bounds before recording rollback (OPS-02, C38-OPS-001), `abort_rollback` respects `service.lock` ownership when `spawn_service == false` (C39-OPS-001), stale rollback journals cannot revert newer `install.sh` releases (C39-OPS-002), and failed stops never unpause an unhealthy target (C37-OPS-003, C39-OPS-003).",
+    "Supply-chain hygiene is strong: GitHub Actions are pinned by full commit SHA, container images by sha256 digest, rustup-init and cargo-deny by version and sha256, Rust toolchain pinned to 1.98.1 across preview and release workflows, `release.yml` gates signing/publishing behind `preview.yml`, sets `SOURCE_DATE_EPOCH`, refuses tag/version mismatch and release downgrade, and preserves `rotation.json*` on `gh-pages`.",
+    "Deployment templates and scripts (`deploy/`) enforce defense-in-depth: loopback-only server listener, owner-only permissions, read-only `--check-config` run as `postquay` before binary swap, Caddy access and default error logs stripped of URIs and headers, and `provision.sh` preserves existing `/etc/postquay/server.toml` unless `--replace-config` is passed.",
+    "Client diagnostic (`src/doctor.rs`) and server check (`src/server/check.rs`) are strictly read-only, allowlist-based, content-free, and aligned on current schemas (local 20, server 20)."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read all 5447 lines. Verified OPS-02 (lines 3763-3815), OPS-03 (lines 1937-1968), OPS-04 (lines 138-145), OPS-07 (lines 3078-3081), C37-OPS-003 (lines 2945, 5390-5446), C37-OPS-004 (lines 3168, 3206), C38-OPS-001 (lines 2201-2307, 3178-3230), C39-OPS-001 (lines 2265-2273, 5297-5353), C39-OPS-002 (lines 2345-2362, 5368-5388), and C39-OPS-003 (lines 3204-3206). Found C40-OPS-002 at lines 3021-3056."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2750) and test fixtures. Verified OPS-08 (lines 69, 71, 691-705, 1029-1047) and C34-OPS-001/002. Cross-referenced with src/server/retention.rs, src/server/uploads.rs, src/server/purge.rs, and schema 019/020. Found C40-OPS-001 at lines 1573-1615."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1507 lines. Verified OPS-01 (lines 288-295, 1300-1345) and content-free allowlist invariants."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1018 lines. Verified canonical manifest parsing, sshsig verification, rotation replay protection, and schema parity test with scripts/release.py."
+    },
+    {
+      "module": "src/supervisor.rs",
+      "depth": "full",
+      "note": "Read all 1061 lines. Verified OPS-04 (lines 68-73, 145-150) and OPS3-04 (lines 262, 694) across macOS launchd and Linux systemd user units."
+    },
+    {
+      "module": "src/server/check.rs",
+      "depth": "full",
+      "note": "Read all 575 lines. Verified OPS-09 (uses SCHEMA_VERSION constant = 20) and read-only SQLite header inspection."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/019_upload_published.sql & 020_upload_retired.sql",
+      "depth": "partial",
+      "note": "Read lines 1-760 of migrate.rs and full SQL of schemas 007, 019, 020. Verified OPS-11 and 3SM39-01 (SCHEMA_VERSION = 20, validate_objects checks v18/v19/v20 indexes and columns)."
+    },
+    {
+      "module": "src/legacy/",
+      "depth": "partial",
+      "note": "Read mod.rs, protocol.rs (full), share.rs (full), writer.rs (full), adapter.rs (lines 1-2400), cutover.rs (lines 1-2350), import.rs (lines 1-800); inventory.rs not read in full. Verified OPS-05 (adapter.rs:1070-1076, cutover.rs:704-710) and C37-OPS-002 (rfc3339_utc_millis in protocol.rs:94-103, cutover.rs:2108, adapter.rs:1503)."
+    },
+    {
+      "module": "src/service.rs (startup/update recovery) & src/server/retention.rs & src/server/uploads.rs & src/server/purge.rs",
+      "depth": "partial",
+      "note": "Traced execution paths out of operations modules: service::run_foreground/recover_pending_before_start (src/service.rs:265-320), retention::retire_thread/delete_trim_files/trim_files_done (src/server/retention.rs:1904-1945, 2485-2525, 2846-2925), uploads::sweep_plan/apply_sweep (src/server/uploads.rs:1380-1750), purge::revoke_all/advance_deleting (src/server/purge.rs:880-1200)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1400 lines. Verified OPS-06 (preserve_path_edit lines 838-848, check_release_order lines 522-546, base_url validation lines 1185-1188), OPS-10 (DEFAULT_BASE_URL line 15), and fallback_uninstall / trust-store JSON compatibility with Rust apply_rotation."
+    },
+    {
+      "module": "deploy/ (provision.sh, pilot-check.sh, Caddyfile.template, postquay.service, server.toml.template, firewall.nft, rollback.md, README.md)",
+      "depth": "full",
+      "note": "Read all deploy scripts, templates, and rollback.md in full plus README.md diff. Verified OPS-09 and 3SM39-01 (pilot-check.sh EXPECTED_SCHEMA=20 lines 31, 52), C6-OPS-006 (TimeoutStopSec=45 vs shutdown_timeout_seconds=30), and Caddy log redaction."
+    },
+    {
+      "module": "scripts/ (release.py, verify.py, host_pilot.py) & tests/ (test_deploy.py, test_portable.py, self_update.rs)",
+      "depth": "partial",
+      "note": "Read release.py (full), verify.py (full), host_pilot.py (lines 1-400), test_deploy.py (full), test_portable.py (full), and tests/self_update.rs (lines 950-1600). Verified TEST-01 (verify.py:12-34), TESTB33-001 (test_portable.py), TESTB35-001 (.gitattributes:5, test_deploy.py:66-92), TESTB39-002 (tests/self_update.rs:940-975, 1004-1017, 1511-1556)."
+    },
+    {
+      "module": ".github/workflows/ (preview.yml, release.yml) & build.rs & Cargo.toml & deny.toml & Cargo.lock & web/package.json & web/package-lock.json",
+      "depth": "partial",
+      "note": "Read preview.yml, release.yml, build.rs, Cargo.toml, deny.toml, web/package.json in full; skimmed Cargo.lock via changes.diff and web/package-lock.json lines 1-150. Verified OPS-10, OPS-12, BUILD-01."
+    },
+    {
+      "module": "docs/publishing.md & docs/release/RELEASE_CANDIDATE.md & docs/release/RELEASE_DECISION.md",
+      "depth": "full",
+      "note": "Read all three documents in full. Verified schema-20 status notes and conditional release decision accuracy."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit and end-to-end execution path tracing inside /tmp/pq-audit/neon only (no commands, builds, tests, or network vulnerability scans permitted in this sandbox)."
+  ],
+  "limitations": [
+    "Strictly read-only sandbox with no shell execution, compiler, test runner, or network access; could not run cargo test, cargo clippy, cargo audit, cargo deny, npm audit, shellcheck, caddy validate, or systemd-analyze.",
+    "Could not independently verify live vulnerability databases for Cargo.lock or web/package-lock.json (only static lockfile/deny.toml inspection was possible).",
+    "GitHub Actions workflows (C6-OPS-003, release.yml end-to-end, Windows CI for TESTB33-001/TESTB35-001, Intel Mac CI) remain unverified in CI.",
+    "Did not read src/legacy/inventory.rs or the full 4564-line web/package-lock.json."
+  ],
+  "release_blockers": [
+    "External operator gaps already documented as conditional blockers in docs/release/RELEASE_DECISION.md: macOS CI run (S11-O4), production release key ceremony and stable HTTPS URL ownership (S11-O3), live DigitalOcean pilot and restore drill (S5-O1), live coding-host pilot (S9-O1), and real legacy share inventory (S10-O1).",
+    "C40-OPS-001 (P2): fix src/backup.rs::referenced_blobs to exclude trim-retired uploads (retired_at IS NOT NULL) before shipping schema-20 servers so live backups cannot fail with backup_source_corrupt during trim reclamation or back up retired attachment bytes."
+  ]
+}

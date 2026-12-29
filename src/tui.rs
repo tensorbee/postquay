@@ -2991,6 +2991,9 @@ pub struct LiveState {
     /// `Departure`) is pinned to so background snapshot shifts never retarget
     /// reads or mutations to a sibling channel (WT39-01).
     pub coord_target: Option<(String, String, String)>,
+    /// The channel the `Wake` view is pinned to so background snapshot shifts
+    /// never silently retarget it to a sibling channel (WT40-001).
+    pub wake_target: Option<(String, String, String)>,
     /// The exact transfer scope sent for a preview, reused for the apply.
     pub pending_transfer: Option<PendingTransfer>,
     /// The successor the latest departure preview was asked for.
@@ -3304,7 +3307,7 @@ impl LiveState {
     }
 
     fn settling_block(&self) -> Option<&'static str> {
-        if self.action_pending {
+        if self.action_pending || self.update_running {
             return Some("Another action is still running · wait for its result.");
         }
         if self.reconcile_required {
@@ -3316,11 +3319,13 @@ impl LiveState {
     /// Why this action may not start now. Updating and rolling back work without
     /// the local service, and a rollback may be the way to get it running again,
     /// so they need only a visible question and no action that has not settled.
+    /// `RollbackPreview` finishes an interrupted update via
+    /// `recover_pending_locked`, so it carries the same settling gate (WT40-002).
     fn block_for(&self, action: &OperatorAction) -> Option<&'static str> {
         match action {
-            OperatorAction::UpdateApply { .. } | OperatorAction::RollbackApply => {
-                self.update_block()
-            }
+            OperatorAction::UpdateApply { .. }
+            | OperatorAction::RollbackPreview
+            | OperatorAction::RollbackApply => self.update_block(),
             action if action.is_mutation() => self.mutation_block(),
             _ => None,
         }
@@ -4450,11 +4455,6 @@ impl LiveState {
         }
     }
 
-    /// The selected channel's bounded coordination block, when it has one.
-    pub fn coordination_block(&self) -> Option<&CoordBlockView> {
-        self.selected_channel()?.coordination.as_ref()
-    }
-
     /// The pinned `(channel_id, channel_name, profile)` for coordination views
     /// (`Coordinator`, `Handover`, `Transfer`, `Departure`), falling back to
     /// `departure_target` or `self.coord` only when opened directly in tests
@@ -4478,8 +4478,9 @@ impl LiveState {
     }
 
     /// Look up the snapshot coordination block for the pinned coordination view
-    /// channel rather than the mutable `selected_channel()` cursor (WT39-01).
-    fn pinned_coordination_block(&self) -> Option<&CoordBlockView> {
+    /// channel rather than the mutable `selected_channel()` cursor (WT39-01,
+    /// WT40-003).
+    pub fn pinned_coordination_block(&self) -> Option<&CoordBlockView> {
         let (channel_id, _, _) = self.pinned_coord_target()?;
         self.snapshot
             .as_ref()?
@@ -4488,6 +4489,21 @@ impl LiveState {
             .find(|channel| channel.id == channel_id)?
             .coordination
             .as_ref()
+    }
+
+    /// The snapshot channel pinned by `LiveView::Wake`, falling back to
+    /// `selected_channel()` only when a test opens `LiveView::Wake` directly
+    /// without going through `open_wake_view` (WT40-001).
+    pub fn pinned_wake_channel(&self) -> Option<&ChannelView> {
+        if let Some((channel_id, _, _)) = &self.wake_target {
+            return self
+                .snapshot
+                .as_ref()?
+                .channels
+                .iter()
+                .find(|channel| &channel.id == channel_id);
+        }
+        self.selected_channel()
     }
 
     /// True when the view's coordination read is missing or older than 30 s.
@@ -4857,6 +4873,7 @@ impl LiveState {
                 self.departure = None;
                 self.departure_target = None;
                 self.coord_target = None;
+                self.wake_target = None;
                 self.pending_transfer = None;
                 self.detach = None;
                 self.coord = None;
@@ -5149,7 +5166,7 @@ impl LiveState {
                 .as_ref()
                 .map_or(0, |_| self.transfer_targets().len() + 1),
             LiveView::Wake => self
-                .selected_channel()
+                .pinned_wake_channel()
                 .and_then(|channel| channel.wake.as_ref())
                 .map_or(0, |block| block.bindings.len()),
             LiveView::Updates => 0,
@@ -5981,14 +5998,19 @@ impl LiveState {
     }
 
     fn open_wake_view(&mut self) -> KeyAction {
-        let available = self
-            .selected_channel()
-            .and_then(|channel| channel.wake.as_ref())
-            .is_some_and(|block| !block.bindings.is_empty());
-        if self.selected_channel().is_none() {
+        let Some(channel) = self.selected_channel() else {
             self.set_action_notice("Select a channel first.", true, false);
             return KeyAction::Continue;
-        }
+        };
+        let available = channel
+            .wake
+            .as_ref()
+            .is_some_and(|block| !block.bindings.is_empty());
+        self.wake_target = Some((
+            channel.id.clone(),
+            channel.name.clone(),
+            channel.profile.clone().unwrap_or_default(),
+        ));
         self.view = LiveView::Wake;
         self.show_help = false;
         self.selection = 0;
@@ -6006,7 +6028,13 @@ impl LiveState {
     }
 
     fn open_wake_disable_confirm(&mut self) -> KeyAction {
-        let Some(channel) = self.selected_channel() else {
+        if let Some((channel_id, channel_name, _)) = self.wake_target.clone()
+            && let Some(reason) = self.pinned_channel_error(&channel_id, &channel_name)
+        {
+            self.set_action_notice(reason, true, false);
+            return KeyAction::Continue;
+        }
+        let Some(channel) = self.pinned_wake_channel() else {
             return KeyAction::Continue;
         };
         let Some(binding) = channel
@@ -6025,6 +6053,13 @@ impl LiveState {
             self.set_action_notice("This binding is already local-only.", false, false);
             return KeyAction::Continue;
         }
+        let (channel_id, channel_name, profile) = self.wake_target.clone().unwrap_or_else(|| {
+            (
+                channel.id.clone(),
+                channel.name.clone(),
+                channel.profile.clone().unwrap_or_default(),
+            )
+        });
         self.coord_form = Some(CoordForm {
             kind: CoordFormKind::WakeDisableConfirm {
                 binding_id: binding.binding_id.clone(),
@@ -6035,9 +6070,9 @@ impl LiveState {
                 masked: false,
             }],
             focus: 0,
-            channel_id: channel.id.clone(),
-            channel_name: channel.name.clone(),
-            profile: channel.profile.clone().unwrap_or_default(),
+            channel_id,
+            channel_name,
+            profile,
             error: String::new(),
         });
         KeyAction::Continue
@@ -12001,6 +12036,184 @@ mod tests {
         assert_eq!(
             coord_state.handle_key(KeyCode::Char('x')),
             KeyAction::Continue
+        );
+    }
+
+    #[test]
+    fn cycle40_wake_pinning_rollback_preview_gate_and_handover_render() {
+        let make_wake_channel = |id: &str, name: &str, binding_id: &str, op_id: &str| {
+            json!({
+                "channel_id": id,
+                "name": name,
+                "profile": "ops",
+                "profile_id": "p1",
+                "remote_channel_id": format!("rem-{id}"),
+                "connection": "online",
+                "generation": 1,
+                "desired": "running",
+                "observed": "running",
+                "binding_count": 0,
+                "bindings": [],
+                "thread_count": 0,
+                "message_count": 0,
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+                "wake": {
+                    "bindings": [{
+                        "binding_id": binding_id,
+                        "agent_id": "ag-1",
+                        "mode": "host",
+                        "host": "codex",
+                        "enabled": true,
+                        "configured": true,
+                        "verified": true,
+                        "awaiting_session": false,
+                        "received": 1,
+                        "notified": 1,
+                        "wake_requested": 0,
+                        "session_started": 0,
+                        "claimed": 0,
+                        "handled": 0,
+                        "coalesce_seconds": 30,
+                        "rate_limit_per_hour": 10,
+                        "max_runtime_seconds": 300,
+                        "failures": []
+                    }],
+                    "truncated": false
+                },
+                "coordination": {
+                    "coordinator": "infra",
+                    "coordinator_id": "ag-1",
+                    "revision": 1,
+                    "pending_proposals": 0,
+                    "uncertain_effects": 0,
+                    "last_transition": {"operation_id": op_id, "kind": "transfer"}
+                }
+            })
+        };
+
+        // WT40-001: LiveView::Wake pins its opened channel and never retargets
+        // a sibling channel when the pinned channel disappears.
+        let snap_ab = Snapshot::from_value(&json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "profiles": [{"profile_id": "p1", "name": "ops", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [
+                    make_wake_channel("ch-a", "alpha", "bind-a", "op-alpha"),
+                    make_wake_channel("ch-b", "beta", "bind-b", "op-beta")
+                ],
+            }
+        }))
+        .unwrap();
+        let snap_b = Snapshot::from_value(&json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "profiles": [{"profile_id": "p1", "name": "ops", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [make_wake_channel("ch-b", "beta", "bind-b", "op-beta")],
+            }
+        }))
+        .unwrap();
+        let mut wake_state = LiveState::default();
+        wake_state.apply(snap_ab.clone());
+        assert_eq!(
+            wake_state.handle_key(KeyCode::Char('w')),
+            KeyAction::Continue
+        );
+        assert_eq!(wake_state.view, LiveView::Wake);
+        assert_eq!(wake_state.view_list_len(), 1);
+        wake_state.apply(snap_b.clone());
+        assert_eq!(
+            wake_state.selected_channel().map(|c| c.id.as_str()),
+            Some("ch-b")
+        );
+        assert!(
+            wake_state.pinned_wake_channel().is_none(),
+            "Wake view must not silently switch to sibling channel ch-b"
+        );
+        assert_eq!(wake_state.view_list_len(), 0);
+        assert_eq!(
+            wake_state.handle_key(KeyCode::Char('d')),
+            KeyAction::Continue
+        );
+        assert!(
+            wake_state.coord_form.is_none(),
+            "D must not open WakeDisableConfirm for sibling channel ch-b"
+        );
+
+        // WT40-002: RollbackPreview is gated by update_block() and while it runs
+        // (`update_running == true`) settling_block() blocks concurrent mutations.
+        let mut upd = LiveState::default();
+        upd.apply(snap_ab.clone());
+        upd.too_small = true;
+        assert!(upd.block_for(&OperatorAction::RollbackPreview).is_some());
+        upd.too_small = false;
+        upd.reconcile_required = true;
+        assert!(upd.block_for(&OperatorAction::RollbackPreview).is_some());
+        upd.reconcile_required = false;
+        upd.action_started(&OperatorAction::RollbackPreview);
+        assert!(upd.update_running);
+        assert!(
+            upd.block_for(&OperatorAction::Pause).is_some(),
+            "in-flight RollbackPreview must block concurrent mutations via settling_block"
+        );
+        assert!(upd.block_for(&OperatorAction::RollbackApply).is_some());
+        upd.action_ended(&OperatorAction::RollbackPreview);
+        assert!(upd.block_for(&OperatorAction::RollbackPreview).is_none());
+
+        // WT40-003: view_handover renders pinned_coordination_block(), never
+        // sibling channel's last_transition after selection shifts.
+        let mut ho = LiveState::default();
+        ho.apply(snap_ab);
+        let _ = ho.open_view(LiveView::Handover);
+        ho.coord_loading = false;
+        ho.coord = Some(CoordinationView {
+            channel_id: "ch-a".to_owned(),
+            channel: "alpha".to_owned(),
+            profile: "ops".to_owned(),
+            self_agent_id: None,
+            holder_agent_id: None,
+            holder_agent_name: None,
+            revision: 1,
+            self_request: 0,
+            lease_fencing: None,
+            lease_expires_at: None,
+            eligible: Vec::new(),
+            assignments: Vec::new(),
+            duties: Vec::new(),
+            proposals: Vec::new(),
+            receipts: Vec::new(),
+            uncertain_effects: Vec::new(),
+            omitted: OmittedView::default(),
+            can_request: false,
+            can_release: false,
+            can_grant: false,
+            can_accept: false,
+            fetched_at: Instant::now(),
+        });
+        ho.apply(snap_b);
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw_live(frame, &ho, crate::ui::RenderOptions::colored(false))
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            !screen.contains("op-beta"),
+            "view_handover must not display sibling channel's last_transition: {screen}"
         );
     }
 }

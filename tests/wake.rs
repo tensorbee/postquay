@@ -349,6 +349,24 @@ fn spawn_program_session(
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        // Ask the service to stop cleanly before `ServiceGuard::drop` sends
+        // SIGKILL so the wake supervisor terminates any in-flight launcher
+        // process groups (e.g. `sleep 300`) instead of leaking them on panic
+        // (TESTB40-001).
+        if self._guard.try_wait().ok().flatten().is_none() {
+            let _ = agent::run(&self.home, &["service", "stop"]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self._guard.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(25));
+            }
+            if self._guard.try_wait().ok().flatten().is_none() {
+                let _ = self._guard.kill();
+                let _ = self._guard.wait();
+            }
+        }
         agent::cleanup(&self.home);
     }
 }

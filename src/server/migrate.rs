@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -34,6 +34,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (18, include_str!("schema/018_transfer_index.sql")),
     (19, include_str!("schema/019_upload_published.sql")),
     (20, include_str!("schema/020_upload_retired.sql")),
+    (
+        21,
+        include_str!("schema/021_message_retirements_job_index.sql"),
+    ),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -739,6 +743,9 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
         if !object_exists(connection, "index", "uploads_retired_pending")? {
             missing.push("index uploads_retired_pending".to_owned());
         }
+    }
+    if version >= 21 && !object_exists(connection, "index", "message_retirements_by_job")? {
+        missing.push("index message_retirements_by_job".to_owned());
     }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });

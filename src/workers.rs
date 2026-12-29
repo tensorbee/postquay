@@ -4564,12 +4564,13 @@ fn download_attachment(
     let mut token_renewed = false;
     let mut written = offset;
     let mut attempts = 0;
-    let mut restarts = 0;
     let mut progress = OncePerSecond::default();
     loop {
         let range = (written > 0).then(|| format!("bytes={written}-"));
         let mut file_error = false;
         let mut next = written;
+        let mut saw_chunk = false;
+        let mut reset_done = false;
         let result = remote.download_attachment(
             &identity.origin,
             &token,
@@ -4577,10 +4578,21 @@ fn download_attachment(
             message_id,
             attachment_index,
             range.as_deref(),
-            &mut |chunk| {
+            &mut |status, chunk| {
                 if chunk.len() > crate::file_io::CACHE_CHUNK_BYTES {
                     file_error = true;
                     return Err(ClientError::InvalidResponse);
+                }
+                // If the server or intermediary ignored Range and returned 200 OK,
+                // truncate-and-write from byte 0 on the first chunk so the valid
+                // 200 body is consumed directly without doubling temp disk usage
+                // or emitting out-of-range progress offsets (SC40-004).
+                if !saw_chunk {
+                    saw_chunk = true;
+                    if status == 200 && next > 0 {
+                        next = 0;
+                        reset_done = true;
+                    }
                 }
                 let receiver = match files.append_cache_blocking(temp, next, chunk.to_vec()) {
                     Ok(receiver) => receiver,
@@ -4619,7 +4631,7 @@ fn download_attachment(
             }
             result => result,
         };
-        if next > written {
+        if next > written || reset_done {
             // It got further. A large file may outlive several tokens and
             // several breaks of a slow link.
             token_renewed = false;
@@ -4639,9 +4651,9 @@ fn download_attachment(
                 }
                 match meta.status {
                     200 | 206 => {
-                        if meta.status == 200 && written > 0 {
-                            // The server ignored the Range header. Discard the
-                            // partial temp file and start over from zero.
+                        if meta.status == 200 && written > 0 && !reset_done {
+                            // Server ignored Range and returned an empty 200 body;
+                            // truncate the stale partial temp file and check FileFailure::Io.
                             let receiver = match files.append_cache_blocking(temp, 0, Vec::new()) {
                                 Ok(receiver) => receiver,
                                 Err(_) => {
@@ -4649,17 +4661,11 @@ fn download_attachment(
                                     return Err(WorkerFailure::Unavailable);
                                 }
                             };
-                            if receiver.recv().is_err() {
+                            if !matches!(receiver.recv(), Ok(Ok(()))) {
                                 files.remove(temp);
                                 return Err(WorkerFailure::Unavailable);
                             }
-                            written = 0;
-                            restarts += 1;
-                            if restarts >= MAX_DOWNLOAD_ATTEMPTS {
-                                files.remove(temp);
-                                return Err(WorkerFailure::Unavailable);
-                            }
-                            continue;
+                            next = 0;
                         }
                         written = next;
                         break;
@@ -8905,7 +8911,7 @@ mod tests {
             _message_id: &str,
             _attachment_index: i64,
             range: Option<&str>,
-            sink: &mut dyn FnMut(&[u8]) -> Result<(), ClientError>,
+            sink: crate::client::http::DownloadSink<'_>,
         ) -> Result<DownloadMeta, ClientError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_all {
@@ -8938,6 +8944,7 @@ mod tests {
             if self.ignore_range {
                 start = 0;
             }
+            let status = if start > 0 { 206 } else { 200 };
             let end = if call == 0 {
                 self.partial_first
                     .map(|partial| partial.min(self.payload.len()))
@@ -8946,18 +8953,18 @@ mod tests {
                 self.payload.len()
             };
             if self.trickle && start + 1 < end {
-                sink(&self.payload[start..=start])?;
+                sink(status, &self.payload[start..=start])?;
                 return Err(ClientError::ServiceUnavailable);
             }
             for chunk in self.payload[start..end].chunks(crate::client::http::DOWNLOAD_CHUNK_BYTES)
             {
-                sink(chunk)?;
+                sink(status, chunk)?;
             }
             if call == 0 && self.partial_first.is_some() {
                 return Err(ClientError::ServiceUnavailable);
             }
             Ok(DownloadMeta {
-                status: if start > 0 { 206 } else { 200 },
+                status,
                 content_range: None,
                 bytes: (end.saturating_sub(start)) as u64,
                 error: Value::Null,
@@ -9962,5 +9969,109 @@ mod tests {
             "{asn:?}"
         );
         assert_eq!(remote.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cycle40_range_fallback_200_and_empty_truncation_io_error() {
+        // SC40-004 part 1: resuming from offset > 0 when server ignores Range
+        // and returns 200 OK resets offset to 0 on the first chunk so the full
+        // 200 body succeeds in a single HTTP round trip without doubling temp size.
+        let dir = tempfile::tempdir().expect("dir");
+        let temp = dir.path().join("part");
+        let final_path = dir.path().join("final");
+        let quarantine = dir.path().join("quarantine");
+        let payload = vec![0x5au8; 2 * crate::client::http::DOWNLOAD_CHUNK_BYTES + 17];
+        std::fs::write(&temp, &payload[..100]).expect("partial temp");
+        let expected_sha = {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(&payload))
+        };
+        let remote = DownloadRemote {
+            payload: payload.clone(),
+            partial_first: None,
+            expired: false,
+            ignore_range: true,
+            trickle: false,
+            refusal: None,
+            fail_all: false,
+            calls: AtomicUsize::new(0),
+        };
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let (mut cache, _sessions) = cached_state();
+        let files = crate::file_io::FilePool::start(1, 4, Arc::new(crate::file_io::RealFs))
+            .expect("file pool");
+        let (tx, _rx) = mpsc::channel();
+        let outcome = download_attachment(
+            &mut cache,
+            &identity,
+            &store,
+            &remote,
+            &files,
+            &tx,
+            "ch-1",
+            "ch-1",
+            "msg-1",
+            1,
+            &temp,
+            &final_path,
+            &quarantine,
+            payload.len() as u64,
+            &expected_sha,
+            100,
+        )
+        .expect("download");
+        assert_eq!(
+            outcome,
+            DownloadOutcome::Verified {
+                size_bytes: payload.len() as u64,
+                sha256: expected_sha,
+                path: final_path,
+            }
+        );
+        assert_eq!(
+            remote.calls.load(Ordering::SeqCst),
+            1,
+            "200 OK Range fallback must consume body directly in 1 round trip"
+        );
+
+        // SC40-004 part 2: empty 200 OK fallback that hits FileFailure::Io on
+        // truncation must return Err(WorkerFailure::Unavailable) rather than
+        // continuing into verify_cache with stale partial bytes.
+        let empty_temp = dir.path().join("no-such-parent").join("missing-part");
+        let empty_final = dir.path().join("empty-final");
+        let empty_remote = DownloadRemote {
+            payload: Vec::new(),
+            partial_first: None,
+            expired: false,
+            ignore_range: true,
+            trickle: false,
+            refusal: None,
+            fail_all: false,
+            calls: AtomicUsize::new(0),
+        };
+        let err = download_attachment(
+            &mut cache,
+            &identity,
+            &store,
+            &empty_remote,
+            &files,
+            &tx,
+            "ch-1",
+            "ch-1",
+            "msg-2",
+            1,
+            &empty_temp,
+            &empty_final,
+            &quarantine,
+            0,
+            &{
+                use sha2::Digest;
+                format!("{:x}", sha2::Sha256::digest([]))
+            },
+            10,
+        )
+        .expect_err("truncation IO error must fail as Unavailable");
+        assert!(matches!(err, WorkerFailure::Unavailable), "{err:?}");
     }
 }

@@ -280,10 +280,17 @@ impl StreamClient for TungsteniteStreamClient {
                 let error = match status {
                     // A proxy that forbids only this connection says nothing
                     // about the sign-in, and polling goes on without it.
-                    401 | 403 if !names_an_error(response.body().as_deref()) => {
-                        StreamError::transport(ClientError::ServiceUnavailable)
-                    }
-                    401 | 403 => StreamError::auth(ClientError::InvalidToken, "invalid_token"),
+                    // Preserve Postquay revocation codes so retried handshakes
+                    // still trigger S4-R3 draft holding and wake cancellation
+                    // (SC40-003).
+                    401 | 403 => match error_code(response.body().as_deref()).as_deref() {
+                        None => StreamError::transport(ClientError::ServiceUnavailable),
+                        Some(
+                            "device_revoked" | "grant_revoked" | "refresh_reuse"
+                            | "account_disabled",
+                        ) => StreamError::auth(ClientError::InvalidToken, "grant_revoked"),
+                        Some(_) => StreamError::auth(ClientError::InvalidToken, "invalid_token"),
+                    },
                     _ => StreamError::transport(ClientError::ServiceUnavailable),
                 };
                 Err(error.with_retry_after(retry_after))
@@ -295,11 +302,11 @@ impl StreamClient for TungsteniteStreamClient {
     }
 }
 
-/// Whether a refusal was written by Postquay. Its text may also not have come
-/// yet; an ordinary request then finds out what is wrong.
-fn names_an_error(body: Option<&[u8]>) -> bool {
+/// Extract Postquay's `error.code` from a refused WebSocket upgrade body.
+/// `None` means the refusal did not come from Postquay (for example a proxy).
+fn error_code(body: Option<&[u8]>) -> Option<String> {
     body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
-        .is_some_and(|body| body["error"]["code"].is_string())
+        .and_then(|body| body["error"]["code"].as_str().map(str::to_owned))
 }
 
 struct TungsteniteTransport {
@@ -742,16 +749,27 @@ mod tests {
     #[test]
     fn a_proxy_that_forbids_the_connection_ends_no_sign_in() {
         use std::io::{Read, Write};
-        let ours = r#"{"error":{"code":"account_disabled"}}"#;
+        let disabled = r#"{"error":{"code":"account_disabled"}}"#;
+        let device_revoked = r#"{"error":{"code":"device_revoked"}}"#;
+        let grant_revoked = r#"{"error":{"code":"grant_revoked"}}"#;
+        let refresh_reuse = r#"{"error":{"code":"refresh_reuse"}}"#;
+        let invalid = r#"{"error":{"code":"invalid_token"}}"#;
+        let revoked = StreamFailure::Auth {
+            code: "grant_revoked",
+        };
         let auth = StreamFailure::Auth {
             code: "invalid_token",
         };
         for (status, body, failure) in [
             (403, "", StreamFailure::Transport),
             (403, "<h1>Forbidden</h1>", StreamFailure::Transport),
-            (403, ours, auth),
+            (403, disabled, revoked),
             (401, "", StreamFailure::Transport),
-            (401, ours, auth),
+            (401, disabled, revoked),
+            (401, device_revoked, revoked),
+            (401, grant_revoked, revoked),
+            (401, refresh_reuse, revoked),
+            (401, invalid, auth),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
             let address = listener.local_addr().expect("address");
