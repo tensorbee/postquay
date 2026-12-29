@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/confirm'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem, SelectField } from '@/components/ui/field'
-import { api, useAction, useData, type Me } from '@/lib/api'
+import { ApiError, api, useAction, useData, type Me } from '@/lib/api'
 import { ago, day } from '@/lib/utils'
 
 interface Computer {
@@ -179,6 +179,10 @@ function Keys({ me }: { me: Me }) {
   // A key acts as its owner, so nobody makes one for another person here.
   const workloads =
     people.data?.people.filter((person) => person.workload && person.state === 'active') ?? []
+  const selectedAccount =
+    account === me.account_id || workloads.some((person) => person.account_id === account)
+      ? account
+      : me.account_id
   if (!me.admin && !keys.data?.keys.length) return null
   return (
     <Section
@@ -195,6 +199,7 @@ function Keys({ me }: { me: Me }) {
             onClick={() => {
               clear()
               setLabel('')
+              setAccount(me.account_id)
               setMade(undefined)
               setAdding(true)
             }}
@@ -284,18 +289,34 @@ function Keys({ me }: { me: Me }) {
             onSubmit={(event) => {
               event.preventDefault()
               void run(async () => {
-                const key = await recently(() =>
-                  api<Key>('POST', '/keys', {
-                    account_id: account,
-                    label,
-                    days: Number(days),
-                  }),
-                )
-                // Its only showing, also when the dialog was closed meanwhile.
-                setMade(key)
-                setEnding(undefined)
-                setAdding(true)
-                await keys.reload()
+                try {
+                  const key = await recently(() =>
+                    api<Key>('POST', '/keys', {
+                      account_id: selectedAccount,
+                      label,
+                      days: Number(days),
+                    }),
+                  )
+                  // Its only showing, also when the dialog was closed meanwhile.
+                  setMade(key)
+                  setEnding(undefined)
+                  setAdding(true)
+                  await keys.reload()
+                } catch (cause) {
+                  if (
+                    cause instanceof ApiError &&
+                    cause.code === 'account_disabled' &&
+                    selectedAccount !== me.account_id
+                  ) {
+                    const target = people.data?.people.find(
+                      (person) => person.account_id === selectedAccount,
+                    )
+                    throw new Error(
+                      `${target?.name ?? 'That account'} is turned off. Turn them on before making a key.`,
+                    )
+                  }
+                  throw cause
+                }
               }, 'Create key')
             }}
           >
@@ -311,7 +332,7 @@ function Keys({ me }: { me: Me }) {
             {workloads.length ? (
               <SelectField
                 label="Acts as"
-                value={account}
+                value={selectedAccount}
                 onChange={(event) => setAccount(event.target.value)}
               >
                 <option value={me.account_id}>{me.name}</option>

@@ -329,6 +329,16 @@ fn caller_identity_fields_are_rejected_and_labels_are_edited() {
         assert_eq!(value["error"]["code"].as_str(), Some("invalid_payload"));
     }
 
+    // Create a session before renaming the device so we can verify its stored
+    // snapshot keeps `host-a` after the rename.
+    let (status, before_session) = create_session(&server, &token, channel_id, agent_id, None);
+    assert_eq!(status, 201, "{before_session}");
+    assert_eq!(before_session["hostname"].as_str(), Some("host-a"));
+    let before_session_id = before_session["session_id"]
+        .as_str()
+        .expect("before session id")
+        .to_owned();
+
     let (status, patched) = patch(
         server.address,
         &format!("/v1/devices/{device_id}"),
@@ -347,10 +357,19 @@ fn caller_identity_fields_are_rejected_and_labels_are_edited() {
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["error"]["code"].as_str(), Some("invalid_payload"));
 
-    // A new session copies the edited alias; an existing snapshot is untouched.
+    // A new session copies the edited alias; the pre-rename session snapshot is untouched.
     let (status, session) = create_session(&server, &token, channel_id, agent_id, None);
     assert_eq!(status, 201, "{session}");
     assert_eq!(session["hostname"].as_str(), Some("renamed-host"));
+    let db = rusqlite::Connection::open(server.database()).expect("server db");
+    let preserved: String = db
+        .query_row(
+            "SELECT hostname_label FROM agent_sessions WHERE session_id = ?1",
+            rusqlite::params![&before_session_id],
+            |row| row.get(0),
+        )
+        .expect("pre-rename session row");
+    assert_eq!(preserved, "host-a");
 }
 
 #[test]

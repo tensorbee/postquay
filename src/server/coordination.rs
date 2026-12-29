@@ -1819,7 +1819,10 @@ pub fn coordination_view_with(
             .prepare(
                 "SELECT m.agent_id, n.name, m.account_id, ac.username, m.device_id
                  FROM channel_memberships m
-                 JOIN channel_agents a ON a.agent_id = m.agent_id AND a.state = 'active'
+                 JOIN org_memberships om
+                     ON om.org_id = ?2 AND om.account_id = m.account_id AND om.state = 'active'
+                 JOIN channel_agents a
+                     ON a.agent_id = m.agent_id AND a.account_id = m.account_id AND a.state = 'active'
                  JOIN channel_agent_names n
                      ON n.agent_id = m.agent_id AND n.channel_id = m.channel_id
                     AND n.retired_at IS NULL
@@ -1829,7 +1832,7 @@ pub fn coordination_view_with(
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id], |row| {
+            .query_map(params![channel_id, &context.org.org_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1985,6 +1988,21 @@ pub fn coordination_view_with(
             |row| row.get(0),
         )
         .map_err(|_| AuthError::Internal)?;
+    let omitted_eligible: i64 = {
+        let total: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM channel_memberships m
+                 JOIN org_memberships om
+                     ON om.org_id = ?2 AND om.account_id = m.account_id AND om.state = 'active'
+                 JOIN channel_agents a
+                     ON a.agent_id = m.agent_id AND a.account_id = m.account_id AND a.state = 'active'
+                 WHERE m.channel_id = ?1 AND m.state = 'active'",
+                params![channel_id, &context.org.org_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| AuthError::Internal)?;
+        (total - eligible.len() as i64).max(0)
+    };
     let omitted = json!({
         "assignments": omitted("work_assignments", "", assignments.len())?,
         "receipts": omitted(
@@ -1993,12 +2011,7 @@ pub fn coordination_view_with(
             receipts.len(),
         )?,
         "uncertain_effects": unsettled_effects - uncertain_effects.len() as i64,
-        "eligible_members": omitted(
-            "channel_memberships",
-            "AND state = 'active' AND agent_id IN
-                 (SELECT agent_id FROM channel_agents WHERE state = 'active')",
-            eligible.len(),
-        )?,
+        "eligible_members": omitted_eligible,
         "duties": omitted(
             "named_duties",
             "AND state = 'active'",
@@ -4118,5 +4131,32 @@ mod tests {
         agents.sort_unstable();
         assert_eq!(told, agents);
         assert_eq!(view["omitted"]["receipts"], 0);
+    }
+
+    #[test]
+    fn coordination_view_excludes_disabled_org_members_from_eligible_members() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        connection
+            .execute(
+                "UPDATE org_memberships SET state = 'disabled' WHERE org_id = ?1 AND account_id = ?2",
+                params![&fixture.admin.org.org_id, &fixture.member.account_id],
+            )
+            .expect("disable member");
+        let view = coordination_view(
+            &connection,
+            &fixture.admin,
+            &fixture.channel_id,
+            FixedClock::at(T0 + 1).now(),
+        )
+        .expect("view");
+        let eligible = view["eligible_members"].as_array().expect("eligible");
+        assert!(
+            !eligible
+                .iter()
+                .any(|item| item["account_id"].as_str() == Some(fixture.member.account_id.as_str())),
+            "disabled org member must not appear in eligible_members: {eligible:?}"
+        );
+        assert_eq!(view["omitted"]["eligible_members"], 0);
     }
 }

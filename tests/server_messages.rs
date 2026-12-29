@@ -937,11 +937,13 @@ fn an_events_page_marks_only_the_callers_notices_delivered() {
             .expect("rows")
     };
     let member_before = receipts(&b_agent);
+    assert_eq!(member_before.len(), 1, "expected one receipt for member");
     assert!(
         member_before.iter().all(Option::is_some),
         "the caller's receipt is delivered"
     );
     let admin_before = receipts(a_agent);
+    assert_eq!(admin_before.len(), 1, "expected one receipt for admin");
     assert!(
         admin_before.iter().all(Option::is_none),
         "another account's receipt is untouched"
@@ -1168,11 +1170,6 @@ mod proxy_acceptance {
     fn private_dir(path: &Path) {
         std::fs::create_dir_all(path).expect("create directory");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-    }
-
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
     }
 
     struct ServiceGuard {
@@ -1410,15 +1407,15 @@ mod proxy_acceptance {
         std::thread::sleep(Duration::from_millis(500));
 
         let server_dir = private_tempdir();
-        let server_port = free_port();
-        let proxy_port = free_port();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+        let proxy_port = proxy_listener.local_addr().expect("proxy addr").port();
         let proxy_origin = format!("http://127.0.0.1:{proxy_port}");
         let config_path = server_dir.path().join("server.toml");
         std::fs::write(
             &config_path,
             format!(
                 "public_origin = \"{proxy_origin}\"\n\
-                 [server]\nlisten = \"127.0.0.1:{server_port}\"\ndata_dir = '{}'\n\
+                 [server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
                  [auth]\n\
                  access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
                  [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -1429,7 +1426,7 @@ mod proxy_acceptance {
         .expect("write server config");
         let server = TestServer::start(&config_path, server_dir);
         wait_until_ready(server.address);
-        let proxy = DroppingProxy::start(server.address, proxy_port);
+        let proxy = DroppingProxy::from_listener(proxy_listener, server.address);
         assert_eq!(
             proxy.address().to_string(),
             format!("127.0.0.1:{proxy_port}")

@@ -18,7 +18,6 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -681,15 +680,10 @@ fn run_drill() {
     let server_dir = private_tempdir();
     let data_dir = server_dir.path().join("server-data");
     let config = server_dir.path().join("server.toml");
-    // The public origin must match the loopback origin the profiles sign in to,
-    // so an invitation minted by the server carries the same origin.
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-        listener.local_addr().expect("local address").port()
-    };
+    // Bind on an ephemeral loopback port, then record the bound origin in
+    // server_settings so invitations carry the exact origin without a port race.
     let text = format!(
-        "public_origin = \"http://127.0.0.1:{port}\"\n\
-         [server]\nlisten = \"127.0.0.1:{port}\"\ndata_dir = '{}'\n\
+        "[server]\nlisten = \"127.0.0.1:0\"\ndata_dir = '{}'\n\
          [auth]\n\
          access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
          [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -699,9 +693,26 @@ fn run_drill() {
     fs::write(&config, text).expect("write server config");
     let server = TestServer::start(&config, server_dir);
     wait_until_ready(server.address);
-    assert_eq!(server.address.port(), port, "the reserved port was taken");
-    let origin = format!("http://127.0.0.1:{port}");
+    let origin = format!("http://{}", server.address);
+    // Pin the bound address and public_origin in server.toml so restarts keep
+    // the exact port without any initial bind-and-drop race.
+    let pinned = fs::read_to_string(&config)
+        .expect("read server.toml")
+        .replace(
+            "listen = \"127.0.0.1:0\"",
+            &format!("listen = \"{}\"", server.address),
+        );
+    fs::write(&config, format!("public_origin = \"{origin}\"\n{pinned}")).expect("pin server.toml");
     let database = data_dir.join("server.sqlite3");
+    {
+        let db = rusqlite::Connection::open(&database).expect("server db");
+        db.execute(
+            "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+             VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+            rusqlite::params![&origin],
+        )
+        .expect("public_origin");
+    }
 
     let home = private_tempdir();
     let daemon = ServiceGuard::start(home.path());

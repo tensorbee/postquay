@@ -192,7 +192,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(18));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(19));
     assert!(
         readiness
             .get("deletions_applied")

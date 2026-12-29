@@ -1089,26 +1089,42 @@ pub fn join_channel(
         return Err(AuthError::ChannelNotOpen);
     }
 
-    // Someone who left before may join again under a new name.
-    if let Some(existing) =
-        channel_membership(&transaction, &channel.channel_id, &context.account_id)?
-            .filter(|existing| existing.state == "active")
+    // Someone who left before may join again under a new name. If this account
+    // already holds an active membership under the requested agent name (even
+    // when it has more than one active agent in the channel), replay it.
+    let matching_agent: Option<String> = transaction
+        .query_row(
+            "SELECT m.agent_id
+             FROM channel_memberships m
+             JOIN channel_agent_names n
+                 ON n.channel_id = m.channel_id
+                AND n.agent_id = m.agent_id
+                AND n.retired_at IS NULL
+             WHERE m.channel_id = ?1
+               AND m.account_id = ?2
+               AND m.state = 'active'
+               AND n.name = ?3
+             LIMIT 1",
+            params![&channel.channel_id, &context.account_id, &input.agent_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    if let Some(agent_id) = matching_agent {
+        let result = replay_membership(
+            &transaction,
+            &channel.channel_id,
+            &context.account_id,
+            &agent_id,
+        )?
+        .ok_or(AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(result);
+    }
+    if channel_membership(&transaction, &channel.channel_id, &context.account_id)?
+        .is_some_and(|existing| existing.state == "active")
     {
-        let existing_name =
-            channel_agent_name(&transaction, &channel.channel_id, &existing.agent_id)?
-                .ok_or(AuthError::Internal)?;
-        if existing_name == input.agent_name {
-            let result = replay_membership(
-                &transaction,
-                &channel.channel_id,
-                &context.account_id,
-                &existing.agent_id,
-            )?
-            .ok_or(AuthError::Internal)?;
-            transaction.commit().map_err(|_| AuthError::Internal)?;
-            return Ok(result);
-        }
-        // One account may not take a second name in the same channel.
+        // One account may not take a second name in the same channel via team_open join.
         return Err(AuthError::AgentNameTaken);
     }
 
@@ -3802,5 +3818,65 @@ mod tests {
             agent_name: "held".to_owned(),
         };
         join_channel(&mut connection, &fixture.member, &channel, &input, later).expect("free");
+    }
+
+    #[test]
+    fn join_channel_replays_non_primary_active_agent_in_team_open_channel() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&connection);
+        let open = CreateChannelInput {
+            visibility: ChannelVisibility::TeamOpen,
+            ..create_input("open-multi", "admin")
+        };
+        let channel = create_channel(&mut connection, &fixture.admin, &open, now(1_000))
+            .expect("channel")
+            .channel
+            .channel_id;
+        let agent = |name: &str| JoinChannelInput {
+            agent_name: name.to_owned(),
+        };
+        // Member joins first as "first", then receives a second active agent "second" via invitation.
+        let first = join_channel(
+            &mut connection,
+            &fixture.member,
+            &channel,
+            &agent("first"),
+            now(1_001),
+        )
+        .expect("first join");
+        let invited = invite(
+            &mut connection,
+            &fixture.admin,
+            &channel,
+            &fixture.member.account_id,
+            "second",
+        );
+        let (id, secret) = split(&invited.invite);
+        let second = redeem(&mut connection, &fixture.member, &id, &secret, now(1_002))
+            .expect("second agent");
+        assert_ne!(first.agent_id, second.agent_id);
+        // Replaying team_open join for the second active agent succeeds idempotently.
+        let replayed = join_channel(
+            &mut connection,
+            &fixture.member,
+            &channel,
+            &agent("second"),
+            now(1_003),
+        )
+        .expect("replay second agent");
+        assert_eq!(replayed.agent_id, second.agent_id);
+        assert_eq!(replayed.agent_name, "second");
+        // Requesting an unowned third name is still refused.
+        assert_eq!(
+            join_channel(
+                &mut connection,
+                &fixture.member,
+                &channel,
+                &agent("third"),
+                now(1_004),
+            )
+            .err(),
+            Some(AuthError::AgentNameTaken)
+        );
     }
 }

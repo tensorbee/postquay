@@ -3523,8 +3523,12 @@ enum DeferredKind {
         local_channel_id: String,
         channel: String,
     },
-    Rename,
-    Assign,
+    Rename {
+        operation_id: String,
+    },
+    Assign {
+        operation_id: String,
+    },
     DeviceLabel {
         row: ProfileRow,
     },
@@ -4325,8 +4329,9 @@ impl PendingHydration {
                         Ok(false) => {
                             // A detach or a deletion committed while the download
                             // was in flight. The cache file arrived after their
-                            // sweep, so remove it and record no verified row.
-                            files.remove(&path);
+                            // sweep, so remove it synchronously so an async removal
+                            // cannot race a later hydration on the same path.
+                            let _ = std::fs::remove_file(&path);
                             self.outcome =
                                 Some(failure(self.request_id.clone(), self.gone(journal)));
                         }
@@ -4883,7 +4888,10 @@ impl PendingUpload {
                 }
             }
             Ok(None) => return true,
-            Err(_) => return false,
+            Err(_) => {
+                self.wait_for_journal();
+                return true;
+            }
         }
         // The F-026 barriers are rechecked before every chunk and before the
         // publish; a barred operation moves to held_drafts with its spool copy
@@ -4899,13 +4907,23 @@ impl PendingUpload {
                 return true;
             }
             Ok(None) => {}
-            Err(_) => return false,
+            Err(_) => {
+                self.wait_for_journal();
+                return true;
+            }
         }
-        if !channel_running(journal.connection(), &self.channel_id).unwrap_or(false) {
-            // A local stop ends the in-flight transfer without publishing. The
-            // outbox row and `upload_progress` stay durable, so `channel start`
-            // resumes from the server's offset (F-029/F-059).
-            return true;
+        match channel_running(journal.connection(), &self.channel_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A local stop ends the in-flight transfer without publishing. The
+                // outbox row and `upload_progress` stay durable, so `channel start`
+                // resumes from the server's offset (F-029/F-059).
+                return true;
+            }
+            Err(_) => {
+                self.wait_for_journal();
+                return true;
+            }
         }
         if !sync_runtime.may_replay(&self.channel_id) {
             // The channel may be gone, or the thread removed. `resume_uploads`
@@ -4943,9 +4961,10 @@ impl PendingUpload {
                 self.phase = UploadPhase::Reserve;
                 return false;
             }
-            // As above: what cannot be read now is read again.
+            // As above: what cannot be read now rests on the journal backoff.
             let Ok(entry) = messages::queue_entry(journal.connection(), &self.operation_id) else {
-                return false;
+                self.wait_for_journal();
+                return true;
             };
             let fields = entry.as_ref().and_then(messages::replay_fields);
             let (kind, recipient, reply_to, subject, body, lease_id, fencing) = match fields {
@@ -6343,10 +6362,12 @@ fn start_hydration(
                         file_id,
                         &nonce,
                     );
-                    // A rename, so it needs no place in the file queue.
+                    // A rename, so it needs no place in the file queue. If the
+                    // rename fails, unlink synchronously so a later hydration on
+                    // the same deterministic cache path cannot race an async removal.
                     let quarantined = RealFs.quarantine(&path, &destination).is_ok();
                     if !quarantined {
-                        files.remove(&path);
+                        let _ = std::fs::remove_file(&path);
                     }
                     let cache_path = quarantined.then(|| destination.to_string_lossy().to_string());
                     let _ = attachments::mark_corrupt(
@@ -6650,8 +6671,8 @@ fn changes_the_server(kind: &DeferredKind) -> bool {
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }
         | DeferredKind::Logout { .. }
-        | DeferredKind::Rename
-        | DeferredKind::Assign
+        | DeferredKind::Rename { .. }
+        | DeferredKind::Assign { .. }
         | DeferredKind::DeviceLabel { .. }
         | DeferredKind::Publish { .. }
         | DeferredKind::Claim { .. }
@@ -8642,6 +8663,7 @@ fn dispatch_async(
                     // the service thread.
                     return Err(ClientError::CredentialStoreUnavailable.to_error_body());
                 }
+                let purge_channels = collect_purge_checks(journal, Some(&profile_id))?;
                 let new_profile = profiles::NewProfile {
                     profile_id: &profile_id,
                     name: &name,
@@ -8696,7 +8718,7 @@ fn dispatch_async(
                 // uncertain rows after expiring overdue consented work. A
                 // tombstone probe precedes every replay (F-042, S7-R8).
                 let _ = messages::expire_queued(journal.connection());
-                mark_purge_checks(journal, sync_runtime)?;
+                apply_purge_checks(&purge_channels, sync_runtime);
                 sync_runtime.reconcile_due.insert(row.profile_id.clone());
                 sync_runtime.upload_retry_at.clear();
                 *sync_runtime
@@ -12637,7 +12659,7 @@ fn history_apply_command(
 /// part of the way counts what it did remove.
 fn finish_local_trim(
     journal: &Journal,
-    files: &FilePool,
+    _files: &FilePool,
     trim_id: &str,
     rows: &crate::retention::LocalTrimRows,
 ) -> Result<Value, ErrorBody> {
@@ -12662,9 +12684,10 @@ fn finish_local_trim(
         None => record("rows_done", None),
         Some(_) => Ok(()),
     };
-    // No row names these files any more, so nothing would find them later.
+    // No row names these files any more, so unlink them synchronously to avoid
+    // an async removal racing a later re-hydration at the same cache path.
     for path in &rows.cache_files {
-        files.remove(path);
+        let _ = std::fs::remove_file(path);
     }
     recorded?;
     match &rows.stopped {
@@ -12721,7 +12744,11 @@ fn history_policy_command(
         if !matches!(scope, "local" | "server") {
             return Err(invalid_request());
         }
-        let requested_action = value.get("action").and_then(Value::as_str);
+        let requested_action = match value.get("action") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(_) => return Err(invalid_request()),
+        };
         if let Some(action) = requested_action
             && !matches!(action, "grant" | "update" | "revoke")
         {
@@ -12736,7 +12763,11 @@ fn history_policy_command(
         {
             return Err(invalid_request());
         }
-        let profile = value.get("profile").and_then(Value::as_str);
+        let profile = match value.get("profile") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(_) => return Err(invalid_request()),
+        };
         if scope == "server" && profile.is_none() {
             return Err(invalid_request());
         }
@@ -12755,25 +12786,29 @@ fn history_policy_command(
             {
                 return Err(error);
             }
+            let optional_u64 = |key: &str| -> Result<Option<u64>, ErrorBody> {
+                match value.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(raw) => raw.as_u64().map(Some).ok_or_else(invalid_request),
+                }
+            };
+            let optional_i64 = |key: &str| -> Result<Option<i64>, ErrorBody> {
+                match value.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(raw) => raw.as_i64().map(Some).ok_or_else(invalid_request),
+                }
+            };
             let current = local_policy_values(journal.connection(), &resolved.channel_id)?;
-            let older_than = value
-                .get("older_than_seconds")
-                .and_then(Value::as_u64)
+            let older_than = optional_u64("older_than_seconds")?
                 .or(current.map(|row| row.0))
                 .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_OLDER_THAN_SECONDS);
-            let interval = value
-                .get("interval_seconds")
-                .and_then(Value::as_u64)
+            let interval = optional_u64("interval_seconds")?
                 .or(current.map(|row| row.1))
                 .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_INTERVAL_SECONDS);
-            let threads = value
-                .get("max_batch_threads")
-                .and_then(Value::as_i64)
+            let threads = optional_i64("max_batch_threads")?
                 .or(current.map(|row| row.2))
                 .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_MAX_BATCH_THREADS);
-            let bytes = value
-                .get("max_batch_bytes")
-                .and_then(Value::as_i64)
+            let bytes = optional_i64("max_batch_bytes")?
                 .or(current.map(|row| row.3))
                 .unwrap_or(crate::retention::LOCAL_POLICY_DEFAULT_MAX_BATCH_BYTES);
             // `off` maps to disabled; the interval stays the previous value so a
@@ -15993,7 +16028,9 @@ fn agent_rename_command(
             .ok_or_else(ErrorBody::profile_offline)?;
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
-            kind: DeferredKind::Rename,
+            kind: DeferredKind::Rename {
+                operation_id: operation_id.to_owned(),
+            },
             replies: vec![PendingReply {
                 profile_id: row.profile_id.clone(),
                 receiver,
@@ -16057,7 +16094,9 @@ fn agent_assign_command(
             .ok_or_else(ErrorBody::profile_offline)?;
         Ok(DeferredRemote {
             request_id: request_id.to_owned(),
-            kind: DeferredKind::Assign,
+            kind: DeferredKind::Assign {
+                operation_id: operation_id.to_owned(),
+            },
             replies: vec![PendingReply {
                 profile_id: row.profile_id.clone(),
                 receiver,
@@ -16161,6 +16200,9 @@ fn background_reconcile(
         return None;
     }
     let replay = replay_requests(journal, &row.profile_id).ok()?;
+    if replay.is_empty() {
+        return None;
+    }
     let known = bindings::remote_ids(journal.connection(), &row.profile_id).ok()?;
     let receiver = workers.submit(
         &row.profile_id,
@@ -16219,6 +16261,9 @@ fn apply_worker_status(
     last_sync: Option<&str>,
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
+    if matches!(status, WorkerStatus::Unchanged) {
+        return Ok(());
+    }
     let Some(row) =
         profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
     else {
@@ -16272,6 +16317,7 @@ fn apply_worker_status(
             Ok(())
         }
         WorkerStatus::Locked => mark_profile_locked(journal, profiles, profile_id),
+        WorkerStatus::Unchanged => Ok(()),
     }
 }
 
@@ -16616,7 +16662,7 @@ fn resolve_deferred(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16661,7 +16707,7 @@ fn resolve_deferred(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
                 ),
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16785,7 +16831,7 @@ fn resolve_deferred(
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::Rename => {
+        DeferredKind::Rename { operation_id } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -16803,11 +16849,14 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     failure(request_id, change_failure_body(&worker_failure))
                 }
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
-        DeferredKind::Assign => {
+        DeferredKind::Assign { operation_id } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if let Err(error) = apply_worker_status_guarded(
                 journal,
@@ -16825,7 +16874,10 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     failure(request_id, change_failure_body(&worker_failure))
                 }
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(
+                    request_id,
+                    ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                ),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -16855,7 +16907,7 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     failure(request_id, change_failure_body(&worker_failure))
                 }
-                WorkerOutcome::Panicked => failure(request_id, ErrorBody::reauth_required()),
+                WorkerOutcome::Panicked => failure(request_id, ErrorBody::uncertain_outcome()),
                 _ => failure(request_id, invalid_remote_response()),
             }
         }
@@ -17051,7 +17103,10 @@ fn resolve_deferred(
                         Some("uncertain_outcome"),
                     );
                     sync_runtime.reconcile_due.insert(profile_id.clone());
-                    failure(request_id, ErrorBody::uncertain_outcome())
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
                 }
                 WorkerOutcome::Failed(passing)
                     if allow_queue
@@ -17126,7 +17181,10 @@ fn resolve_deferred(
                         Some("uncertain_outcome"),
                     );
                     sync_runtime.reconcile_due.insert(profile_id.clone());
-                    failure(request_id, ErrorBody::uncertain_outcome())
+                    failure(
+                        request_id,
+                        ErrorBody::uncertain_outcome().with_operation_id(operation_id),
+                    )
                 }
                 _ => failure(request_id, invalid_remote_response()),
             }
@@ -17986,6 +18044,7 @@ fn resolve_deferred(
                     ) {
                         return failure(request_id, error);
                     }
+                    stop_departed_channel(journal, sync_runtime, &channel_id, wake);
                     match snapshot::leave_local(journal.connection(), &channel_id) {
                         Ok(local) => {
                             if let Some(object) = body.as_object_mut() {
@@ -18616,20 +18675,20 @@ fn resolve_deferred(
                         ) {
                             return failure(request_id, error);
                         }
+                        let member = messages::has_another_agent(
+                            journal.connection(),
+                            &channel_id,
+                            &agent_id,
+                        )
+                        .unwrap_or(false);
+                        if !member {
+                            stop_departed_channel(journal, sync_runtime, &channel_id, wake);
+                        }
                         match snapshot::leave_local(journal.connection(), &channel_id) {
                             Ok(local) => {
-                                // Another agent of this person may still be there.
-                                let member = messages::has_another_agent(
-                                    journal.connection(),
-                                    &channel_id,
-                                    &agent_id,
-                                );
                                 if let Some(object) = body.as_object_mut() {
                                     object.insert("local".into(), local);
-                                    object.insert(
-                                        "still_member".into(),
-                                        json!(member.unwrap_or(false)),
-                                    );
+                                    object.insert("still_member".into(), json!(member));
                                 }
                             }
                             Err(error) => return failure(request_id, error),
@@ -18986,11 +19045,15 @@ fn resolve_deferred(
                     // one more page from the advanced cursor.
                     // So does a reconnect, which may have missed hints.
                     let hinted = sync_runtime.take_hint(&channel_id).is_some();
-                    if sync_runtime.take_ready(&channel_id) || hinted {
+                    let ready = sync_runtime.take_ready(&channel_id);
+                    if ready {
+                        // A reconnect arrived while this fetch was in flight:
+                        // ask again at once without waiting on the old backoff.
                         sync_runtime.continue_with(&channel_id);
-                    }
-                    if failed {
+                    } else if failed {
                         sync_runtime.retry_fetch(&channel_id);
+                    } else if hinted {
+                        sync_runtime.continue_with(&channel_id);
                     }
                     // A successful fetch without a socket is the polling
                     // fallback in action.
@@ -19029,6 +19092,8 @@ fn resolve_deferred(
 fn operation_of(kind: &DeferredKind) -> Option<&str> {
     match kind {
         DeferredKind::Publish { operation_id, .. }
+        | DeferredKind::Rename { operation_id }
+        | DeferredKind::Assign { operation_id }
         | DeferredKind::Claim { operation_id, .. }
         | DeferredKind::RenewLease { operation_id, .. }
         | DeferredKind::ReleaseLease { operation_id, .. }
@@ -19049,8 +19114,6 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }
         | DeferredKind::Logout { .. }
-        | DeferredKind::Rename
-        | DeferredKind::Assign
         | DeferredKind::DeviceLabel { .. }
         | DeferredKind::QueueReconcile { .. }
         // These change nothing.
@@ -19253,6 +19316,7 @@ fn reopen_profile(
     else {
         return Ok(());
     };
+    let purge_channels = collect_purge_checks(journal, Some(profile_id))?;
     let connection = journal.connection();
     profiles::set_observed(
         connection,
@@ -19274,7 +19338,7 @@ fn reopen_profile(
     sync_runtime.clear_stream_paused(profile_id);
     workers.ensure(WorkerIdentity::from_row(&row), None);
     let _ = messages::expire_queued(journal.connection());
-    mark_purge_checks(journal, sync_runtime)?;
+    apply_purge_checks(&purge_channels, sync_runtime);
     sync_runtime.reconcile_due.insert(profile_id.to_owned());
     sync_runtime.upload_retry_at.clear();
     Ok(())
@@ -19383,11 +19447,17 @@ fn set_profile_connected(
         .map(|entry| entry.status != profiles::CONNECTED)
         .unwrap_or(false);
     let now = last_sync.map(str::to_owned).unwrap_or_else(now_text);
-    if reconnected {
+    let purge_channels = if reconnected {
+        // Read purge/retirement targets before mutating profile status so a
+        // transient journal error never drops reconnect queue reconciliation.
+        let channels = collect_purge_checks(journal, Some(profile_id))?;
         // First, so that all of it is done again after an error.
         profiles::reopen_profile_channels(journal.connection(), profile_id, SystemTime::now())
             .map_err(profile_error_body)?;
-    }
+        Some(channels)
+    } else {
+        None
+    };
     profiles::set_observed(
         journal.connection(),
         profile_id,
@@ -19402,12 +19472,12 @@ fn set_profile_connected(
         entry.last_error = None;
         entry.last_sync = Some(now);
     }
-    if reconnected {
+    if let Some(channels) = purge_channels {
         // Reconcile queued and uncertain rows on reconnect, after expiring
         // consented rows whose deadline passed while the profile was away. A
         // tombstone probe precedes every replay (F-042, S7-R8).
         let _ = messages::expire_queued(journal.connection());
-        mark_purge_checks(journal, sync_runtime)?;
+        apply_purge_checks(&channels, sync_runtime);
         sync_runtime.reconcile_due.insert(profile_id.to_owned());
         sync_runtime.upload_retry_at.clear();
     }
@@ -21393,19 +21463,86 @@ fn prepare_queue_entries(
     (prepared, again)
 }
 
+/// Collect every channel that owes a purge tombstone probe and retirement
+/// check before mutating runtime or profile state. When `include_profile` is
+/// set, running channels of that profile are included even before its
+/// `desired_state` transitions to `signed_in`.
+fn collect_purge_checks(
+    journal: &Journal,
+    include_profile: Option<&str>,
+) -> Result<Vec<String>, ErrorBody> {
+    let mut channels = Vec::new();
+    for target in sync::running_targets(journal.connection())? {
+        channels.push(target.channel_id);
+    }
+    if let Some(profile_id) = include_profile {
+        let mut statement = journal
+            .connection()
+            .prepare(
+                "SELECT channel_id FROM channels
+                 WHERE profile_id = ?1 AND desired_state = 'running'
+                   AND remote_channel_id IS NOT NULL AND detached_at IS NULL",
+            )
+            .map_err(|_| bindings::journal_error())?;
+        let rows = statement
+            .query_map(rusqlite::params![profile_id], |row| row.get::<_, String>(0))
+            .map_err(|_| bindings::journal_error())?;
+        for row in rows {
+            channels.push(row.map_err(|_| bindings::journal_error())?);
+        }
+    }
+    for channel_id in messages::channels_with_pending(journal.connection())? {
+        channels.push(channel_id);
+    }
+    Ok(channels)
+}
+
+fn apply_purge_checks(channels: &[String], sync_runtime: &mut SyncRuntime) {
+    for channel_id in channels {
+        sync_runtime.require_purge_check(channel_id);
+        sync_runtime.require_retirement_check(channel_id);
+    }
+}
+
 /// Mark every running channel and every channel with pending rows as owing a
 /// purge tombstone probe. Called at start, reconnect and re-login (S7-R8). The
 /// same channels owe the retirement feed before replay (F-047).
 fn mark_purge_checks(journal: &Journal, sync_runtime: &mut SyncRuntime) -> Result<(), ErrorBody> {
-    for target in sync::running_targets(journal.connection())? {
-        sync_runtime.require_purge_check(&target.channel_id);
-        sync_runtime.require_retirement_check(&target.channel_id);
-    }
-    for channel_id in messages::channels_with_pending(journal.connection())? {
-        sync_runtime.require_purge_check(&channel_id);
-        sync_runtime.require_retirement_check(&channel_id);
-    }
+    let channels = collect_purge_checks(journal, None)?;
+    apply_purge_checks(&channels, sync_runtime);
     Ok(())
+}
+
+/// Stop syncing, cancel pending wakes/launchers, and clear `remote_self`
+/// memberships after the account has no remaining agents in `channel_id`.
+fn stop_departed_channel(
+    journal: &Journal,
+    sync_runtime: &mut SyncRuntime,
+    channel_id: &str,
+    wake: Option<&crate::wake::WakeSupervisor>,
+) {
+    let bindings = crate::wake::bindings_of_channel(journal.connection(), channel_id);
+    let _ = crate::wake::cancel_channel(
+        journal.connection(),
+        channel_id,
+        crate::wake::CLASS_MEMBERSHIP_REVOKED,
+    );
+    if let Some(supervisor) = wake {
+        supervisor.cancel(&bindings);
+    }
+    let _ = journal.connection().execute(
+        "UPDATE memberships SET origin = 'remote_peer'
+         WHERE channel_id = ?1 AND origin = 'remote_self'",
+        rusqlite::params![channel_id],
+    );
+    let _ = journal.connection().execute(
+        "UPDATE channels
+         SET desired_state = 'stopped',
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE channel_id = ?1",
+        rusqlite::params![channel_id],
+    );
+    sync_runtime.mark_purge_held(channel_id);
 }
 
 /// Submit one purge tombstone probe per due channel. A probe is single-flight
@@ -21520,7 +21657,7 @@ fn background_retirement_checks(
         if !sync_runtime.purge_checked(&channel_id) {
             continue;
         }
-        let target = match sync::target(journal.connection(), &channel_id) {
+        let target = match sync::follow_up_target(journal.connection(), &channel_id) {
             Ok(Some(target)) => target,
             Ok(None) => {
                 // Not a running remote target: nothing can replay or ingest from
@@ -32956,10 +33093,21 @@ mod tests {
             first: true,
         });
         assert_eq!(change, Some(json!({"may_have_happened": true})));
-        assert!(changes_the_server(&DeferredKind::Rename));
-        assert!(changes_the_server(&DeferredKind::Assign));
+        assert!(changes_the_server(&DeferredKind::Rename {
+            operation_id: String::new(),
+        }));
+        assert!(changes_the_server(&DeferredKind::Assign {
+            operation_id: String::new(),
+        }));
         // Nothing can look these up after the connection broke either.
-        for kind in [DeferredKind::Rename, DeferredKind::Assign] {
+        for kind in [
+            DeferredKind::Rename {
+                operation_id: String::new(),
+            },
+            DeferredKind::Assign {
+                operation_id: String::new(),
+            },
+        ] {
             let answer = Harness::new().finish(
                 kind,
                 "nobody",
@@ -37101,5 +37249,375 @@ mod tests {
             !removed.lock().unwrap().contains(&final_path),
             "FilePool::remove must not be queued asynchronously for final_path"
         );
+    }
+
+    #[test]
+    fn set_profile_connected_keeps_offline_status_when_purge_check_read_fails() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+            .unwrap()
+            .unwrap();
+        harness.runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id,
+            name: row.name,
+            origin: row.origin,
+            organisation_id: row.organisation_id,
+            organisation_name: row.organisation_name,
+            subject: row.subject,
+            account_id: row.account_id,
+            device_id: row.device_id,
+            credential_ref: row.credential_ref,
+            status: profiles::OFFLINE.to_owned(),
+            last_sync: None,
+            last_error: None,
+        });
+        assert_eq!(
+            harness.runtime.by_id(&profile_id).unwrap().status,
+            profiles::OFFLINE
+        );
+        harness
+            .journal
+            .connection()
+            .execute_batch("DROP TABLE outbox;")
+            .unwrap();
+        let err = set_profile_connected(
+            &mut harness.journal,
+            &mut harness.runtime,
+            &mut harness.sync_runtime,
+            &profile_id,
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            harness.runtime.by_id(&profile_id).unwrap().status,
+            profiles::OFFLINE,
+            "failed purge-check read must not advance profile to connected"
+        );
+    }
+
+    #[test]
+    fn history_policy_command_rejects_malformed_and_negative_parameters() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let profile: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT name FROM profiles LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let channel: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT name FROM channels LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let valid = harness.dispatch(&json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": Uuid::new_v4().to_string(),
+            "command": "history_policy",
+            "profile": profile,
+            "channel": channel,
+            "scope": "local",
+            "enabled": true,
+        }));
+        assert_eq!(valid.error, None, "valid local policy must succeed");
+        for bad in [
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "profile": profile,
+                "channel": channel,
+                "scope": "local",
+                "enabled": true,
+                "older_than_seconds": -5
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "profile": profile,
+                "channel": channel,
+                "scope": "local",
+                "enabled": true,
+                "interval_seconds": "90d"
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "profile": profile,
+                "channel": channel,
+                "scope": "local",
+                "enabled": true,
+                "action": 42
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "profile": 123,
+                "channel": channel,
+                "scope": "local",
+                "enabled": true
+            }),
+            json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "history_policy",
+                "profile": profile,
+                "channel": channel,
+                "scope": "local",
+                "enabled": true,
+                "max_batch_threads": "10"
+            }),
+        ] {
+            let reply = harness.dispatch(&bad);
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code),
+                Some("invalid_request"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_retirement_checks_drains_stopped_mid_snapshot_channel() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let device_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT device_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        // Page 1 of snapshot stopped desired_state while leaving cursor state='snapshot'.
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
+                 WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO sync_cursors
+                 (channel_id, device_id, last_seq, snapshot_head, snapshot_generation,
+                  state, updated_at)
+                 VALUES (?1, ?2, 3, 10, 2, 'snapshot', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id, &device_id],
+            )
+            .unwrap();
+        harness.sync_runtime.mark_purge_checked(&channel_id);
+        harness.sync_runtime.require_retirement_check(&channel_id);
+        let room = Room::left(&[]);
+        let jobs = background_retirement_checks(
+            &harness.journal,
+            &harness.runtime,
+            &mut harness.workers,
+            &mut harness.sync_runtime,
+            room,
+        );
+        assert_eq!(
+            jobs.len(),
+            1,
+            "stopped mid-snapshot channel must still fetch its retirement feed"
+        );
+    }
+
+    #[test]
+    fn account_leave_stops_channel_clears_remote_self_and_cancels_wakes() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let reply = harness.finish(
+            DeferredKind::AccountLeave {
+                profile: "ops".into(),
+                profile_id: profile_id.clone(),
+                channel_id: channel_id.clone(),
+                channel: "remote".into(),
+                operation_id: "00000000-0000-4000-8000-0000000000ee".into(),
+            },
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::AccountLeft(json!({"left": true})),
+                status: WorkerStatus::Connected,
+                last_sync: None,
+            },
+            None,
+        );
+        assert!(reply.error.is_none(), "{reply:?}");
+        let desired: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT desired_state FROM channels WHERE channel_id = ?1",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        let self_count: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM memberships WHERE channel_id = ?1 AND origin = 'remote_self'",
+                rusqlite::params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(self_count, 0);
+        assert!(harness.sync_runtime.purge_held(&channel_id));
+    }
+
+    #[test]
+    fn failed_sync_fetch_with_hint_keeps_exponential_backoff() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, _) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        harness
+            .sync_runtime
+            .note_hint(&profile_id, &channel_id, 5, 1);
+        let _ = harness.finish(
+            DeferredKind::Sync {
+                channel_id: channel_id.clone(),
+                device_id: "00000000-0000-4000-8000-0000000000d1".into(),
+                epoch: 0,
+            },
+            &profile_id,
+            WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                status: WorkerStatus::Offline {
+                    error: "remote_unavailable".into(),
+                },
+                last_sync: None,
+            },
+            None,
+        );
+        assert!(
+            !harness.sync_runtime.retry_ready(&channel_id),
+            "failing sync fetch with concurrent hint must keep retry backoff"
+        );
+    }
+
+    #[test]
+    fn pending_upload_poll_backs_off_on_journal_error_instead_of_spinning() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let (channel_id, agent_id) = harness.remote_agent();
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut upload = PendingUpload {
+            profile_id,
+            channel_id: channel_id.clone(),
+            remote_channel_id: channel_id,
+            agent_id,
+            operation_id: "00000000-0000-4000-8000-000000000091".into(),
+            message_id: "00000000-0000-4000-8000-000000000092".into(),
+            generation: 1,
+            entries: Vec::new(),
+            current: 0,
+            phase: UploadPhase::Reserve,
+            receiver: None,
+            chunk_receiver: None,
+            next_attempt: Instant::now() - Duration::from_secs(1),
+            attempts: 0,
+            publish_resets: 0,
+            sign_in_lost: None,
+            end: UploadEnd::Settled,
+        };
+        harness
+            .journal
+            .connection()
+            .execute_batch("DROP TABLE outbox;")
+            .unwrap();
+        let lifecycle = Lifecycle::load(harness.spool_dir.state_dir()).unwrap();
+        let done = upload.poll(
+            &mut harness.journal,
+            &harness.runtime,
+            &mut harness.workers,
+            &harness.sync_runtime,
+            &lifecycle,
+            &harness.files,
+            &harness.spool_dir,
+        );
+        assert!(done, "journal error must end poll with Waiting backoff");
+        assert!(matches!(upload.end, UploadEnd::Waiting));
+    }
+
+    #[test]
+    fn remaining_mutating_deferred_arms_return_uncertain_outcome_on_worker_panic() {
+        let mut harness = Harness::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _ = harness.remote_capability(workspace.path());
+        let profile_id: String = harness
+            .journal
+            .connection()
+            .query_row("SELECT profile_id FROM profiles LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let op = "00000000-0000-4000-8000-0000000000ab".to_owned();
+        for kind in [
+            DeferredKind::Rename {
+                operation_id: op.clone(),
+            },
+            DeferredKind::Assign {
+                operation_id: op.clone(),
+            },
+        ] {
+            let reply = harness.finish(
+                kind,
+                &profile_id,
+                WorkerReport {
+                    outcome: WorkerOutcome::Panicked,
+                    status: WorkerStatus::ReauthRequired {
+                        error: "worker_panic".into(),
+                    },
+                    last_sync: None,
+                },
+                None,
+            );
+            let error = reply.error.expect("error");
+            assert_eq!(error.code, "uncertain_outcome");
+            assert_eq!(error.operation_id.as_deref(), Some(op.as_str()));
+        }
     }
 }

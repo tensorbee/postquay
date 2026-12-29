@@ -892,9 +892,16 @@ impl WorkerFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerStatus {
     Connected,
-    Offline { error: String },
-    ReauthRequired { error: String },
+    Offline {
+        error: String,
+    },
+    ReauthRequired {
+        error: String,
+    },
     Locked,
+    /// The worker job made no remote call (e.g. an empty incremental reconcile),
+    /// so the profile's observed state and last_sync must not change.
+    Unchanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1886,10 +1893,10 @@ fn run_job(
             &replay,
             &known_remote_ids,
         ) {
-            Ok(outcome) => WorkerReport {
+            Ok((outcome, status)) => WorkerReport {
                 outcome: WorkerOutcome::Reconciled(outcome),
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
+                last_sync: matches!(status, WorkerStatus::Connected).then(now_text),
+                status,
             },
             Err(failure) => WorkerReport::failed(failure),
         },
@@ -3238,6 +3245,22 @@ fn join(
     })
 }
 
+fn merge_reconcile_status(current: Option<WorkerStatus>, next: WorkerStatus) -> WorkerStatus {
+    fn rank(status: &WorkerStatus) -> u8 {
+        match status {
+            WorkerStatus::Unchanged => 0,
+            WorkerStatus::Connected => 1,
+            WorkerStatus::Offline { .. } => 2,
+            WorkerStatus::Locked => 3,
+            WorkerStatus::ReauthRequired { .. } => 4,
+        }
+    }
+    match current {
+        Some(existing) if rank(&existing) >= rank(&next) => existing,
+        _ => next,
+    }
+}
+
 fn reconcile(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -3246,14 +3269,19 @@ fn reconcile(
     full: bool,
     replay: &[ReplayRequest],
     known_remote_ids: &[String],
-) -> Result<ReconcileOutcome, WorkerFailure> {
+) -> Result<(ReconcileOutcome, WorkerStatus), WorkerFailure> {
     let mut replay_outcomes = Vec::new();
+    let mut status: Option<WorkerStatus> = None;
     for item in replay {
         let response = match call_with_token(cache, identity, store, remote, |token| {
             remote.create_channel(&identity.origin, token, &item.body)
         }) {
-            Ok(response) => response,
+            Ok(response) => {
+                status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
+                response
+            }
             Err(failure) => {
+                status = Some(merge_reconcile_status(status, status_for(&failure)));
                 // Keep the provisioning row for a later retry with the same
                 // operation ID; never delete it on a transport failure.
                 replay_outcomes.push(ReplayOutcome::Failed {
@@ -3285,10 +3313,13 @@ fn reconcile(
     }
 
     if !full {
-        return Ok(ReconcileOutcome {
-            replay: replay_outcomes,
-            channels: Vec::new(),
-        });
+        return Ok((
+            ReconcileOutcome {
+                replay: replay_outcomes,
+                channels: Vec::new(),
+            },
+            status.unwrap_or(WorkerStatus::Unchanged),
+        ));
     }
 
     let response = call_with_token(cache, identity, store, remote, |token| {
@@ -3297,6 +3328,7 @@ fn reconcile(
     if response.status != 200 {
         return Err(remote_failure(&response));
     }
+    status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
     let channels = response
         .body
         .get("channels")
@@ -3333,10 +3365,13 @@ fn reconcile(
             agents,
         });
     }
-    Ok(ReconcileOutcome {
-        replay: replay_outcomes,
-        channels: summaries,
-    })
+    Ok((
+        ReconcileOutcome {
+            replay: replay_outcomes,
+            channels: summaries,
+        },
+        status.unwrap_or(WorkerStatus::Connected),
+    ))
 }
 
 /// Fetch one channel roster as a bounded JSON body.
@@ -3447,6 +3482,40 @@ where
 /// Read the current revision (and lease or receipt) before one transition. The
 /// server remains the authority; the read only supplies the revision the
 /// caller must present.
+/// Run one session-bound remote call, evicting and renewing a cached session
+/// once if the server rejects it with `session_closed`.
+#[allow(clippy::too_many_arguments)]
+fn with_session_retry<T>(
+    cache: &mut TokenCache,
+    sessions: &mut SessionCache,
+    identity: &WorkerIdentity,
+    store: &dyn CredentialStore,
+    remote: &dyn RemoteApi,
+    channel_id: &str,
+    agent_id: &str,
+    mut run: impl FnMut(&mut TokenCache, &str) -> Result<T, WorkerFailure>,
+) -> Result<T, WorkerFailure> {
+    let session_id = ensure_session(
+        cache, sessions, identity, store, remote, channel_id, agent_id,
+    )?;
+    match run(cache, &session_id) {
+        Err(WorkerFailure::Remote(refusal)) if refusal == "session_closed" => {
+            let fresh = renew_session(
+                cache,
+                sessions,
+                identity,
+                store,
+                remote,
+                channel_id,
+                agent_id,
+                &session_id,
+            )?;
+            run(cache, &fresh)
+        }
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn coordination_transition(
     cache: &mut TokenCache,
@@ -3460,101 +3529,116 @@ fn coordination_transition(
     operation_id: &str,
     event_id: Option<&str>,
 ) -> Result<Value, WorkerFailure> {
-    let session_id = ensure_session(
-        cache, sessions, identity, store, remote, channel_id, agent_id,
-    )?;
-    let state = match (action, event_id) {
-        ("acknowledge", Some(event_id)) => remote_body(cache, identity, store, remote, |token| {
-            remote.coordination_read_for_event(&identity.origin, token, channel_id, event_id)
-        })?,
-        _ => coordination_read(cache, identity, store, remote, channel_id)?,
-    };
-    let revision = state
-        .pointer("/coordinator/revision")
-        .and_then(Value::as_i64)
-        .ok_or(WorkerFailure::InvalidResponse)?;
-    let body = match action {
-        "request" => serde_json::json!({
-            "operation_id": operation_id,
-            "session_id": session_id,
-            "revision": revision,
-        }),
-        "release" => {
-            let holder = state
-                .pointer("/coordinator/holder_agent_id")
-                .and_then(Value::as_str)
-                .filter(|holder| *holder == agent_id)
-                .ok_or_else(|| WorkerFailure::Remote("not_coordinator".into()))?;
-            // A holder has no lease after a grant by an administrator, or once
-            // its computer slept. The server gives one to its present session.
-            let taken_up;
-            let lease = match state.get("lease").filter(|lease| !lease.is_null()) {
-                Some(lease) => lease,
-                None => {
-                    let body = serde_json::json!({
-                        "operation_id": uuid::Uuid::new_v4().to_string(),
-                        "session_id": session_id,
-                        "holder_agent_id": holder,
-                        "revision": revision,
-                    });
-                    taken_up = remote_body(cache, identity, store, remote, |token| {
-                        remote.coordination_action(
+    with_session_retry(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        channel_id,
+        agent_id,
+        |cache, session_id| {
+            let state = match (action, event_id) {
+                ("acknowledge", Some(event_id)) => {
+                    remote_body(cache, identity, store, remote, |token| {
+                        remote.coordination_read_for_event(
                             &identity.origin,
                             token,
                             channel_id,
-                            "lease",
-                            &body,
+                            event_id,
                         )
-                    })?;
-                    &taken_up
+                    })?
                 }
+                _ => coordination_read(cache, identity, store, remote, channel_id)?,
             };
-            let lease_id = lease
-                .get("lease_id")
-                .and_then(Value::as_str)
-                .ok_or(WorkerFailure::InvalidResponse)?;
-            let fencing = lease
-                .get("fencing")
+            let revision = state
+                .pointer("/coordinator/revision")
                 .and_then(Value::as_i64)
                 .ok_or(WorkerFailure::InvalidResponse)?;
-            serde_json::json!({
-                "operation_id": operation_id,
-                "session_id": session_id,
-                "holder_agent_id": holder,
-                "revision": revision,
-                "lease_id": lease_id,
-                "fencing": fencing,
+            let body = match action {
+                "request" => serde_json::json!({
+                    "operation_id": operation_id,
+                    "session_id": session_id,
+                    "revision": revision,
+                }),
+                "release" => {
+                    let holder = state
+                        .pointer("/coordinator/holder_agent_id")
+                        .and_then(Value::as_str)
+                        .filter(|holder| *holder == agent_id)
+                        .ok_or_else(|| WorkerFailure::Remote("not_coordinator".into()))?;
+                    // A holder has no lease after a grant by an administrator, or once
+                    // its computer slept. The server gives one to its present session.
+                    let taken_up;
+                    let lease = match state.get("lease").filter(|lease| !lease.is_null()) {
+                        Some(lease) => lease,
+                        None => {
+                            let body = serde_json::json!({
+                                "operation_id": uuid::Uuid::new_v4().to_string(),
+                                "session_id": session_id,
+                                "holder_agent_id": holder,
+                                "revision": revision,
+                            });
+                            taken_up = remote_body(cache, identity, store, remote, |token| {
+                                remote.coordination_action(
+                                    &identity.origin,
+                                    token,
+                                    channel_id,
+                                    "lease",
+                                    &body,
+                                )
+                            })?;
+                            &taken_up
+                        }
+                    };
+                    let lease_id = lease
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .ok_or(WorkerFailure::InvalidResponse)?;
+                    let fencing = lease
+                        .get("fencing")
+                        .and_then(Value::as_i64)
+                        .ok_or(WorkerFailure::InvalidResponse)?;
+                    serde_json::json!({
+                        "operation_id": operation_id,
+                        "session_id": session_id,
+                        "holder_agent_id": holder,
+                        "revision": revision,
+                        "lease_id": lease_id,
+                        "fencing": fencing,
+                    })
+                }
+                "acknowledge" => {
+                    let event_id = event_id.ok_or(WorkerFailure::InvalidResponse)?;
+                    let receipts = state
+                        .get("receipts")
+                        .and_then(Value::as_array)
+                        .ok_or(WorkerFailure::InvalidResponse)?;
+                    let receipt = receipts
+                        .iter()
+                        .find(|receipt| {
+                            receipt.get("event_id").and_then(Value::as_str) == Some(event_id)
+                                && receipt_is_for(receipt, Some(agent_id))
+                        })
+                        .ok_or_else(|| WorkerFailure::Remote("not_found".into()))?;
+                    let revision = receipt
+                        .get("revision")
+                        .and_then(Value::as_i64)
+                        .ok_or(WorkerFailure::InvalidResponse)?;
+                    serde_json::json!({
+                        "operation_id": operation_id,
+                        "event_id": event_id,
+                        "revision": revision,
+                        "session_id": session_id,
+                    })
+                }
+                _ => return Err(WorkerFailure::InvalidResponse),
+            };
+            mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+                remote.coordination_action(&identity.origin, token, channel_id, action, &body)
             })
-        }
-        "acknowledge" => {
-            let event_id = event_id.ok_or(WorkerFailure::InvalidResponse)?;
-            let receipts = state
-                .get("receipts")
-                .and_then(Value::as_array)
-                .ok_or(WorkerFailure::InvalidResponse)?;
-            let receipt = receipts
-                .iter()
-                .find(|receipt| {
-                    receipt.get("event_id").and_then(Value::as_str) == Some(event_id)
-                        && receipt_is_for(receipt, Some(agent_id))
-                })
-                .ok_or_else(|| WorkerFailure::Remote("not_found".into()))?;
-            let revision = receipt
-                .get("revision")
-                .and_then(Value::as_i64)
-                .ok_or(WorkerFailure::InvalidResponse)?;
-            serde_json::json!({
-                "operation_id": operation_id,
-                "event_id": event_id,
-                "revision": revision,
-                "session_id": session_id,
-            })
-        }
-        _ => return Err(WorkerFailure::InvalidResponse),
-    };
-    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
-        remote.coordination_action(&identity.origin, token, channel_id, action, &body)
-    })
+        },
+    )
 }
 
 /// Whether a notice was sent to this agent. The server lists the notices of
@@ -3583,23 +3667,31 @@ fn coordination_grant(
     target_agent_id: &str,
     operation_id: &str,
 ) -> Result<Value, WorkerFailure> {
-    let session_id = ensure_session(
-        cache, sessions, identity, store, remote, channel_id, agent_id,
-    )?;
-    let state = coordination_read(cache, identity, store, remote, channel_id)?;
-    let revision = state
-        .pointer("/coordinator/revision")
-        .and_then(Value::as_i64)
-        .ok_or(WorkerFailure::InvalidResponse)?;
-    let body = serde_json::json!({
-        "operation_id": operation_id,
-        "session_id": session_id,
-        "target_agent_id": target_agent_id,
-        "revision": revision,
-    });
-    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
-        remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
-    })
+    with_session_retry(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        channel_id,
+        agent_id,
+        |cache, session_id| {
+            let state = coordination_read(cache, identity, store, remote, channel_id)?;
+            let revision = state
+                .pointer("/coordinator/revision")
+                .and_then(Value::as_i64)
+                .ok_or(WorkerFailure::InvalidResponse)?;
+            let body = serde_json::json!({
+                "operation_id": operation_id,
+                "session_id": session_id,
+                "target_agent_id": target_agent_id,
+                "revision": revision,
+            });
+            mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+                remote.coordination_action(&identity.origin, token, channel_id, "grant", &body)
+            })
+        },
+    )
 }
 
 /// One expiring transfer preview. The worker injects the session ID it just
@@ -3613,18 +3705,30 @@ fn transition_preview(
     remote: &dyn RemoteApi,
     channel_id: &str,
     agent_id: &str,
-    mut body: Value,
+    body: Value,
 ) -> Result<Value, WorkerFailure> {
     // An override is the act of an administrator, not of an agent.
-    if body["action"] != "override" {
-        let session_id = ensure_session(
-            cache, sessions, identity, store, remote, channel_id, agent_id,
-        )?;
-        body["session_id"] = serde_json::json!(session_id);
+    if body["action"] == "override" {
+        return remote_body(cache, identity, store, remote, |token| {
+            remote.transition_preview(&identity.origin, token, channel_id, &body)
+        });
     }
-    remote_body(cache, identity, store, remote, |token| {
-        remote.transition_preview(&identity.origin, token, channel_id, &body)
-    })
+    with_session_retry(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        channel_id,
+        agent_id,
+        |cache, session_id| {
+            let mut request_body = body.clone();
+            request_body["session_id"] = serde_json::json!(session_id);
+            remote_body(cache, identity, store, remote, |token| {
+                remote.transition_preview(&identity.origin, token, channel_id, &request_body)
+            })
+        },
+    )
 }
 
 /// Apply one preview. The worker injects the session and the operation ID so a
@@ -3638,17 +3742,26 @@ fn transition_apply(
     remote: &dyn RemoteApi,
     channel_id: &str,
     agent_id: &str,
-    mut body: Value,
+    body: Value,
     operation_id: &str,
 ) -> Result<Value, WorkerFailure> {
-    let session_id = ensure_session(
-        cache, sessions, identity, store, remote, channel_id, agent_id,
-    )?;
-    body["session_id"] = serde_json::json!(session_id);
-    body["operation_id"] = serde_json::json!(operation_id);
-    mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
-        remote.transition_apply(&identity.origin, token, channel_id, &body)
-    })
+    with_session_retry(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        channel_id,
+        agent_id,
+        |cache, session_id| {
+            let mut request_body = body.clone();
+            request_body["session_id"] = serde_json::json!(session_id);
+            request_body["operation_id"] = serde_json::json!(operation_id);
+            mutation_with_recovery(cache, identity, store, remote, operation_id, |token| {
+                remote.transition_apply(&identity.origin, token, channel_id, &request_body)
+            })
+        },
+    )
 }
 
 /// Leave the caller's whole account from one channel (F-039). The body carries
@@ -4703,36 +4816,45 @@ fn claim_lease(
     operation_id: &str,
     generation: i64,
 ) -> Result<GrantedLease, WorkerFailure> {
-    let session_id = ensure_session(
-        cache, sessions, identity, store, remote, channel_id, agent_id,
-    )?;
-    let body = serde_json::json!({
-        "operation_id": operation_id,
-        "session_id": session_id,
-        "generation": generation,
-    });
-    let response = call_with_token(cache, identity, store, remote, |token| {
-        remote.claim_message(&identity.origin, token, channel_id, message_id, &body)
-    })?;
-    match response.status {
-        200 | 201 => Ok(GrantedLease {
-            lease_id: body_string(&response.body, "lease_id")?,
-            fencing: body_i64(&response.body, "fencing").ok_or(WorkerFailure::InvalidResponse)?,
-            expires_at: body_string(&response.body, "expires_at")?,
-            session_id,
-            replayed: response
-                .body
-                .get("replayed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            existing: response
-                .body
-                .get("existing")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }),
-        _ => Err(remote_failure(&response)),
-    }
+    with_session_retry(
+        cache,
+        sessions,
+        identity,
+        store,
+        remote,
+        channel_id,
+        agent_id,
+        |cache, session_id| {
+            let body = serde_json::json!({
+                "operation_id": operation_id,
+                "session_id": session_id,
+                "generation": generation,
+            });
+            let response = call_with_token(cache, identity, store, remote, |token| {
+                remote.claim_message(&identity.origin, token, channel_id, message_id, &body)
+            })?;
+            match response.status {
+                200 | 201 => Ok(GrantedLease {
+                    lease_id: body_string(&response.body, "lease_id")?,
+                    fencing: body_i64(&response.body, "fencing")
+                        .ok_or(WorkerFailure::InvalidResponse)?,
+                    expires_at: body_string(&response.body, "expires_at")?,
+                    session_id: session_id.to_owned(),
+                    replayed: response
+                        .body
+                        .get("replayed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    existing: response
+                        .body
+                        .get("existing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }),
+                _ => Err(remote_failure(&response)),
+            }
+        },
+    )
 }
 
 /// The server has the message, and refused the answer for what it is.
@@ -4775,10 +4897,11 @@ pub(crate) fn archived_refusal(failure: &WorkerFailure) -> bool {
 
 fn status_rank(status: &WorkerStatus) -> u8 {
     match status {
-        WorkerStatus::Connected => 0,
-        WorkerStatus::Offline { .. } => 1,
-        WorkerStatus::ReauthRequired { .. } => 2,
-        WorkerStatus::Locked => 3,
+        WorkerStatus::Unchanged => 0,
+        WorkerStatus::Connected => 1,
+        WorkerStatus::Offline { .. } => 2,
+        WorkerStatus::ReauthRequired { .. } => 3,
+        WorkerStatus::Locked => 4,
     }
 }
 
@@ -4942,7 +5065,9 @@ fn queue_pass(
             outcomes.push(QueueOutcome::Retry { operation_id });
             continue;
         }
-        if let Some((reason, archived)) = blocked.reason(&channel_id, &entry.agent_id) {
+        if let Some((reason, archived)) = blocked.reason(&channel_id, &entry.agent_id)
+            && (entry.allow_queue || matches!(reason, "grant_revoked" | "membership_revoked"))
+        {
             outcomes.push(if entry.allow_queue {
                 QueueOutcome::Held {
                     operation_id,
@@ -7369,6 +7494,7 @@ mod tests {
             let store = crate::client::credential::MemoryStore::new();
             reconcile(&mut cache, &identity(), &store, &remote, true, &[], &[])
                 .expect("the list was read")
+                .0
                 .channels
         };
         assert!(find(unavailable).is_empty());
@@ -9317,5 +9443,359 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
         assert!(!temp.exists());
         assert!(!quarantine.exists());
+    }
+
+    #[test]
+    fn empty_incremental_reconcile_leaves_status_unchanged_and_replay_failure_propagates() {
+        struct FailingCreate;
+        impl RemoteApi for FailingCreate {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+        }
+        let identity = identity();
+        let (mut cache, _) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        // Empty incremental reconcile makes no remote call and must not mark Connected.
+        let (outcome, status) = reconcile(
+            &mut cache,
+            &identity,
+            &store,
+            &FailingCreate,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(outcome.replay.is_empty());
+        assert_eq!(status, WorkerStatus::Unchanged);
+        // Failed replay must propagate Offline instead of falsely reporting Connected.
+        let replay = vec![ReplayRequest {
+            channel_id: "c1".into(),
+            body: serde_json::json!({"name": "pilot"}),
+        }];
+        let (_, status) = reconcile(
+            &mut cache,
+            &identity,
+            &store,
+            &FailingCreate,
+            false,
+            &replay,
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(status, WorkerStatus::Offline { .. }), "{status:?}");
+    }
+
+    #[test]
+    fn claim_lease_renews_cached_session_on_session_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ClosedOnce {
+            sessions: AtomicUsize,
+            claims: AtomicUsize,
+        }
+        impl RemoteApi for ClosedOnce {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_session(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                let n = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({"session_id": format!("sess-{n}")}),
+                    retry_after: None,
+                })
+            }
+            fn claim_message(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                _channel_id: &str,
+                _message_id: &str,
+                body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                let n = self.claims.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert_eq!(body["session_id"], "sess-1");
+                    Ok(HttpResponse {
+                        status: 409,
+                        body: serde_json::json!({"error": {"code": "session_closed"}}),
+                        retry_after: None,
+                    })
+                } else {
+                    assert_eq!(body["session_id"], "sess-2");
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::json!({
+                            "lease_id": "l1",
+                            "fencing": 1,
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "replayed": false,
+                            "existing": false,
+                        }),
+                        retry_after: None,
+                    })
+                }
+            }
+        }
+        let identity = identity();
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let remote = ClosedOnce {
+            sessions: AtomicUsize::new(0),
+            claims: AtomicUsize::new(0),
+        };
+        let lease = claim_lease(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &remote,
+            "ch-1",
+            "ag-1",
+            "msg-1",
+            "op-1",
+            1,
+        )
+        .expect("renewed session must allow claim_lease to succeed");
+        assert_eq!(lease.session_id, "sess-2");
+        assert_eq!(remote.sessions.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn queue_pass_checks_receipt_for_uncertain_row_after_stale_generation_block() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct StaleThenReceipt {
+            fetches: AtomicUsize,
+        }
+        impl RemoteApi for StaleThenReceipt {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_session(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 201,
+                    body: serde_json::json!({"session_id": "s1"}),
+                    retry_after: None,
+                })
+            }
+            fn fetch_operation(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                operation_id: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                if operation_id == "op-queued" {
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: serde_json::json!({"error": {"code": "not_found"}}),
+                        retry_after: None,
+                    })
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::json!({
+                            "operation_id": operation_id,
+                            "message_id": "m-uncertain",
+                            "seq": 42,
+                        }),
+                        retry_after: None,
+                    })
+                }
+            }
+            fn publish_message(
+                &self,
+                _origin: &str,
+                _access_token: &str,
+                _channel_id: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: 409,
+                    body: serde_json::json!({"error": {"code": "stale_generation"}}),
+                    retry_after: None,
+                })
+            }
+        }
+        let identity = identity();
+        let (mut cache, mut sessions) = cached_state();
+        let store = crate::client::credential::MemoryStore::new();
+        let remote = StaleThenReceipt {
+            fetches: AtomicUsize::new(0),
+        };
+        let entries = vec![
+            QueueReconcileEntry {
+                channel_id: "ch-1".into(),
+                agent_id: "ag-1".into(),
+                operation_id: "op-queued".into(),
+                message_id: "m-queued".into(),
+                thread_id: "t-1".into(),
+                allow_queue: true,
+                replay: Some(PublishRequest {
+                    channel_id: "ch-1".into(),
+                    agent_id: "ag-1".into(),
+                    operation_id: "op-queued".into(),
+                    message_id: "m-queued".into(),
+                    generation: 1,
+                    kind: "status".into(),
+                    recipient: None,
+                    reply_to: None,
+                    subject: "working".into(),
+                    body: "synthetic".into(),
+                    attachments: Vec::new(),
+                    lease_id: None,
+                    fencing: None,
+                    evidence: Vec::new(),
+                }),
+            },
+            QueueReconcileEntry {
+                channel_id: "ch-1".into(),
+                agent_id: "ag-1".into(),
+                operation_id: "op-uncertain".into(),
+                message_id: "m-uncertain".into(),
+                thread_id: "t-2".into(),
+                allow_queue: false,
+                replay: None,
+            },
+        ];
+        let (outcomes, _) = queue_reconcile(
+            &mut cache,
+            &mut sessions,
+            &identity,
+            &store,
+            &remote,
+            &entries,
+        );
+        assert!(
+            matches!(outcomes[0], QueueOutcome::Held { .. }),
+            "{outcomes:?}"
+        );
+        assert!(
+            matches!(outcomes[1], QueueOutcome::Accepted { seq: 42, .. }),
+            "non-consented uncertain row must still settle via receipt lookup: {outcomes:?}"
+        );
+        assert_eq!(remote.fetches.load(Ordering::SeqCst), 2);
     }
 }

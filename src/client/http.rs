@@ -106,6 +106,17 @@ fn streaming_agent() -> ureq::Agent {
     })
 }
 
+/// Read timeout for `POST /v1/uploads/{upload_id}/complete`, matching the
+/// server's 600 s completion route budget for hashing/fsyncing up to 256 MiB.
+const COMPLETION_READ_TIMEOUT: Duration = Duration::from_secs(605);
+
+fn completion_agent() -> ureq::Agent {
+    static KEPT: KeptAgent = Mutex::new(None);
+    kept_agent(&KEPT, SystemTime::now(), || {
+        streaming_agent_with_idle(COMPLETION_READ_TIMEOUT)
+    })
+}
+
 fn streaming_agent_with_idle(idle: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(HTTP_TIMEOUT)
@@ -1725,10 +1736,10 @@ impl RemoteApi for UreqRemoteApi {
         upload_id: &str,
     ) -> Result<HttpResponse, ClientError> {
         // Verification and rename may hash a 256 MiB file on a slow disk; the
-        // server allows 600 s, so the client must not impose a 30 s overall
-        // deadline. The idle timeout still bounds a silent server.
+        // server allows 600 s, so the read timeout must cover that budget
+        // rather than aborting at 30 s and leaving a detached server task.
         bearer_post_with(
-            &streaming_agent(),
+            &completion_agent(),
             &format!("{origin}/v1/uploads/{upload_id}/complete"),
             access_token,
             &json!({}),
@@ -2158,5 +2169,13 @@ mod tests {
         let roster = UreqRemoteApi.channel_roster(&origin, "pqa_SYNTHETIC", "channel");
         assert!(roster.is_ok());
         handle.join().expect("stub thread");
+    }
+
+    #[test]
+    fn completion_read_timeout_covers_server_600s_budget() {
+        assert!(
+            COMPLETION_READ_TIMEOUT >= Duration::from_secs(600),
+            "complete_upload read timeout must cover the server's 600 s completion budget"
+        );
     }
 }

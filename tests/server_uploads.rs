@@ -1176,8 +1176,14 @@ fn a_150_mib_upload_resumes_over_a_broken_link_and_a_revoked_download_stops() {
     );
 
     // A fresh request after the revocation is refused.
-    let (status, _) = download(server.address, &admin_token, &channel_id, &message_id, 1);
-    assert!(status == 401 || status == 404, "status {status}");
+    let (status, body) = download(server.address, &admin_token, &channel_id, &message_id, 1);
+    assert_eq!(status, 401, "status {status}");
+    let parsed: Value = serde_json::from_slice(&body).expect("JSON refusal body");
+    assert_eq!(
+        parsed["error"]["code"].as_str(),
+        Some("device_revoked"),
+        "{parsed}"
+    );
 }
 
 #[test]

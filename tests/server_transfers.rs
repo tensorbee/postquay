@@ -9,7 +9,7 @@ mod support;
 
 use serde_json::{Value, json};
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use support::proxy::DroppingProxy;
 use support::server::{
@@ -749,11 +749,6 @@ fn assert_no_frame(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
     set_read_timeout(socket, Duration::from_secs(5));
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
 struct World {
     server: TestServer,
     admin_token: String,
@@ -1003,7 +998,7 @@ fn acceptance_lost_response_is_recovered_by_the_transfer_receipt() {
 
     // Drop the first commit response after the server committed, then recover
     // the durable result through the operation receipt (S6-R2).
-    let proxy = DroppingProxy::start(server.address, free_port());
+    let proxy = DroppingProxy::start(server.address, 0);
     proxy.drop_next_transition_response();
     let dropped = apply_dropped(proxy.address(), &world.member_token, channel_id, &body);
     assert!(
@@ -2790,7 +2785,7 @@ fn no_migration_and_no_checkpoint_table_are_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 18, "a new server migration must update this check");
+    assert_eq!(version, 19, "a new server migration must update this check");
     let checkpoint: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master

@@ -654,9 +654,12 @@ fn a_changed_or_used_preview_is_refused_and_writes_nothing() {
         &["history", "apply", "--preview", &preview_id, "--json"],
     );
     assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let refused = envelope(&output);
+    assert_eq!(refused["error"]["code"].as_str(), Some("stale_preview"));
     assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("stale_preview")
+        refused["error"]["details"]["reason"].as_str(),
+        Some("changed"),
+        "{refused}"
     );
     let connection = open(&database);
     let bodies: i64 = connection
@@ -667,12 +670,59 @@ fn a_changed_or_used_preview_is_refused_and_writes_nothing() {
         )
         .expect("bodies");
     assert_eq!(bodies, 3, "a refused apply writes nothing");
-    // A second apply of the same ticket is stale.
+    // Remove the barrier so eligibility matches again: the already-attempted
+    // preview ticket is still refused, and a succeeded preview cannot be reused.
+    connection
+        .execute(
+            "DELETE FROM claim_leases WHERE channel_id = ?1",
+            [CHANNEL_ID],
+        )
+        .expect("clear claim");
+    drop(connection);
     let output = run(
         &home,
         &["history", "apply", "--preview", &preview_id, "--json"],
     );
     assert_eq!(output.status.code(), Some(6), "{output:?}");
+    assert_eq!(
+        envelope(&output)["error"]["code"].as_str(),
+        Some("stale_preview")
+    );
+    // Now take a fresh preview, apply it successfully, and prove re-applying
+    // that succeeded preview ticket is also refused as stale_preview.
+    let fresh_raw = run(
+        &home,
+        &[
+            "history",
+            "preview",
+            "--channel",
+            "pilot",
+            "--scope",
+            "local",
+            "--before",
+            "2030-01-01T00:00:00Z",
+            "--json",
+        ],
+    );
+    assert!(fresh_raw.status.success(), "{fresh_raw:?}");
+    let fresh_id = envelope(&fresh_raw)["data"]["preview_id"]
+        .as_str()
+        .expect("fresh preview id")
+        .to_owned();
+    let applied = run(
+        &home,
+        &["history", "apply", "--preview", &fresh_id, "--json"],
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    let replayed = run(
+        &home,
+        &["history", "apply", "--preview", &fresh_id, "--json"],
+    );
+    assert_eq!(replayed.status.code(), Some(6), "{replayed:?}");
+    assert_eq!(
+        envelope(&replayed)["error"]["code"].as_str(),
+        Some("stale_preview")
+    );
     stop(&home, guard);
     let _ = fs::remove_dir_all(&home);
 }

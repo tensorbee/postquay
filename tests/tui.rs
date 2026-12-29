@@ -2078,7 +2078,11 @@ fn bind_form_stays_pinned_to_the_channel_id_across_a_rename() {
             )
             .unwrap();
     }
-    sleep(Duration::from_millis(2_600));
+    assert!(
+        view.wait_text("renamed", Duration::from_secs(30)),
+        "the renamed channel did not appear: {:?}",
+        view.text()
+    );
     view.send(b"\r");
     assert!(
         view.wait_text("Channel identity changed", Duration::from_secs(30)),

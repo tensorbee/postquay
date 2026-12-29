@@ -190,7 +190,8 @@ fn load_input(
         let mut statement = transaction
             .prepare(&format!(
                 "SELECT message_id, thread_id, parent_id, sender_agent_id,
-                        kind, requires_response, created_at
+                        kind, requires_response, created_at,
+                        CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END
                  FROM messages
                  WHERE channel_id = ?1 AND {threads_wanted}
                  ORDER BY thread_id, message_id"
@@ -206,6 +207,7 @@ fn load_input(
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             })
             .map_err(|_| AuthError::Internal)?;
@@ -218,6 +220,7 @@ fn load_input(
                 kind,
                 requires_response,
                 created_at,
+                status_blocked,
             ) = row.map_err(|_| AuthError::Internal)?;
             // A message row without a published event has no committed
             // sequence and no confirmed commit time; it keeps its thread
@@ -239,6 +242,7 @@ fn load_input(
                     parent_id,
                     sender_agent_id,
                     kind,
+                    status_blocked: status_blocked != 0,
                     requires_response: requires_response != 0,
                     created_at,
                     seq,

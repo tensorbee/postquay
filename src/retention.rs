@@ -88,6 +88,7 @@ pub struct RetentionMessage {
     pub parent_id: Option<String>,
     pub seq: i64,
     pub kind: String,
+    pub status_blocked: bool,
     pub requires_response: bool,
     pub sender_agent_id: String,
     pub account_id: String,
@@ -190,7 +191,11 @@ fn thread_message(message: &RetentionMessage) -> ThreadMessage {
         sender_agent_id: message.sender_agent_id.clone(),
         recipient_agent_id: None,
         kind: message.kind.clone(),
-        subject: String::new(),
+        subject: if message.status_blocked {
+            crate::threads::STATUS_BLOCKED.to_owned()
+        } else {
+            String::new()
+        },
         account_id: message.account_id.clone(),
         visible: true,
     }
@@ -270,7 +275,7 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
         } else if thread.messages.iter().any(|message| {
             !message.time_confirmed
                 || message.seq > input.high_water_seq
-                || message.created_at.as_str() >= input.cutoff.as_str()
+                || is_at_or_after_cutoff(&message.created_at, &input.cutoff)
         }) {
             Some("recent_activity")
         } else if !standalone_informational(thread) {
@@ -331,6 +336,41 @@ pub fn evaluate(input: &RetentionInput) -> RetentionResult {
         cutoff: input.cutoff.clone(),
         high_water_seq: input.high_water_seq,
     }
+}
+
+/// Parse a UTC RFC3339 timestamp with optional fractional seconds into
+/// `(whole_seconds, nanoseconds)`. Returns `None` for malformed values.
+fn parse_utc_nanos(text: &str) -> Option<(i64, u32)> {
+    let body = text.strip_suffix('Z')?;
+    let (whole, nanos) = match body.split_once('.') {
+        Some((prefix, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let mut scaled = 0u32;
+            for (index, byte) in frac.bytes().take(9).enumerate() {
+                let digit = u32::from(byte - b'0');
+                let scale = 10u32.pow(8 - index as u32);
+                scaled += digit * scale;
+            }
+            (prefix, scaled)
+        }
+        None => (body, 0),
+    };
+    let seconds = crate::server::sessions::parse_rfc3339_seconds(&format!("{whole}Z"))?;
+    Some((seconds, nanos))
+}
+
+/// True when `created_at` is at or after `cutoff` (or cannot be parsed, failing
+/// conservatively so unparseable timestamps are never deleted).
+fn is_at_or_after_cutoff(created_at: &str, cutoff: &str) -> bool {
+    let Some(created) = parse_utc_nanos(created_at) else {
+        return true;
+    };
+    let Some(limit) = parse_utc_nanos(cutoff) else {
+        return true;
+    };
+    created >= limit
 }
 
 /// Normalize an explicit `--before` UTC instant to the server's stored form
@@ -574,7 +614,8 @@ fn local_preview_inner(
         let mut statement = transaction
             .prepare(
                 "SELECT message_id, thread_id, parent_id, sender_agent_id,
-                        kind, requires_response, created_at, actor_account_id
+                        kind, requires_response, created_at, actor_account_id,
+                        CASE WHEN kind = 'status' AND subject = 'blocked' THEN 1 ELSE 0 END
                  FROM messages
                  WHERE channel_id = ?1 AND evicted_at IS NULL
                  ORDER BY thread_id, message_id",
@@ -591,6 +632,7 @@ fn local_preview_inner(
                     row.get::<_, i64>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .map_err(|_| journal_error())?;
@@ -604,6 +646,7 @@ fn local_preview_inner(
                 requires_response,
                 row_created_at,
                 account_id,
+                status_blocked,
             ) = row.map_err(|_| journal_error())?;
             // A remote channel's eligibility time is the ingested event's
             // server time; a local-only channel's event time is its own commit
@@ -625,6 +668,7 @@ fn local_preview_inner(
                     parent_id,
                     sender_agent_id,
                     kind,
+                    status_blocked: status_blocked != 0,
                     requires_response: requires_response != 0,
                     created_at,
                     seq,
@@ -1804,6 +1848,7 @@ mod tests {
             parent_id: (id != thread).then(|| thread.to_owned()),
             seq,
             kind: kind.to_owned(),
+            status_blocked: false,
             requires_response,
             sender_agent_id: "agent-a".to_owned(),
             account_id: "account-a".to_owned(),
@@ -3444,5 +3489,93 @@ mod tests {
         assert_eq!(preview.counts.messages, 0);
         assert_eq!(preview.counts.attachments, 1);
         assert_eq!(preview.counts.bytes, 128);
+    }
+
+    #[test]
+    fn blocked_status_threads_are_excluded_as_blocked_and_fractional_cutoffs_are_strict() {
+        let (mut journal, ch, agent_id) = remote_journal();
+        let connection = journal.connection_mut();
+        let root_blocked = "00000000-0000-4000-8000-0000000000b1";
+        let status_blocked = "00000000-0000-4000-8000-0000000000b2";
+        let frac_after = "00000000-0000-4000-8000-0000000000b3";
+        let frac_before = "00000000-0000-4000-8000-0000000000b4";
+        let rows = [
+            (
+                1i64,
+                root_blocked,
+                root_blocked,
+                None,
+                "question",
+                1,
+                "help",
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                2i64,
+                status_blocked,
+                root_blocked,
+                Some(root_blocked),
+                "status",
+                0,
+                "blocked",
+                "2026-01-01T00:00:01Z",
+            ),
+            (
+                3i64,
+                frac_after,
+                frac_after,
+                None,
+                "status",
+                0,
+                "working",
+                "2026-06-01T00:00:00.500Z",
+            ),
+            (
+                4i64,
+                frac_before,
+                frac_before,
+                None,
+                "status",
+                0,
+                "working",
+                "2026-05-31T23:59:59.999Z",
+            ),
+        ];
+        for (seq, mid, tid, parent, kind, req, subj, ts) in rows {
+            connection
+                .execute(
+                    "INSERT INTO events
+                     (channel_id, sequence, event_id, kind, actor_agent_id, generation,
+                      created_at, payload)
+                     VALUES (?1, ?2, ?3, 'message_published', ?4, 1, ?5, ?6)",
+                    params![
+                        &ch,
+                        seq,
+                        uuid::Uuid::new_v4().to_string(),
+                        &agent_id,
+                        ts,
+                        serde_json::json!({"message_id": mid}).to_string()
+                    ],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                      kind, requires_response, subject, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'synthetic', ?9)",
+                    params![&ch, mid, tid, parent, &agent_id, kind, req, subj, ts],
+                )
+                .unwrap();
+        }
+        let preview = local_preview(connection, &ch, "2026-06-01T00:00:00Z", false).unwrap();
+        assert_eq!(preview.eligible_threads, vec![frac_before]);
+        let reasons: BTreeMap<&str, i64> = preview.reasons.into_iter().collect();
+        assert_eq!(reasons.get("blocked").copied(), Some(1), "{reasons:?}");
+        assert_eq!(
+            reasons.get("recent_activity").copied(),
+            Some(1),
+            "fractional-second message after whole-second cutoff must be excluded: {reasons:?}"
+        );
     }
 }

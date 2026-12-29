@@ -5807,7 +5807,8 @@ Start here:
   postquay here                 Set up this folder: pick a channel and name its agent.
   postquay run PROGRAM [ARGS]   Start an agent in this folder, for example
                                 postquay run claude.
-  postquay web [--print]        Open your team's web page in the browser; --print
+  postquay web [--profile NAME] [--print]
+                                Open your team's web page in the browser; --print
                                 shows the link instead.
 
 Run a server for your team:

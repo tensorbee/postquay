@@ -155,9 +155,19 @@ pub fn validate_origin(origin: &str) -> Result<String, ClientError> {
 /// Whether an address is a web page that a server may name. It can have another
 /// name there than the one this computer connected to.
 pub fn is_web_page(address: &str) -> bool {
-    Url::parse(address)
-        .is_ok_and(|url| validate_origin(&url.origin().ascii_serialization()).is_ok())
-        && !address.chars().any(char::is_control)
+    if address.is_empty()
+        || address != address.trim()
+        || address
+            .chars()
+            .any(|ch| ch.is_whitespace() || crate::tui::controls_the_screen(ch))
+    {
+        return false;
+    }
+    Url::parse(address).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && validate_origin(&url.origin().ascii_serialization()).is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -173,6 +183,12 @@ fn only_a_web_page_is_opened() {
         "file:///System/Applications/Calculator.app",
         "smb://host/share",
         "http://chat.example.test/join/abc",
+        "https://user:pass@chat.example.test/join/abc",
+        "https://user@chat.example.test/join/abc",
+        " https://chat.example.test/join/abc",
+        "https://chat.example.test/join/abc ",
+        "https://chat.example.test/join/a bc",
+        "https://chat.example.test/join/\u{202E}abc",
         "--help",
         "https://chat.example.test/\u{1b}[2J",
         "",

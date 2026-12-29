@@ -535,6 +535,11 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         "the updater must be killed after the staged write"
     );
     let pending_value = read_json(&pending);
+    let post_kill_phase = pending_value["phase"].as_str().expect("post-kill phase");
+    assert!(
+        matches!(post_kill_phase, "staged" | "verified" | "snapshot_taken"),
+        "child must be killed before replacement so staged recovery runs: {pending_value}"
+    );
     let staging = pending_value["staging"].as_str().expect("staging name");
     assert!(
         install_root(&home).join("updates").join(staging).is_dir(),
@@ -548,9 +553,10 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         Some("current"),
         "the resumed update must already be committed: {value}"
     );
+    let recovered_note = value["data"]["recovered"].as_str().expect("recovered note");
     assert!(
-        value["data"]["recovered"].is_string(),
-        "the recovered update must report the interrupted phase: {value}"
+        recovered_note.contains("resumed an interrupted update to 0.1.2"),
+        "expected staged resume branch, got: {recovered_note}"
     );
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),
@@ -586,6 +592,14 @@ fn verified_update_preserves_queue_and_stopped_channels_and_rolls_back() {
         observed_phase.as_deref(),
         Some("replaced"),
         "the updater must be killed after the replaced write"
+    );
+    let post_kill_replaced = read_json(&pending);
+    assert!(
+        matches!(
+            post_kill_replaced["phase"].as_str(),
+            Some("replaced" | "service_started" | "health_checked")
+        ),
+        "child must be killed before commit so service start runs replaced recovery: {post_kill_replaced}"
     );
     assert_eq!(
         fs::read_link(install_root(&home).join("current")).expect("current link"),

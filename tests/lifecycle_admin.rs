@@ -351,7 +351,45 @@ mod acceptance {
         let workspace = private_tempdir();
         let binding = bind(&state, workspace.path(), "remote", "infra");
 
-        // Preview returns the server phrase and the content-free local block.
+        // Appoint a coordinator before archiving so restore proves it stays cleared,
+        // then stop the channel again so archive/restore exercise a stopped channel.
+        ok(&state, &["channel", "start", "remote", "--profile", "eng"]);
+        wait_until(Duration::from_secs(20), "the started channel", || {
+            let (desired, observed, _) = channel_state(&state, "remote");
+            desired == "running" && observed != "stopped"
+        });
+        let requested = session_run_stdin(
+            &state,
+            workspace.path(),
+            &binding,
+            &["agent", "transition", "request", "--json"],
+            &[],
+        );
+        assert!(
+            requested.status.success(),
+            "appoint coordinator failed: {requested:?}"
+        );
+        {
+            let connection =
+                rusqlite::Connection::open(server.database()).expect("server database");
+            let holder: Option<String> = connection
+                .query_row(
+                    "SELECT holder_agent_id FROM channel_coordinators WHERE channel_id = ?1",
+                    rusqlite::params![&remote_channel_id],
+                    |row| row.get(0),
+                )
+                .expect("coordinator row");
+            assert!(
+                holder.is_some(),
+                "coordinator must be appointed before archive to test restore clearing"
+            );
+        }
+        ok(&state, &["channel", "stop", "remote", "--profile", "eng"]);
+        wait_until(Duration::from_secs(10), "the stopped channel", || {
+            let (desired, observed, _) = channel_state(&state, "remote");
+            desired == "stopped" && observed == "stopped"
+        });
+
         let preview = ok(
             &state,
             &[

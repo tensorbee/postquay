@@ -565,7 +565,7 @@ pub(super) fn web(options: WebOptions) -> ExitCode {
         Err(code) => return code,
     };
     if options.print || client::open_browser(&url).is_err() {
-        println!("{url}");
+        println!("{}", super::shown(&url));
     } else {
         println!("Opened the web app in your browser.");
     }

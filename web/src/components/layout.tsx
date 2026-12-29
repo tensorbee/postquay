@@ -58,10 +58,16 @@ export function Frame({
   banner?: ReactNode
   children: ReactNode
 }) {
-  // Every page is read from its beginning.
+  // Every page is read from its beginning, on wide viewports (inside main)
+  // and on narrow viewports (< 768px) where the window itself scrolls.
   const main = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     if (main.current) main.current.scrollTop = 0
+    if (typeof window !== 'undefined') {
+      document.documentElement.scrollTop = 0
+      document.body.scrollTop = 0
+      window.scrollTo?.(0, 0)
+    }
   }, [path])
   return (
     <div className="flex min-h-dvh flex-col md:h-dvh md:flex-row">

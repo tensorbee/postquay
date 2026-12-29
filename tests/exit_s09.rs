@@ -29,7 +29,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -199,11 +198,6 @@ fn wait_message(home: &Path, message_id: &str) {
     });
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
-}
-
 fn raw_ipc(home: &Path, value: Value) -> Value {
     let mut stream = UnixStream::connect(home.join("service.sock")).expect("daemon socket");
     stream
@@ -347,11 +341,10 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
              [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -724,11 +717,19 @@ mod acceptance {
         }
         start_keyring();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+        {
+            let db = rusqlite::Connection::open(server.database()).expect("server db");
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&origin],
+            )
+            .expect("public_origin");
+        }
 
         // The requester signs in and creates the one test channel. It starts
         // the channel after the second member joins so its local generation

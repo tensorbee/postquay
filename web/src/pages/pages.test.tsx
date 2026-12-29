@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import axe from 'axe-core'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { Frame } from '@/components/layout'
 import type { Me, ServerState } from '@/lib/api'
 import { App } from '../main'
 import { Approve } from './approve'
@@ -64,6 +65,7 @@ beforeEach(() => {
   sent.length = 0
   answers = {}
   history.replaceState(null, '', '/')
+  vi.stubGlobal('scrollTo', vi.fn())
   vi.stubGlobal('EventSource', Feed)
   vi.stubGlobal(
     'fetch',
@@ -81,6 +83,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   history.replaceState(null, '', '/')
 })
@@ -1062,6 +1065,16 @@ test('disabled people are not offered join or reset links and concurrent disable
         workload: false,
       },
       {
+        account_id: 'a-off-new',
+        handle: 'lee',
+        name: 'Lee',
+        role: 'member',
+        state: 'disabled',
+        has_computer: false,
+        can_sign_in: false,
+        workload: false,
+      },
+      {
         account_id: 'a-on',
         handle: 'sam',
         name: 'Sam',
@@ -1081,6 +1094,12 @@ test('disabled people are not offered join or reset links and concurrent disable
   expect(screen.queryByRole('menuitem', { name: 'Make a new join link' })).toBeNull()
   expect(screen.queryByRole('menuitem', { name: 'Reset sign-in' })).toBeNull()
   fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+  // Lee has neither computer nor sign-in so an active account would get "Make a new join link".
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Change Lee' }), { key: 'Enter' })
+  await screen.findByRole('menuitem', { name: 'Turn on' })
+  expect(screen.queryByRole('menuitem', { name: 'Make a new join link' })).toBeNull()
+  expect(screen.queryByRole('menuitem', { name: 'Reset sign-in' })).toBeNull()
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
   fireEvent.keyDown(screen.getByRole('button', { name: 'Change Sam' }), { key: 'Enter' })
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Reset sign-in' }))
   await screen.findByText(/Sam is turned off\. Turn them on before making a link\./)
@@ -1093,4 +1112,44 @@ test('settings password dialog warns on an unencrypted connection', async () => 
   render(<Settings me={me} state={state} onChanged={async () => {}} />)
   press('Change password')
   await screen.findByText(/This address is not encrypted/)
+})
+
+test('computers create key names a disabled workload and resets selection on reopen', async () => {
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['GET /people'] = () => ({
+    people: [
+      { account_id: 'w-ci', name: 'CI runner', state: 'active', workload: true },
+    ],
+  })
+  answers['POST /keys'] = () => new Refusal(403, 'account_disabled')
+  render(<Computers me={{ ...me, admin: true }} />)
+  await screen.findByText('Script keys')
+  press('Create key')
+  fireEvent.change(screen.getByLabelText('What is it for?'), { target: { value: 'nightly' } })
+  fireEvent.change(screen.getByLabelText('Acts as'), { target: { value: 'w-ci' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Create key' }))
+  await screen.findByText(/CI runner is turned off\. Turn them on before making a key\./)
+  // Closing and reopening resets Acts as back to me.account_id.
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  press('Create key')
+  expect((screen.getByLabelText('Acts as') as HTMLSelectElement).value).toBe(me.account_id)
+})
+
+test('frame resets both main and window scroll positions on route change', () => {
+  const scrollTo = vi.fn()
+  vi.stubGlobal('scrollTo', scrollTo)
+  const { rerender } = render(
+    <Frame me={me} path="/people">
+      <div>People</div>
+    </Frame>,
+  )
+  expect(scrollTo).toHaveBeenCalledWith(0, 0)
+  scrollTo.mockClear()
+  rerender(
+    <Frame me={me} path="/computers">
+      <div>Computers</div>
+    </Frame>,
+  )
+  expect(scrollTo).toHaveBeenCalledWith(0, 0)
 })

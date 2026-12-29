@@ -1888,13 +1888,20 @@ pub fn ingest_events_notifying(
             }
         }
     }
+    let cursor_state = if page.has_more { "catching_up" } else { "idle" };
     transaction
         .execute(
             "UPDATE sync_cursors
              SET last_seq = ?3, snapshot_head = NULL, snapshot_generation = NULL,
-                 state = 'idle', last_error = NULL, updated_at = ?4
+                 state = ?4, last_error = NULL, updated_at = ?5
              WHERE channel_id = ?1 AND device_id = ?2",
-            params![channel_id, device_id, page.next_after_seq, now_text()],
+            params![
+                channel_id,
+                device_id,
+                page.next_after_seq,
+                cursor_state,
+                now_text()
+            ],
         )
         .map_err(|_| journal_error())?;
     // Lifecycle events apply in sequence order: the last one wins. A page that
@@ -2787,7 +2794,7 @@ pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTa
 
 /// One remote channel that may continue draining an active multi-page sync or
 /// snapshot rebuild even after page 1 raised the generation and stopped it.
-/// Manually stopped channels outside an active snapshot rebuild are excluded.
+/// Manually stopped idle channels outside an active drain are excluded.
 pub fn follow_up_target(
     connection: &Connection,
     channel_id: &str,
@@ -2799,15 +2806,15 @@ pub fn follow_up_target(
              SELECT 1 FROM sync_cursors sc
              WHERE sc.channel_id = c.channel_id
                AND sc.device_id = p.device_id
-               AND sc.state = 'snapshot'
+               AND sc.state IN ('snapshot', 'catching_up')
          ))
          AND c.detached_at IS NULL
          AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')",
     )
 }
 
-/// Remote channels whose cursor is mid-snapshot so a restart resumes draining
-/// even if page 1 already set `desired_state = 'stopped'`.
+/// Remote channels whose cursor is mid-snapshot or mid-catch-up so a restart
+/// resumes draining even if page 1 already set `desired_state = 'stopped'`.
 pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -2815,7 +2822,7 @@ pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<Strin
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              JOIN sync_cursors sc ON sc.channel_id = c.channel_id AND sc.device_id = p.device_id
-             WHERE sc.state = 'snapshot'
+             WHERE sc.state IN ('snapshot', 'catching_up')
                AND c.detached_at IS NULL
                AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')
                AND c.remote_channel_id IS NOT NULL
@@ -6048,5 +6055,104 @@ mod tests {
         assert!(!runtime.retry_at.contains_key("own"));
         assert!(!runtime.failed_fetches.contains_key("own"));
         assert!(runtime.retry_at.contains_key("asked"));
+    }
+
+    #[test]
+    fn multi_page_events_catch_up_continues_after_generation_increase_stops_page_1() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        let peer = Uuid::new_v4().to_string();
+        // Page 1 has generation = 2 and has_more = true while the archive event is on page 2.
+        let page1 = EventsPage {
+            generation: 2,
+            head_seq: 2,
+            visible_from_seq: 1,
+            events: vec![RemoteEvent {
+                seq: 1,
+                event_id: Uuid::new_v4().to_string(),
+                kind: "message_published".to_owned(),
+                payload: "{}".to_owned(),
+                created_at: "2026-01-01T00:00:01Z".to_owned(),
+                attribution: Attribution {
+                    account_id: Uuid::new_v4().to_string(),
+                    device_id: DEVICE.to_owned(),
+                    agent_id: peer.clone(),
+                    agent_name: "peer".to_owned(),
+                    username: "sam".to_owned(),
+                    hostname: "host".to_owned(),
+                    session_id: Uuid::new_v4().to_string(),
+                },
+                message: None,
+            }],
+            next_after_seq: 1,
+            has_more: true,
+            retention_revision: 0,
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page1).unwrap();
+        let cursor_state: String = journal
+            .connection()
+            .query_row(
+                "SELECT state FROM sync_cursors WHERE channel_id = ?1",
+                [&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor_state, "catching_up");
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some(),
+            "stopped channel mid-catch-up must remain eligible for page 2+"
+        );
+        assert_eq!(
+            snapshot_targets_in_progress(journal.connection()).unwrap(),
+            vec![channel_id.clone()]
+        );
+        // Page 2 delivers channel_archived with has_more = false -> cursor returns to idle.
+        let page2 = EventsPage {
+            generation: 2,
+            head_seq: 2,
+            visible_from_seq: 1,
+            events: vec![RemoteEvent {
+                seq: 2,
+                event_id: Uuid::new_v4().to_string(),
+                kind: "channel_archived".to_owned(),
+                payload: "{}".to_owned(),
+                created_at: "2026-01-01T00:00:02Z".to_owned(),
+                attribution: Attribution {
+                    account_id: Uuid::new_v4().to_string(),
+                    device_id: DEVICE.to_owned(),
+                    agent_id: peer,
+                    agent_name: "admin".to_owned(),
+                    username: "admin".to_owned(),
+                    hostname: "host".to_owned(),
+                    session_id: Uuid::new_v4().to_string(),
+                },
+                message: None,
+            }],
+            next_after_seq: 2,
+            has_more: false,
+            retention_revision: 0,
+        };
+        ingest_events(journal.connection_mut(), &channel_id, DEVICE, &page2).unwrap();
+        let (observed, cursor_after): (String, String) = journal
+            .connection()
+            .query_row(
+                "SELECT c.observed_state, sc.state
+                 FROM channels c JOIN sync_cursors sc ON sc.channel_id = c.channel_id
+                 WHERE c.channel_id = ?1",
+                [&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (observed.as_str(), cursor_after.as_str()),
+            ("archived", "idle")
+        );
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none()
+        );
     }
 }

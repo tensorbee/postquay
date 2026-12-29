@@ -1051,7 +1051,20 @@ fn tui_pty_accepts_keys_narrow_resize_no_color_and_detaches() {
     pty.send(b"n");
     // One word only: a redraw skips the unchanged blank between two words.
     pty.wait_for("submit");
+    // Wait for the TUI to consume Esc and redraw before resizing, otherwise
+    // an unread ESC byte in the PTY buffer collides with Viewport::Inline's
+    // `\x1b[6n` cursor-position query on resize.
+    let before_esc = pty.raw().len();
     pty.send(b"\x1b");
+    let esc_deadline = Instant::now() + Duration::from_secs(15);
+    while pty.raw().len() == before_esc {
+        assert!(
+            Instant::now() < esc_deadline,
+            "tui did not redraw after Esc:\n{}",
+            pty.raw()
+        );
+        sleep(Duration::from_millis(20));
+    }
 
     // Narrow resize: below 64x20 the view shows a resize hint.
     pty.resize(40, 12);

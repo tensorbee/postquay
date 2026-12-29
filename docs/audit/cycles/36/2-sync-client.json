@@ -1,0 +1,318 @@
+{
+  "summary": "Independent read-only audit of Postquay's remote sync client, profile workers, HTTP/WebSocket transports, credential store, snapshots, attachments, wake subsystem, and their integration in src/service.rs (commit 5603338). Verified Cycle 35 fixes in scope: SC35-001, LC35-02, LC35C-01, LC35D-01, LC35D-02, and LC35D-05 are sound; SC35-002 is incomplete in two ways (mid-snapshot retirement checks still require desired_state = 'running', and multi-page events catch-up suffers the same page-1 generation-bump stall). Also identified three additional defects: startup background_reconcile falsely marks offline/revoked profiles connected without contacting the server and swallows replay auth/transport failures; five session-bearing worker mutations fail on session_closed without renewing or evicting the cached SessionCache entry; and queue_pass strands non-consented uncertain rows behind a channel-wide stale_generation/channel_not_open block without scheduling another pass.",
+  "findings": [
+    {
+      "id": "SC36-001",
+      "title": "SC35-002 incomplete: background_retirement_checks uses sync::target instead of sync::follow_up_target, permanently stalling multi-page snapshot rebuilds if retention_revision advances after page 1 stops the channel",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:21523-21530 (background_retirement_checks), interacting with src/service.rs:20755-20763 (apply_snapshot_page), src/sync.rs:725-733 (SyncRuntime::retirement_page_discarded), and src/sync.rs:2784-2805 (sync::target vs sync::follow_up_target)",
+      "evidence": "SC35-002 updated follow_up_sync (src/service.rs:21223) and run_daemon (src/service.rs:481) to allow channels whose sync_cursors.state = 'snapshot' to keep draining after page 1 raised generation or observed phase = 'archived' and set channels.desired_state = 'stopped'. However, background_retirement_checks at src/service.rs:21523 still calls sync::target(journal.connection(), &channel_id), which requires c.desired_state = 'running' (src/sync.rs:2785). When sync::target returns Ok(None), lines 21525-21529 execute sync_runtime.mark_retirement_applied(&channel_id) and continue without fetching GET /v1/channels/{id}/retirements, without advancing channels.retirement_applied_revision, and without calling sync_runtime.continue_with(&channel_id).",
+      "reproduction": "1. Start a multi-page snapshot rebuild on a running remote channel whose local generation is 1 and local retirement_applied_revision is 0.\n2. Receive snapshot page 1 with has_more = true and generation = 2 (e.g. archived/restored while offline). ingest_snapshot sets channels.desired_state = 'stopped' and sync_cursors.state = 'snapshot'; apply_snapshot_page calls sync_runtime.continue_with.\n3. Before page 2 is fetched, a server history trim (e.g. an in-flight trim announcing retired items on an archived channel or a trim/policy run on an open restored channel) advances server retention_revision to 1 (or page 2 triggers apply_regression which resets retirement_applied_revision to 0 against a restored server with retention_revision >= 1).\n4. follow_up_sync fetches page 2 via sync::follow_up_target. apply_snapshot_page sees parsed.retention_revision (1) > local_retirement_applied_revision (0) and calls sync_runtime.retirement_page_discarded(channel_id), which calls stop_follow_up (removing channel_id from sync_runtime.more) and inserts channel_id into retirement_due.\n5. background_purge_checks succeeds via sync::purge_target (which ignores desired_state) and sets purge_checked.\n6. background_retirement_checks calls sync::target(conn, channel_id), which returns Ok(None) because desired_state = 'stopped'. It marks retirement_applied in memory without fetching the feed and without re-adding channel_id to sync_runtime.more.\n7. The snapshot rebuild stalls permanently at page 1. Even after daemon restart, snapshot_targets_in_progress retries page 2, apply_snapshot_page discards it again because retirement_applied_revision is still 0, and background_retirement_checks skips it again.",
+      "root_cause": "SC35-002 switched follow_up_sync from sync::target to sync::follow_up_target so mid-snapshot stopped channels can continue draining, but missed background_retirement_checks, which gates snapshot page ingestion whenever retention_revision increases.",
+      "impact": "A multi-page snapshot rebuild that encounters a higher retention_revision after page 1 stops the channel stalls permanently with sync_cursors.state = 'snapshot', even across daemon restarts. Messages on pages 2+ are never ingested, and retired messages are never cleared locally. For an archived channel, the operator cannot even work around it with channel start without triggering an immediate re-stop.",
+      "recommendation": "In src/service.rs:21523 (background_retirement_checks), call sync::follow_up_target(journal.connection(), &channel_id) instead of sync::target(journal.connection(), &channel_id). Once apply_retirements_page finishes the feed (!feed.has_more), it already advances retirement_applied_revision and calls sync_runtime.continue_with(channel_id), allowing follow_up_sync to resume page 2 cleanly.",
+      "tradeoffs": "Minimal; allows mid-snapshot channels to fetch the read-only retirement feed while still excluding manually stopped idle, detached, purged, and revoked channels.",
+      "verification": "Add a service unit test that ingests snapshot page 1 with generation = 2 and has_more = true (setting desired_state = 'stopped', sync_cursors.state = 'snapshot'), feeds page 2 with retention_revision = 1 to apply_snapshot_page, runs background_purge_checks and background_retirement_checks, and asserts that background_retirement_checks submits WorkerRequest::FetchRetirements instead of returning empty and marking retirement_applied.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC36-002",
+      "title": "SC35-002 parallel gap: multi-page events catch-up stops desired_state on page 1 when generation increased while leaving sync_cursors.state = 'idle', causing follow_up_sync to abandon page 2+ and miss channel_archived",
+      "category": "Messaging integrity and durability",
+      "location": "src/sync.rs:1892-1970 (ingest_events_notifying), src/sync.rs:2791-2828 (follow_up_target, snapshot_targets_in_progress), and src/service.rs:21223-21233 (follow_up_sync)",
+      "evidence": "The server's events_page (src/server/sync.rs:356) puts the channel's current channel.generation on every events page, including page 1 when the lifecycle event that raised generation (such as channel_archived) lies on page 2+. In src/sync.rs:1892-1899, ingest_events_notifying sets sync_cursors.state = 'idle' even when page.has_more is true. Then at src/sync.rs:1925-1963, if lifecycle.is_none() && page.has_more && page.generation > known_generation, it sets lifecycle = Some(\"raised\"), updates channels.desired_state = 'stopped' and observed_state = 'stopped', and raises channels.generation to page.generation. apply_events_page (src/service.rs:20612-20614) calls sync_runtime.continue_with(channel_id), but follow_up_sync calls sync::follow_up_target (src/sync.rs:2791-2805), which only matches desired_state = 'running' or sc.state = 'snapshot'. Because desired_state is now 'stopped' and sc.state is 'idle', follow_up_target returns Ok(None) and follow_up_sync drops the follow-up.",
+      "reproduction": "1. A running remote channel is synced to seq 0 at generation 1.\n2. While the client is offline, 120 messages (seqs 1..120) are published and then an administrator archives the channel (seq 121: channel_archived, raising channel.generation to 2).\n3. The client reconnects and fetches GET /v1/channels/{id}/events?after_seq=0.\n4. Server returns page 1: events 1..100 (no channel_archived event yet), generation = 2, head_seq = 121, has_more = true.\n5. ingest_events_notifying sees page.has_more && page.generation (2) > known_generation (1), sets desired_state = 'stopped', observed_state = 'stopped', generation = 2, and sync_cursors.state = 'idle', returning Advanced { has_more: true }.\n6. apply_events_page calls sync_runtime.continue_with(channel_id).\n7. Next daemon tick: follow_up_sync calls sync::follow_up_target(conn, channel_id). Because desired_state = 'stopped' and sync_cursors.state = 'idle', it returns Ok(None) and consumes more.\n8. Page 2 (seqs 101..121, containing messages 101..120 and the channel_archived event) is never fetched. The channel remains observed_state = 'stopped' instead of 'archived', and messages 101..120 are missing from the local journal.",
+      "root_cause": "ingest_events_notifying always writes sync_cursors.state = 'idle' even when page.has_more is true (despite schema_006.sql:30 already defining 'catching_up' in sync_cursors.state's CHECK constraint), and SC35-002's follow_up_target only exempted sc.state = 'snapshot' rather than active multi-page events catch-up.",
+      "impact": "When more than one page of events precedes an archive (or archive+restore) while offline, the client stops after page 1, permanently misses all messages on pages 2+ until a manual restart of the channel, and fails to observe channel_archived (displaying observed_state = 'stopped' instead of 'archived' in CLI/TUI).",
+      "recommendation": "In ingest_events_notifying (src/sync.rs:1892-1898), write state = 'catching_up' when page.has_more is true and 'idle' when !page.has_more. Update sync::follow_up_target (src/sync.rs:2798-2803) and sync::snapshot_targets_in_progress (src/sync.rs:2815, renamed or generalised to in-progress multi-page targets) to match sc.state IN ('snapshot', 'catching_up') (and ensure background_retirement_checks uses follow_up_target per SC36-001). Manually stopped channels with state = 'idle' remain excluded.",
+      "tradeoffs": "If an operator runs channel stop while a multi-page catch-up is mid-drain, it will finish draining the remaining read-only pages before returning to 'idle' (matching existing snapshot drain behaviour; alternatively channel_stop can reset catching_up to idle for explicit manual stops).",
+      "verification": "Add a sync + service unit test where ingest_events_notifying processes page 1 (seqs 1..100, generation = 2, has_more = true, no lifecycle event) followed by page 2 (seqs 101..101 with channel_archived, generation = 2, has_more = false), asserting that follow_up_target returns Some after page 1, page 2 is ingested to set observed_state = 'archived' and state = 'idle', and follow_up_target returns None once page 2 completes.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC36-003",
+      "title": "Startup background_reconcile falsely marks offline and revoked profiles connected with last_sync = now without contacting the server, and swallows replay auth/transport failures",
+      "category": "Reliability and recovery",
+      "location": "src/workers.rs:1876-1895 (run_job WorkerRequest::Reconcile), src/workers.rs:3241-3292 (reconcile), src/service.rs:444-470 (run_daemon), src/service.rs:16154-16183 (background_reconcile), and src/service.rs:19006-19019 (resolve_deferred ReconcileBackground)",
+      "evidence": "On daemon startup, ProfileRuntime::restore sets every signed-in profile to observed_state = 'offline' with last_sync = None. run_daemon (src/service.rs:444-470) then submits background_reconcile (WorkerRequest::Reconcile { full: false, replay, known_remote_ids }) with the comment 'Replaying a provisioning row or refreshing connection status never delays the ready line, and a worker panic or authentication failure pauses only its own profile.' However, in src/workers.rs:3241-3292, reconcile() iterates over replay and when !full immediately returns Ok(ReconcileOutcome { replay: replay_outcomes, channels: Vec::new() }): (1) when replay is empty (the common case), zero network calls and zero token refreshes occur; (2) when replay is non-empty and call_with_token returns Err(Unavailable | ReauthRequired | GrantRevoked | Locked), lines 3256-3264 swallow the error into ReplayOutcome::Failed and still return Ok. run_job (src/workers.rs:1889-1893) unconditionally maps Ok(outcome) to WorkerReport { status: WorkerStatus::Connected, last_sync: Some(now_text()) }. resolve_deferred (src/service.rs:19006-19019) then calls apply_worker_status_guarded with WorkerStatus::Connected, transitioning the profile to connected/online with a fabricated last_sync timestamp.",
+      "reproduction": "Mode A (empty replay): 1. Sign in a profile whose channels are stopped (or shut down the remote server / disconnect the network / revoke the device grant on the server while the daemon is stopped). 2. Restart the daemon. ProfileRuntime::restore records observed_state = 'offline', last_sync = None. 3. background_reconcile runs WorkerRequest::Reconcile { full: false, replay: [], .. }, makes zero HTTP requests, and returns WorkerStatus::Connected with last_sync = Some(now). 4. profile list and snapshot immediately report connection = 'online', observed_state = 'connected', and a fresh last_sync timestamp despite zero server contact.\nMode B (non-empty provisioning replay): 1. Leave a provisioning channel row in the journal, revoke the device grant on the server (or stop the server), and restart the daemon. 2. background_reconcile calls create_channel, which fails with WorkerFailure::GrantRevoked (or Unavailable / ReauthRequired / Locked). 3. reconcile() catches Err(failure) at src/workers.rs:3256, pushes ReplayOutcome::Failed, and returns Ok(ReconcileOutcome). 4. run_job reports WorkerStatus::Connected; apply_worker_status_guarded marks the profile connected/online instead of reauth_required/offline/locked, fails to pause profile channels, and fails to hold drafts on GrantRevoked.",
+      "root_cause": "workers::reconcile(..., full: false) neither verifies connectivity/credentials when replay is empty nor tracks/propagates WorkerFailure status from failed replay attempts (unlike queue_pass, which uses merge_status to compute the resulting WorkerStatus).",
+      "impact": "Operators and the TUI/CLI are shown a false 'online'/'connected' status and fabricated last_sync timestamp on every restart while offline or revoked. Worse, if a provisioning row exists when a device grant is revoked or credentials expire, the daemon fails to transition the profile to reauth_required, fails to pause its channels, and fails to hold queued drafts (leaving profiles.observed_state = 'connected' in SQLite while only setting in-memory last_error).",
+      "recommendation": "In src/workers.rs::reconcile: (1) track a merged WorkerStatus (using merge_status, matching queue_pass) across replay attempts and return (ReconcileOutcome, WorkerStatus) so run_job propagates the worst observed status (and omits last_sync when not Connected); (2) when !full && replay.is_empty(), either call acquire_token (so startup genuinely refreshes the token and detects offline/revoked/locked state before claiming Connected, matching the comment in run_daemon) or skip submitting background_reconcile when replay is empty and let the first real sync/stream/command establish Connected status.",
+      "tradeoffs": "Calling acquire_token on startup rotates the refresh secret once per daemon start even when no channels are running; skipping background_reconcile when replay is empty avoids extra startup traffic while keeping profiles honestly 'offline' until a stream, sync, or user command contacts the server.",
+      "verification": "Add two unit tests in src/workers.rs / src/service.rs: (1) running WorkerRequest::Reconcile { full: false, replay: [], .. } against an unreachable/revoked server must not yield WorkerStatus::Connected with last_sync = Some(...); (2) running WorkerRequest::Reconcile { full: false, replay: [one], .. } when create_channel fails with GrantRevoked or Unavailable must return WorkerStatus::ReauthRequired { error: 'device_revoked' } or WorkerStatus::Offline and pause/hold the profile accordingly.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC36-004",
+      "title": "claim_lease, coordination_transition, coordination_grant, transition_preview, and transition_apply do not renew or evict cached sessions on session_closed",
+      "category": "Reliability and recovery",
+      "location": "src/workers.rs:3463-3575 (coordination_transition), src/workers.rs:3586-3607 (coordination_grant), src/workers.rs:3620-3634 (transition_preview), src/workers.rs:3644-3656 (transition_apply), and src/workers.rs:4706-4745 (claim_lease)",
+      "evidence": "SessionCache caches each (channel_id, agent_id) server session_id and returns it without contacting the server while age < SESSION_RENEW_AFTER (20 s, src/workers.rs:34, 1129-1133, 3794-3797). publish_message (src/workers.rs:4038), reconcile_publish (src/workers.rs:4133), reserve_upload (src/workers.rs:4215), and queue_pass (src/workers.rs:5029) all handle WorkerFailure::Remote(\"session_closed\") by calling renew_session (which evicts the refused session_id from SessionCache and registers a fresh session) and retrying once. By contrast, claim_lease, coordination_transition, coordination_grant, transition_preview, and transition_apply all call ensure_session and submit the cached session_id, but none catches session_closed or evicts the dead entry from SessionCache.",
+      "reproduction": "1. A profile worker caches session S1 for (channel C, agent A) with last_seen = now (e.g. from a recent send or heartbeat).\n2. Within 20 seconds, S1 is closed on the server (e.g. server-side idle expiry after clock skew/sleep, session revocation, or concurrent replacement).\n3. An agent or operator invokes claim, coordination request/release/acknowledge/grant, or transition preview/apply.\n4. ensure_session sees existing.is_fresh(now) == true and returns S1 without heartbeating.\n5. The server rejects the request with 409 session_closed (src/server/claims.rs:424-430, src/server/coordination.rs:561-600).\n6. The worker returns Remote(\"session_closed\") without evicting S1. Every retry by the agent or operator for the remaining up to 20 seconds reuses S1 from SessionCache and fails identically with session_closed.",
+      "root_cause": "Session renewal on session_closed was implemented per call site (publish_message, reconcile_publish, reserve_upload, queue_pass) rather than via a shared helper for all ensure_session-based routes, omitting the five claims/coordination/transition operations.",
+      "impact": "Agents and operators experience avoidable 409 session_closed failures on claims, coordinator actions, and handover transitions, and immediate retries remain broken for up to 20 seconds until SESSION_RENEW_AFTER expires or another publish/heartbeat evicts the stale cache entry.",
+      "recommendation": "Extract a small helper (e.g. with_session_retry) or handle session_closed in claim_lease, coordination_transition, coordination_grant, transition_preview, and transition_apply: on WorkerFailure::Remote(\"session_closed\"), call renew_session(..., &session_id) once and retry the request with the same operation_id (keeping RenewLease, ReleaseLease, and RecordEffect unchanged since their session_id is pinned to an existing lease).",
+      "tradeoffs": "One extra create_session + retry round trip when a cached session is unexpectedly closed on the server; idempotency is preserved because operation_id is reused unchanged.",
+      "verification": "Add unit tests in src/workers.rs mirroring publish_session_closed_then_ok for claim_lease, coordination_transition (request/acknowledge/release), coordination_grant, transition_preview, and transition_apply: seed a fresh cached session, return 409 session_closed on the first call, and assert renew_session is called and the operation succeeds on retry.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "SC36-005",
+      "title": "queue_pass skips receipt lookup for non-consented uncertain rows after a channel-level stale_generation or channel_not_open refusal without scheduling another pass",
+      "category": "Messaging integrity and durability",
+      "location": "src/workers.rs:4945-4957 and 5120-5126 (queue_pass), interacting with src/service.rs:21712-21720 (background_queue_reconcile) and src/service.rs:21800-21833 (note_queue_pass)",
+      "evidence": "In src/service.rs:21712-21720, background_queue_reconcile explicitly sorts threads containing unanswered/uncertain rows after queued threads. In src/workers.rs:4945-4957, when an earlier consented queued entry in channel C fails publish with stale_generation or channel_not_open, blocked.refuse records blocked.channels[C] = \"stale_generation\". For any subsequent entry in channel C with allow_queue = false (such as a non-consented uncertain send in another thread), line 4945 matches blocked.reason(&channel_id, &entry.agent_id), pushes QueueOutcome::Retry { operation_id }, and skips fetch_operation. Because neither passing nor free_soon nor again is set, queue_pass returns again = None (line 5120-5125). note_queue_pass (src/service.rs:21800-21832) sees again = None and settled = false (due to Retry), so it neither schedules reconcile_later nor inserts reconcile_due.",
+      "reproduction": "1. Channel C has two outbox rows in different threads: row 1 is queued with allow_queue = true (thread A), and row 2 is uncertain with allow_queue = false (thread B, which may have committed before the channel was archived or its generation bumped).\n2. Server archives channel C or advances its generation.\n3. background_queue_reconcile runs queue_pass with [row 1, row 2].\n4. Row 1 gets 404 on fetch_operation and 409 channel_not_open (or stale_generation) on publish, setting blocked.channels[C] = \"stale_generation\" and producing QueueOutcome::Held.\n5. Row 2 hits blocked.reason(C, agent) at src/workers.rs:4945, skips fetch_operation, and produces QueueOutcome::Retry without setting passing, free_soon, or again.\n6. queue_pass returns again = None. apply_queue_outcomes holds row 1, leaves row 2 in state = 'uncertain', and note_queue_pass schedules no follow-up pass. Row 2 remains stuck in 'uncertain' until the next reconnect, re-login, daemon restart, or manual agent receipt.",
+      "root_cause": "blocked.reason short-circuits before fetch_operation even for non-consented rows that can never replay (they only check GET /v1/operations/{id}, which succeeds on stale-generation and archived channels), and the Retry outcome pushed by that branch does not mark free_soon or again.",
+      "impact": "A non-consented uncertain message in the same channel as a held stale-generation/archived message is left unsettled in outbox (state = 'uncertain') indefinitely until an external trigger (reconnect/restart/manual receipt lookup), even though the server is reachable and its receipt can be settled immediately.",
+      "recommendation": "In src/workers.rs:4945, only short-circuit before fetch_operation for entries that will actually be held (entry.allow_queue) or when the block itself forbids receipt reads (reason is grant_revoked or membership_revoked). For !entry.allow_queue under a channel-level stale_generation/channel_not_open block, proceed to fetch_operation so the receipt settles immediately as Accepted or NotCommitted.",
+      "tradeoffs": "Performs one read-only GET /v1/operations/{id} per non-consented uncertain row in a stale-generation/archived channel, which is already what prepare_queue_entries intends on the very next pass (src/service.rs:21378-21380).",
+      "verification": "Add a unit test in src/workers.rs::tests for queue_pass with entry 0 (allow_queue = true, thread A, 404 receipt then 409 channel_not_open) and entry 1 (allow_queue = false, thread B, 200 receipt or 404 receipt), asserting that entry 1's receipt is checked and settled (Accepted or NotCommitted) in the same pass rather than returning Retry with again = None.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clear single-writer journal discipline: profile workers, transfer threads, file pool, and wake supervisor never open SQLite directly, communicating solely over mpsc channels so the service thread remains the sole journal writer.",
+    "Strong fail-closed security hygiene in src/client/ and src/workers.rs: HTTPS-only (except loopback), redirects disabled on ureq agents to prevent secret replay, Zeroizing wrappers and redacted Debug on tokens/secrets, client-side construction of approval_url from validated origin + UUID approval_id, and strict content-free WebSocket hint parsing.",
+    "Well-engineered S4-R1 / S4-R3 / S7-R6 / F-047 messaging durability invariants: receipt-first reconciliation, explicit regression quarantine preserving spool files, atomic held-draft transitions, bounded single-flight sync with epoch tagging, and per-profile transfer thread separation preventing download/upload head-of-line blocking.",
+    "Wake supervisor uses process-group isolation (process_group(0) + SIGTERM grace + SIGKILL tree), monotonic sequence ordering between launches and cancellations, and non-blocking delivery stage recording so wake errors never roll back message ingest."
+  ],
+  "coverage": [
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 473 lines: profile/origin/invitation validation, is_web_page, open_browser/wait_for_opener, hostname_label, and unit tests."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read all 274 lines: CredentialStore trait, KeyringStore fail-closed behaviour, MemoryStore test backend, and unit tests."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all 842 lines: TungsteniteStreamClient timeouts, proxy 401/403 distinction (names_an_error), close code mapping (1008 vs 4001), parse_frame content-free enforcement, StreamBackoff, and tests."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all 2162 lines: kept_agent connection pooling with SystemTime sleep check, streaming_agent, decided_elsewhere/refusal/from_a_proxy, bearer_download_with bounded streaming, all RemoteApi routes, and tests."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5220) plus approval_url test (lines 5250-5320): WorkerRegistry, SignIn/TokenCache, SessionCache, run_worker socket loop, all WorkerRequest handlers, reconcile, publish/reconcile_publish, upload/download paths, queue_pass. Found SC36-003, SC36-004, SC36-005."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3135) plus SC35-002 and cursor tests: SyncRuntime, page/retirement parsing, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread, follow_up_target, snapshot_targets_in_progress, plan, status, repair. Found SC36-002."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-265): quarantine_regression, quarantine_purged, quarantine_rows, find, discard, count."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-620): upsert_signed_in, ProfileRuntime::restore, ended_by_server, pause/resume/reopen_profile_channels, profile_values."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1375): CoordinationCache, snapshot, queue_summary, leave_local, roster, threads, enforce_wire_budget."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-843): verification state transitions, evidence parsing/digest, cache/quarantine/temp path layout, orphan sweep, clear_channel_cache_rows, portable name validation."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1710): status_block, configure, cancel_*, record_delivery/handled/claimed/session_started, apply_report, WakeSupervisor/supervise process-group lifecycle, request_wake, sweep."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all sync-client, worker, upload, hydration, profile, wake, and daemon-loop integration paths in detail (lines 364-1485, 4220-6800, 8035-8740, 8950-9080, 16150-21960, 23980-24060, 36785-37105). Found SC36-001, SC36-002, SC36-003, SC36-005. Did not read legacy adapter/import/cutover bodies or unrelated local-only command dispatch arms."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "skimmed",
+      "note": "Read append_cache, finalize_cache, and hash_file (lines 270-360) to verify download truncation and atomic cache finalization."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "skimmed",
+      "note": "Read message_json, event_json, and events_page generation/attribution fields (lines 100-210, 340-385) to verify client parsing assumptions."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "skimmed",
+      "note": "Read session validation (lines 410-445) to confirm server session_closed responses on claims."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "skimmed",
+      "note": "Read session validation (lines 550-610) to confirm server session_closed responses on coordination/transition routes."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "skimmed",
+      "note": "Read lines 5565-5595 to verify SC35-001 approval_url control-character escaping via shown(url)."
+    },
+    {
+      "module": "src/schema_006.sql",
+      "depth": "skimmed",
+      "note": "Verified sync_cursors.state CHECK constraint includes 'catching_up'."
+    },
+    {
+      "module": "SC35-001",
+      "depth": "full",
+      "note": "Verified fixed: src/workers.rs:3041-3052 removes both top-level and error.approval_url and builds approval_url solely from identity.origin + validated UUID approval_id; remote_failure (lines 3129-3136) reads only top-level approval_url; download_attachment (line 4568) strips approval_url; src/cli.rs:5576 escapes via shown(url); an_approval_address_is_built_here (src/workers.rs:5252-5315) covers hostile top-level, nested error.approval_url, and ANSI control chars."
+    },
+    {
+      "module": "SC35-002",
+      "depth": "full",
+      "note": "Incomplete fix: ingest_snapshot now marks observed_state = 'archived' on any archived page and follow_up_target/snapshot_targets_in_progress resume state = 'snapshot' cursors, tested in a_snapshot_with_a_newer_generation_stops_a_running_channel (src/sync.rs:4624). However, two gaps remain: background_retirement_checks still uses sync::target (reported as SC36-001), and multi-page events catch-up drops page 2+ after a page-1 generation bump because ingest_events_notifying leaves state = 'idle' (reported as SC36-002)."
+    },
+    {
+      "module": "LC35-02",
+      "depth": "full",
+      "note": "Verified fixed: mark_purge_checks returns Result<(), ErrorBody> and is propagated in run_daemon (at_start), login_complete, reopen_profile, and set_profile_connected; all six startup crash-recovery writes in run_daemon propagate via at_start(...); mark_purge_checks_reports_unreadable_tables (src/service.rs:36840) exercises the failure path."
+    },
+    {
+      "module": "LC35C-01",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration (src/service.rs:6486-6498) computes final_path first and calls std::fs::remove_file(&final_path) synchronously when previous == final_path before submitting DownloadAttachment; regression test start_hydration_removes_corrupt_final_path_synchronously_before_download (src/service.rs:37011) proves no async FilePool::remove is queued for final_path."
+    },
+    {
+      "module": "LC35D-01",
+      "depth": "full",
+      "note": "Verified fixed: barrier_body (src/service.rs:21932-21951) maps thread_retired and channel_detached to their documented ErrorBody codes; covered by barrier_body_preserves_thread_retired_and_channel_detached_codes (src/service.rs:36787)."
+    },
+    {
+      "module": "LC35D-02",
+      "depth": "full",
+      "note": "Verified fixed: background_queue_reconcile (src/service.rs:21696) calls sync_runtime.want_replay(channel_id) instead of require_purge_check/require_retirement_check, preserving purge retry backoffs and retirement_applied; covered by background_queue_reconcile_preserves_purge_backoff_and_retirement_applied (src/service.rs:36793)."
+    },
+    {
+      "module": "LC35D-05",
+      "depth": "full",
+      "note": "Verified fixed: all 15 non-Publish server-mutating DeferredKind arms with operation_id and DeferredKind::Resubmit in resolve_deferred return ErrorBody::uncertain_outcome().with_operation_id(...) on WorkerOutcome::Panicked; covered by non_publish_mutations_return_uncertain_outcome_with_operation_id_on_worker_panic (src/service.rs:36924)."
+    },
+    {
+      "module": "SYNC-002",
+      "depth": "full",
+      "note": "Verified fixed: download_attachment (src/workers.rs:4525-4545) refreshes expired access tokens once on 401 via cache.forget() + acquire_token, and bearer_download_with (src/client/http.rs:1134-1145) reads non-200/206 error bodies into DownloadMeta.error without writing to sink."
+    },
+    {
+      "module": "SYNC-004",
+      "depth": "full",
+      "note": "Verified fixed: queue_pass (src/workers.rs:5028-5055) catches session_closed and calls renew_session once before re-attempting publish."
+    },
+    {
+      "module": "SYNC-006",
+      "depth": "full",
+      "note": "Verified fixed: reconcile_publish (src/workers.rs:4149-4167) verifies a refusal on a re-post via fetch_operation before returning a definitive Remote error."
+    },
+    {
+      "module": "SYNC-007",
+      "depth": "full",
+      "note": "Verified fixed: WorkerHandle (src/workers.rs:1158-1190) isolates downloads, uploads, and history retrieval onto dedicated per-profile threads sharing SignIn/TokenCache and SessionCache."
+    },
+    {
+      "module": "SYNC-009",
+      "depth": "full",
+      "note": "Verified fixed: WorkerEvent::DownloadProgress carries local channel_id and drain_worker_events (src/service.rs:20996-21011) matches on local channels.channel_id with detached_at IS NULL and verification_state = 'hydrating'."
+    },
+    {
+      "module": "SYNC-010",
+      "depth": "full",
+      "note": "Verified fixed: start_hydration checks downloads_full and prepare_cache/prepare_cache_channel before mark_hydrating (src/service.rs:6443-6463), and settle_hydration rechecks message existence, eviction, and detach inside BEGIN IMMEDIATE (src/service.rs:4604-4642)."
+    },
+    {
+      "module": "SYNC-011",
+      "depth": "full",
+      "note": "Verified fixed: sync_quarantine::quarantine_rows (src/sync_quarantine.rs:124-137) extracts staged_files from held_drafts.payload via json_extract."
+    },
+    {
+      "module": "SYNC-013",
+      "depth": "full",
+      "note": "Verified fixed: read_thread (src/workers.rs:4852-4876) bounds retrieval by RETRIEVE_TIME (40s) and MAX_RETRIEVE_BYTES (32 MiB) returning service_busy/response_too_large instead of truncating, and rehydrate_thread (src/sync.rs:2591-2602) preserves server_retirement placeholders."
+    },
+    {
+      "module": "SYNC-014",
+      "depth": "full",
+      "note": "Verified fixed: DeferredKind::Tombstone and DeferredKind::Retirements (src/service.rs:18811-18908) schedule a 30s retry on parse/protocol errors and failures."
+    },
+    {
+      "module": "LC-001",
+      "depth": "full",
+      "note": "Verified fixed: pause_profile_channels and resume_profile_channels (src/profiles.rs:479-517) exclude purged, membership_revoked, archived, detached, and provisioning channels and preserve membership_revoked/channel_purged last_error."
+    },
+    {
+      "module": "LC-003",
+      "depth": "full",
+      "note": "Verified fixed: PendingUpload::poll (src/service.rs:4884-4938) exits immediately on REAUTH_REQUIRED/LOCKED, checks may_replay, and returns true on ReauthRequired/Locked/MissingSecret in handle_failure (src/service.rs:5416-5418)."
+    },
+    {
+      "module": "LC-004",
+      "depth": "full",
+      "note": "Verified fixed: resolve and attachment commands defer file hashing to FilePool via PendingChecksums (src/service.rs:5858-5980) rather than hashing synchronously on the daemon loop thread."
+    },
+    {
+      "module": "LC-005",
+      "depth": "full",
+      "note": "Verified fixed: keep_for_a_late_result (src/service.rs:6701-6724) marks timed-out Publish rows unanswered/uncertain and extends the wait; settle_unanswered (src/service.rs:6744-6767) marks unanswered and schedules reconcile_due."
+    },
+    {
+      "module": "LC-010",
+      "depth": "full",
+      "note": "Verified fixed: resume_uploads (src/service.rs:5704-5787) passes MAX_PENDING_ATTACHMENTS directly and enforces per-profile caps via has_upload_place."
+    },
+    {
+      "module": "LC-012",
+      "depth": "full",
+      "note": "Verified fixed: daemon_loop shutdown (src/service.rs:1383-1435) calls settle_unanswered, stops unanswered uploads, replies to all waiting clients and queued calls, drops supervisors, drains ANSWERING, and stops workers."
+    },
+    {
+      "module": "PERF-02",
+      "depth": "full",
+      "note": "Verified fixed: src/client/http.rs:68-107 reuses ureq::Agent via kept_agent for up to KEEP_CONNECTIONS (10 s) using SystemTime so sleep invalidates stale connections."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection of snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (commit 5603338)",
+    "Cross-module path tracing across src/sync.rs, src/sync_quarantine.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/service.rs, src/file_io.rs, src/server/{sync,claims,coordination,retention}.rs, src/bindings.rs, src/cli.rs, and src/schema_006.sql",
+    "JSON schema validation of this report against /private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json using python3"
+  ],
+  "limitations": [
+    "Read-only snapshot audit: did not build Postquay, run cargo test/clippy, run live daemon/server walkthroughs, measure runtime latency/CPU/RSS, or exercise Windows/Linux/macOS runtime behaviour.",
+    "Did not audit modules outside the assigned sync-client scope (such as web UI, TUI rendering, server web auth, backup/restore, self_update, or legacy share adapters) except where directly called by or interacting with sync-client paths."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,194 @@
+{
+  "summary": "Independent read-only audit of Postquay web frontend (web/src/, web/dist/), server web routes/auth (src/server/web/), terminal UI (src/tui.rs, src/ui.rs), and user/operator guides (docs/guide/) on the exported cycle 36 snapshot. All cycle 35 fixes in scope (WT35-01 on People, WT35-02, WT35-04, 4SS35-001, TESTA35-02), the WT35-03 rejection, and earlier pending web/TUI fixes (WT-01 through WT-13, WT34-01, PQ-074) were verified in real code. The web app, browser session security model, TUI state machine, and guides are well-hardened overall, with two confirmed P3 defects found: (1) an incomplete parallel to WT35-01 in web/src/pages/computers.tsx where creating a script key for a concurrently disabled/removed workload shows 'Your access is turned off. Ask an administrator.' to the active admin and retains stale account selection when reopening the dialog; and (2) an incomplete fix for WT23-01 in web/src/components/layout.tsx where Frame resets only main.current.scrollTop, leaving window.scrollY unchanged on mobile viewports (< 768px) where <main> is not a scroll container.",
+  "findings": [
+    {
+      "id": "WT36-01",
+      "title": "Computers Create key misattributes workload account_disabled to the active administrator and keeps stale account selection across dialog reopens",
+      "category": "UI/UX & Error Handling (WT35-01 parallel)",
+      "location": "web/src/pages/computers.tsx:175,195-201,286-300 (Keys); src/server/web/api.rs:1060-1086 (add_key); src/server/people.rs:645-685,935-946 (create_key, org_context, is_workload); web/src/lib/api.ts:25",
+      "evidence": "In src/server/web/api.rs:1065-1084, POST /web/api/keys (add_key) verifies the caller via sessions::still_recent (which checks the caller's own active membership and returns SignInRequired if the caller is disabled) and require_admin, then checks people::is_workload (src/server/people.rs:941-942, which does not filter state = 'active'), and calls people::create_key -> people::org_context(transaction, org_id, &body.account_id) (src/server/people.rs:655-661,684). When the target workload was concurrently disabled or removed, org_context returns AuthError::AccountDisabled (HTTP 403, code 'account_disabled'). Unlike web/src/pages/people.tsx:80-84 (fixed in WT35-01), web/src/pages/computers.tsx:286-300 does not catch ApiError('account_disabled'), so web/src/lib/api.ts:25 displays 'Your access is turned off. Ask an administrator.' to the active administrator. Additionally, reopening the Create key dialog (computers.tsx:195-201) resets label and made, but does not reset account to me.account_id or reload people, so a previously chosen workload remains selected in React state even if disabled or removed.",
+      "reproduction": "1. Sign in as an administrator in an organisation with an active workload account (e.g., 'nightly-bot') and open /computers.\n2. Click 'Create key', select 'nightly-bot' in 'Acts as', and enter a key label.\n3. Before submitting (e.g., from another admin session or CLI), disable or remove 'nightly-bot'.\n4. Click 'Create key' in the dialog.\n5. POST /web/api/keys returns HTTP 403 {\"error\":{\"code\":\"account_disabled\"}} from people::org_context, and the dialog displays 'Your access is turned off. Ask an administrator.' to the active administrator.",
+      "root_cause": "WT35-01 added target-aware translation of account_disabled in web/src/pages/people.tsx for POST /people/:id/link, but left the shared global MESSAGES['account_disabled'] fallback ('Your access is turned off. Ask an administrator.') unguarded on the other admin endpoint that takes a target account_id (POST /keys in web/src/pages/computers.tsx). Meanwhile, the Create key button handler does not reset the selected account state or refresh the people list.",
+      "impact": "An active administrator attempting to mint a script key for a concurrently disabled or removed workload is falsely told that their own access is turned off and to ask an administrator, obscuring the actual cause (the target workload was turned off) and leaving the stale workload selected when reopening the dialog.",
+      "recommendation": "In web/src/pages/computers.tsx (Keys): (1) catch ApiError with code === 'account_disabled' in the POST /keys handler, resolve the selected workload name from people.data, and throw a target-specific message (e.g., `${targetName} is turned off. Turn them on before creating a key.`); (2) reset setAccount(me.account_id) and setDays('90') when opening the Create key dialog, and trigger people.reload() on error or open so removed/disabled workloads drop out of the selector.",
+      "tradeoffs": "Minimal extra client code (a few lines in computers.tsx) and an occasional lightweight GET /people refresh when opening the Create key dialog or after an account_disabled error; no server API contract change required.",
+      "verification": "Add a Vitest page test in web/src/pages/pages.test.tsx rendering Computers with an active workload, stubbing POST /keys to return Refusal(403, 'account_disabled'), submitting a key for that workload, and asserting the error names the workload rather than 'Your access is turned off'. Also assert reopening 'Create key' resets 'Acts as' to the current user.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT36-02",
+      "title": "WT23-01 incomplete on narrow viewports (< 768px): Frame resets only main.scrollTop while window holds the scroll position",
+      "category": "UI/UX & Responsive Navigation (WT23-01 incomplete)",
+      "location": "web/src/components/layout.tsx:61-67,93-95 (Frame)",
+      "evidence": "In web/src/components/layout.tsx:62-65, Frame attempts to open every page at its top via `useLayoutEffect(() => { if (main.current) main.current.scrollTop = 0 }, [path])`. However, the layout classes on lines 67 and 93-95 (`min-h-dvh ... md:h-dvh`, `md:overflow-hidden`, and `<main ref={main} className=\"min-h-0 flex-1 md:overflow-y-auto\">`) make `<main>` a scroll container only at Tailwind's `md:` breakpoint (>= 768px). Below 768px, `<main>` expands to full content height and never scrolls (`main.current.scrollTop` is always 0); the browser document (`window` / `document.scrollingElement`) is the scroll container. Because SPA navigation in web/src/lib/router.ts:11-14 uses `history.pushState`/`replaceState`, the browser preserves `window.scrollY` across route changes. The WT23-01 test in web/src/pages/pages.test.tsx:996-1024 only assigns `main.scrollTop = 500` in jsdom (which does not apply CSS media queries or layout), so the mobile failure was not caught.",
+      "reproduction": "1. Open the web app on a narrow/mobile viewport (width < 768px, e.g., 375x667).\n2. Open a `/join/:code` link that shows both 'Connect your computer' and 'Choose a password', and scroll down (`window.scrollY > 400`) to reach the password form or 'Create a passkey instead' button.\n3. Save a password or create a passkey; Join calls `go('/', true)`, mounting Frame and Channels.\n4. Frame sets `main.current.scrollTop = 0` (already 0) and never calls `window.scrollTo(0, 0)`, so the Channels page opens scrolled down at the previous `window.scrollY` instead of at its top. The same occurs on any `< 768px` route transition from a scrolled page (e.g., via browser Back/Forward or links below the fold).",
+      "root_cause": "The WT23-01 scroll-reset hook in Frame only targeted the desktop internal scroll container (`main.current.scrollTop = 0`) and overlooked that the responsive layout switches scrolling from `<main>` to the document viewport (`window`) below the `md:` breakpoint.",
+      "impact": "On phones and narrow browser windows (< 768px), users landing on a new page via SPA navigation (including the primary onboarding flow from /join/:code to / and browser Back/Forward navigation across long pages) arrive mid-page with the header and page title scrolled off-screen.",
+      "recommendation": "In web/src/components/layout.tsx (Frame's useLayoutEffect on [path]), reset both `main.current.scrollTop = 0` and `window.scrollTo(0, 0)` (guarding or stubbing `window.scrollTo` in jsdom tests if needed). Consider doing the same in `Welcome` on title/path changes.",
+      "tradeoffs": "Resets document scroll unconditionally on pathname transitions (which matches the stated contract in layout.tsx:61, 'Every page is read from its beginning'). In-page state updates that do not change `path` (such as opening a dialog or switching threads inside the same channel) are unaffected.",
+      "verification": "Extend the 'each conversation and each page opens at its beginning' test in web/src/pages/pages.test.tsx to spy on `window.scrollTo` and assert `window.scrollTo(0, 0)` is called when navigating between routes, and verify in a real browser at 375px width by scrolling down /join/:code before signing in.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong browser session and CSRF/Origin architecture in src/server/web/: HttpOnly Strict cookies with __Host- prefix on HTTPS, strict Origin verification, per-tab CSRF token pinning in web/src/lib/session.ts preventing cross-tab identity confusion, atomic in-transaction session/role re-verification (goes_on / still_recent / lookup_hash) on every state-changing endpoint, and Argon2id concurrency limiting with per-person and per-name anti-enumeration rate limiting.",
+    "Clean WebAuthn passkey implementation (src/server/web/passkeys.rs) checking RP ID hash, UP+UV flags, AT flag and attested credential ID match on registration, origin/type/crossOrigin checks, strict DER parsing, and sign_count monotonicity.",
+    "Web frontend accessibility and resilience: every colour pair meets WCAG 2.2 AA (>= 4.68:1), strict CSP with per-response style nonce and no inline scripts, plain-text message rendering without dangerouslySetInnerHTML, bidi-control stripping on attachment filenames, coalesced SSE catch-up with retention-revision consistency checks, and comprehensive Vitest + axe-core coverage.",
+    "Disciplined TUI state machine (src/tui.rs, src/ui.rs): immutable ID pinning across refreshes for every confirmation modal, explicit typed confirmation phrases, strict mutation gating for stale/overflow/small/uncertain/pending states, full control- and bidi-character sanitization of all untrusted snapshot fields, and consistent keyboard/phrase documentation across docs/guide/."
+  ],
+  "coverage": [
+    {
+      "module": "web/src/",
+      "depth": "full",
+      "note": "Read all 27 source and test files (main.tsx, app.css, lib/*, components/*, pages/*), plus web/index.html, web/package.json, web/vite.config.ts, and verified web/dist/index.html and web/dist/app.js include cycle 35 fixes. Found WT36-01 (computers.tsx) and WT36-02 (layout.tsx)."
+    },
+    {
+      "module": "src/server/web/",
+      "depth": "full",
+      "note": "Read mod.rs, api.rs, passkeys.rs, passwords.rs, and sessions.rs in full, plus cross-checked src/server/people.rs, src/server/tenancy.rs, src/server/http.rs (invite_view), src/server/routes/uploads.rs (download_attachment), and all five approvals::require call sites."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3,413 lines covering both live and demo views, popups, forms, scrolling, plain/ASCII mode, and color reset."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read all key production logic (lines 350-740, 840-1247, 1510-2101, 2105-2257, 2258-2815, 2815-3207, 3208-7395) covering actions, mutation gates, forms, view parsing, sanitization, event loop, and worker execution; skimmed unit tests (lines 7396-11713) and inspected targeted regression tests."
+    },
+    {
+      "module": "docs/guide/",
+      "depth": "partial",
+      "note": "Read terminal, team setup, and web app sections of docs/guide/index.html and sections 2.3 and 6 of docs/guide/operator-reference.html; searched both guides for stale claims (e.g., passwords, OpenID, preview-only footer) and verified all TUI keys and typed phrases match src/tui.rs and src/ui.rs."
+    },
+    {
+      "module": "WT35-01",
+      "depth": "full",
+      "note": "Verified fixed on People page: web/src/pages/people.tsx:133-140 gates 'Make a new join link' and 'Reset sign-in' on person.state === 'active', lines 80-84 catch ApiError('account_disabled') and report `${person.name} is turned off. Turn them on before making a link.`, and web/src/pages/pages.test.tsx:1050-1087 tests both paths. However, the parallel POST /keys path in web/src/pages/computers.tsx still suffers from the same account_disabled misattribution (reported as WT36-01)."
+    },
+    {
+      "module": "WT35-02",
+      "depth": "full",
+      "note": "Verified fixed: src/ui.rs renders omitted eligible counts in view_transfer (lines 1072-1087, '(+N omitted)') and view_departure (lines 1304-1308, list_heading total includes omitted_eligible), and renders '+N more of M items' past the 8-item preview cap in both view_transfer (lines 1118-1127) and view_departure (lines 1265-1274); regression-tested in src/tui.rs::a_shortened_list_says_so (lines 10025-10091)."
+    },
+    {
+      "module": "WT35-03",
+      "depth": "full",
+      "note": "Verified rejection is sound: src/ui.rs:2961-2972 wraps Paragraph at inner_width and subtracts outer area.height from paragraph.line_count(inner_width), consistent with draw_scrolled_popup (lines 412-417) and draw_scrolled_view (lines 1686-1692) because Paragraph::line_count adds Block::vertical_space() without subtracting horizontal borders/padding. Minor cleanup note: a stale reverted doc comment remains at src/tui.rs:10093-10094 above a_failed_join_preview_drops_the_invitation."
+    },
+    {
+      "module": "WT35-04",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/settings.tsx:289 renders <NotPrivate /> in PasswordSection, tested in web/src/pages/pages.test.tsx:1089-1096, and confirmed bundled in web/dist/app.js."
+    },
+    {
+      "module": "4SS35-001",
+      "depth": "full",
+      "note": "Verified fixed: src/server/web/sessions.rs:1025-1042 (redeem_link) verifies active org membership via people::org_context and active device+grant before minting a browser session; src/server/tenancy.rs:581-586 (end_account_sessions) deletes web_links; tested by src/server/web/sessions.rs::redeem_link_refuses_disabled_account_and_revoked_device (lines 1824-1891)."
+    },
+    {
+      "module": "TESTA35-02",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/pages.test.tsx resets history.replaceState(null, '', '/') in beforeEach (line 66) and afterEach (line 84) and calls vi.unstubAllGlobals() in afterEach (line 83)."
+    },
+    {
+      "module": "WT34-01",
+      "depth": "full",
+      "note": "Verified complete together with WT35-02 across view_coordinator, view_handover, view_transfer, and view_departure in src/ui.rs and src/tui.rs::a_shortened_list_says_so."
+    },
+    {
+      "module": "PQ-074",
+      "depth": "full",
+      "note": "Verified fixed: src/server/web/passwords.rs:610-639 (hanging_up_does_not_start_more_slow_work_than_allowed) uses an mpsc::channel gate so the test controls when blocking work completes rather than relying on wall-clock timing."
+    },
+    {
+      "module": "WT-01",
+      "depth": "full",
+      "note": "Verified fixed: src/tui.rs includes HistoryApply in OperatorAction::is_mutation (line 666) and gates UpdateApply/RollbackApply via update_block() and all mutations via mutation_block() inside submit_action -> block_for (lines 3316-3324, 6667-6675); tested by every_change_waits_for_a_settled_view (line 8517)."
+    },
+    {
+      "module": "WT-02",
+      "depth": "full",
+      "note": "Verified fixed: src/server/web/api.rs:341,369 calls address(&state, &runtime).await and runtime.public_origin().await.is_some(), reading database-saved public_origin; tested by tests/web.rs::the_web_app_knows_an_address_that_was_set_later (line 1018)."
+    },
+    {
+      "module": "WT-03",
+      "depth": "full",
+      "note": "Verified fixed: src/tui.rs::channel_action (lines 3462-3475) and open_bind_form (lines 3488-3506) preserve channel.profile.clone() and execute passes profile.is_none() for local channels; tested by channel_actions_name_the_profile_of_the_selected_channel (line 8546)."
+    },
+    {
+      "module": "WT-04",
+      "depth": "full",
+      "note": "Verified fixed: src/tui.rs::open_view(LiveView::Departure) submits CoordinationRead (lines 4755-4774), selected_successor indexes targets via self.selection.checked_sub(1) (lines 5122-5128), and src/ui.rs::view_departure renders 'No successor' at index 0 followed by targets."
+    },
+    {
+      "module": "WT-05",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/channels.tsx:119-140 fetches thread origins via threadsWithoutStart + inBatches on ?thread_id= and web/src/lib/threads.ts + threads.test.ts + tests/web.rs::one_conversation_can_be_read_on_its_own guard thread naming and incremental reads."
+    },
+    {
+      "module": "WT-06",
+      "depth": "full",
+      "note": "Verified fixed: src/server/web/api.rs::live enforces per-account stream cap via state.stream().open, caches hidden channels per org, and reuses the reader pool via runtime.read; tested by src/server/stream.rs::one_account_cannot_hold_every_connection (line 1209)."
+    },
+    {
+      "module": "WT-07",
+      "depth": "full",
+      "note": "Verified fixed: src/tui.rs:6553-6564 intercepts all keys when show_roster is true (Esc/I close, Up/Down scroll, all other keys ignored); tested by the_open_roster_takes_every_key (line 8564)."
+    },
+    {
+      "module": "WT-08",
+      "depth": "full",
+      "note": "Verified fixed: src/ui.rs:2568-2658 uses full inner height (area.height.saturating_sub(2)) and keeps both lines of the selected channel visible via (selected_row + 2).saturating_sub(visible).min(selected_row)."
+    },
+    {
+      "module": "WT-09",
+      "depth": "full",
+      "note": "Verified fixed: src/ui.rs::draw_coord_form delegates to draw_popup -> draw_scrolled_popup (lines 404-430), sizing height dynamically from Paragraph::line_count(inside.width); tested by a_confirmation_shows_its_phrase_error_and_keys (line 8579)."
+    },
+    {
+      "module": "WT-10",
+      "depth": "full",
+      "note": "Verified fixed: web/src/pages/welcome.tsx returns to step -1 on invite_not_found while preserving answers and clearing errors via goTo(); people.tsx and computers.tsx scope errors per dialog generation via useAction::clear()."
+    },
+    {
+      "module": "WT-11",
+      "depth": "full",
+      "note": "Verified fixed: web/src/lib/live.ts starts in 'Connecting' and switches to 'Live' only in onopen; web/src/pages/channels.tsx renders an <h1> in every branch (lines 259, 266, 277, 373); web/src/components/ui/dialog.tsx omits aria-describedby when no description is provided (line 55)."
+    },
+    {
+      "module": "WT-12",
+      "depth": "full",
+      "note": "Verified fixed: src/server/routes/uploads.rs:630-633 sets X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment; tested by a_file_name_cannot_change_the_header (line 1107)."
+    },
+    {
+      "module": "WT-13",
+      "depth": "full",
+      "note": "Verified fixed: src/ui.rs:1986 accurately describes F and T actions in view_history footer, and src/tui.rs:6571-6574 handles Enter in Channels view by switching to Pane::Detail."
+    },
+    {
+      "module": "WT23-01",
+      "depth": "full",
+      "note": "Incomplete: desktop scroll reset on main.current.scrollTop (web/src/components/layout.tsx:62-65) and conversation pane scrollTop (web/src/pages/channels.tsx:318-320) are present, but mobile/narrow viewports (< 768px) scroll window rather than <main>, so window.scrollY is never reset on route transitions (reported as WT36-02)."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection across web/src/, web/dist/, src/server/web/, src/tui.rs, src/ui.rs, and docs/guide/ inside the read-only snapshot.",
+    "Programmatic WCAG 2.2 contrast-ratio verification of all palette foreground/background combinations in web/src/app.css using python3 (minimum 4.68:1 for quiet #696264 on line #e4e4e4).",
+    "Programmatic grep and AST/text verification of approval action/summary contracts, AccountDisabled error producers, scroll resets, regression test presence, and web/dist/app.js bundle contents."
+  ],
+  "limitations": [
+    "Read-only snapshot audit: no builds, cargo test, vitest, live Chrome/axe-core browser sessions, or interactive terminal sessions were executed, per audit rules.",
+    "Runtime visual layout verification on real mobile/desktop browsers and real terminal emulators could not be performed directly; responsive CSS and scroll-container behavior were verified from the exact Tailwind classes in web/src/components/layout.tsx and web/src/pages/channels.tsx."
+  ],
+  "release_blockers": []
+}

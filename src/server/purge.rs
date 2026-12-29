@@ -2562,11 +2562,73 @@ async fn record_failure(
     }
 }
 
-async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Path, job_id: &str) {
+#[derive(Clone, PartialEq, Eq)]
+struct DrainSnapshot {
+    channel_id: String,
+    waiting_on: String,
+    leases: i64,
+    latest: Option<String>,
+    streams: i64,
+}
+
+type DrainCache = std::sync::Mutex<std::collections::HashMap<String, DrainSnapshot>>;
+
+async fn run_job(
+    state: &crate::server::AppState,
+    database: &Path,
+    data_dir: &Path,
+    job_id: &str,
+    drain_cache: &DrainCache,
+) {
     let Some(runtime) = state.auth() else {
         return;
     };
     let writer = runtime.writer.clone();
+    // If this job was already waiting on a drain, check leases and active
+    // downloads off the writer first so unchanged waits send zero writer ops.
+    let cached = drain_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(job_id)
+        .cloned();
+    if let Some(previous) = cached {
+        let now_seconds = crate::server::sessions::epoch_seconds(state.clock().now());
+        let directory = data_dir.to_path_buf();
+        let leases = tokio::task::spawn_blocking(move || lease_state(&directory, now_seconds))
+            .await
+            .unwrap_or(LEASES_UNKNOWN);
+        let streams = state.downloads().count(&previous.channel_id) as i64;
+        if leases.0 > 0 || streams > 0 {
+            let waiting_on = if leases.0 > 0 { "backup" } else { "streams" }.to_owned();
+            let current = DrainSnapshot {
+                channel_id: previous.channel_id.clone(),
+                waiting_on: waiting_on.clone(),
+                leases: leases.0,
+                latest: leases.1.clone(),
+                streams,
+            };
+            if current != previous
+                && let Ok(receiver) = writer.try_purge_drain_wait(
+                    job_id.to_owned(),
+                    waiting_on,
+                    leases.0,
+                    leases.1,
+                    streams,
+                )
+                && matches!(receiver.await, Ok(Ok(())))
+            {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(job_id.to_owned(), current);
+            }
+            return;
+        }
+        drain_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
+    }
     loop {
         let receiver = match writer.try_purge_step(job_id.to_owned()) {
             Ok(receiver) => receiver,
@@ -2575,6 +2637,10 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
         let action = match receiver.await {
             Ok(Ok(action)) => action,
             Ok(Err(error)) => {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(job_id);
                 tracing::warn!(job_id = %job_id, code = error.code(), "purge job step failed");
                 record_failure(state, &writer, database, data_dir, job_id, "step_failed").await;
                 return;
@@ -2599,18 +2665,30 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                         return;
                     }
                 } else {
-                    let waiting_on = if leases.0 > 0 { "backup" } else { "streams" };
+                    let waiting_on = if leases.0 > 0 { "backup" } else { "streams" }.to_owned();
+                    let snapshot = DrainSnapshot {
+                        channel_id: channel_id.clone(),
+                        waiting_on: waiting_on.clone(),
+                        leases: leases.0,
+                        latest: leases.1.clone(),
+                        streams: streams as i64,
+                    };
                     if let Ok(receiver) = writer.try_purge_drain_wait(
                         job_id.to_owned(),
-                        waiting_on.to_owned(),
+                        waiting_on,
                         leases.0,
-                        leases.1.clone(),
+                        leases.1,
                         streams as i64,
-                    ) && !matches!(receiver.await, Ok(Ok(())))
+                    ) && matches!(receiver.await, Ok(Ok(())))
                     {
-                        return;
+                        drain_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(job_id.to_owned(), snapshot);
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    // Yield so settle_jobs advances independent pending purges
+                    // instead of head-of-line blocking behind this drain.
+                    return;
                 }
             }
             PurgeStepAction::DeleteFiles { channel_id } => {
@@ -2623,18 +2701,27 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                         .await
                         .unwrap_or(LEASES_UNKNOWN);
                 if held_backups > 0 {
+                    let snapshot = DrainSnapshot {
+                        channel_id: channel_id.clone(),
+                        waiting_on: "backup".to_owned(),
+                        leases: held_backups,
+                        latest: latest.clone(),
+                        streams: 0,
+                    };
                     if let Ok(receiver) = writer.try_purge_drain_wait(
                         job_id.to_owned(),
                         "backup".to_owned(),
                         held_backups,
                         latest,
                         0,
-                    ) && !matches!(receiver.await, Ok(Ok(())))
+                    ) && matches!(receiver.await, Ok(Ok(())))
                     {
-                        return;
+                        drain_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(job_id.to_owned(), snapshot);
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
+                    return;
                 }
                 let directory = data_dir.to_path_buf();
                 let outcome = tokio::task::spawn_blocking(move || {
@@ -2709,6 +2796,10 @@ async fn run_job(state: &crate::server::AppState, database: &Path, data_dir: &Pa
                 }
             }
             PurgeStepAction::Completed | PurgeStepAction::Failed | PurgeStepAction::Held => {
+                drain_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(job_id);
                 return;
             }
         }
@@ -2757,6 +2848,7 @@ pub async fn worker(
     database: std::path::PathBuf,
     data_dir: std::path::PathBuf,
 ) {
+    let drain_cache = DrainCache::default();
     loop {
         state.purge_notify().notified().await;
         // At startup and after a new request, retry a failed job once from its
@@ -2766,11 +2858,16 @@ pub async fn worker(
             "purge",
             |include_failed| list_pending(&database, include_failed),
             |job_id| {
-                let (state, database, data_dir) = (&state, &database, &data_dir);
-                async move { run_job(state, database, data_dir, &job_id).await }
+                let (state, database, data_dir, drain_cache) =
+                    (&state, &database, &data_dir, &drain_cache);
+                async move { run_job(state, database, data_dir, &job_id, drain_cache).await }
             },
         )
         .await;
+        drain_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 
@@ -4562,5 +4659,97 @@ mod scan_tests {
         let moved = record(&org_id, &other, &one);
         assert!(reconcile_deletion(&mut connection, directory.path(), &moved).is_err());
         assert_eq!(count_rows(&connection, "messages", &channel_id), 1);
+    }
+
+    #[tokio::test]
+    async fn draining_purge_yields_immediately_and_caches_unchanged_drain() {
+        use crate::server::auth::DbAccessTokenReader;
+        use crate::server::db::{Readers, WRITER_QUEUE_CAPACITY, Writer};
+        use crate::server::test_support::{FixedClock, temp_database};
+        use crate::server::{AppState, AuthConfig, AuthRuntime};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (directory, db_path, connection) = temp_database();
+        let channel_id = fixture_channel(&connection);
+        let org_id: String = connection
+            .query_row(
+                "SELECT org_id FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .expect("org");
+        let admin_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z')",
+                params![&admin_id],
+            )
+            .expect("admin");
+        let job_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO purge_jobs
+                 (job_id, channel_id, org_id, actor_account_id, generation, phase,
+                  created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'draining', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&job_id, &channel_id, &org_id, &admin_id],
+            )
+            .expect("job");
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO channel_lifecycle
+                 (channel_id, phase, updated_at)
+                 VALUES (?1, 'purging', '2026-01-01T00:00:00Z')",
+                params![&channel_id],
+            )
+            .expect("lifecycle");
+        let clock = Arc::new(FixedClock::at(1_767_225_600));
+        let writer = Writer::start(
+            connection,
+            WRITER_QUEUE_CAPACITY,
+            Arc::new(AtomicBool::new(false)),
+            clock.clone(),
+            LifecycleConfig::default(),
+            None,
+        )
+        .expect("writer");
+        let readers = Readers::new(&db_path);
+        let reader = Arc::new(DbAccessTokenReader::new(readers.clone()));
+        let state = AppState::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::server::migrate::SCHEMA_VERSION,
+            clock,
+        );
+        state.set_auth(AuthRuntime {
+            config: AuthConfig::default(),
+            writer: writer.client(),
+            reader,
+            database: db_path.clone(),
+            readers,
+            lifecycle: LifecycleConfig::default(),
+            public_origin: None,
+        });
+        let _download = state.downloads().begin(&channel_id);
+        let cache = DrainCache::default();
+        // While a download is open, run_job must yield immediately rather than
+        // blocking forever in an internal sleep loop.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_job(&state, &db_path, directory.path(), &job_id, &cache),
+        )
+        .await
+        .expect("run_job must yield immediately while draining");
+        assert!(cache.lock().unwrap().contains_key(&job_id));
+        // Second call with unchanged download count skips the writer completely.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_job(&state, &db_path, directory.path(), &job_id, &cache),
+        )
+        .await
+        .expect("cached drain check yields immediately");
+        writer.shutdown(Duration::from_secs(5)).expect("shutdown");
     }
 }

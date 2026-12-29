@@ -853,115 +853,73 @@ fn refuses_a_newer_unversioned_or_incomplete_journal() {
     );
     let _ = fs::remove_dir_all(&incomplete_three);
 
-    // Version 6 without the sync cursor table or membership origin.
-    let incomplete_six = home();
-    let database = incomplete_six.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 6;")
-            .expect("version");
-    }
-    let output = run(&incomplete_six, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        6,
-        "an incomplete version 6 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_six);
+    // Create one real migrated journal so each incomplete-version test starts
+    // with all earlier schema objects intact and drops only one version-N object.
+    let template = home();
+    let mut service = start(&template);
+    wait_ready(&template);
+    assert!(run(&template, &["service", "stop"]).status.success());
+    let _ = service.0.wait();
+    let template_db = template.join("journal.sqlite");
 
-    // Version 7 without the queue columns, held-draft table or index.
-    let incomplete_seven = home();
-    let database = incomplete_seven.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 7;")
-            .expect("version");
+    for (ver, label, drop_sql) in [
+        (
+            6,
+            "version 6 without sync_cursors",
+            "DROP TABLE sync_cursors;",
+        ),
+        (
+            7,
+            "version 7 without held_drafts",
+            "DROP TABLE held_drafts;",
+        ),
+        (
+            8,
+            "version 8 without spool_files",
+            "DROP TABLE spool_files;",
+        ),
+        (
+            10,
+            "version 10 without claim_leases",
+            "DROP TABLE claim_leases;",
+        ),
+        (
+            11,
+            "version 11 without held_drafts_by_channel",
+            "DROP INDEX held_drafts_by_channel;",
+        ),
+        (
+            18,
+            "version 18 without legacy_import_batches",
+            "DROP TABLE legacy_import_batches;",
+        ),
+    ] {
+        let incomplete = home();
+        let database = incomplete.join("journal.sqlite");
+        fs::copy(&template_db, &database).expect("copy migrated journal");
+        {
+            let connection = rusqlite::Connection::open(&database).expect("open");
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA foreign_keys = OFF; {drop_sql} PRAGMA user_version = {ver};"
+                ))
+                .expect("mutate schema");
+        }
+        let output = run(&incomplete, &["service", "start"]);
+        assert!(!output.status.success(), "{label} must fail");
+        assert_eq!(
+            envelope(&output)["error"]["code"].as_str(),
+            Some("journal_error"),
+            "{label}"
+        );
+        assert_eq!(
+            version(&database),
+            ver,
+            "an incomplete {label} must be refused without migration"
+        );
+        let _ = fs::remove_dir_all(&incomplete);
     }
-    let output = run(&incomplete_seven, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        7,
-        "an incomplete version 7 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_seven);
-
-    // Version 8 without the spool tables or scope index.
-    let incomplete_eight = home();
-    let database = incomplete_eight.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 8;")
-            .expect("version");
-    }
-    let output = run(&incomplete_eight, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        8,
-        "an incomplete version 8 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_eight);
-
-    // Version 10 without the detach columns.
-    let incomplete_ten = home();
-    let database = incomplete_ten.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 10;")
-            .expect("version");
-    }
-    let output = run(&incomplete_ten, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        10,
-        "an incomplete version 10 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_ten);
-
-    // Version 18 without the import batch table, provenance table or index.
-    let incomplete_eighteen = home();
-    let database = incomplete_eighteen.join("journal.sqlite");
-    {
-        let connection = rusqlite::Connection::open(&database).expect("open");
-        connection
-            .execute_batch("PRAGMA user_version = 18;")
-            .expect("version");
-    }
-    let output = run(&incomplete_eighteen, &["service", "start"]);
-    assert!(!output.status.success());
-    assert_eq!(
-        envelope(&output)["error"]["code"].as_str(),
-        Some("journal_error")
-    );
-    assert_eq!(
-        version(&database),
-        18,
-        "an incomplete version 18 must be refused without migration"
-    );
-    let _ = fs::remove_dir_all(&incomplete_eighteen);
+    let _ = fs::remove_dir_all(&template);
 }
 
 #[cfg(unix)]

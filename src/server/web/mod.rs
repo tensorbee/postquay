@@ -36,6 +36,38 @@ const STYLE: &[u8] = include_bytes!("../../../web/dist/app.css");
 const ICON: &[u8] = include_bytes!("../../../web/dist/icon.svg");
 const FONT: &[u8] = include_bytes!("../../../web/dist/font.woff2");
 const LICENCES: &[u8] = include_bytes!("../../../web/dist/licences.txt");
+struct StaticAsset {
+    body: &'static [u8],
+    kind: &'static str,
+    etag: std::sync::OnceLock<HeaderValue>,
+}
+
+impl StaticAsset {
+    const fn new(body: &'static [u8], kind: &'static str) -> Self {
+        Self {
+            body,
+            kind,
+            etag: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> &HeaderValue {
+        self.etag.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let tag = format!(
+                "\"{}\"",
+                URL_SAFE_NO_PAD.encode(&Sha256::digest(self.body)[..12])
+            );
+            HeaderValue::from_str(&tag).expect("ASCII ETag")
+        })
+    }
+}
+
+static SCRIPT_ASSET: StaticAsset = StaticAsset::new(SCRIPT, "text/javascript");
+static STYLE_ASSET: StaticAsset = StaticAsset::new(STYLE, "text/css");
+static FONT_ASSET: StaticAsset = StaticAsset::new(FONT, "font/woff2");
+static LICENCES_ASSET: StaticAsset = StaticAsset::new(LICENCES, "text/plain; charset=utf-8");
+static ICON_ASSET: StaticAsset = StaticAsset::new(ICON, "image/svg+xml");
 const INSTALLER: &str = "https://tensorbee.github.io/postquay/install.sh";
 const CSRF_HEADER: &str = "x-postquay-csrf";
 const SETUP_LIFETIME: Duration = Duration::from_secs(3600);
@@ -102,26 +134,17 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/channels/{channel}", get(page))
         .route("/approve/{approval}", get(page))
         .route("/join/{code}", get(join))
-        .route(
-            "/web/app.js",
-            get(|headers| asset(headers, SCRIPT, "text/javascript")),
-        )
-        .route(
-            "/web/app.css",
-            get(|headers| asset(headers, STYLE, "text/css")),
-        )
+        .route("/web/app.js", get(|headers| asset(headers, &SCRIPT_ASSET)))
+        .route("/web/app.css", get(|headers| asset(headers, &STYLE_ASSET)))
         .route(
             "/web/font.woff2",
-            get(|headers| asset(headers, FONT, "font/woff2")),
+            get(|headers| asset(headers, &FONT_ASSET)),
         )
         .route(
             "/web/licences.txt",
-            get(|headers| asset(headers, LICENCES, "text/plain; charset=utf-8")),
+            get(|headers| asset(headers, &LICENCES_ASSET)),
         )
-        .route(
-            "/web/icon.svg",
-            get(|headers| asset(headers, ICON, "image/svg+xml")),
-        )
+        .route("/web/icon.svg", get(|headers| asset(headers, &ICON_ASSET)))
 }
 
 /// Names of the single-segment pages. Everything else is a plain 404, so a
@@ -179,26 +202,20 @@ fn common_headers(headers: &mut HeaderMap) {
     }
 }
 
-async fn asset(headers: HeaderMap, body: &'static [u8], kind: &'static str) -> Response {
-    use sha2::{Digest, Sha256};
-    let tag = format!(
-        "\"{}\"",
-        URL_SAFE_NO_PAD.encode(&Sha256::digest(body)[..12])
-    );
+async fn asset(headers: HeaderMap, asset: &'static StaticAsset) -> Response {
+    let tag = asset.etag();
     let known = headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value.as_bytes() == tag.as_bytes());
     let mut response = if known {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        ([(header::CONTENT_TYPE, kind)], body).into_response()
+        ([(header::CONTENT_TYPE, asset.kind)], asset.body).into_response()
     };
     let headers = response.headers_mut();
     common_headers(headers);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(tag) = HeaderValue::from_str(&tag) {
-        headers.insert(header::ETAG, tag);
-    }
+    headers.insert(header::ETAG, tag.clone());
     response
 }
 
@@ -449,5 +466,20 @@ mod tests {
     fn the_page_has_a_nonce_placeholder_and_no_inline_script() {
         assert!(INDEX.contains("__NONCE__"));
         assert!(!INDEX.contains("<script>"));
+    }
+
+    #[tokio::test]
+    async fn static_asset_reuses_precomputed_etag_and_returns_304() {
+        let first = SCRIPT_ASSET.etag() as *const HeaderValue;
+        let second = SCRIPT_ASSET.etag() as *const HeaderValue;
+        assert_eq!(first, second, "ETag must be cached once in OnceLock");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, SCRIPT_ASSET.etag().clone());
+        let response = asset(headers, &SCRIPT_ASSET).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            response.headers().get(header::ETAG),
+            Some(SCRIPT_ASSET.etag())
+        );
     }
 }

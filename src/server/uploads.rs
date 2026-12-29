@@ -325,7 +325,7 @@ pub fn reserve(
                 .execute(
                     "UPDATE uploads
                      SET state = 'reserved', durable_offset = 0, blob_id = NULL,
-                         completed_at = NULL, expires_at = ?2
+                         completed_at = NULL, published_at = NULL, expires_at = ?2
                      WHERE upload_id = ?1",
                     params![existing.upload_id, expires_at],
                 )
@@ -420,10 +420,7 @@ fn check_quota(
              WHERE u.channel_id = ?1
                AND u.upload_id IS NOT ?2
                AND (u.state IN ('reserved','uploading')
-                    OR (u.state = 'complete' AND NOT EXISTS (
-                        SELECT 1 FROM message_attachments ma
-                        WHERE ma.channel_id = u.channel_id
-                          AND ma.blob_id = u.blob_id)))",
+                    OR (u.state = 'complete' AND u.published_at IS NULL))",
             params![channel_id, restarting],
             |row| row.get(0),
         )
@@ -930,6 +927,12 @@ pub fn insert_published_attachments(
                     attachment.sha256,
                     now_text
                 ],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction
+            .execute(
+                "UPDATE uploads SET published_at = ?1 WHERE upload_id = ?2",
+                params![now_text, attachment.upload_id],
             )
             .map_err(|_| AuthError::Internal)?;
     }
@@ -2428,25 +2431,25 @@ mod tests {
                 ],
             )
             .unwrap();
-        fixture
-            .connection
-            .execute(
-                "INSERT INTO message_attachments
-                 (channel_id, message_id, attachment_index, blob_id, name, size_bytes,
-                  sha256, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    fixture.channel_id,
-                    input.message_id,
-                    input.manifest_index,
-                    blob_id,
-                    input.name,
-                    input.size_bytes as i64,
-                    input.sha256,
-                    TIMESTAMP
-                ],
-            )
-            .unwrap();
+        let tx = fixture.connection.transaction().unwrap();
+        insert_published_attachments(
+            &tx,
+            &fixture.channel_id,
+            &fixture.agent_id,
+            1,
+            &input.operation_id,
+            &input.message_id,
+            &[AttachmentInput {
+                upload_id: finished.upload_id.clone(),
+                manifest_index: input.manifest_index,
+                name: input.name.clone(),
+                size_bytes: input.size_bytes,
+                sha256: input.sha256.clone(),
+            }],
+            TIMESTAMP,
+        )
+        .expect("publish attachment");
+        tx.commit().unwrap();
         let accepted = reserve_for(&mut fixture, &mut extra);
         assert_eq!(accepted.offset, 0, "a published blob frees its bound");
     }
@@ -3885,5 +3888,30 @@ mod tests {
             assert_eq!(orphan.exists(), kept, "{phase}");
             assert_eq!(stage.exists(), kept, "{phase}");
         }
+    }
+
+    #[test]
+    fn check_quota_uses_uploads_in_flight_partial_index() {
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COALESCE(SUM(u.size_bytes), 0) FROM uploads u
+                 WHERE u.channel_id = ?1
+                   AND u.upload_id IS NOT ?2
+                   AND (u.state IN ('reserved','uploading')
+                        OR (u.state = 'complete' AND u.published_at IS NULL))",
+            )
+            .expect("explain");
+        let plan: Vec<String> = stmt
+            .query_map(params!["ch", Option::<String>::None], |row| row.get(3))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("uploads_in_flight"),
+            "check_quota must use partial index uploads_in_flight: {joined}"
+        );
     }
 }

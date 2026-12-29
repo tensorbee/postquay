@@ -1414,3 +1414,76 @@ fn a_failed_update_with_new_keys_can_be_repeated_and_uninstalled() {
     assert_eq!(fs::read_dir(&other).expect("kept").count(), 2);
     assert_eq!(fs::read_dir(&root).expect("root").count(), 1);
 }
+
+/// C36-OPS-002: even when the prior service was stopped, a failed update's
+/// rollback must acquire `service.lock` before restoring `current` and the
+/// journal, refusing rollback with `service_still_running` if a daemon started
+/// concurrently during the health check and still holds the lock.
+#[test]
+fn a_failed_update_from_stopped_stops_a_concurrent_daemon_before_rollback() {
+    let directory = temp_home();
+    let (key, _, mirror, _) = prepare(&directory);
+    // Start and stop the service once so `journal.sqlite` and `service.lock`
+    // exist while `prior` is `"stopped"`.
+    ensure_journal(&directory);
+    let doctor_started = directory.join("doctor-started");
+    let doctor_go = directory.join("doctor-go");
+    let broken = directory.join("broken-postquay");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           echo 'postquay 0.1.1'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"doctor\" ]; then\n\
+           touch '{started}'\n\
+           while [ ! -f '{go}' ]; do\n\
+             sleep 0.02\n\
+           done\n\
+           exit 1\n\
+         fi\n\
+         exit 1\n",
+        started = doctor_started.display(),
+        go = doctor_go.display(),
+    );
+    fs::write(&broken, script).expect("write broken release");
+    set_executable(&broken);
+    promote_011(&mirror, &key, &broken);
+
+    let child = Command::new(install_root(&directory).join("current/postquay"))
+        .args(["self", "update", "--yes", "--json"])
+        .env("POSTQUAY_HOME", state_dir(&directory))
+        .env("HOME", &*directory)
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn self update");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !doctor_started.exists() {
+        assert!(Instant::now() < deadline, "doctor check never started");
+        sleep(Duration::from_millis(20));
+    }
+    // Simulate a daemon starting concurrently while `doctor` runs.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir(&directory).join("service.lock"))
+        .expect("open service.lock");
+    lock.try_lock().expect("acquire service.lock");
+    fs::write(&doctor_go, "go").expect("release doctor");
+
+    let output = child.wait_with_output().expect("wait self update");
+    drop(lock);
+
+    assert_error(&output, "service_still_running", 4);
+    assert_eq!(
+        fs::read_link(install_root(&directory).join("current")).expect("current link"),
+        PathBuf::from("releases/0.1.1"),
+        "rollback must not replace current while service.lock is held"
+    );
+}

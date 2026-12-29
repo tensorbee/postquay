@@ -1,0 +1,575 @@
+{
+  "summary": "Read-only Round 36 audit of Postquay non-server tests, test support harnesses, repository scripts, and GitHub Actions workflows at snapshot commit 5603338. All earlier fixes in scope (including Cycle 35 items TESTB35-001, TESTA35-01, and C35-OPS-001's recovery timing test, plus TESTB33-001, TESTB34-001, TESTB34-002, PQ-090/PQ-091 harness guards, TEST-01, BUILD-01, OPS-10, C31-OPS-002, and C6-OPS-003) are present and verified in code. The suite has strong isolation against real host state, real credentials, and live channels, with thorough Python script tests and reproducible release/workflow guards. Five test-quality defects were confirmed (three P3 tests-that-cannot-fail / unexercised assertions and two P4 test reliability/coverage gaps): (1) tests/lifecycle_admin.rs asserts a coordinator is not reinstated on restore without ever appointing a coordinator before archive; (2) tests/local_trim.rs checks a second apply of a preview ticket without removing the active claim barrier or testing replay of a succeeded preview; (3) tests/journal_schema.rs builds incomplete-schema cases for versions 6, 7, 8, 10, and 18 on empty SQLite databases (tripping only schema-1 base-table checks) and mis-assigns schema-11 detach columns to version 10; (4) tests/tui.rs relies on a fixed 2.6 s sleep to observe a 2 s TUI refresh after renaming a channel; and (5) tests/attribution.rs claims an existing snapshot is untouched by a device rename without creating or checking any pre-rename session or event snapshot. No P0-P2 defects or release blockers were found in this scope.",
+  "findings": [
+    {
+      "id": "TESTB36-001",
+      "title": "lifecycle_admin restore test asserts coordinator stays vacant without ever appointing a coordinator",
+      "category": "test-effectiveness",
+      "location": "tests/lifecycle_admin.rs:483-496 (acceptance::lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped)",
+      "evidence": "In tests/lifecycle_admin.rs:483-493, immediately after restoring the archived channel 'remote', the test comments '// The coordinator is never reinstated by restore.' and asserts `assert_eq!(holder, None);` on `SELECT holder_agent_id FROM channel_coordinators WHERE channel_id = ?1`. However, nowhere earlier in `lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped` (tests/lifecycle_admin.rs:180-482) is a coordinator requested or granted before `channel archive`. Newly created channels always initialize `channel_coordinators.holder_agent_id` to `NULL` (src/server/membership.rs:564-573). Product code does clear active coordinators on archive via `coordination::end_all_active_for_archive` (src/server/lifecycle.rs:740), but this test starts and ends with `holder_agent_id = NULL`.",
+      "reproduction": "Temporarily comment out `coordination::end_all_active_for_archive(&transaction, &channel.channel_id)?;` at src/server/lifecycle.rs:740 (or have restore write back any prior coordinator) and run `tests/lifecycle_admin.rs::acceptance::lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped`. The assertion `assert_eq!(holder, None)` at tests/lifecycle_admin.rs:492 still passes because `holder_agent_id` was never non-NULL.",
+      "root_cause": "The end-to-end test setup creates, starts, archives, and restores the channel without first acquiring the coordinator role via `agent transition request` or `coordination grant`.",
+      "impact": "An end-to-end regression where archiving fails to vacate the coordinator or restoring reinstates a prior coordinator would pass `tests/lifecycle_admin.rs` undetected.",
+      "recommendation": "Before archiving 'remote' in `lifecycle_admin_requires_sign_in_and_keeps_the_channel_stopped`, acquire the coordinator role through the bound agent session (`agent transition request --json`), assert `channel_coordinators.holder_agent_id` is `Some(agent_id)` in the server database, and then proceed to archive and restore before asserting `holder == None`.",
+      "tradeoffs": "Adds one extra CLI invocation and database read to a single Linux integration test; negligible runtime cost.",
+      "verification": "Verify the updated test fails if `coordination::end_all_active_for_archive` in src/server/lifecycle.rs:740 is disabled, and passes against the unmodified server.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB36-002",
+      "title": "local_trim preview-reuse check keeps the active claim barrier in place and never tests re-applying a succeeded preview",
+      "category": "test-effectiveness",
+      "location": "tests/local_trim.rs:607-673 (a_changed_or_used_preview_is_refused_and_writes_nothing)",
+      "evidence": "In `a_changed_or_used_preview_is_refused_and_writes_nothing`, lines 631-645 insert an active `claim_leases` row so the first `history apply --preview <preview_id>` (lines 647-659) fails with exit 6 and `error.code == \"stale_preview\"` (via `recomputed.digest != preview.digest` -> `history_stale_preview(\"changed\")` at src/service.rs:12510). Lines 665-670 then comment `// A second apply of the same ticket is stale.` and invoke `history apply --preview <preview_id>` again without deleting the `claim_leases` row, checking only `assert_eq!(output.status.code(), Some(6))` (not `error.details.reason == \"expired\"`). Furthermore, no test in `tests/local_trim.rs` re-applies a preview ticket after a successful `history apply`. While unit test `src/retention.rs:3355-3360` checks `PreviewStore::take_by_id` directly, the service-level integration test never proves that `history_apply` consumes tickets.",
+      "reproduction": "Mutate `PreviewStore::take_by_id` in src/retention.rs:975-994 (or its call site in src/service.rs:12453-12455) so the preview entry is cloned without removing it from `self.entries`, then run `tests/local_trim.rs::a_changed_or_used_preview_is_refused_and_writes_nothing`. Both `history apply` calls still return exit 6 (`stale_preview` with `reason: \"changed\"` from the untouched `claim_leases` row), so the test still passes.",
+      "root_cause": "The second apply reuses the mutated database state that already forces a `stale_preview` (`changed`) refusal, and asserts only the shared exit code 6 rather than removing the barrier or checking the refusal reason and testing replay of a succeeded apply.",
+      "impact": "A service-layer regression that fails to consume local-trim preview tickets on failed or succeeded apply (enabling replay of a single-use destructive confirmation ticket) would not be caught by `tests/local_trim.rs`.",
+      "recommendation": "Assert `error.details.reason == \"changed\"` on the first refused apply, delete the `claim_leases` row so the eligibility matches the preview again, then re-apply the same ticket and assert exit 6 with `error.code == \"stale_preview\"` and `error.details.reason == \"expired\"` (and no messages evicted). Also add a replay check after a successful `history apply` asserting exit 6 / `stale_preview` / `expired`.",
+      "tradeoffs": "Minimal extra runtime in `tests/local_trim.rs`; makes single-use ticket consumption genuinely observable at the daemon IPC boundary.",
+      "verification": "Confirm the updated test fails if `PreviewStore::take_by_id` does not remove the entry from `self.entries`, and passes with the unmodified implementation.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB36-003",
+      "title": "journal_schema incomplete-schema tests for versions 6, 7, 8, 10, and 18 use empty databases and mis-label v11 detach columns as v10",
+      "category": "test-effectiveness",
+      "location": "tests/journal_schema.rs:852-955 (refuses_a_newer_unversioned_or_incomplete_journal)",
+      "evidence": "Unlike the version 2 and version 3 subcases directly above them (tests/journal_schema.rs:799-849, which start from `fs::copy(fixture(), &database)`), the five subcases for versions 6, 7, 8, 10, and 18 (tests/journal_schema.rs:852-955) open a brand-new empty SQLite database and execute only `PRAGMA user_version = N;`. In `src/journal.rs:532-725` (`validate`), `required` always begins with `V1_TABLES` (`channels`, `agents`, `memberships`, etc.), so `missing_schema_objects` rejects every one of those empty databases solely because schema-1 base tables are absent. Consequently, none of the version-specific table, column, or index checks for versions 6, 7, 8, 10, 11, or 18 are actually exercised. In addition, tests/journal_schema.rs:913-933 is commented `// Version 10 without the detach columns.` and sets `PRAGMA user_version = 10;`, whereas detach columns (`V11_CHANNEL_COLUMNS`) are validated under `version >= 11` (`src/journal.rs:688-698`) while version 10 validates `claim_leases` and `claim_effect_intents` (`src/journal.rs:561-563, 670-687`).",
+      "reproduction": "Delete all `if version >= 6`, `7`, `8`, `10`, `11`, and `18` checks from `validate` in src/journal.rs:549-740 and run `tests/journal_schema.rs::refuses_a_newer_unversioned_or_incomplete_journal`. All five subcases (lines 852-955) still pass because `V1_TABLES` are missing from the empty databases.",
+      "root_cause": "Subsequent schema-version additions to `refuses_a_newer_unversioned_or_incomplete_journal` copied the `newer` empty-database snippet rather than starting from a complete migrated journal (or v(N-1) fixture) and removing only the target version's objects, which also masked the v10 vs v11 version typo.",
+      "impact": "Regressions that accidentally drop schema validation checks for versions 6, 7, 8, 10, 11, or 18 (allowing a partially migrated or corrupted journal to open and corrupt state) will not be caught by `tests/journal_schema.rs`.",
+      "recommendation": "Construct each incomplete-version fixture from a real migrated journal (migrating a temporary DB, dropping only the specific table/index/column introduced in version N, and setting `PRAGMA user_version = N`, or building a valid v(N-1) schema and bumping `user_version` to N). Fix the detach-columns subcase to test version 11 (`detached_at` / `cache_cleared_at`) and add a distinct version 10 subcase missing `claim_leases` / `claim_effect_intents`.",
+      "tradeoffs": "Slightly more setup code in `tests/journal_schema.rs` (a small helper that starts from a migrated DB and drops the targeted object), with negligible runtime impact.",
+      "verification": "Confirm that removing any individual `version >= 6/7/8/10/11/18` guard in `src/journal.rs::validate` causes the corresponding subcase in `refuses_a_newer_unversioned_or_incomplete_journal` to fail.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB36-004",
+      "title": "bind_form_stays_pinned_to_the_channel_id_across_a_rename waits with a fixed 2.6 s sleep instead of polling for the rendered rename",
+      "category": "test-reliability",
+      "location": "tests/tui.rs:2051-2097 (bind_form_stays_pinned_to_the_channel_id_across_a_rename)",
+      "evidence": "After opening the bind modal (`BIND WORKSPACE`) and executing `UPDATE channels SET name = 'renamed' WHERE name = 'cleanroom'` directly on `journal.sqlite` (tests/tui.rs:2071-2080), line 2081 sleeps for a fixed `Duration::from_millis(2_600)` before sending `\\r`. The TUI polls the daemon every `REFRESH_INTERVAL = Duration::from_secs(2)` (src/tui.rs:26), leaving only 600 ms of slack for timer alignment, socket IPC, SQLite read, and render. Meanwhile, `draw_form` (src/ui.rs:322, 505-533) draws a centered popup over `live_sidebar` (src/ui.rs:289) in the 100x30 PTY, so the channel list row showing `renamed` is already rendered behind the modal once the refresh arrives.",
+      "reproduction": "Under CPU contention or a slow runner where the TUI's next 2 s refresh tick and snapshot IPC take more than 2.6 s after the SQLite update, line 2082 sends `\\r` while `self.snapshot` still holds `cleanroom`. `bind_channel_mismatch` (src/tui.rs:3509-3519) then returns `None` and attempts to bind `cleanroom` instead of displaying `Channel identity changed`, causing line 2084 (`wait_text(\"Channel identity changed\", 30s)`) to time out and fail spuriously.",
+      "root_cause": "Synchronization with the TUI's periodic background refresh was written as a fixed sleep slightly longer than `REFRESH_INTERVAL` instead of waiting on the observable screen update.",
+      "impact": "Intermittent CI failures on loaded runners and an unnecessary 2.6 s wall-clock delay on fast machines.",
+      "recommendation": "Replace `sleep(Duration::from_millis(2_600))` at tests/tui.rs:2081 with `assert!(view.wait_text(\"renamed\", Duration::from_secs(30)), \"the renamed channel did not appear: {:?}\", view.text());` before sending `\\r`.",
+      "tradeoffs": "None; waiting on rendered state is both faster in the common case and immune to scheduling jitter.",
+      "verification": "Run `tests/tui.rs::bind_form_stays_pinned_to_the_channel_id_across_a_rename` repeatedly and confirm it passes without the fixed sleep.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "TESTB36-005",
+      "title": "attribution device-rename test claims existing snapshots are untouched without creating or checking any pre-rename session or event snapshot",
+      "category": "test-effectiveness",
+      "location": "tests/attribution.rs:280-354 (caller_identity_fields_are_rejected_and_labels_are_edited)",
+      "evidence": "`caller_identity_fields_are_rejected_and_labels_are_edited` is the only integration test in `tests/` that calls `PATCH /v1/devices/{device_id}` (tests/attribution.rs:332-348). Before the `PATCH`, all `/v1/sessions` requests in the test are intentionally invalid (400 `invalid_payload`, lines 290-330), so no pre-rename session exists. After renaming `hostname_label` from `host-a` to `renamed-host`, line 350 comments `// A new session copies the edited alias; an existing snapshot is untouched.`, but lines 351-353 only create a post-rename session and assert `session[\"hostname\"] == \"renamed-host\"`. No pre-rename session or event attribution snapshot is ever queried or asserted to remain `host-a`. (Product code in `src/server/sessions.rs:654-697` only updates `devices.hostname_label` and SQLite triggers guard `attribution_snapshots`, so this is a test gap rather than a server bug.)",
+      "reproduction": "Inspect `tests/attribution.rs:280-354`: even if `PATCH /v1/devices/{device_id}` updated existing `agent_sessions.hostname_label` rows or rewrote historical event `hostname` fields in responses, `caller_identity_fields_are_rejected_and_labels_are_edited` would still pass because it never creates a session before the rename or inspects pre-rename events or sessions afterward.",
+      "root_cause": "The test author documented the intended immutability invariant in the comment at line 350 without adding the pre-rename session/event fixture and post-rename assertion.",
+      "impact": "The only integration test covering `PATCH /v1/devices/{device_id}` leaves historical attribution-snapshot immutability across device renames unverified at the HTTP API layer.",
+      "recommendation": "Create a session (or record `/v1/channels/{channel_id}/events` including `channel_created`) before `PATCH /v1/devices/{device_id}`, assert its `hostname` is `host-a`, then after renaming to `renamed-host` re-read the earlier session/events and assert their `hostname` remains `host-a` while the newly created session reports `renamed-host`.",
+      "tradeoffs": "Adds two HTTP requests to an in-process loopback server test; negligible runtime cost.",
+      "verification": "Run `tests/attribution.rs::caller_identity_fields_are_rejected_and_labels_are_edited` and verify both the pre-rename snapshot (`host-a`) and new session (`renamed-host`) assertions pass.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong isolation from host state and credentials across the client suite: Linux Secret Service tests re-exec under `dbus-run-session` with isolated `HOME`/`XDG_*` temp dirs and `POSTQUAY_REQUIRE_SECRET_SERVICE=1` in CI; `tests/support/skip.rs` fails hard rather than silently skipping when CI requires Secret Service; `install.sh` tests scrub `XDG_STATE_HOME` and `XDG_CONFIG_HOME`; `tests/support/leak.rs` enforces secret/content redaction across outputs.",
+    "Robust process cleanup and lock handling in recent harnesses: `ServiceGuard`/`TempHome`/`Computer::drop` in `tests/self_update.rs`, `tests/exit_s11.rs`, and `tests/onboard.rs` wait on `service.lock` release, and `GroupGuard` in `tests/lifecycle.rs` isolates supervisor process groups with `process_group(0)` + `waitid(WNOWAIT)` + `kill(-pgid, SIGKILL)`.",
+    "Thorough, self-contained Python test coverage for release tooling, preview/release workflows, deployment scripts, installer scripts, host pilot, sprint workflow, and UTF-8 portability (`tests/test_portable.py`), plus a carefully guarded opt-in QEMU Linux reboot test (`tests/linux_reboot/`) with PID-1 and virtio-device guards.",
+    "CI workflows (`.github/workflows/preview.yml` and `.github/workflows/release.yml`) pin all GitHub Actions and build containers by digest/SHA, verify `cargo-deny` by SHA-256, gate `release` on `needs: check` and `github.event_name == 'push'`, check built web bundle cleanliness, and build reproducibly with `SOURCE_DATE_EPOCH`."
+  ],
+  "coverage": [
+    {
+      "module": "TESTB35-001",
+      "depth": "full",
+      "note": "Verified fixed in snapshot: `.gitattributes:5` pins `*.sh text eol=lf`; `tests/test_deploy.py:64,79` adds `@unittest.skipIf(os.name != \"posix\", \"deploy scripts target Linux\")` to `test_shell_syntax` and `test_shellcheck_when_available`; `tests/test_deploy.py:93-95` adds `test_gitattributes_pins_shell_scripts_to_lf`. Live Windows CI run remains unverified in a read-only audit."
+    },
+    {
+      "module": "TESTA35-01",
+      "depth": "full",
+      "note": "Verified fixed in snapshot: `tests/backup.rs:707-768` (`restore_refuses_a_corrupt_or_incomplete_set_and_a_non_empty_target`) now tests `backup_target_not_empty` (exit 2, `keep.txt` untouched) against the intact backup set first, removes `restored_data`, then mutates a blob to verify `backup_set_corrupt`, then removes `manifest.json` to verify `backup_set_incomplete`."
+    },
+    {
+      "module": "C35-OPS-001",
+      "depth": "full",
+      "note": "Verified test part in snapshot: `tests/self_update.rs:943-1026` (`a_start_that_finishes_an_update_runs_the_new_program`) exercises recovery with `prior_service_state = \"running\"` and asserts `started.elapsed() < Duration::from_secs(15)`."
+    },
+    {
+      "module": "TESTB33-001",
+      "depth": "full",
+      "note": "Verified fixed in snapshot: `tests/test_portable.py:1-47` enforces explicit `encoding=` via AST inspection of `read_text`/`write_text`/`open` across tracked Python files; all scripts and Python tests inspected pass `encoding=\"utf-8\"`."
+    },
+    {
+      "module": "TESTB34-001",
+      "depth": "full",
+      "note": "Verified fixed in snapshot: `tests/self_update.rs:254`, `tests/exit_s11.rs:193`, and `tests/installer.rs:72` call `.env_remove(\"XDG_STATE_HOME\")` and `.env_remove(\"XDG_CONFIG_HOME\")` on `install.sh` invocations."
+    },
+    {
+      "module": "TESTB34-002",
+      "depth": "full",
+      "note": "Verified fixed in snapshot: `tests/lifecycle.rs:29-37` (`command_at`) sets `HOME=base`, `POSTQUAY_HOME=state`, and `XDG_CONFIG_HOME=config(base)`."
+    },
+    {
+      "module": "PQ-090",
+      "depth": "full",
+      "note": "Verified test harness part in snapshot: `ServiceGuard`/`TempHome`/`Computer::drop` wait for `service.lock` release in `tests/self_update.rs:290-346`, `tests/exit_s11.rs:312-382`, and `tests/onboard.rs:163-185`."
+    },
+    {
+      "module": "PQ-091",
+      "depth": "full",
+      "note": "Verified test harness part in snapshot: `GroupGuard` in `tests/lifecycle.rs:975-1070` isolates spawned supervisors with `process_group(0)` and reaps the group using `waitid(WNOWAIT)` + `kill(-pgid, SIGKILL)`."
+    },
+    {
+      "module": "TEST-01",
+      "depth": "full",
+      "note": "Verified in snapshot: `scripts/verify.py:1-72` runs Python unittests, web build/tests (`npm test` / `dist` drift check), Rust fmt/clippy/test, and skill sync check."
+    },
+    {
+      "module": "BUILD-01",
+      "depth": "full",
+      "note": "Verified in snapshot: `.github/workflows/preview.yml:1-128` pins toolchain/actions by SHA, verifies `cargo-deny` SHA-256, checks `web/dist` cleanliness, and runs with `POSTQUAY_REQUIRE_SECRET_SERVICE=1` on Linux."
+    },
+    {
+      "module": "OPS-10",
+      "depth": "full",
+      "note": "Verified in snapshot: `.github/workflows/release.yml:1-215` pins container digests, sets `safe.directory`, passes `SOURCE_DATE_EPOCH`, gates `release` on `needs: check`, and guards publish/environment access with `github.event_name == 'push'`."
+    },
+    {
+      "module": "C31-OPS-002",
+      "depth": "full",
+      "note": "Verified in snapshot: `.github/workflows/release.yml` validates release artifacts, checksums, signatures/provenance steps, and non-push dry-run isolation; tested statically by `tests/test_release.py` and `tests/test_preview.py`."
+    },
+    {
+      "module": "C6-OPS-003",
+      "depth": "full",
+      "note": "Verified in snapshot: `tests/test_deploy.py` and `tests/deploy.rs` validate deployment script syntax, shellcheck (when available on POSIX), systemd/caddy configs, and non-destructive behaviour."
+    },
+    {
+      "module": ".gitattributes",
+      "depth": "full",
+      "note": "Verified `*.sh text eol=lf` line-ending pinning."
+    },
+    {
+      "module": ".github/workflows/preview.yml",
+      "depth": "full",
+      "note": "Reviewed action SHAs, cargo-deny verification, web checks, and Linux Secret Service requirement."
+    },
+    {
+      "module": ".github/workflows/release.yml",
+      "depth": "full",
+      "note": "Reviewed job dependencies, container digests, SOURCE_DATE_EPOCH, and push-only publish guards."
+    },
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Reviewed verification orchestration and error handling."
+    },
+    {
+      "module": "scripts/release.py",
+      "depth": "full",
+      "note": "Reviewed release packaging, checksum generation, and UTF-8 file handling."
+    },
+    {
+      "module": "scripts/host_pilot.py",
+      "depth": "full",
+      "note": "Reviewed host pilot harness isolation and encoding handling."
+    },
+    {
+      "module": "scripts/sprint_workflow.py",
+      "depth": "full",
+      "note": "Reviewed sprint workflow script and encoding handling."
+    },
+    {
+      "module": "scripts/sync_agent_skills.py",
+      "depth": "full",
+      "note": "Reviewed skill sync generator and check mode."
+    },
+    {
+      "module": "scripts/test_host_pilot.py",
+      "depth": "full",
+      "note": "Reviewed unit tests for host_pilot.py."
+    },
+    {
+      "module": "scripts/test_sprint_workflow.py",
+      "depth": "full",
+      "note": "Reviewed unit tests for sprint_workflow.py."
+    },
+    {
+      "module": "scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Reviewed unit tests for sync_agent_skills.py."
+    },
+    {
+      "module": "tests/test_deploy.py",
+      "depth": "full",
+      "note": "Verified TESTB35-001 POSIX skip decorators and `.gitattributes` LF assertion."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Verified TESTB33-001 AST encoding check."
+    },
+    {
+      "module": "tests/test_installer.py",
+      "depth": "full",
+      "note": "Reviewed installer contract tests."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Reviewed pipe-install script safety tests."
+    },
+    {
+      "module": "tests/test_preview.py",
+      "depth": "full",
+      "note": "Reviewed preview workflow tests."
+    },
+    {
+      "module": "tests/test_release.py",
+      "depth": "full",
+      "note": "Reviewed release script and workflow tests."
+    },
+    {
+      "module": "tests/linux_reboot/",
+      "depth": "full",
+      "note": "Read README.md, test_linux_reboot.py, guest/init, and guest/snapshot.c in full; verified opt-in guard and PID-1 safety check."
+    },
+    {
+      "module": "tests/support/",
+      "depth": "full",
+      "note": "Read mod.rs, leak.rs, skip.rs, scratch.rs, terminal.rs, host.rs, agent.rs, and proxy.rs in full (`server.rs` is server-side harness)."
+    },
+    {
+      "module": "tests/agent_contract.rs",
+      "depth": "full",
+      "note": "Reviewed fixture-driven CLI contract verification."
+    },
+    {
+      "module": "tests/agent_wait.rs",
+      "depth": "full",
+      "note": "Reviewed long-poll wait and timeout acceptance tests."
+    },
+    {
+      "module": "tests/attribution.rs",
+      "depth": "full",
+      "note": "Found TESTB36-005 (unverified existing-snapshot immutability claim on device rename)."
+    },
+    {
+      "module": "tests/cli_lifecycle.rs",
+      "depth": "full",
+      "note": "Reviewed CLI lifecycle preview/apply/stale-preview tests."
+    },
+    {
+      "module": "tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Reviewed CLI retention tests."
+    },
+    {
+      "module": "tests/coordination.rs",
+      "depth": "full",
+      "note": "Reviewed client-side coordination and handover tests."
+    },
+    {
+      "module": "tests/credential_store.rs",
+      "depth": "full",
+      "note": "Reviewed disposable Secret Service credential-store tests."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Reviewed Rust deploy config validation tests."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Reviewed Sprint 10 legacy migration exit acceptance test."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Reviewed Sprint 11 self-update exit acceptance test and TESTB34-001/PQ-090 guards."
+    },
+    {
+      "module": "tests/guide.rs",
+      "depth": "full",
+      "note": "Reviewed guide/help output tests."
+    },
+    {
+      "module": "tests/legacy_import.rs",
+      "depth": "full",
+      "note": "Reviewed legacy import idempotency, tamper refusal, concurrency, and read-only share snapshot assertions."
+    },
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "full",
+      "note": "Found TESTB36-001 (asserts coordinator is None after restore without appointing a coordinator before archive)."
+    },
+    {
+      "module": "tests/local_trim.rs",
+      "depth": "full",
+      "note": "Found TESTB36-002 (second apply keeps active claim barrier and never tests replay of a succeeded preview)."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Reviewed purge job client integration tests."
+    },
+    {
+      "module": "tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Reviewed release reproducibility checks."
+    },
+    {
+      "module": "tests/restore_regression.rs",
+      "depth": "full",
+      "note": "Reviewed backup/restore regression suite."
+    },
+    {
+      "module": "tests/retention_eligibility.rs",
+      "depth": "full",
+      "note": "Reviewed retention eligibility tests."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Reviewed retention policy tests."
+    },
+    {
+      "module": "tests/service.rs",
+      "depth": "full",
+      "note": "Reviewed local service IPC, locking, binding, threading, wake delivery, and legacy role-lock tests."
+    },
+    {
+      "module": "tests/threads.rs",
+      "depth": "full",
+      "note": "Reviewed two-daemon threaded conversation and reassignment acceptance tests."
+    },
+    {
+      "module": "tests/transitions.rs",
+      "depth": "full",
+      "note": "Reviewed transition and handover tests."
+    },
+    {
+      "module": "tests/trim_job.rs",
+      "depth": "full",
+      "note": "Reviewed trim job client tests."
+    },
+    {
+      "module": "tests/tui_coordination.rs",
+      "depth": "full",
+      "note": "Reviewed two-device live TUI coordination PTY acceptance test."
+    },
+    {
+      "module": "tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Reviewed TUI retention PTY tests."
+    },
+    {
+      "module": "tests/tui_wake.rs",
+      "depth": "full",
+      "note": "Reviewed TUI wake PTY tests."
+    },
+    {
+      "module": "tests/journal_schema.rs",
+      "depth": "partial",
+      "note": "Read lines 750-1174 and scanned full file; found TESTB36-003 in `refuses_a_newer_unversioned_or_incomplete_journal`."
+    },
+    {
+      "module": "tests/tui.rs",
+      "depth": "partial",
+      "note": "Read lines 255-310 and 2040-2115 plus pattern scans across full file; found TESTB36-004 (`sleep(2_600ms)` in `bind_form_stays_pinned_to_the_channel_id_across_a_rename`)."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "partial",
+      "note": "Read lines 700-810 (verified TESTA35-01) plus repo-wide pattern scans across full file."
+    },
+    {
+      "module": "tests/self_update.rs",
+      "depth": "partial",
+      "note": "Read lines 240-346, 940-1040, 1235-1295 (verified C35-OPS-001, TESTB34-001, PQ-090) plus repo-wide scans."
+    },
+    {
+      "module": "tests/lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 1-180, 270-345, 745-860, 970-1070 (verified TESTB34-002, PQ-091) plus repo-wide scans."
+    },
+    {
+      "module": "tests/installer.rs",
+      "depth": "partial",
+      "note": "Read lines 50-120, 305-420 (verified TESTB34-001) plus repo-wide scans."
+    },
+    {
+      "module": "tests/release.rs",
+      "depth": "partial",
+      "note": "Read lines 45-110, 750-1066 plus repo-wide scans."
+    },
+    {
+      "module": "tests/doctor.rs",
+      "depth": "partial",
+      "note": "Read lines 1-120, 400-802 plus repo-wide scans."
+    },
+    {
+      "module": "tests/onboard.rs",
+      "depth": "partial",
+      "note": "Read lines 1-185, 605-645 (verified PQ-090) plus repo-wide scans."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "partial",
+      "note": "Read lines 1-60, 300-355, 1530-1595, 1690-1745, 1840-1872 plus repo-wide scans."
+    },
+    {
+      "module": "tests/auth.rs",
+      "depth": "partial",
+      "note": "Read lines 330-408 plus repo-wide scans."
+    },
+    {
+      "module": "tests/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 450-905 plus repo-wide scans."
+    },
+    {
+      "module": "tests/claims.rs",
+      "depth": "partial",
+      "note": "Read lines 450-874 plus repo-wide scans."
+    },
+    {
+      "module": "tests/detach.rs",
+      "depth": "partial",
+      "note": "Read lines 1250-1696 plus repo-wide scans."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "partial",
+      "note": "Read lines 550-1061 plus repo-wide scans."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "partial",
+      "note": "Read lines 680-1209 plus repo-wide scans."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "partial",
+      "note": "Read lines 640-700, 910-1135 plus repo-wide scans."
+    },
+    {
+      "module": "tests/leave.rs",
+      "depth": "partial",
+      "note": "Read lines 500-1075 plus repo-wide scans."
+    },
+    {
+      "module": "tests/legacy_adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 650-705 plus repo-wide scans."
+    },
+    {
+      "module": "tests/legacy_cutover.rs",
+      "depth": "partial",
+      "note": "Read lines 1450-2001 plus repo-wide scans."
+    },
+    {
+      "module": "tests/legacy_inventory.rs",
+      "depth": "partial",
+      "note": "Read lines 450-795 plus repo-wide scans."
+    },
+    {
+      "module": "tests/native_macos.rs",
+      "depth": "partial",
+      "note": "Read lines 700-1090 plus repo-wide scans."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "partial",
+      "note": "Read lines 950-1329 plus repo-wide scans."
+    },
+    {
+      "module": "tests/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 450-1024 plus repo-wide scans."
+    },
+    {
+      "module": "tests/queue.rs",
+      "depth": "partial",
+      "note": "Read lines 500-928 plus repo-wide scans."
+    },
+    {
+      "module": "tests/retirement_convergence.rs",
+      "depth": "partial",
+      "note": "Read lines 450-904 plus repo-wide scans."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "partial",
+      "note": "Read lines 680-1148 plus repo-wide scans."
+    },
+    {
+      "module": "tests/skills.rs",
+      "depth": "partial",
+      "note": "Read lines 800-1151 plus repo-wide scans."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 800-1472 plus repo-wide scans."
+    },
+    {
+      "module": "tests/tui_lifecycle.rs",
+      "depth": "partial",
+      "note": "Read lines 840-900 plus repo-wide scans."
+    },
+    {
+      "module": "tests/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 455-495, 625-815, 1070-1130, 1840-1954 plus repo-wide scans."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "partial",
+      "note": "Read lines 580-900 plus repo-wide scans."
+    },
+    {
+      "module": "tests/fixtures/",
+      "depth": "skimmed",
+      "note": "Verified directory layout and consumption by `tests/agent_contract.rs` and `tests/journal_schema.rs`."
+    },
+    {
+      "module": "tests/server*.rs and tests/support/server.rs",
+      "depth": "not_read",
+      "note": "Out of scope for c36-8c-tests-client (covered by server test audit)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection of exported snapshot /private/tmp/claude-501/s/619143845653/scratchpad/neon (commit 5603338).",
+    "Targeted pattern scans across all non-server tests/*.rs for environment leakage (`XDG_*`, `env::var`, `set_var`/`remove_var`), fixed sleeps, early `return;` skips, `#[ignore]`, weak assertions (`matches!`, `||`, `unwrap_or(true)`, `if let`), hardcoded dates, git config leakage, and `NO_COLOR` checks.",
+    "Cross-referenced every candidate test defect directly against production code in `src/journal.rs`, `src/retention.rs`, `src/service.rs`, `src/tui.rs`, `src/ui.rs`, `src/server/lifecycle.rs`, `src/server/membership.rs`, and `src/server/sessions.rs`.",
+    "Validated JSON report structure and schema conformance against `/private/tmp/claude-501/s/619143845653/scratchpad/rev/schema.json` using python3."
+  ],
+  "limitations": [
+    "Read-only static audit: no builds, cargo tests, Python unittests, clippy, git commands, Docker containers, network requests, or live Windows/macOS/Linux CI runs were executed.",
+    "Some large Rust integration test files (listed as `partial` in `coverage`) were read in targeted sections supplemented by full-file automated pattern scans rather than every line sequentially.",
+    "Windows CI execution of TESTB35-001 (CRLF checkout + `test_deploy.py` POSIX skips) cannot be empirically confirmed without running GitHub Actions on a Windows runner."
+  ],
+  "release_blockers": []
+}

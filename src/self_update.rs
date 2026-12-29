@@ -2259,7 +2259,8 @@ fn fail_pending(root: &Path, pending: &mut PendingUpdate) {
     if matches!(
         pending.phase.as_str(),
         PHASE_REPLACED | PHASE_SERVICE_STARTED | PHASE_HEALTH_CHECKED | PHASE_COMMITTED
-    ) {
+    ) || active_release(root).as_deref() == Some(pending.to_version.as_str())
+    {
         return;
     }
     end_pending(root, pending);
@@ -2388,16 +2389,21 @@ fn run_update(
     }
     release::verify_release(&verify)?;
 
-    pending.phase = PHASE_STAGED.to_owned();
-    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-    write_pending(root, pending)?;
+    let already_active = resumed_with_target_active(root, resume, &manifest.version);
+    if !already_active {
+        pending.phase = PHASE_STAGED.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        write_pending(root, pending)?;
+    }
 
     let extract_dir = staging.join("extract");
     prepare_directory(&extract_dir)?;
     let binary = extract_binary(&archive_path, &extract_dir, manifest)?;
-    pending.phase = PHASE_VERIFIED.to_owned();
-    pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
-    write_pending(root, pending)?;
+    if !already_active {
+        pending.phase = PHASE_VERIFIED.to_owned();
+        pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
+        write_pending(root, pending)?;
+    }
 
     // Record the prior daemon and channel state, then stop the daemon so the
     // executable is not in use. A running daemon is paused first so the queue
@@ -2425,7 +2431,7 @@ fn run_update(
             Ok(held) => held,
             Err(error) => {
                 // The old program still runs, so nothing may change underneath it.
-                if prior == "running" {
+                if !already_active && prior == "running" {
                     let _ = service::resume();
                 }
                 return Err(error);
@@ -2438,7 +2444,7 @@ fn run_update(
     // The new program changes the journal when it knows a newer schema, and the
     // old one cannot read the result. Copy it now that nothing writes to it.
     let copied = (|| {
-        if may_migrate(state_dir, manifest)? {
+        if !already_active && may_migrate(state_dir, manifest)? {
             pending.snapshot_id = Some(copy_for_update()?.snapshot_id);
             pending.phase = PHASE_SNAPSHOT_TAKEN.to_owned();
             pending.updated_at = crate::server::events::rfc3339_utc(SystemTime::now());
@@ -2448,11 +2454,12 @@ fn run_update(
     })();
     if let Err(error) = copied {
         drop(held);
-        let _ = restart_prior_service(&prior, paused, spawn_service);
+        if !already_active {
+            let _ = restart_prior_service(&prior, paused, spawn_service);
+        }
         return Err(error);
     }
 
-    let already_active = resumed_with_target_active(root, resume, &manifest.version);
     if let Err(error) = activate_release(root, &manifest.version, &binary) {
         if !already_active {
             let _ = restore_current(root, &pending.from_version);
@@ -2490,7 +2497,7 @@ fn run_update(
         signature_bytes,
         staging,
         pending,
-        spawn_service && (prior == "running" || prior == "paused"),
+        spawn_service,
         already_active,
     )
     .map(|mut report| {
@@ -5046,5 +5053,20 @@ mod tests {
             true
         ));
         assert_eq!(pending.phase, PHASE_REPLACED);
+
+        // C36-OPS-001: fail_pending never marks failed or deletes staging while
+        // `current` already points to `pending.to_version`, even if pending.phase
+        // is still PHASE_VERIFIED (e.g. crash/ENOSPC before PHASE_REPLACED).
+        #[cfg(unix)]
+        {
+            let staging_dir = root.join(UPDATE_DIR).join("stage-keep");
+            fs::create_dir_all(&staging_dir).expect("staging");
+            fs::write(staging_dir.join("manifest.json"), "{}").expect("manifest");
+            pending.phase = PHASE_VERIFIED.to_owned();
+            pending.staging = Some("stage-keep".to_owned());
+            fail_pending(&root, &mut pending);
+            assert_eq!(pending.phase, PHASE_VERIFIED);
+            assert!(staging_dir.join("manifest.json").is_file());
+        }
     }
 }

@@ -2330,10 +2330,13 @@ fn mark_membership_revoked(
     transaction
         .execute(
             "UPDATE channels
-             SET observed_state = 'membership_revoked',
+             SET observed_state = CASE
+                     WHEN detached_at IS NOT NULL THEN 'detached'
+                     ELSE 'membership_revoked'
+                 END,
                  last_error = 'membership_revoked',
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE channel_id = ?1",
+             WHERE channel_id = ?1 AND observed_state <> 'purged'",
             params![channel_id],
         )
         .map_err(|_| journal_error())?;
@@ -7539,6 +7542,59 @@ mod tests {
                 .unwrap_err()
                 .code,
             "queue_expired"
+        );
+    }
+
+    #[test]
+    fn mark_membership_revoked_preserves_detached_and_purged_observed_state() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET observed_state = 'detached', detached_at = '2026-01-01T00:00:00Z'
+                 WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        let tx = journal.connection_mut().transaction().unwrap();
+        mark_membership_revoked(&tx, &context.channel_id).unwrap();
+        tx.commit().unwrap();
+        let (observed, last_error): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&context.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (observed.as_str(), last_error.as_deref()),
+            ("detached", Some("membership_revoked"))
+        );
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = NULL, observed_state = 'purged', last_error = 'channel_purged'
+                 WHERE channel_id = ?1",
+                params![&context.channel_id],
+            )
+            .unwrap();
+        let tx = journal.connection_mut().transaction().unwrap();
+        mark_membership_revoked(&tx, &context.channel_id).unwrap();
+        tx.commit().unwrap();
+        let (observed, last_error): (String, Option<String>) = journal
+            .connection()
+            .query_row(
+                "SELECT observed_state, last_error FROM channels WHERE channel_id = ?1",
+                params![&context.channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (observed.as_str(), last_error.as_deref()),
+            ("purged", Some("channel_purged"))
         );
     }
 }

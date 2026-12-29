@@ -388,6 +388,9 @@ pub fn patch_member_if(
     let current_role = OrgRole::parse(&current_role).ok_or(AuthError::Internal)?;
     let current_kind = OrgKind::parse(&current_kind).ok_or(AuthError::Internal)?;
     let current_state = MembershipState::parse(&current_state).ok_or(AuthError::Internal)?;
+    if current_state == MembershipState::Removed {
+        return Err(AuthError::NotFound);
+    }
     let new_role = role.unwrap_or(current_role);
     let new_state = state.unwrap_or(current_state);
 
@@ -578,6 +581,13 @@ pub(crate) fn end_account_sessions(
         &[org_id, account_id],
         now_text,
     )?;
+    transaction
+        .execute(
+            "UPDATE web_sessions SET revoked_at = ?1
+             WHERE org_id = ?2 AND account_id = ?3 AND revoked_at IS NULL",
+            params![now_text, org_id, account_id],
+        )
+        .map_err(|_| AuthError::Internal)?;
     transaction
         .execute(
             "DELETE FROM web_links WHERE org_id = ?1 AND account_id = ?2",
@@ -1749,5 +1759,76 @@ mod tests {
             .expect("admin count");
         assert_eq!(admins, 1);
         drop(directory);
+    }
+
+    #[test]
+    fn disabling_revokes_web_sessions_and_removed_members_cannot_be_patched() {
+        let mut connection = migrated_connection();
+        let org_id = organisation(&connection, "Synthetic");
+        let admin_id = account(&connection, "admin");
+        let member_id = account(&connection, "member");
+        membership(&connection, &org_id, &admin_id, "admin", "human", "active");
+        membership(
+            &connection,
+            &org_id,
+            &member_id,
+            "member",
+            "human",
+            "active",
+        );
+        let device_id = device(&connection, &member_id, "laptop");
+        let now_text = "2026-01-01T00:00:00Z";
+        connection
+            .execute(
+                "INSERT INTO web_sessions
+                 (session_hash, csrf_hash, org_id, account_id, device_id, strong,
+                  created_at, last_seen_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, '2099-01-01T00:00:00Z')",
+                params![
+                    &[1u8; 32][..],
+                    &[2u8; 32][..],
+                    &org_id,
+                    &member_id,
+                    &device_id,
+                    now_text
+                ],
+            )
+            .expect("web session");
+        let admin_ctx = admin(&org_id, &admin_id);
+        patch_member(
+            &mut connection,
+            &admin_ctx,
+            &member_id,
+            None,
+            Some(MembershipState::Disabled),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_601),
+        )
+        .expect("disable");
+        let revoked_at: Option<String> = connection
+            .query_row(
+                "SELECT revoked_at FROM web_sessions WHERE session_hash = ?1",
+                params![&[1u8; 32][..]],
+                |row| row.get(0),
+            )
+            .expect("row");
+        assert!(revoked_at.is_some(), "disabling must revoke web_sessions");
+
+        // Remove the member, then verify patch_member refuses mutating or un-removing them.
+        delete_member(
+            &mut connection,
+            &admin_ctx,
+            &member_id,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_602),
+        )
+        .expect("remove");
+        let res = patch_member(
+            &mut connection,
+            &admin_ctx,
+            &member_id,
+            None,
+            Some(MembershipState::Active),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_603),
+        );
+        assert_eq!(res.err(), Some(AuthError::NotFound));
     }
 }

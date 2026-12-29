@@ -975,10 +975,17 @@ pub fn set_observed_lifecycle(
         .execute(
             "UPDATE channels
              SET desired_state = 'stopped',
-                 observed_state = CASE WHEN detached_at IS NOT NULL THEN 'detached' ELSE ?2 END,
+                 observed_state = CASE
+                     WHEN observed_state = 'purged' THEN 'purged'
+                     WHEN detached_at IS NOT NULL THEN 'detached'
+                     ELSE ?2
+                 END,
                  generation = MAX(generation, ?3),
-                 last_error = CASE WHEN 'membership_revoked' IN (observed_state, last_error)
-                                   THEN 'membership_revoked' END,
+                 last_error = CASE
+                     WHEN observed_state = 'purged' THEN last_error
+                     WHEN 'membership_revoked' IN (observed_state, last_error)
+                          THEN 'membership_revoked'
+                 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE channel_id = ?1",
             params![channel_id, observed_state, generation],
@@ -2480,6 +2487,30 @@ mod tests {
                 .query_row("SELECT observed_state FROM channels", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(observed, "detached", "{state}");
+        }
+        // A purged channel keeps observed_state = 'purged' and its last_error.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = NULL, observed_state = 'purged', last_error = 'channel_purged'",
+                [],
+            )
+            .unwrap();
+        for state in ["archived", "stopped"] {
+            set_observed_lifecycle(journal.connection_mut(), &channel_id, state, 3).unwrap();
+            let shown: (String, Option<String>) = journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state, last_error FROM channels",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (shown.0.as_str(), shown.1.as_deref()),
+                ("purged", Some("channel_purged")),
+                "{state}"
+            );
         }
     }
 

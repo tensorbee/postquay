@@ -23,7 +23,6 @@ use support::agent::scratch;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -135,11 +134,6 @@ fn wait_until(limit: Duration, what: &str, mut predicate: impl FnMut() -> bool) 
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         sleep(Duration::from_millis(25));
     }
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
-    listener.local_addr().expect("local address").port()
 }
 
 fn backup_create(config: &Path, output: &Path) -> Output {
@@ -269,11 +263,10 @@ mod acceptance {
         sleep(Duration::from_millis(500));
     }
 
-    fn write_config(directory: &Path, listen: &str, origin: &str) -> PathBuf {
+    fn write_config(directory: &Path, listen: &str) -> PathBuf {
         let config = directory.join("server.toml");
         let text = format!(
-            "public_origin = \"{origin}\"\n\
-             [server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
+            "[server]\nlisten = \"{listen}\"\ndata_dir = '{}'\n\
              [auth]\n\
              access_token_ttl_seconds = 900\nrefresh_token_ttl_seconds = 2592000\n\
              [[organisations]]\nid = \"{ORG}\"\nname = \"Synthetic\"\n\
@@ -438,11 +431,29 @@ mod acceptance {
         }
         start_keyring();
         let server_dir = private_tempdir();
-        let port = free_port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let config = write_config(server_dir.path(), &format!("127.0.0.1:{port}"), &origin);
+        let config = write_config(server_dir.path(), "127.0.0.1:0");
         let mut server = TestServer::start(&config, server_dir);
         wait_until_ready(server.address);
+        let origin = format!("http://{}", server.address);
+        // Pin the bound address and public_origin in server.toml so restarts
+        // keep the exact port without any initial bind-and-drop race.
+        let pinned = fs::read_to_string(&config)
+            .expect("read server.toml")
+            .replace(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"{}\"", server.address),
+            );
+        fs::write(&config, format!("public_origin = \"{origin}\"\n{pinned}"))
+            .expect("pin server.toml");
+        {
+            let db = rusqlite::Connection::open(server.database()).expect("server db");
+            db.execute(
+                "INSERT OR REPLACE INTO server_settings (name, value, updated_at)
+                 VALUES ('public_origin', ?1, '2026-01-01T00:00:00Z')",
+                rusqlite::params![&origin],
+            )
+            .expect("public_origin");
+        }
 
         // Desk signs in and creates the channel.
         let desk = home("desk");
