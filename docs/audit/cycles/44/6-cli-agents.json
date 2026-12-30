@@ -1,0 +1,117 @@
+{
+  "summary": "Completed the Round 44 read-only adversarial audit of Postquay's CLI, agent integration, skills installer, session launcher, onboarding, server admin CLI, and documentation against commit 2fc4ef3 in /tmp/pq-audit/neon. Core session isolation, capability inheritance, stdin/flag validation, terminal output sanitization, single-source exit codes, skill ownership/conflict enforcement, and IPC timeout/operation_id contracts are solid. All prior CLI fixed-pending-review items (CLI-001..CLI-012, CLI38-003, plus IPC-adjacent LC43B-001) were verified directly in code. One low-severity confirmed CLI routing defect (CLI44-001, P4) remains in job status, history status, history cancel, and queue discard/resubmit: positional slice matching binds flag tokens such as --json or --profile as JOB_ID, causing missing-ID --json invocations to falsely return json_required, rejecting permuted --profile before JOB_ID, and returning unsupported_command instead of json_required for queue discard/resubmit without --json. No release blockers were found.",
+  "findings": [
+    {
+      "id": "CLI44-001",
+      "title": "job status, history status/cancel, and queue discard/resubmit misbind flags as positional IDs or return wrong error codes on missing --json",
+      "category": "cli-parsing",
+      "location": "src/cli.rs:2425-2485, src/cli.rs:2747-2785, src/cli.rs:914-924",
+      "evidence": "In route_history (src/cli.rs:2425-2485) and route_job (src/cli.rs:2747-2785), the `status` and `cancel` arms match `[verb, job_id, rest @ ..]` without guarding `!job_id.starts_with(\"--\")` and without parsing options across the whole argument slice via `parse_command_args`. Consequently: (1) `postquay job status --json`, `postquay history status --json`, and `postquay history cancel --json` pass `flags_are_clear(args)`, bind `job_id = \"--json\"` and `rest = []`, leave `json = false`, and fail at `if !json` with `ErrorBody::json_required()` even though `--json` was explicitly supplied (leaving CLI-008 partially incomplete); (2) placing `--profile NAME` or `--json` before `JOB_ID` (e.g. `postquay job status --profile eng <UUID> --json`, `postquay history status --profile eng <UUID> --json`, `postquay history cancel --profile eng <UUID> --json`) binds `job_id = \"--profile\"` and rejects `eng` in the `while` loop with `unsupported_command` (in contrast to `parse_command_args`-based commands such as `channel start/stop`, `bind`, `coordination duty create/override`, and `server` subcommands). In sibling `route_queue` (src/cli.rs:914-924), `[operation, operation_id, flag] if flag == \"--json\" && matches!(operation.as_str(), \"discard\" | \"resubmit\")` hardcodes exact token order, returning `unsupported_command` instead of `json_required` when `--json` is omitted (e.g. `postquay queue discard <UUID>`), inconsistent with `queue list` at src/cli.rs:910-912 and other `--json`-required operator commands.",
+      "reproduction": "1. Run `postquay job status --json` (or `postquay history status --json`, `postquay history cancel --json`): observe exit 2 with `error.code == \"json_required\"` despite `--json` being passed.\n2. Run `postquay job status --profile eng 00000000-0000-4000-8000-0000000000f1 --json` (or the equivalent `history status` / `history cancel` command): observe exit 2 with `error.code == \"unsupported_command\"`.\n3. Run `postquay queue discard 00000000-0000-4000-8000-0000000000f1` or `postquay queue resubmit 00000000-0000-4000-8000-0000000000f1`: observe `error.code == \"unsupported_command\"` instead of `json_required`.",
+      "root_cause": "Hand-written slice pattern matches (`[status, job_id, rest @ ..]` and `[operation, operation_id, flag]`) assume the positional ID is always the second token and `--json` is always last, rather than delegating to the existing `parse_command_args` helper used across other CLI families (migrated in CLI38-003).",
+      "impact": "Operators and scripts invoking `job status`, `history status`, `history cancel`, or `queue discard`/`resubmit` with permuted flags or omitted IDs receive misleading error codes (`json_required` when `--json` was already provided, or `unsupported_command` when `--json` was omitted or `--profile` preceded `JOB_ID`). No security boundary or data integrity invariant is affected.",
+      "recommendation": "Migrate `route_job` (`status`), `route_history` (`status`, `cancel`), and `route_queue` (`discard`, `resubmit`) to `parse_command_args`: parse `&[\"profile\"]` / `&[\"json\"]` (or `&[]` / `&[\"json\"]` for queue discard/resubmit), check `!switches.contains(\"json\")` -> `ErrorBody::json_required()`, require `positionals.len() == 1` (else `ErrorBody::invalid_payload()` or `ErrorBody::unsupported()`), and validate `Uuid::parse_str(&positionals[0])` -> `ErrorBody::invalid_payload()`.",
+      "tradeoffs": "Minimal code simplification that removes duplicated hand-written loops and aligns flag-order tolerance and error codes with `route_channel`, `route_coordination`, and `route_server`. Any caller that previously depended on `unsupported_command` for `queue discard <UUID>` without `--json` will now receive `json_required` (same exit code 2).",
+      "verification": "Add unit tests in `src/cli.rs` covering: (1) `job status --json`, `history status --json`, and `history cancel --json` returning `invalid_payload` or `unsupported_command` (never `json_required`); (2) `job status --profile eng <UUID> --json`, `history status --profile eng <UUID> --json`, and `history cancel --profile eng <UUID> --json` routing successfully; (3) `queue discard <UUID>` and `queue resubmit <UUID>` without `--json` returning `json_required`, and `--json <UUID>` routing successfully; (4) preserving existing `routes_job_status` and `routes_history_status_cancel_and_server_apply` assertions.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict agent session boundary enforcement in src/cli.rs:768-810 rejects all operator command families plus `agent rename` and `agent assign` with `operator_forbidden` before routing when `session::inherited().is_some()`, backed by memfd/shm capability inheritance and Unix peer-PID descendant verification in src/session.rs and src/ipc/unix.rs.",
+    "Single source of truth for CLI exit codes (`service_exit_code()` -> `domain::exit_code_for()`), client payload field allowlists (`src/contract.rs`), and UTF-8 / control-character sanitization (`printable()`, `shown()`, `tui::sanitize_lines()`) prevents terminal escape injection across JSON, human errors, release notes, approval URLs, and server admin output.",
+    "Interactive confirmation flows (`self update`, `self rollback`, `uninstall`, `channel archive/restore/purge/detach/reattach`, `wake configure`) consistently check non-TTY and `--json` gates before printing prompts or mutating state, and `read_masked_line()` restores terminal raw mode via a `Drop` guard while rejecting >512-byte invitations with `input_too_large`.",
+    "Project-local skill management (`src/skills.rs`) isolates host roots via `.postquay/skills.json`, verifies SHA-256 ownership before update/uninstall, rejects symlinks and path escapes, and uses lock-protected atomic temp-file writes.",
+    "Documentation parity is actively tested by `tests/guide.rs` (`skills_name_only_commands_that_exist`, `documents_show_only_commands_that_work`) across README, docs, skills, and `postquay --help`."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Verified non-UTF-8 argv refusal (`own_arguments`/`refuse_arguments`), SIGPIPE handling (`CLI33-001`), and top-level dispatch into `cli::run`."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8,420 lines. Verified prior fixed-pending-review items: CLI-001 (`route()` lines 768-810, test lines 8150-8162), CLI-005 (`self_update_command` lines 4447-4475 and `self_rollback_command` lines 4514-4549), CLI-006 (`service_exit_code` lines 5566-5568 -> `domain::exit_code_for`), CLI-007 (`session_launch` lines 5364-5408), CLI-008 (lines 2425-2485 and 2747-2785: UUID check confirmed, but missing-ID `--json` and permuted `--profile` gaps remain and are reported as CLI44-001), CLI-009 (`parse_command_args`/`flags_are_clear`/`own_words`/`wants_json` lines 1588-1635 and 4023-4035), CLI-011 (`read_masked_line` lines 4640-4708), CLI-012 (`help()`), and CLI38-003 (`route_coordination` lines 1388-1458, plus sibling CLI39-001 `route_override_preview` lines 1310-1386)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines. Verified CLI-007 (`run_agent` lines 953-975 passing `folder.to_str()`), CLI-010 (`--key-stdin` post-exchange profile resolution lines 253-270/310-322 and `checked_profiles` 5 s poll gated on revocation/reauth error codes lines 355-415), `web()` URL validation/sanitization (`CLI36-001`), and `here()` local/remote/archived/left/multi-folder flows."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines. Verified CLI-012 (`Approve` link query/fragment/slash stripping lines 413-425), `open()` concurrency locking and schema-current check against `server::db::open_plain`, `setup` config `public_origin` conflict guard, `invite`/`reset`/`key create` active-member checks via `server::people`, and `sanitize_lines` human output."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines. Verified CLI-004 (`managed_roots()` lines 515-531, 1124-1128 restricting `Update`/`Uninstall` without `--host` to manifest-owned roots), symlink/traversal guards, digest verification, shared-root uninstall preservation, and lock contention backoff."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified payload field allowlists for send, reply, resolve, claim, renew, release, effect_record, effect_resolve, transition-preview, and transition match `src/service.rs` `reject_fields`, `skills/`, and `docs/agents.md`."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines. Verified CLI-006 single-source `exit_code_for` table (lines 1503-1657), `ErrorBody::remote_pending` command classification, and `AGENT_OPERATIONS`."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines. Verified memfd/shm fd-3 capability delivery, private fallback socket with peer-PID descendant verification, Dekker signal forwarding (`PQ-091`), and `session_ended` cleanup."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines. Verified `is_web_page` / `open_browser` URL hardening (`CLI36-001`), origin/profile validation, and `ClientError::ConfirmationRequired` wording."
+    },
+    {
+      "module": "src/ipc/mod.rs & src/ipc/unix.rs",
+      "depth": "partial",
+      "note": "Read `src/ipc/mod.rs` (full) and `src/ipc/unix.rs` lines 1-800 (all production code). Verified 10 s `ANSWER_TIMEOUT`, 80 s `DEFERRED_READ_TIMEOUT`, peer UID and descendant-PID checks, and fallback socket directory safety."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read CLI client IPC wrappers, `client_read_timeout`, `request_at_with`, `daemon_loop`, `remote_command`, `resolve_deferred`, `history_*`, `channel_*`, `coordination_*`, `web_link`, and `agent_*` handlers (lines 1-4000, 11600-18400). Verified LC43B-001 (`history_preview_command` lines 12994-12997 bounds-checking `1..=retention::MAX_OLDER_THAN_SECONDS`), `DeferredKind::WebLink` `client::is_web_page` check (line 17597), `client_read_timeout` coverage of deferred commands, and `operation_id` propagation on `ClientTimeout`/`Ended`."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-450, 1100-1400, 1600-3053. Verified CLI-002 / LC-007 (`bindings::roster` lines 2022-2090 and unit test lines 2659-2690: `origin` and `binding_count` fields and types match), `for_folder`, and `validate_session_context`."
+    },
+    {
+      "module": "src/self_update.rs, src/retention.rs, src/wake.rs, src/journal.rs",
+      "depth": "partial",
+      "note": "Read `self_update::uninstall` (lines 1-960; confirmed `!may_ask || !io::stdin().is_terminal()` guard at line 806), `retention::parse_age_seconds`/`evaluate`/`local_preview` (lines 1-800), `wake::status_block`/`configure` (lines 1-560), and `journal::SCHEMA_VERSION` (21)."
+    },
+    {
+      "module": "src/server/people.rs, src/server/approvals.rs, src/server/db.rs",
+      "depth": "partial",
+      "note": "Audited execution paths called by `src/cli/server_admin.rs`: confirmed `db::open_plain` sets `foreign_keys=ON`, `busy_timeout`, and `synchronous=FULL` (lines 509-515), and `people::create_invite`/`create_key` enforce active org membership and key lifetime caps."
+    },
+    {
+      "module": "skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md, prompts/README.md, docs/agents.md, README.md, docs/guide/operator-reference.html, docs/guide/index.html",
+      "depth": "full",
+      "note": "Read all skill files (including `agents/openai.yaml`), `prompts/README.md`, `docs/agents.md`, `README.md`, `docs/guide/operator-reference.html`, and all text/command/SVG sections of `docs/guide/index.html` plus `tests/guide.rs` and `tests/cli.rs`. Verified CLI-003 (`skills/postquay-coordinator/SKILL.md:36` and `tests/guide.rs:711-741`) and CLI-012. Note: the illustrative `postquay doctor` SVG capture at `docs/guide/index.html:1766` still displays local `schema 20; 55 objects` from before local migration 21 (SC42-001); all normative prose and runnable commands across the guides match the code."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of CLI entrypoints, argument parsers, session capability handling, skill installer, onboarding, server admin CLI, and daemon IPC client/server dispatch in /tmp/pq-audit/neon (commit 2fc4ef3).",
+    "End-to-end verification of all CLI fixed-pending-review findings (CLI-001..CLI-012, CLI38-003, LC43B-001) against source code and unit/integration tests.",
+    "Cross-check of CLI commands, flags, JSON stdin schemas, error codes, and exit codes across src/cli.rs::help(), src/contract.rs, src/domain.rs, skills/, prompts/, docs/agents.md, README.md, and docs/guide/."
+  ],
+  "limitations": [
+    "Strictly read-only audit: no builds, cargo test suites, clippy, or live CLI/daemon executions were run in this sandbox.",
+    "macOS and Windows platform-specific terminal/IPC/session paths were reviewed statically only; Windows remains explicitly unsupported for session launch and TUI."
+  ],
+  "release_blockers": []
+}

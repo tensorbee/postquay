@@ -302,7 +302,14 @@ fn standard_share(share: &Path) {
 
 struct Node {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        agent::cleanup(&self.home);
+    }
 }
 
 fn node() -> Node {
@@ -316,7 +323,7 @@ fn node() -> Node {
     agent::wait_ready(&home);
     Node {
         home,
-        _guard: guard,
+        guard: Some(guard),
     }
 }
 
@@ -811,7 +818,6 @@ fn double_import_is_idempotent_and_preserves_legacy_provenance() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -871,7 +877,6 @@ fn a_dry_run_writes_nothing_and_reports_the_same_plan() {
     assert_eq!(snapshot(&share), before);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -906,7 +911,6 @@ fn a_tampered_share_is_refused_before_any_write() {
     assert_eq!(snapshot(&share), before);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -1027,7 +1031,6 @@ fn a_retirement_record_is_honoured_and_a_changed_message_is_a_conflict() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -1255,7 +1258,6 @@ fn isolation_role_map_and_frozen_publish_rules() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -1353,7 +1355,6 @@ fn a_broken_chain_is_reported_and_imported_when_the_parent_arrives() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 /// The file workers take fewer jobs at a time than one step can have files.
@@ -1513,7 +1514,6 @@ fn a_bounded_import_commits_parent_first_and_resumes_on_the_next_run() {
     assert_eq!(imported, 505);
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 /// The SHA-256 of `len` zero bytes without materialising the whole buffer.
@@ -1642,7 +1642,6 @@ fn a_dry_run_refuses_a_corrupted_attachment_digest_and_writes_nothing() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -1709,7 +1708,6 @@ fn a_slow_preflight_keeps_the_daemon_answering() {
     );
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }
 
 #[test]
@@ -1817,5 +1815,4 @@ fn channel_mutations_are_refused_while_an_import_is_running() {
     }
 
     let _ = fs::remove_dir_all(&root);
-    agent::cleanup(&node.home);
 }

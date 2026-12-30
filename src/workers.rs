@@ -3342,6 +3342,7 @@ fn merge_reconcile_status(current: Option<WorkerStatus>, next: WorkerStatus) -> 
             WorkerStatus::Connected => 1,
             WorkerStatus::Offline { .. } => 2,
             WorkerStatus::Locked => 3,
+            WorkerStatus::ReauthRequired { error } if crate::profiles::is_revoked(Some(error)) => 5,
             WorkerStatus::ReauthRequired { .. } => 4,
         }
     }
@@ -3366,39 +3367,60 @@ fn reconcile(
         let response = match call_with_token(cache, identity, store, remote, |token| {
             remote.create_channel(&identity.origin, token, &item.body)
         }) {
-            Ok(response) => {
-                status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
-                response
-            }
+            Ok(response) => response,
             Err(failure) => {
-                status = Some(merge_reconcile_status(status, status_for(&failure)));
+                let next_status = status_for(&failure);
+                status = Some(merge_reconcile_status(status, next_status.clone()));
                 // Keep the provisioning row for a later retry with the same
                 // operation ID; never delete it on a transport failure.
                 replay_outcomes.push(ReplayOutcome::Failed {
                     channel_id: item.channel_id.clone(),
                     error: failure_code(&failure),
                 });
+                if matches!(
+                    next_status,
+                    WorkerStatus::Locked | WorkerStatus::ReauthRequired { .. }
+                ) {
+                    break;
+                }
                 continue;
             }
         };
         match response.status {
-            200 | 201 => match parse_created(&response.body) {
-                Ok(remote_created) => replay_outcomes.push(ReplayOutcome::Created {
+            200 | 201 => {
+                status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
+                match parse_created(&response.body) {
+                    Ok(remote_created) => replay_outcomes.push(ReplayOutcome::Created {
+                        channel_id: item.channel_id.clone(),
+                        remote: remote_created,
+                    }),
+                    Err(failure) => replay_outcomes.push(ReplayOutcome::Failed {
+                        channel_id: item.channel_id.clone(),
+                        error: failure_code(&failure),
+                    }),
+                }
+            }
+            409 => {
+                status = Some(merge_reconcile_status(status, WorkerStatus::Connected));
+                replay_outcomes.push(ReplayOutcome::Conflict {
                     channel_id: item.channel_id.clone(),
-                    remote: remote_created,
-                }),
-                Err(failure) => replay_outcomes.push(ReplayOutcome::Failed {
+                });
+            }
+            _ => {
+                let failure = remote_failure(&response);
+                let next_status = status_for(&failure);
+                status = Some(merge_reconcile_status(status, next_status.clone()));
+                replay_outcomes.push(ReplayOutcome::Failed {
                     channel_id: item.channel_id.clone(),
-                    error: failure_code(&failure),
-                }),
-            },
-            409 => replay_outcomes.push(ReplayOutcome::Conflict {
-                channel_id: item.channel_id.clone(),
-            }),
-            _ => replay_outcomes.push(ReplayOutcome::Failed {
-                channel_id: item.channel_id.clone(),
-                error: remote_code(&response),
-            }),
+                    error: remote_code(&response),
+                });
+                if matches!(
+                    next_status,
+                    WorkerStatus::Locked | WorkerStatus::ReauthRequired { .. }
+                ) {
+                    break;
+                }
+            }
         }
     }
 
@@ -10274,5 +10296,113 @@ mod tests {
                 remote.calls.load(Ordering::SeqCst)
             );
         }
+    }
+
+    #[test]
+    fn cycle44_reconcile_status_priority_and_revocation_propagation() {
+        // 1. SC44-004: merge_reconcile_status must strictly prioritize a
+        //    revoked ReauthRequired over a non-revocation ReauthRequired in
+        //    both merge orders.
+        let expired = WorkerStatus::ReauthRequired {
+            error: "invalid_token".to_owned(),
+        };
+        let revoked = WorkerStatus::ReauthRequired {
+            error: "device_revoked".to_owned(),
+        };
+        assert_eq!(
+            merge_reconcile_status(Some(expired.clone()), revoked.clone()),
+            revoked
+        );
+        assert_eq!(
+            merge_reconcile_status(Some(revoked.clone()), expired.clone()),
+            revoked
+        );
+
+        // 2. SC44-004: reconcile(full = false) must propagate HTTP 403
+        //    device_revoked from create_channel as ReauthRequired (not
+        //    Connected) and stop iterating remaining replay items.
+        struct RevokedCreateRemote {
+            calls: AtomicUsize,
+        }
+        impl RemoteApi for RevokedCreateRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _origin: &str,
+                _token: &str,
+                _body: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 403,
+                    body: serde_json::json!({
+                        "error": {
+                            "code": "device_revoked",
+                            "message": "revoked"
+                        }
+                    }),
+                    retry_after: None,
+                })
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+        }
+
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let (mut cache, _sessions) = cached_state();
+        let remote = RevokedCreateRemote {
+            calls: AtomicUsize::new(0),
+        };
+        let replay = vec![
+            ReplayRequest {
+                channel_id: "ch-1".to_owned(),
+                body: serde_json::json!({"name": "one"}),
+            },
+            ReplayRequest {
+                channel_id: "ch-2".to_owned(),
+                body: serde_json::json!({"name": "two"}),
+            },
+        ];
+        let (outcome, status) =
+            reconcile(&mut cache, &identity, &store, &remote, false, &replay, &[])
+                .expect("reconcile returns status instead of error");
+        assert_eq!(
+            status,
+            WorkerStatus::ReauthRequired {
+                error: "device_revoked".to_owned()
+            }
+        );
+        assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.replay.len(), 1);
     }
 }

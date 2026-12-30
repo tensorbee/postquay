@@ -297,6 +297,9 @@ pub struct PendingRevokedHold {
     /// True when the operation timed out, panicked, or was unanswered and must
     /// persist `may_have_arrived = 1` before moving into `held_drafts`.
     pub uncertain: bool,
+    /// True when the refusal was `channel_not_open` and must use
+    /// `messages::hold_draft_archived` (SC44-003).
+    pub archived: bool,
 }
 
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
@@ -519,6 +522,16 @@ impl SyncRuntime {
         reason: &'static str,
         uncertain: bool,
     ) {
+        self.queue_revoked_hold_with_archived(operation_id, reason, uncertain, false);
+    }
+
+    pub fn queue_revoked_hold_with_archived(
+        &mut self,
+        operation_id: String,
+        reason: &'static str,
+        uncertain: bool,
+        archived: bool,
+    ) {
         self.pending_revoked_holds
             .entry(operation_id)
             .and_modify(|existing| {
@@ -526,8 +539,26 @@ impl SyncRuntime {
                     existing.reason = "grant_revoked";
                 }
                 existing.uncertain |= uncertain;
+                existing.archived |= archived;
             })
-            .or_insert(PendingRevokedHold { reason, uncertain });
+            .or_insert(PendingRevokedHold {
+                reason,
+                uncertain,
+                archived,
+            });
+    }
+
+    pub fn pending_auth_loss(&self, profile_id: &str) -> Option<&str> {
+        self.pending_stream_auth.get(profile_id).map(String::as_str)
+    }
+
+    pub fn has_pending_auth_loss(&self, profile_id: &str) -> bool {
+        self.pending_stream_auth.contains_key(profile_id)
+    }
+
+    pub fn pending_revocation(&self, profile_id: &str) -> bool {
+        self.pending_auth_loss(profile_id)
+            .is_some_and(|error| crate::profiles::is_revoked(Some(error)))
     }
 
     /// Nothing else brings back a pass that failed on this side.

@@ -2442,14 +2442,7 @@ fn reconcile_channel_purge(
 /// belongs to a retired message through its completed upload and has no
 /// committed attachment reference. The `reclaiming` delete trigger permits
 /// exactly this set.
-fn restored_reclaimable_blobs(
-    transaction: &Transaction<'_>,
-    channel_id: &str,
-    limit: usize,
-) -> Result<Vec<String>, AuthError> {
-    let mut statement = transaction
-        .prepare(
-            "SELECT DISTINCT b.blob_id
+const RESTORED_RECLAIMABLE_BLOBS_SQL: &str = "SELECT b.blob_id
              FROM uploads u INDEXED BY uploads_retired_pending
              JOIN blobs b ON b.channel_id = u.channel_id AND b.blob_id = u.blob_id
              JOIN message_retirements r ON r.channel_id = u.channel_id
@@ -2462,16 +2455,30 @@ fn restored_reclaimable_blobs(
                    SELECT 1 FROM message_attachments a
                    WHERE a.channel_id = b.channel_id AND a.blob_id = b.blob_id
                )
-             ORDER BY b.blob_id LIMIT ?2",
-        )
+             ORDER BY u.upload_id LIMIT ?2";
+
+fn restored_reclaimable_blobs(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    limit: usize,
+) -> Result<Vec<String>, AuthError> {
+    let mut statement = transaction
+        .prepare(RESTORED_RECLAIMABLE_BLOBS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![channel_id, limit as i64], |row| {
             row.get::<_, String>(0)
         })
         .map_err(|_| AuthError::Internal)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AuthError::Internal)
+    let mut seen = std::collections::BTreeSet::new();
+    let mut blobs = Vec::new();
+    for row in rows {
+        let blob_id = row.map_err(|_| AuthError::Internal)?;
+        if seen.insert(blob_id.clone()) {
+            blobs.push(blob_id);
+        }
+    }
+    Ok(blobs)
 }
 
 /// Resolve a restored database that already carries an active trim job. A
@@ -6100,5 +6107,144 @@ mod scan_tests {
             )
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn cycle44_restored_reclaimable_blobs_plan_and_dedup() {
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let admin_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let now_text = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_500));
+        connection
+            .execute(
+                "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'o44', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', 'sub44', ?2, ?2)",
+                params![&admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, name, display_name, visibility,
+                                       history_policy, created_by, state, head_seq,
+                                       generation, created_at)
+                 VALUES (?1, ?2, 'ch44', 'ch44', 'private', 'full', ?3, 'open', 1, 1, ?4)",
+                params![&channel_id, &org_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents (channel_id, agent_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&channel_id, &agent_id, &admin_id, &now_text],
+            )
+            .unwrap();
+
+        // 1. 3SM44-001 / ARCH44-001: EXPLAIN QUERY PLAN for
+        //    RESTORED_RECLAIMABLE_BLOBS_SQL must use uploads_retired_pending
+        //    with zero TEMP B-TREE and zero table SCAN.
+        let mut stmt = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {RESTORED_RECLAIMABLE_BLOBS_SQL}"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![&channel_id, 100i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("uploads_retired_pending"),
+            "expected uploads_retired_pending in plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "restored_reclaimable_blobs must not use TEMP B-TREE: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN "),
+            "restored_reclaimable_blobs must not full-scan: {joined}"
+        );
+        drop(stmt);
+
+        // 2. Verify deduplication across duplicate completed uploads sharing
+        //    one blob and deterministic bounded limit.
+        let msg_id = Uuid::new_v4().to_string();
+        let job_id = Uuid::new_v4().to_string();
+        let blob_a = Uuid::new_v4().to_string();
+        let blob_b = Uuid::new_v4().to_string();
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO blobs(channel_id, blob_id, sha256, size_bytes, created_at)
+                 VALUES (?1, ?2, ?3, 128, ?4), (?1, ?5, ?6, 256, ?4)",
+                params![&channel_id, &blob_a, &hash_a, &now_text, &blob_b, &hash_b],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trim_jobs(
+                    job_id, channel_id, org_id, source, actor_account_id,
+                    generation, retention_revision, cutoff, high_water_seq,
+                    eligible_digest, phase, checkpoint_json, counts_json,
+                    report_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'restore', NULL, 1, 1, ?4, 1, ?5, 'reclaiming', '{}', '{}', '{}', ?4, ?4)",
+                params![&job_id, &channel_id, &org_id, &now_text, &"c".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_retirements(
+                    channel_id, org_id, message_id, thread_id, job_id,
+                    retention_revision, retired_at
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, 1, ?5)",
+                params![&channel_id, &org_id, &msg_id, &job_id, &now_text],
+            )
+            .unwrap();
+        let u1 = "00000000-0000-4000-8000-000000000001";
+        let u2 = "00000000-0000-4000-8000-000000000002";
+        let u3 = "00000000-0000-4000-8000-000000000003";
+        for (idx, (uid, blob, hash)) in [
+            (u1, &blob_a, &hash_a),
+            (u2, &blob_a, &hash_a),
+            (u3, &blob_b, &hash_b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            connection
+                .execute(
+                    "INSERT INTO uploads(
+                        upload_id, channel_id, sender_agent_id, generation,
+                        operation_id, message_id, manifest_index, name,
+                        size_bytes, sha256, state, durable_offset, blob_id,
+                        created_at, expires_at, completed_at, retired_at
+                     ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, 'f.bin', 128, ?7, 'complete', 128, ?8, ?9, ?9, ?9, ?9)",
+                    params![
+                        uid,
+                        &channel_id,
+                        &agent_id,
+                        Uuid::new_v4().to_string(),
+                        &msg_id,
+                        idx as i64 + 1,
+                        hash,
+                        blob,
+                        &now_text
+                    ],
+                )
+                .unwrap();
+        }
+        let tx = connection.transaction().unwrap();
+        let blobs = restored_reclaimable_blobs(&tx, &channel_id, 10).unwrap();
+        assert_eq!(blobs, vec![blob_a, blob_b]);
     }
 }

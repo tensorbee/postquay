@@ -1,0 +1,130 @@
+{
+  "summary": "Independent Round 44 read-only audit of the Postquay web app (web/), server web routes (src/server/web/), terminal UI (src/tui.rs, src/ui.rs), and user/operator guides (docs/guide/) at snapshot commit 2fc4ef3. No P0, P1, or P2 defects or release blockers were found. The browser security posture (HttpOnly/SameSite=Lax/Path=/ cookies with __Host- prefix on HTTPS, exact Origin/Sec-Fetch-Site CSRF guards, strict CSP without unsafe-inline, constant-time/Argon2id password handling with bounded slow-work concurrency, WebAuthn origin/RP-ID enforcement, read-only CLI launch separation, and attachment download nosniff/bidi-sanitized Content-Disposition headers) is sound and matches docs/hld/17-keys-and-web-app.md. All prior fixed-pending-review findings in this scope (PQ-074, WT-01 through WT-13, WT35-01, WT38-03, and WT43-001) were verified directly in code; however, two confirmed P3 defects remain in TUI History pinned-channel state handling: (WT44-001) an incomplete fix of WT43-001/WT42-001 where dropping, mismatching, or refusing HistoryPreview leaves a paired pending_action (HistoryPolicyStatus) armed and history_policy_loading stuck—causing run() to immediately dispatch an unpinned RPC against a renamed/sibling channel—plus a missing policy_form_says update on HistoryPolicyStatus channel_id mismatch; and (WT44-002) TrimApproval omitting immutable channel_id, causing a pending server trim approval banner and T confirmation flow from one channel to attach to a sibling channel renamed to the same name.",
+  "findings": [
+    {
+      "id": "WT44-001",
+      "title": "Dropped, mismatched, or refused HistoryPreview leaves paired pending_action (HistoryPolicyStatus) armed and history_policy_loading stuck, firing an RPC against a renamed/sibling channel",
+      "category": "tui-state-pinning",
+      "location": "src/tui.rs:3889-3938, 4592-4597, 5167-5186, 5594-5607, 7685-7687",
+      "evidence": "preview_history() (src/tui.rs:5594-5606) and handle_view_key('R') in LiveView::History (src/tui.rs:5176-5186) set self.history_policy_loading = true and self.pending_action = Some(OperatorAction::HistoryPolicyStatus { channel, profile, scope }) before submitting HistoryPreview. When HistoryPreview returns after a rename/removal or with a mismatched channel_id, apply_action() enters !self.awaits(action) (lines 3914-3922) or pinned_channel_mismatch(action, &outcome) (lines 3931-3938) and calls clear_pinned_read_flags(action) (lines 3889-3895), which clears history_loading, history_apply_after_preview, and history_trim_after_preview but leaves self.pending_action = Some(HistoryPolicyStatus { .. }) and self.history_policy_loading = true untouched. Immediately after apply_action() returns in run() (lines 7685-7687), state.pending_action.take() is passed directly to submit_action(&mut state, &actions, next), and because HistoryPolicyStatus is a read (block_for returns None), it is dispatched immediately to the daemon even though HistoryPreview was just rejected as pinned-channel-changed. Likewise, action_refused() for HistoryPreview (lines 4592-4597) leaves pending_action and history_policy_loading set. In addition, the pinned_channel_mismatch branch (lines 3931-3938) omits the self.policy_form_says(...) call present in the !self.awaits branch (lines 3917-3919), so a HistoryPolicyStatus channel_id mismatch before snapshot refresh leaves an open HistoryPolicy modal stuck displaying 'Reading the policy again before it is changed…'. Existing regression tests missed this because cycle42_pinned_views_reject_renamed_and_mismatched_channel_ids (line 12671) manually cleared renamed.pending_action = None before exercising server_preview, and cycle43_dropped_pinned_reads_clear_loading_and_notify (lines 12758-12900) did not test HistoryPreview with a paired pending_action.",
+      "reproduction": "1. Open Z · HISTORY on remote channel c1 named 'ops' under profile 'p', then press S (or R with history_scope == 'server') so preview_history('server') sets history_policy_loading = true, pending_action = Some(OperatorAction::HistoryPolicyStatus { channel: 'ops', profile: Some('p'), scope: 'server' }), and submits HistoryPreview { channel: 'ops', profile: 'p', scope: 'server' }. 2. Either apply a background snapshot that renames c1 to 'ops-old' and renames sibling c2 to 'ops', OR deliver HistoryPreview's ActionOutcome with channel_id = Some('c2') before snapshot refresh. 3. apply_action() rejects HistoryPreview and sets the error notice, but state.pending_action remains Some(HistoryPolicyStatus { channel: 'ops', profile: Some('p'), scope: 'server' }) and state.history_policy_loading remains true. 4. On the very next lines in run() (src/tui.rs:7685-7687), state.pending_action.take() submits HistoryPolicyStatus for 'ops' to ActionWorker, executing a remote server read against sibling c2 (or, if 'ops' no longer exists pre-snapshot, returning a channel_id: None error that bypasses pinned_channel_mismatch and overwrites history_policy_error/action_notice). 5. Separately, if a HistoryPolicy modal triggers a stale policy re-read (src/tui.rs:6565-6585) and the HistoryPolicyStatus response arrives with a mismatched channel_id before snapshot refresh, lines 3931-3938 do not update form.error via policy_form_says().",
+      "root_cause": "Incomplete cleanup in clear_pinned_read_flags() and action_refused() for paired HistoryPreview -> HistoryPolicyStatus follow-up reads, coupled with unconditional pending_action dispatch in run() and an asymmetric policy_form_says() call between the !self.awaits and pinned_channel_mismatch rejection paths in apply_action().",
+      "impact": "A rejected or refused server HistoryPreview still fires an unwanted remote HistoryPolicyStatus RPC against a renamed sibling channel (or dead name), keeps the 'Reading retention policy…' spinner active across an unnecessary round trip, and can overwrite the pinned-channel-changed error banner with a generic error when the old name no longer resolves. When a HistoryPolicy modal is open during a pre-snapshot channel_id mismatch, its inline error stays stuck on the loading message.",
+      "recommendation": "1. In clear_pinned_read_flags() and action_refused() for OperatorAction::HistoryPreview, clear self.history_policy_loading = false and clear self.pending_action when it holds OperatorAction::HistoryPolicyStatus. 2. In apply_action()'s pinned_channel_mismatch branch (src/tui.rs:3931-3938), call self.policy_form_says(reason) when action matches OperatorAction::HistoryPolicyStatus { .. }, matching lines 3917-3919. 3. Optionally guard pending_action dispatch in run() (or inside submit_action) so a queued HistoryPolicyStatus/HistoryApply whose pinned target is no longer valid is dropped instead of submitted.",
+      "tradeoffs": "Clearing the queued HistoryPolicyStatus when HistoryPreview fails or is rejected means a dropped preview does not fetch policy separately, which is desired because the view's pinned channel identity already changed and the operator must reopen the view.",
+      "verification": "Add unit tests in src/tui.rs covering: (a) HistoryPreview dropped after snapshot rename and rejected via pinned_channel_mismatch while pending_action holds HistoryPolicyStatus, asserting pending_action.is_none() and !history_policy_loading; (b) action_refused(HistoryPreview) clearing pending_action and history_policy_loading; (c) pinned_channel_mismatch on HistoryPolicyStatus while CoordFormKind::HistoryPolicy is open, asserting form.error is updated from the loading message.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "WT44-002",
+      "title": "TrimApproval omits immutable channel_id, attributing a pending trim approval banner and T confirmation flow to a sibling channel renamed to the same name",
+      "category": "tui-state-pinning",
+      "location": "src/tui.rs:676-682, 3959-3973, 5611-5622, 6527-6557; src/ui.rs:1753-1757",
+      "evidence": "TrimApproval (src/tui.rs:676-682) stores only { channel, profile, preview_id, phrase, url } without an immutable local channel_id, and apply_action() (src/tui.rs:3959-3973) records it on approval_required from OperatorAction::HistoryTrim. waiting_trim(&self) (src/tui.rs:5611-5616) explicitly discards the immutable channel_id in self.history_target via `let (_, channel, profile) = self.history_target.as_ref()?;` and filters solely on `trim.channel == *channel && trim.profile == *profile`. view_history() (src/ui.rs:1753-1757) displays `Approve the trim, then press T: <trim.url>` whenever waiting_trim() returns Some. preview_history_trim() (src/tui.rs:5618-5621) short-circuits on waiting_trim() to open HistoryTrimConfirm with that approval's preview_id and phrase without running preview_history('server') or checking history_trim_mutation_block(). Inside submit_coord_form() (src/tui.rs:6527-6557), when the form was opened on sibling channel c2 (currently named 'ops'), pinned_channel_error('c2', 'ops') returns None and `approved` evaluates true via waiting_trim(), bypassing both `!current` and history_trim_mutation_block() and submitting c1's preview_id/phrase against c2.",
+      "reproduction": "1. In Z · HISTORY for remote channel c1 named 'ops' under profile 'p', submit a server HistoryTrim that returns error code 'approval_required' with details.approval_url for c1. state.trim_approval is stored with channel = 'ops', profile = 'p', and c1's preview_id, phrase, and approval URL. 2. In a subsequent snapshot, c1 is renamed to 'ops-old' and sibling channel c2 is renamed to 'ops'. 3. Close History and open Z · HISTORY on channel c2 (history_target = Some(('c2', 'ops', 'p'))). 4. view_history renders c1's 'Approve the trim, then press T: <c1_url>' banner on c2's History screen. 5. Pressing T on c2 skips server preview and opens HistoryTrimConfirm bound to c2 with c1's preview_id and phrase; submitting it passes pinned_channel_error('c2', 'ops') and submits c1's trim ticket against c2 (which the server rejects because the ticket belongs to c1).",
+      "root_cause": "TrimApproval and waiting_trim() were not updated to pin immutable local channel_id alongside (channel, profile) when History views were pinned by channel_id in WT38-03/WT41-001.",
+      "impact": "No cross-channel data loss occurs because the server binds preview tickets and approval links to the original server channel, but the operator is shown another channel's approval URL inside sibling c2's History view and cannot trigger a fresh trim preview on c2 via T until the stale trim_approval is overwritten or cleared.",
+      "recommendation": "Add channel_id: String to OperatorAction::HistoryTrim (populated from form.channel_id in submit_coord_form) and to TrimApproval (populated in apply_action), and require `trim.channel_id == *channel_id && trim.channel == *channel && trim.profile == *profile` inside waiting_trim().",
+      "tradeoffs": "Negligible memory/field addition; preserves exact approval resumption behavior for the original channel while preventing name-reuse misattribution across siblings.",
+      "verification": "Add a unit test in src/tui.rs where c1 ('ops') receives approval_required for HistoryTrim, then a snapshot renames c1 -> 'ops-old' and c2 -> 'ops', History is reopened on c2, and assert that waiting_trim() is None on c2 and pressing T requests a fresh server preview instead of opening c1's TrimApproval modal.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Server web session and CSRF architecture (src/server/web/mod.rs, sessions.rs) enforces HttpOnly + SameSite=Lax/Path=/ cookies with __Host- prefix and Secure on HTTPS, exact Origin / Sec-Fetch-Site checks on all state-changing routes, strict CSP without unsafe-inline, COOP/Referrer-Policy/X-Frame-Options/nosniff headers, and clean separation between read-only CLI-launched browser sessions and interactive signed-in sessions.",
+    "Authentication hardening (src/server/web/passwords.rs, passkeys.rs, sessions.rs) uses Argon2id with bounded slow-work concurrency permits, per-username/IP rate limiting, constant-time token comparison, single-use passkey challenges with origin/RP-ID verification, recent-auth step-up checks for sensitive mutations, and deterministic channel-based concurrency tests (PQ-074).",
+    "Web frontend (web/src/) avoids dangerouslySetInnerHTML across all views, enforces server-driven approval summaries and step-up flows, handles SSE live updates with explicit Connecting/Live/Reconnecting/Paused/Offline states and batched thread-start fetches (WT-05, WT-11), preserves setup form state across back navigation and clears errors properly (WT-10), and gates disabled accounts cleanly (WT35-01).",
+    "Attachment downloads (src/server/routes/uploads.rs:658-694) consistently emit X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment headers with bidirectional control characters stripped (WT-12).",
+    "TUI state machine and rendering (src/tui.rs, src/ui.rs) provide thorough mutation gating (connected/overflow/size/settling/reconcile gates including HistoryApply and RollbackPreview per WT-01), profile-qualified local/remote channel commands (WT-03), modal key isolation (WT-07), responsive sidebar/popup sizing (WT-08, WT-09), and broad immutable channel_id pinning across Lifecycle, Coordination, Transfer, Departure, and History views (WT38-03, WT42-001, WT43-001).",
+    "User and operator guides (docs/guide/index.html, docs/guide/operator-reference.html) match implemented web app capabilities, CLI commands, error codes, and TUI workflows while honestly documenting untested platforms and external gaps."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read all 485 lines: router wiring, security headers, CSP, CSRF Origin/Sec-Fetch-Site guard, cookie building (__Host-/Secure), static asset serving, origin configuration (verified WT-02 at lines 316, 344)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all 1,677 lines: state/channels/threads/people/computers/keys/approvals/SSE stream endpoints; verified WT-02 (line 253: address_is_set checks runtime.public_origin().await.is_some()) and WT-06 (lines 1505-1507, 1577-1595: bounded stream cap, hidden channel cache, pooled reads)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read all 1,892 lines: interactive/read-only browser session lifecycle, CSRF/session cookies, rate limiting, recent-auth step-up, CLI handoff tickets, passkey & password sign-in routes, logout/revocation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read all 652 lines: Argon2id hashing/verification, slow-work semaphore, client-disconnect cancellation behavior; verified PQ-074 (lines 601-634: deterministic mpsc::channel barrier replaces wall-clock timing)."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read all 393 lines: WebAuthn RP-ID/origin derivation, registration/authentication challenge TTL and single-use consumption, credential storage."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 250-420 and 490-730: traced download_attachment end-to-end; verified WT-12 (lines 658-694: X-Content-Type-Options: nosniff, Content-Disposition: attachment, bidi control character stripping)."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read lines 250-1160: traced invite/reset/setup/account-disable guards supporting web/people routes and WT35-01."
+    },
+    {
+      "module": "web/src/ (config, lib, components, pages, tests)",
+      "depth": "full",
+      "note": "Read web/package.json, index.html, vite.config.ts, app.css, main.tsx, all lib/*, all components/* and components/ui/*, all pages/*, plus pages.test.tsx, session.test.ts, threads.test.ts, clipboard.test.ts. Verified WT-05 (pages/channels.tsx:96-114, 150-165), WT-10 (pages/welcome.tsx:100-108; lib/api.ts:144-174), WT-11 (lib/live.ts:10; pages/channels.tsx:242, 255, 338; components/ui/dialog.tsx:55), and WT35-01 (pages/people.tsx:73-83, 136-144)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-8000) and Cycle 41-43 regression tests (lines 12500-12964). Verified WT-01 (lines 640-677, 3287-3330, 5214, 6695, 6720, 7113-7121), WT-03 (lines 456, 3461-3473, 3496-3500, 7164-7176), WT-04 (lines 4984-5016, 5363-5368), WT-07 (lines 6812-6822), WT-13 (lines 6830-6833), WT38-03 (lines 6326-6372 and subsequent WT39/WT41/WT42/WT43 hardening), and WT43-001 (lines 3848-3945, partially verified and reopened/extended as WT44-001); also identified WT44-002 (lines 676-682, 3959-3973, 5611-5622, 6527-6557)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3,447 lines: layout, live sidebar, message/detail panes, modals, popups, coordination/lifecycle/history/wake/update views. Verified WT-04 (lines 1325-1365), WT-08 (lines 2575-2652), WT-09 (lines 342-366), WT-13 (lines 584-586), and traced TrimApproval banner rendering for WT44-002 (lines 1753-1757)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced deferred operator IPC response envelopes (lines 19200-20300 and supporting snapshot/handler regions) confirming local channel_id / local_channel_id insertion for TransitionPreview, LifecycleStatus, LifecyclePreview, HistoryPreview, HistoryPolicyStatus, ReceiptRead, and CoordinationRead."
+    },
+    {
+      "module": "tests/tui_coordination.rs & tests/tui_retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 of both files to review integration test coverage of TUI coordination and retention flows."
+    },
+    {
+      "module": "docs/guide/index.html & docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Reviewed user guide (including #web, #commands, #problems, #status) and operator reference against the implemented web app, server routes, and TUI; no material discrepancies found."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md & review-context/*.md",
+      "depth": "full",
+      "note": "Read HLD chapter 17 and all review-context files (baseline.md, coverage.md, evidence.md, findings.md) to align with documented design limits and verify all fixed-pending-review findings."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection and end-to-end call-path tracing across web/, src/server/web/, src/server/routes/uploads.rs, src/server/people.rs, src/tui.rs, src/ui.rs, src/service.rs, and docs/guide/ against snapshot commit 2fc4ef3 (no builds, cargo tests, Vitest runs, Playwright browser runs, or live PTY sessions were executed in this read-only audit sandbox)."
+  ],
+  "limitations": [
+    "Read-only static audit sandbox: no Rust compilation, cargo test, npm/Vitest, Playwright browser verification, or interactive PTY/terminal resize testing was executed during this pass.",
+    "macOS (Apple silicon / Intel) and Windows terminal/browser runtime behaviors were not exercised.",
+    "Only files inside /tmp/pq-audit/neon and the brief /tmp/pq-audit/rev/c44-7-web-tui.md were accessed; live server deployment, TLS termination proxies, and real WebAuthn authenticators could not be tested dynamically."
+  ],
+  "release_blockers": []
+}

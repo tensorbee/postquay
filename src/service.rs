@@ -1417,6 +1417,7 @@ fn daemon_loop(
     };
     let mut answers: Vec<(String, Option<Connection>, ErrorBody)> = Vec::new();
     let mut waiting: Vec<(String, Option<Connection>)> = Vec::new();
+    drain_pending_stream_auth(journal, profiles, workers, sync_runtime, Some(wake));
     for entry in pending.drain(..) {
         settle_unanswered(
             journal,
@@ -3824,6 +3825,7 @@ enum DeferredKind {
     /// Reconcile one held draft or queued row before resubmitting it.
     Resubmit {
         source: Box<messages::ResubmitSource>,
+        revocation_epoch: u64,
     },
     /// One purge tombstone probe before queue replay (F-042).
     Tombstone {
@@ -4132,32 +4134,26 @@ impl PendingAttach {
                     return true;
                 }
                 if let Some(profile_id) = self.profile_id.clone() {
-                    // Revalidate profile revocation epoch, auth state, and
-                    // offline/allow_queue consent after async FilePool copy
-                    // (LC39-01, LC41C-003, LC41-004, LC41D-003).
-                    if self.revocation_epoch != sync_runtime.revocation_epoch(&profile_id) {
-                        self.fail(
-                            journal,
-                            files,
-                            spool_dir,
-                            barrier_body(sync_runtime.revocation_reason(&profile_id)),
-                        );
+                    // Revalidate profile revocation epoch, queued auth loss,
+                    // auth state, and offline/allow_queue consent after async
+                    // FilePool copy (LC39-01, LC41C-003, LC41-004, LC41D-003,
+                    // LC44-001).
+                    if let Some(reason) = profile_barrier_reason(
+                        journal,
+                        sync_runtime,
+                        &profile_id,
+                        self.revocation_epoch,
+                    ) {
+                        self.fail(journal, files, spool_dir, barrier_body(reason));
                         return true;
                     }
-                    let profile_row = match profiles::find_by_id(journal.connection(), &profile_id)
-                        .map_err(profile_error_body)
-                    {
-                        Ok(row) => row,
-                        Err(error) => {
-                            self.fail(journal, files, spool_dir, error);
-                            return true;
+                    if let Some(error) = sync_runtime.pending_auth_loss(&profile_id) {
+                        if error == "credential_store_unavailable" {
+                            profiles.look_for_open_store();
+                            self.fail(journal, files, spool_dir, credential_store_unavailable());
+                        } else {
+                            self.fail(journal, files, spool_dir, ErrorBody::reauth_required());
                         }
-                    };
-                    if profile_row.as_ref().is_some_and(|row| {
-                        row.observed_state == profiles::REAUTH_REQUIRED
-                            && profiles::is_revoked(row.last_error.as_deref())
-                    }) {
-                        self.fail(journal, files, spool_dir, ErrorBody::grant_revoked());
                         return true;
                     }
                     if let Err(error) =
@@ -4177,7 +4173,12 @@ impl PendingAttach {
                         }
                     };
                     if !allow_queue
-                        && !profile_sendable(journal.connection(), profiles, &profile_id)
+                        && !profile_sendable(
+                            journal.connection(),
+                            profiles,
+                            sync_runtime,
+                            &profile_id,
+                        )
                     {
                         self.fail(journal, files, spool_dir, ErrorBody::remote_unavailable());
                         return true;
@@ -4213,7 +4214,7 @@ impl PendingAttach {
                             let copied: Vec<&str> =
                                 staged.iter().map(|entry| entry.spool_id.as_str()).collect();
                             if stored != copied {
-                                spool::release(
+                                let _ = spool::release(
                                     journal.connection(),
                                     files,
                                     spool_dir,
@@ -4345,7 +4346,8 @@ impl PendingAttach {
                         // is released here.
                         let pending = spool::pending_ids(journal.connection(), &self.spool_ids);
                         if !pending.is_empty() {
-                            spool::release(journal.connection(), files, spool_dir, &pending);
+                            let _ =
+                                spool::release(journal.connection(), files, spool_dir, &pending);
                         }
                         self.outcome = Some(Envelope::success(
                             self.request_id.clone(),
@@ -4367,7 +4369,7 @@ impl PendingAttach {
 
     fn fail(&mut self, journal: &Journal, files: &FilePool, spool_dir: &Spool, error: ErrorBody) {
         if !self.spool_ids.is_empty() {
-            spool::release(journal.connection(), files, spool_dir, &self.spool_ids);
+            let _ = spool::release(journal.connection(), files, spool_dir, &self.spool_ids);
             self.spool_ids.clear();
         }
         self.outcome = Some(failure(self.request_id.clone(), error));
@@ -4976,21 +4978,12 @@ impl PendingUpload {
         journal: &Journal,
         sync_runtime: &SyncRuntime,
     ) -> Option<&'static str> {
-        if self.revocation_epoch != sync_runtime.revocation_epoch(&self.profile_id) {
-            return Some(sync_runtime.revocation_reason(&self.profile_id));
-        }
-        let row = profiles::find_by_id(journal.connection(), &self.profile_id)
-            .ok()
-            .flatten()?;
-        if row.observed_state == profiles::REAUTH_REQUIRED
-            && profiles::is_revoked(row.last_error.as_deref())
-        {
-            return Some("grant_revoked");
-        }
-        if row.desired_state == profiles::SIGNED_OUT || row.observed_state == profiles::LOGGED_OUT {
-            return Some("profile_logged_out");
-        }
-        None
+        profile_barrier_reason(
+            journal,
+            sync_runtime,
+            &self.profile_id,
+            self.revocation_epoch,
+        )
     }
 
     /// Poll one step. Returns true once the operation is settled (published,
@@ -5121,9 +5114,11 @@ impl PendingUpload {
         }
         // Another job may have found that the sign-in is lost. Starting the
         // worker again would only repeat that answer.
-        if profiles.by_id(&self.profile_id).is_some_and(|entry| {
-            entry.status == profiles::REAUTH_REQUIRED || entry.status == profiles::LOCKED
-        }) {
+        if sync_runtime.has_pending_auth_loss(&self.profile_id)
+            || profiles.by_id(&self.profile_id).is_some_and(|entry| {
+                entry.status == profiles::REAUTH_REQUIRED || entry.status == profiles::LOCKED
+            })
+        {
             return true;
         }
         // Someone may have discarded the message during the transfer.
@@ -5742,18 +5737,19 @@ impl PendingUpload {
         )
         .is_ok()
         {
-            let _ = messages::clear_progress(
-                journal.connection(),
-                &self.channel_id,
-                &self.agent_id,
-                &self.operation_id,
-            );
             let ids: Vec<String> = self
                 .entries
                 .iter()
                 .map(|entry| entry.spool_id.clone())
                 .collect();
-            spool::release(journal.connection(), files, spool_dir, &ids);
+            if spool::release(journal.connection(), files, spool_dir, &ids).is_ok() {
+                let _ = messages::clear_progress(
+                    journal.connection(),
+                    &self.channel_id,
+                    &self.agent_id,
+                    &self.operation_id,
+                );
+            }
             self.phase = UploadPhase::Done;
             true
         } else {
@@ -6113,13 +6109,14 @@ impl PendingUpload {
             .collect();
         // A failed or expired send deletes its spool copies and its durable
         // progress (S5-R4); only an accepted publish or a held draft keeps it.
-        spool::release(journal.connection(), files, spool_dir, &ids);
-        let _ = messages::clear_progress(
-            journal.connection(),
-            &self.channel_id,
-            &self.agent_id,
-            &self.operation_id,
-        );
+        if spool::release(journal.connection(), files, spool_dir, &ids).is_ok() {
+            let _ = messages::clear_progress(
+                journal.connection(),
+                &self.channel_id,
+                &self.agent_id,
+                &self.operation_id,
+            );
+        }
         true
     }
 }
@@ -6140,9 +6137,14 @@ fn release_settled_uploads(journal: &Journal, files: &FilePool, spool_dir: &Spoo
             continue;
         };
         let ids: Vec<String> = progress.into_iter().map(|entry| entry.spool_id).collect();
-        spool::release(journal.connection(), files, spool_dir, &ids);
-        let _ =
-            messages::clear_progress(journal.connection(), &channel_id, &agent_id, &operation_id);
+        if spool::release(journal.connection(), files, spool_dir, &ids).is_ok() {
+            let _ = messages::clear_progress(
+                journal.connection(),
+                &channel_id,
+                &agent_id,
+                &operation_id,
+            );
+        }
     }
 }
 
@@ -6194,7 +6196,12 @@ fn resume_uploads(
         {
             continue;
         }
-        if !profile_sendable(journal.connection(), profiles, &operation.profile_id) {
+        if !profile_sendable(
+            journal.connection(),
+            profiles,
+            sync_runtime,
+            &operation.profile_id,
+        ) {
             continue;
         }
         if !channel_running(journal.connection(), &operation.channel_id).unwrap_or(false) {
@@ -7353,11 +7360,15 @@ fn refresh_being_sent(
 }
 
 /// Queue a `ReauthRequired` or `Locked` transition into
-/// `sync_runtime.pending_stream_auth` after a transient SQLite failure, bumping
-/// `revocation_epoch` on revocation and never allowing a non-revocation status
-/// to overwrite a queued revocation (LC42C-004 / LC43-001 / LC43C-001 /
-/// LC43D-001 / SC43-001 / SC43-002 / SC43-003).
+/// `sync_runtime.pending_stream_auth` after a transient SQLite failure,
+/// updating in-memory `ProfileRuntime` immediately (so no scheduler or command
+/// can spawn a new worker or replay under the unapplied auth loss), bumping
+/// `revocation_epoch` on revocation, pausing the stream on non-lock auth loss,
+/// and never allowing a non-revocation status to overwrite a queued revocation
+/// (LC42C-004 / LC43-001 / LC43C-001 / LC43D-001 / SC43-001 / SC43-002 /
+/// SC43-003 / LC44-001 / SC44-001).
 fn queue_pending_auth_loss(
+    profiles: &mut ProfileRuntime,
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
@@ -7371,14 +7382,82 @@ fn queue_pending_auth_loss(
     if incoming_revoked {
         sync_runtime.bump_revocation_epoch_with_reason(profile_id, "grant_revoked");
     }
-    let existing_revoked = sync_runtime
-        .pending_stream_auth
-        .get(profile_id)
-        .is_some_and(|existing| profiles::is_revoked(Some(existing.as_str())));
+    let existing_revoked = sync_runtime.pending_revocation(profile_id);
     if incoming_revoked || !existing_revoked {
         sync_runtime
             .pending_stream_auth
-            .insert(profile_id.to_owned(), error);
+            .insert(profile_id.to_owned(), error.clone());
+        if !matches!(status, WorkerStatus::Locked) {
+            sync_runtime.note_stream_paused(profile_id);
+        }
+        if let Some(entry) = profiles.by_id_mut(profile_id) {
+            let entry_revoked = entry.status == profiles::REAUTH_REQUIRED
+                && profiles::is_revoked(entry.last_error.as_deref());
+            if incoming_revoked || !entry_revoked {
+                entry.status = if matches!(status, WorkerStatus::Locked) {
+                    profiles::LOCKED.to_owned()
+                } else {
+                    profiles::REAUTH_REQUIRED.to_owned()
+                };
+                entry.last_error = Some(error);
+            }
+        }
+        if matches!(status, WorkerStatus::Locked) {
+            profiles.look_for_open_store();
+        }
+    }
+}
+
+/// Retry any queued `pending_stream_auth` transitions on each tick and at
+/// daemon shutdown, immediately stopping the current worker and pausing the
+/// stream so stale jobs cannot keep running while SQLite recovers (LC39D-03 /
+/// LC44-001 / SC44-001).
+fn drain_pending_stream_auth(
+    journal: &mut Journal,
+    profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    wake: Option<&crate::wake::WakeSupervisor>,
+) {
+    if sync_runtime.pending_stream_auth.is_empty() {
+        return;
+    }
+    let pending: Vec<(String, String)> = sync_runtime
+        .pending_stream_auth
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (profile_id, error) in pending {
+        let locked = error == "credential_store_unavailable";
+        let status = if locked {
+            WorkerStatus::Locked
+        } else {
+            WorkerStatus::ReauthRequired { error }
+        };
+        if !locked {
+            sync_runtime.note_stream(
+                &profile_id,
+                crate::client::ws::StreamState::Polling.as_str(),
+                0,
+            );
+            sync_runtime.note_stream_paused(&profile_id);
+        } else {
+            sync_runtime.stream_started.remove(&profile_id);
+        }
+        workers.stop_current(&profile_id);
+        if apply_worker_status(
+            journal,
+            profiles,
+            sync_runtime,
+            &profile_id,
+            &status,
+            None,
+            wake,
+        )
+        .is_ok()
+        {
+            settle_pending_auth_loss(sync_runtime, &profile_id, &status);
+        }
     }
 }
 
@@ -7483,9 +7562,14 @@ fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRun
         match entry {
             Some(entry) => {
                 let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
-                if !(entry.allow_queue || waits_for_files)
-                    || messages::hold_draft(journal.connection_mut(), &entry, hold.reason).is_ok()
-                {
+                let held = if !(entry.allow_queue || waits_for_files) {
+                    true
+                } else if hold.archived {
+                    messages::hold_draft_archived(journal.connection_mut(), &entry).is_ok()
+                } else {
+                    messages::hold_draft(journal.connection_mut(), &entry, hold.reason).is_ok()
+                };
+                if held {
                     sync_runtime.pending_revoked_holds.remove(&operation_id);
                 }
             }
@@ -8975,39 +9059,39 @@ fn dispatch_async(
                     return Err(ErrorBody::invalid_request());
                 }
                 // The detach transaction deletes the binding rows and, with
-                // `--remove-cache`, the local claim rows. Capture the remote
-                // session target and active leases first so the best-effort
-                // cleanup can still run after the reply (F-039, S5-R3).
+                // `--remove-cache`, the local claim rows. Resolve the channel
+                // failing closed on SQLite errors, check every pending table
+                // (`outbox`, `held_drafts`, `sync_quarantine`) against
+                // `being_sent` (LC44B-001), and capture the remote session
+                // target and active leases first so best-effort cleanup can
+                // still run after the reply (F-039, S5-R3).
                 let resolved =
-                    bindings::resolve_channel(journal.connection(), channel, Some(profile)).ok();
-                if let Some(resolved) = resolved.as_ref()
-                    && (options.keep_held || options.discard_pending)
-                    && messages::channel_queue_entries(journal.connection(), &resolved.channel_id)?
-                        .iter()
-                        .any(|entry| sync_runtime.being_sent.contains(&entry.operation_id))
+                    bindings::resolve_lifecycle_channel(journal.connection(), channel, profile)?;
+                if (options.keep_held || options.discard_pending)
+                    && messages::channel_pending_operation_ids(
+                        journal.connection(),
+                        &resolved.channel_id,
+                    )?
+                    .iter()
+                    .any(|operation_id| sync_runtime.being_sent.contains(operation_id))
                 {
                     return Err(being_sent());
                 }
                 // The detach deletes the wake rows with the bindings, so read
                 // which launchers to stop first. A refused detach stops none.
-                let waking = resolved.as_ref().map(|resolved| {
-                    crate::wake::bindings_of_channel(journal.connection(), &resolved.channel_id)
-                });
-                let target = resolved.as_ref().and_then(|resolved| {
+                let waking = Some(crate::wake::bindings_of_channel(
+                    journal.connection(),
+                    &resolved.channel_id,
+                ));
+                let target =
                     bindings::remote_session_target(journal.connection(), &resolved.channel_id)
                         .ok()
-                        .flatten()
-                });
-                let leases = resolved
-                    .as_ref()
-                    .map(|resolved| {
-                        crate::claims::active_leases(journal.connection())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|lease| lease.channel_id == resolved.channel_id)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                        .flatten();
+                let leases = crate::claims::active_leases(journal.connection())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|lease| lease.channel_id == resolved.channel_id)
+                    .collect::<Vec<_>>();
                 let data = bindings::detach(
                     journal.connection_mut(),
                     spool_dir.state_dir(),
@@ -9020,12 +9104,10 @@ fn dispatch_async(
                 // Invalidate in-memory sync epoch and follow-up state so an
                 // in-flight page cannot clobber a reset cursor after reattach
                 // (LC40B-001).
-                if let Some(channel_id) = data["channel_id"]
+                let channel_id = data["channel_id"]
                     .as_str()
-                    .or_else(|| resolved.as_ref().map(|entry| entry.channel_id.as_str()))
-                {
-                    sync_runtime.reset_channel(channel_id);
-                }
+                    .unwrap_or(resolved.channel_id.as_str());
+                sync_runtime.reset_channel(channel_id);
                 if let (Some(supervisor), Some(waking)) = (wake, waking) {
                     supervisor.cancel(&waking);
                 }
@@ -9523,7 +9605,13 @@ fn dispatch_async(
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
                     let allow_queue = may_wait(journal, &context, &fields)?;
-                    if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
+                    if !allow_queue
+                        && !profile_sendable(
+                            journal.connection(),
+                            profiles,
+                            sync_runtime,
+                            profile_id,
+                        )
                     {
                         return Err(ErrorBody::remote_unavailable());
                     }
@@ -9584,8 +9672,12 @@ fn dispatch_async(
                                 Some(DispatchResult::Reply(failure(request_id, error), false));
                         }
                         Ok(allow_queue) => {
-                            let sendable =
-                                profile_sendable(journal.connection(), profiles, &profile_id);
+                            let sendable = profile_sendable(
+                                journal.connection(),
+                                profiles,
+                                sync_runtime,
+                                &profile_id,
+                            );
                             if !allow_queue && !sendable {
                                 pending_result = Some(DispatchResult::Reply(
                                     failure(request_id, send_unavailable_without_consent()),
@@ -9661,7 +9753,13 @@ fn dispatch_async(
                     // command. Without consent a profile already known offline is
                     // refused before any copy (S5-R2).
                     let allow_queue = may_wait(journal, &context, &fields)?;
-                    if !allow_queue && !profile_sendable(journal.connection(), profiles, profile_id)
+                    if !allow_queue
+                        && !profile_sendable(
+                            journal.connection(),
+                            profiles,
+                            sync_runtime,
+                            profile_id,
+                        )
                     {
                         return Err(ErrorBody::remote_unavailable());
                     }
@@ -9716,7 +9814,8 @@ fn dispatch_async(
                     }
                 }
                 Ok((context, grant, fields, Some(profile_id), _, _)) => {
-                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
+                    let sendable =
+                        profile_sendable(journal.connection(), profiles, sync_runtime, &profile_id);
                     if let Some(error) = reply_refusal(journal, &context, &fields, sendable) {
                         pending_result =
                             Some(DispatchResult::Reply(failure(request_id, error), false));
@@ -9837,7 +9936,8 @@ fn dispatch_async(
                             return DispatchResult::Reply(failure(request_id, error), false);
                         }
                     };
-                    let sendable = profile_sendable(journal.connection(), profiles, &profile_id);
+                    let sendable =
+                        profile_sendable(journal.connection(), profiles, sync_runtime, &profile_id);
                     if let Some(error) = reply_refusal(journal, &context, &fields, sendable) {
                         pending_result =
                             Some(DispatchResult::Reply(failure(request_id, error), false));
@@ -10877,7 +10977,7 @@ impl PendingIngest {
     }
 
     fn release(&self, journal: &Journal, files: &FilePool, spool_dir: &Spool) {
-        spool::release(journal.connection(), files, spool_dir, &self.spool_ids);
+        let _ = spool::release(journal.connection(), files, spool_dir, &self.spool_ids);
     }
 }
 
@@ -11244,7 +11344,8 @@ impl PendingImport {
                             let ids: Vec<String> =
                                 self.spool_ids.iter().flatten().cloned().collect();
                             if !ids.is_empty() {
-                                spool::release(journal.connection(), files, spool_dir, &ids);
+                                let _ =
+                                    spool::release(journal.connection(), files, spool_dir, &ids);
                             }
                             self.spool_ids.clear();
                             self.attachment_refs.clear();
@@ -11280,7 +11381,7 @@ impl PendingImport {
                         }
                         Ok(result) => {
                             if !result.release_spool_ids.is_empty() {
-                                spool::release(
+                                let _ = spool::release(
                                     journal.connection(),
                                     files,
                                     spool_dir,
@@ -11397,7 +11498,7 @@ impl PendingImport {
     ) {
         let ids: Vec<String> = self.spool_ids.iter().flatten().cloned().collect();
         if !ids.is_empty() {
-            spool::release(journal.connection(), files, spool_dir, &ids);
+            let _ = spool::release(journal.connection(), files, spool_dir, &ids);
         }
         self.spool_ids.clear();
         self.attachment_refs.clear();
@@ -12176,7 +12277,12 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "channel_list" => Some(channel_list_command(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         "profile_logout" => Some(profile_logout_command(
             value,
@@ -14673,6 +14779,7 @@ fn channel_list_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command"])?;
@@ -14682,12 +14789,13 @@ fn channel_list_command(
             if row.desired_state != profiles::SIGNED_IN {
                 continue;
             }
-            let paused = profiles
-                .by_id(&row.profile_id)
-                .map(|entry| entry.status.clone())
-                .is_some_and(|status| {
-                    status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
-                });
+            let paused = sync_runtime.has_pending_auth_loss(&row.profile_id)
+                || profiles
+                    .by_id(&row.profile_id)
+                    .map(|entry| entry.status.clone())
+                    .is_some_and(|status| {
+                        status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
+                    });
             if paused {
                 continue;
             }
@@ -14850,8 +14958,24 @@ fn queue_resubmit_command(
         if source.held && source.reason.as_deref() == Some("stale_generation") {
             return Err(barrier_body("stale_generation"));
         }
+        if let Some(error) = sync_runtime.pending_auth_loss(&source.profile_id) {
+            if error == "credential_store_unavailable" {
+                profiles.look_for_open_store();
+                return Err(credential_store_unavailable());
+            }
+            if profiles::is_revoked(Some(error)) {
+                if !source.held
+                    && let Some(entry) = messages::queue_entry(journal.connection(), operation_id)?
+                {
+                    messages::hold_draft(journal.connection_mut(), &entry, "grant_revoked")?;
+                }
+                return Err(barrier_body("grant_revoked"));
+            }
+            return Err(ErrorBody::reauth_required());
+        }
         worker_profile(journal, profiles, workers, &source.profile_id)?;
         let profile_id = source.profile_id.clone();
+        let revocation_epoch = sync_runtime.revocation_epoch(&profile_id);
         let receiver = workers
             .submit(
                 &profile_id,
@@ -14867,6 +14991,7 @@ fn queue_resubmit_command(
             request_id: request_id.to_owned(),
             kind: DeferredKind::Resubmit {
                 source: Box::new(source),
+                revocation_epoch,
             },
             replies: vec![PendingReply {
                 profile_id,
@@ -17141,6 +17266,26 @@ fn apply_worker_status_guarded(
     last_sync: Option<&str>,
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Result<(), ErrorBody> {
+    if let Some(pending) = sync_runtime.pending_auth_loss(profile_id) {
+        let incoming_revoked = matches!(
+            status,
+            WorkerStatus::ReauthRequired { error } if profiles::is_revoked(Some(error))
+        );
+        if matches!(
+            status,
+            WorkerStatus::Connected | WorkerStatus::Offline { .. }
+        ) {
+            if matches!(status, WorkerStatus::Connected)
+                && pending == "credential_store_unavailable"
+            {
+                profiles.look_for_open_store();
+            }
+            return Ok(());
+        }
+        if profiles::is_revoked(Some(pending)) && !incoming_revoked {
+            return Ok(());
+        }
+    }
     if matches!(status, WorkerStatus::Connected)
         && sync_runtime.stream_paused(profile_id)
         && profiles.status(profile_id) != Some(profiles::LOCKED)
@@ -17168,7 +17313,7 @@ fn apply_worker_status_guarded(
             }
         }
         Err(_) => {
-            queue_pending_auth_loss(sync_runtime, profile_id, status);
+            queue_pending_auth_loss(profiles, sync_runtime, profile_id, status);
         }
     }
     result
@@ -17943,11 +18088,38 @@ fn resolve_deferred(
                     report.outcome,
                     WorkerOutcome::Failed(WorkerFailure::Uncertain) | WorkerOutcome::Panicked
                 );
-                if allow_queue
-                    && let Some(reason) =
-                        profile_barrier_reason(journal, sync_runtime, &profile_id, revocation_epoch)
+                let held_refusal = match &report.outcome {
+                    WorkerOutcome::Failed(worker_failure) => {
+                        crate::workers::held_reason(worker_failure).map(|(reason, _)| {
+                            (reason, crate::workers::archived_refusal(worker_failure))
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((reason, _)) = held_refusal
+                    && reason == "membership_revoked"
                 {
-                    sync_runtime.queue_revoked_hold(operation_id.clone(), reason, uncertain);
+                    note_membership_revoked(journal, sync_runtime, &channel_id, &agent_id, wake);
+                }
+                if allow_queue {
+                    if let Some(reason) =
+                        profile_barrier_reason(journal, sync_runtime, &profile_id, revocation_epoch)
+                    {
+                        sync_runtime.queue_revoked_hold(operation_id.clone(), reason, uncertain);
+                    } else if let Some((reason, archived)) = held_refusal {
+                        sync_runtime.queue_revoked_hold_with_archived(
+                            operation_id.clone(),
+                            reason,
+                            false,
+                            archived,
+                        );
+                        sync_runtime.reconcile_due.insert(profile_id);
+                    } else {
+                        if uncertain {
+                            sync_runtime.pending_uncertain.insert(operation_id.clone());
+                        }
+                        sync_runtime.reconcile_due.insert(profile_id);
+                    }
                 } else {
                     if uncertain {
                         sync_runtime.pending_uncertain.insert(operation_id.clone());
@@ -18153,17 +18325,14 @@ fn resolve_deferred(
                                 &profile_id,
                                 revocation_epoch,
                             )
-                            .or_else(|| {
-                                matches!(reason, "grant_revoked" | "membership_revoked")
-                                    .then_some(reason)
-                            });
-                            if let Some(barrier) = barrier {
-                                sync_runtime.queue_revoked_hold(
-                                    operation_id.clone(),
-                                    barrier,
-                                    false,
-                                );
-                            } else {
+                            .unwrap_or(reason);
+                            sync_runtime.queue_revoked_hold_with_archived(
+                                operation_id.clone(),
+                                barrier,
+                                false,
+                                archived,
+                            );
+                            if barrier != "grant_revoked" && barrier != "profile_logged_out" {
                                 sync_runtime.reconcile_due.insert(profile_id.clone());
                             }
                             return failure(request_id, error);
@@ -18552,7 +18721,10 @@ fn resolve_deferred(
             }
             success(request_id, json!({"reconciled": true}))
         }
-        DeferredKind::Resubmit { source } => {
+        DeferredKind::Resubmit {
+            source,
+            revocation_epoch,
+        } => {
             let (profile_id, report) = reports.pop().expect("one worker reply");
             if profile_id != source.profile_id {
                 return failure(request_id, invalid_remote_response());
@@ -18599,8 +18771,30 @@ fn resolve_deferred(
                     failure(request_id, being_sent())
                 }
                 WorkerOutcome::OperationMissing => {
-                    // Re-read the server-observed barriers after the lookup;
-                    // a refusal or revocation recorded meanwhile wins.
+                    // Re-read the server-observed barriers (including queued
+                    // auth loss and revocation epoch) after the lookup; a
+                    // refusal or revocation recorded meanwhile wins (LC44-001).
+                    if let Some(reason) = profile_barrier_reason(
+                        journal,
+                        sync_runtime,
+                        &source.profile_id,
+                        revocation_epoch,
+                    ) {
+                        if !source.held
+                            && let Err(error) =
+                                hold_refused(journal, &source.operation_id, reason, false)
+                        {
+                            return failure(request_id, error);
+                        }
+                        return failure(request_id, barrier_body(reason));
+                    }
+                    if let Some(error) = sync_runtime.pending_auth_loss(&source.profile_id) {
+                        if error == "credential_store_unavailable" {
+                            profiles.look_for_open_store();
+                            return failure(request_id, credential_store_unavailable());
+                        }
+                        return failure(request_id, ErrorBody::reauth_required());
+                    }
                     match messages::barrier_for(
                         journal.connection(),
                         &source.profile_id,
@@ -20404,7 +20598,7 @@ fn operation_of(kind: &DeferredKind) -> Option<&str> {
         | DeferredKind::PurgeApprove { operation_id, .. }
         | DeferredKind::DutyCreate { operation_id, .. }
         | DeferredKind::CoordinatorOverride { operation_id, .. } => Some(operation_id),
-        DeferredKind::Resubmit { source } => Some(&source.operation_id),
+        DeferredKind::Resubmit { source, .. } => Some(&source.operation_id),
         // These have no receipt.
         DeferredKind::Create { .. }
         | DeferredKind::Join { .. }
@@ -20605,6 +20799,14 @@ fn reopen_profile(
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
 ) -> Result<(), ErrorBody> {
+    // A queued non-lock auth loss (revocation or reauth_required) must never be
+    // cleared or reopened by a credential-store unlock check (SC44-001).
+    if sync_runtime
+        .pending_auth_loss(profile_id)
+        .is_some_and(|error| error != "credential_store_unavailable")
+    {
+        return Ok(());
+    }
     let now = SystemTime::now();
     let Some(row) =
         profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?
@@ -20920,8 +21122,12 @@ fn worker_profile(
 fn profile_sendable(
     connection: &rusqlite::Connection,
     profiles: &ProfileRuntime,
+    sync_runtime: &SyncRuntime,
     profile_id: &str,
 ) -> bool {
+    if sync_runtime.has_pending_auth_loss(profile_id) {
+        return false;
+    }
     let Some(row) = profiles::find_by_id(connection, profile_id).ok().flatten() else {
         return false;
     };
@@ -22306,34 +22512,9 @@ fn drain_worker_events(
     wake: Option<&crate::wake::WakeSupervisor>,
 ) {
     // Retry any StreamAuth transitions whose SQLite write failed transiently
-    // on an earlier tick so revocations and locks are never dropped (LC39D-03).
-    if !sync_runtime.pending_stream_auth.is_empty() {
-        let pending: Vec<(String, String)> = sync_runtime
-            .pending_stream_auth
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (profile_id, error) in pending {
-            let status = if error == "credential_store_unavailable" {
-                WorkerStatus::Locked
-            } else {
-                WorkerStatus::ReauthRequired { error }
-            };
-            if apply_worker_status(
-                journal,
-                profiles,
-                sync_runtime,
-                &profile_id,
-                &status,
-                None,
-                wake,
-            )
-            .is_ok()
-            {
-                sync_runtime.pending_stream_auth.remove(&profile_id);
-            }
-        }
-    }
+    // on an earlier tick so revocations and locks are never dropped (LC39D-03 /
+    // LC44-001 / SC44-001).
+    drain_pending_stream_auth(journal, profiles, workers, sync_runtime, wake);
     if !sync_runtime.unread.is_empty()
         && let Ok(targets) = sync::running_targets(journal.connection())
     {
@@ -22427,7 +22608,7 @@ fn drain_worker_events(
                 )
                 .is_err()
                 {
-                    queue_pending_auth_loss(sync_runtime, &profile_id, &status);
+                    queue_pending_auth_loss(profiles, sync_runtime, &profile_id, &status);
                 } else {
                     settle_pending_auth_loss(sync_runtime, &profile_id, &status);
                 }
@@ -22566,11 +22747,13 @@ fn submit_sync(
     if row.desired_state != profiles::SIGNED_IN {
         return None;
     }
-    if let Some(entry) = profiles.by_id(&target.profile_id)
-        && matches!(
-            entry.status.as_str(),
-            profiles::REAUTH_REQUIRED | profiles::LOCKED
-        )
+    if sync_runtime.has_pending_auth_loss(&target.profile_id)
+        || profiles.by_id(&target.profile_id).is_some_and(|entry| {
+            matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED
+            )
+        })
     {
         return None;
     }
@@ -23029,11 +23212,13 @@ fn background_purge_checks(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&target.profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED
-            )
+        if sync_runtime.has_pending_auth_loss(&target.profile_id)
+            || profiles.by_id(&target.profile_id).is_some_and(|entry| {
+                matches!(
+                    entry.status.as_str(),
+                    profiles::REAUTH_REQUIRED | profiles::LOCKED
+                )
+            })
         {
             continue;
         }
@@ -23119,11 +23304,13 @@ fn background_retirement_checks(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&target.profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED
-            )
+        if sync_runtime.has_pending_auth_loss(&target.profile_id)
+            || profiles.by_id(&target.profile_id).is_some_and(|entry| {
+                matches!(
+                    entry.status.as_str(),
+                    profiles::REAUTH_REQUIRED | profiles::LOCKED
+                )
+            })
         {
             continue;
         }
@@ -23240,11 +23427,13 @@ fn background_queue_reconcile(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED | profiles::OFFLINE
-            )
+        if sync_runtime.has_pending_auth_loss(&profile_id)
+            || profiles.by_id(&profile_id).is_some_and(|entry| {
+                matches!(
+                    entry.status.as_str(),
+                    profiles::REAUTH_REQUIRED | profiles::LOCKED | profiles::OFFLINE
+                )
+            })
         {
             // A reconnect or re-login sets the due flag again.
             continue;
@@ -23458,6 +23647,7 @@ fn preserve_failed_queue_outcomes(
                     QueueOutcome::Held {
                         operation_id,
                         reason,
+                        archived,
                         ..
                     } => {
                         let static_reason = match reason.as_str() {
@@ -23466,13 +23656,15 @@ fn preserve_failed_queue_outcomes(
                             "stale_generation" => Some("stale_generation"),
                             "thread_retired" => Some("thread_retired"),
                             "invalid_parent" => Some("invalid_parent"),
+                            "channel_not_open" => Some("channel_not_open"),
                             _ => None,
                         };
                         if let Some(static_reason) = static_reason {
-                            sync_runtime.queue_revoked_hold(
+                            sync_runtime.queue_revoked_hold_with_archived(
                                 operation_id.clone(),
                                 static_reason,
                                 false,
+                                *archived,
                             );
                         }
                     }
@@ -23556,19 +23748,25 @@ fn hold_after_revocation(
     revocation_epoch: u64,
 ) -> Result<(), ErrorBody> {
     let row = profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?;
-    let persisted_reason = row.and_then(|row| {
-        if row.observed_state == profiles::REAUTH_REQUIRED
-            && profiles::is_revoked(row.last_error.as_deref())
-        {
-            Some("grant_revoked")
-        } else if row.desired_state == profiles::SIGNED_OUT
-            || row.observed_state == profiles::LOGGED_OUT
-        {
-            Some("profile_logged_out")
-        } else {
-            None
-        }
-    });
+    let persisted_reason = row
+        .and_then(|row| {
+            if row.observed_state == profiles::REAUTH_REQUIRED
+                && profiles::is_revoked(row.last_error.as_deref())
+            {
+                Some("grant_revoked")
+            } else if row.desired_state == profiles::SIGNED_OUT
+                || row.observed_state == profiles::LOGGED_OUT
+            {
+                Some("profile_logged_out")
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            sync_runtime
+                .pending_revocation(profile_id)
+                .then_some("grant_revoked")
+        });
     if let Some(reason) = persisted_reason {
         let mut being_sent = sync_runtime.being_sent.clone();
         being_sent.retain(|operation| {
@@ -23621,14 +23819,7 @@ fn hold_publish_after_revocation(
         hold_refused(journal, operation_id, reason, false)?;
         return Ok(true);
     }
-    let row = profiles::find_by_id(journal.connection(), profile_id).map_err(profile_error_body)?;
-    let barred = row.is_some_and(|row| {
-        (row.observed_state == profiles::REAUTH_REQUIRED
-            && profiles::is_revoked(row.last_error.as_deref()))
-            || row.desired_state == profiles::SIGNED_OUT
-            || row.observed_state == profiles::LOGGED_OUT
-    });
-    if barred {
+    if profile_barrier_reason(journal, sync_runtime, profile_id, revocation_epoch).is_some() {
         hold_after_revocation(
             journal,
             sync_runtime,
@@ -26147,6 +26338,7 @@ mod tests {
         let source = messages::resubmit_source(harness.journal.connection(), &operation_id);
         let kind = DeferredKind::Resubmit {
             source: Box::new(source.expect("source")),
+            revocation_epoch: 0,
         };
         let report = WorkerReport {
             outcome: WorkerOutcome::OperationMissing,
@@ -43059,6 +43251,382 @@ mod tests {
                     "older_than_seconds={bad} must be rejected with invalid_request"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cycle44_auth_loss_detach_publish_and_spool_regressions() {
+        let remote_channel_in = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET name = ?1 WHERE profile_id = ?2",
+                    rusqlite::params![name, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET name = 'ops' WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC44-001 / LC44C-001 / LC44D-001 / SC44-001:
+        //    (a) queue_pending_auth_loss updates in-memory ProfileRuntime +
+        //        pending_stream_auth + paused_streams so profile_access,
+        //        profile_sendable, apply_worker_status_guarded(Connected),
+        //        reopen_profile, and PendingUpload::revocation_barrier all fail
+        //        closed even while SQLite still holds observed_state = 'connected'.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _channel_id, _) = remote_channel_in(&mut harness, "p-c44-auth");
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "CREATE TEMP TRIGGER block_c44_profiles
+                     BEFORE UPDATE ON profiles
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated transient sqlite error');
+                     END",
+                    [],
+                )
+                .unwrap();
+            let err = apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: "device_revoked".to_owned(),
+                },
+                None,
+                None,
+            );
+            assert!(err.is_err());
+            assert!(harness.sync_runtime.pending_revocation(&profile_id));
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::REAUTH_REQUIRED),
+                "queue_pending_auth_loss must update in-memory ProfileRuntime immediately"
+            );
+            assert!(
+                !profile_sendable(
+                    harness.journal.connection(),
+                    &harness.runtime,
+                    &harness.sync_runtime,
+                    &profile_id,
+                ),
+                "profile_sendable must return false while pending_stream_auth holds auth loss"
+            );
+            assert!(
+                profile_access(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    "p-c44-auth",
+                )
+                .is_err(),
+                "profile_access must fail closed instead of spawning a worker"
+            );
+            harness
+                .journal
+                .connection()
+                .execute("DROP TRIGGER block_c44_profiles", [])
+                .unwrap();
+            // Trailing Connected and reopen_profile must NOT clear pending
+            // revocation or reopen channels.
+            apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::Connected,
+                Some("2026-01-01T00:00:01Z"),
+                None,
+            )
+            .unwrap();
+            assert!(harness.sync_runtime.pending_revocation(&profile_id));
+            reopen_profile(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                &profile_id,
+            )
+            .unwrap();
+            assert!(
+                harness.sync_runtime.pending_revocation(&profile_id),
+                "reopen_profile must not clear a pending non-lock revocation"
+            );
+            let db_obs: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_ne!(
+                db_obs,
+                profiles::OFFLINE,
+                "reopen_profile must not reopen profile while pending revocation is queued"
+            );
+            // drain_pending_stream_auth persists the revocation and clears pending_stream_auth.
+            drain_pending_stream_auth(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert!(
+                !harness.sync_runtime.has_pending_auth_loss(&profile_id),
+                "drain_pending_stream_auth must clear pending_stream_auth after durable write"
+            );
+            let db_obs_after: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(db_obs_after, profiles::REAUTH_REQUIRED);
+        }
+
+        // 2. LC44B-001: channel_detach --discard-pending must refuse with
+        //    being_sent when a being_sent operation has already moved into
+        //    held_drafts (out of outbox).
+        {
+            let mut harness = Harness::new();
+            let (_profile_id, channel_id, agent_id) =
+                remote_channel_in(&mut harness, "p-c44-detach");
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO held_drafts(
+                        channel_id, sender_agent_id, operation_id, message_id,
+                        generation, digest, payload, reason, held_at, may_have_arrived
+                     ) VALUES (?1, ?2, ?3, ?4, 1, 'd', '{}', 'grant_revoked',
+                               '2026-01-01T00:00:00Z', 0)",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            harness.sync_runtime.being_sent.insert(op_id.clone());
+            let reply = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "channel_detach",
+                "channel": "ops",
+                "profile": "p-c44-detach",
+                "discard_pending": true,
+            }));
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code),
+                Some("being_sent"),
+                "channel_detach --discard-pending must refuse when a being_sent op is in held_drafts"
+            );
+            let still_held: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(still_held, 1);
+        }
+
+        // 3. LC44D-002 / SC44-003: DeferredKind::Publish receiving
+        //    channel_not_open (archived) when apply_worker_status_guarded fails
+        //    transiently must queue PendingRevokedHold { archived: true } so
+        //    drain_pending_revoked_holds uses hold_draft_archived and marks the
+        //    channel archived.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) = remote_channel_in(&mut harness, "p-c44-pub");
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            let op_id = queue_row(&harness.journal, &channel_id, &agent_id, true, "queued");
+            let msg_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT message_id FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "CREATE TEMP TRIGGER block_c44_pub_profiles
+                     BEFORE UPDATE ON profiles
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated transient sqlite error');
+                     END",
+                    [],
+                )
+                .unwrap();
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            let kind = DeferredKind::Publish {
+                channel_id: channel_id.clone(),
+                agent_id,
+                message_id: msg_id,
+                operation_id: op_id.clone(),
+                allow_queue: true,
+                revocation_epoch: rev_epoch,
+                thread_id: Uuid::new_v4().to_string(),
+                kind: "note".to_owned(),
+            };
+            let report = WorkerReport {
+                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(crate::workers::Refusal {
+                    code: "channel_not_open".to_owned(),
+                    details: None,
+                })),
+                status: WorkerStatus::Connected,
+                last_sync: Some("2026-01-01T00:00:05Z".to_owned()),
+            };
+            let (_tx, rx) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: Uuid::new_v4().to_string(),
+                    kind,
+                    replies: vec![PendingReply {
+                        profile_id,
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(report),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            let queued_hold = harness
+                .sync_runtime
+                .pending_revoked_holds
+                .get(&op_id)
+                .copied()
+                .expect("channel_not_open refusal must be queued in pending_revoked_holds");
+            assert_eq!(queued_hold.reason, "stale_generation");
+            assert!(
+                queued_hold.archived,
+                "PendingRevokedHold must preserve archived=true for channel_not_open"
+            );
+            harness
+                .journal
+                .connection()
+                .execute("DROP TRIGGER block_c44_pub_profiles", [])
+                .unwrap();
+            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            assert!(
+                !harness
+                    .sync_runtime
+                    .pending_revoked_holds
+                    .contains_key(&op_id)
+            );
+            let ch_obs: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                ch_obs, "archived",
+                "drain_pending_revoked_holds must call hold_draft_archived when archived=true"
+            );
+        }
+
+        // 4. SC44-002: PendingUpload::commit_accepted must NOT clear
+        //    upload_progress when spool::release fails transiently, so the next
+        //    release_settled_uploads pass reclaims both spool_files and
+        //    upload_progress once SQLite recovers.
+        {
+            let mut fixture = UploadFixture::new(b"cycle44 spool release bytes", 0, 0);
+            let op_id = fixture.operation_id.clone();
+            fixture
+                .journal
+                .connection()
+                .execute(
+                    "CREATE TEMP TRIGGER block_c44_spool_delete
+                     BEFORE DELETE ON spool_files
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated spool delete failure');
+                     END",
+                    [],
+                )
+                .unwrap();
+            assert!(fixture.upload.commit_accepted(
+                &mut fixture.journal,
+                &fixture.files,
+                &fixture.spool_dir,
+                77,
+            ));
+            let prog_while_blocked: i64 = fixture
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM upload_progress WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                prog_while_blocked, 1,
+                "upload_progress must remain intact when spool::release fails"
+            );
+            fixture
+                .journal
+                .connection()
+                .execute("DROP TRIGGER block_c44_spool_delete", [])
+                .unwrap();
+            release_settled_uploads(&fixture.journal, &fixture.files, &fixture.spool_dir);
+            let files_after: i64 = fixture
+                .journal
+                .connection()
+                .query_row("SELECT COUNT(*) FROM spool_files", [], |row| row.get(0))
+                .unwrap();
+            let prog_after: i64 = fixture
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM upload_progress WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(files_after, 0);
+            assert_eq!(prog_after, 0);
         }
     }
 }

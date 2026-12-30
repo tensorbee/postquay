@@ -2587,6 +2587,24 @@ fn run_update(
         None
     };
 
+    if spawn_service && prior == "running" {
+        // Durably enforce `paused = true` while `held` (`service.lock`) is
+        // owned so a failed `service::pause()` or concurrent `service resume`
+        // cannot let an external supervisor or `service start` spawn the
+        // unverified new binary unpaused between `drop(held)` and
+        // `finish_replacement` (C44-OPS-001).
+        if crate::lifecycle::Lifecycle::load(state_dir)
+            .and_then(|mut lifecycle| lifecycle.set_paused(true))
+            .is_err()
+        {
+            drop(held);
+            if !already_active {
+                let _ = restart_prior_service(&prior, paused, spawn_service);
+            }
+            return Err(write_failed());
+        }
+    }
+
     // The new program changes the journal when it knows a newer schema, and the
     // old one cannot read the result. Copy it now that nothing writes to it.
     let copied = (|| {

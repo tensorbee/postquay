@@ -311,17 +311,36 @@ fn interrupted(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
         .map_err(|_| journal_error())
 }
 
-/// Delete a spool row and its file on the file pool. The file is only removed
-/// after the rows commit, so a journal failure can never leave a referenced row
-/// pointing at a deleted file; the startup sweep reclaims leftovers.
-pub fn release(connection: &Connection, pool: &FilePool, spool: &Spool, ids: &[String]) {
-    if delete_rows(connection, ids).is_err() {
-        return;
+/// Delete a spool row and its file on the file pool. The row deletes are
+/// wrapped in a `SAVEPOINT` so a transient SQLite failure rolls back atomically
+/// and returns `Err`, preventing callers from clearing `upload_progress` or
+/// unlinking files ahead of committed DB cleanup (SC44-002).
+pub fn release(
+    connection: &Connection,
+    pool: &FilePool,
+    spool: &Spool,
+    ids: &[String],
+) -> Result<(), ErrorBody> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    connection
+        .execute_batch("SAVEPOINT spool_release")
+        .map_err(|_| journal_error())?;
+    if delete_rows(connection, ids).is_err()
+        || connection
+            .execute_batch("RELEASE SAVEPOINT spool_release")
+            .is_err()
+    {
+        let _ = connection
+            .execute_batch("ROLLBACK TO SAVEPOINT spool_release; RELEASE SAVEPOINT spool_release");
+        return Err(journal_error());
     }
     for spool_id in ids {
         pool.remove(&spool.file_path(spool_id));
         pool.remove(&spool.temp_path(spool_id));
     }
+    Ok(())
 }
 
 /// Delete every unreferenced staged row and its file, on the file pool.
@@ -329,7 +348,9 @@ pub fn reclaim(connection: &Connection, pool: &FilePool, spool: &Spool) -> Vec<S
     let Ok(ids) = unreferenced_staged(connection) else {
         return Vec::new();
     };
-    release(connection, pool, spool, &ids);
+    if release(connection, pool, spool, &ids).is_err() {
+        return Vec::new();
+    }
     ids
 }
 
@@ -360,15 +381,13 @@ pub fn sweep(
     }
 
     let expired = interrupted(connection)?;
-    if !expired.is_empty() {
+    if !expired.is_empty() && release(connection, pool, spool, &expired).is_ok() {
         report.interrupted = expired.len();
-        release(connection, pool, spool, &expired);
     }
 
     let unreferenced = unreferenced_staged(connection)?;
-    if !unreferenced.is_empty() {
+    if !unreferenced.is_empty() && release(connection, pool, spool, &unreferenced).is_ok() {
         report.unreferenced_staged = unreferenced.len();
-        release(connection, pool, spool, &unreferenced);
     }
 
     let known: std::collections::HashSet<String> = {
@@ -1034,7 +1053,7 @@ mod tests {
         let _queued = pool.inspect(Path::new("/synthetic"), "b").expect("queued");
 
         // The queue is saturated: the row must still lose its file.
-        release(&connection, &pool, &spool, &ids);
+        release(&connection, &pool, &spool, &ids).expect("release");
         assert_eq!(
             connection
                 .query_row(

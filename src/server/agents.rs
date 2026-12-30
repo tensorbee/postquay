@@ -130,12 +130,9 @@ pub fn rename(
             replayed: true,
         });
     }
-    if let Some((stored_digest, stored_name)) = replay_event(
-        &transaction,
-        &channel.channel_id,
-        AGENT_RENAMED,
-        &input.operation_id,
-    )? {
+    if let Some((stored_digest, stored_name)) =
+        replay_rename(&transaction, &channel.channel_id, &input.operation_id)?
+    {
         if stored_digest != digest {
             return Err(AuthError::OperationConflict);
         }
@@ -531,22 +528,34 @@ fn digest(parts: &[&str]) -> String {
     format!("{:x}", Sha256::digest(digest))
 }
 
+const REPLAY_RENAME_SQL: &str =
+    "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.agent')
+             FROM events
+             WHERE channel_id = ?1 AND kind = 'agent_renamed'
+               AND kind IN ('agent_renamed', 'agent_assigned')
+               AND json_extract(payload, '$.operation_id') = ?2
+             ORDER BY seq DESC LIMIT 1";
+
+const REPLAY_ASSIGN_SQL: &str =
+    "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.account_id')
+             FROM events
+             WHERE channel_id = ?1 AND kind = 'agent_assigned'
+               AND kind IN ('agent_renamed', 'agent_assigned')
+               AND json_extract(payload, '$.operation_id') = ?2
+             ORDER BY seq DESC LIMIT 1";
+
 /// Find a prior rename event for an operation ID. Returns the stored digest and
-/// the committed new name.
-fn replay_event(
+/// the committed new name. Uses a literal `kind = 'agent_renamed'` predicate so
+/// SQLite matches the schema-24 `events_agent_ops` partial index (3SM44-002).
+fn replay_rename(
     connection: &Connection,
     channel_id: &str,
-    kind: &str,
     operation_id: &str,
 ) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.agent')
-             FROM events
-             WHERE channel_id = ?1 AND kind = ?2
-               AND json_extract(payload, '$.operation_id') = ?3
-             ORDER BY seq DESC LIMIT 1",
-            params![channel_id, kind, operation_id],
+            REPLAY_RENAME_SQL,
+            params![channel_id, operation_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -560,12 +569,8 @@ fn replay_assign(
 ) -> Result<Option<(String, String)>, AuthError> {
     connection
         .query_row(
-            "SELECT json_extract(payload, '$.digest'), json_extract(payload, '$.account_id')
-             FROM events
-             WHERE channel_id = ?1 AND kind = ?2
-               AND json_extract(payload, '$.operation_id') = ?3
-             ORDER BY seq DESC LIMIT 1",
-            params![channel_id, AGENT_ASSIGNED, operation_id],
+            REPLAY_ASSIGN_SQL,
+            params![channel_id, operation_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -1880,5 +1885,35 @@ mod tests {
             assign_receipt.result["account_id"].as_str(),
             Some(fixture.second_account.as_str())
         );
+    }
+
+    #[test]
+    fn cycle44_replay_event_and_assign_use_events_agent_ops_index() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        for (label, sql) in [
+            ("replay_rename", REPLAY_RENAME_SQL),
+            ("replay_assign", REPLAY_ASSIGN_SQL),
+        ] {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params![&fixture.channel_id, "op-1"], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("events_agent_ops"),
+                "{label} must use schema 24 partial index events_agent_ops: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN events"),
+                "{label} must not full-scan events: {joined}"
+            );
+        }
     }
 }

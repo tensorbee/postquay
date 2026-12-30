@@ -1,0 +1,125 @@
+{
+  "summary": "Full read-only Round 44 audit of pass 1b-local-core-files against /tmp/pq-audit/neon (commit 2fc4ef3). Audited all 10 assigned modules in full (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, src/ipc/mod.rs, src/ipc/unix.rs, src/ipc/windows.rs) plus connected execution paths in src/service.rs, src/messages.rs, src/attachments.rs, src/sync.rs, src/sync_quarantine.rs, src/legacy/adapter.rs, and journal schemas. Verified all prior fixed-pending-review items in this area (LC43B-001, LC-002, LC-007, LC-008, LC-009, LC-011, CONC-01, LC40B-001, ARCH37-005, ARCH38-002). Found 1 confirmed P2 defect (LC44B-001): channel_detach checks sync_runtime.being_sent only against outbox rows (messages::channel_queue_entries), allowing channel detach --discard-pending to bypass the being_sent guard and delete in-flight or pending_accepted operations that were concurrently moved into held_drafts or sync_quarantine, reporting discard success (with may_have_arrived=0) while the server commits the message and causing messages::mark_accepted to silently drop the receipt.",
+  "findings": [
+    {
+      "id": "LC44B-001",
+      "title": "channel_detach being_sent guard checks only outbox, letting --discard-pending delete in-flight operations concurrently moved to held_drafts or sync_quarantine and lose accepted receipts",
+      "category": "Messaging integrity and durability",
+      "location": "src/service.rs:8984-8991 (dispatch_async \"channel_detach\") and src/bindings.rs:536-559 (discard_pending_rows)",
+      "evidence": "In src/service.rs:8984-8991, the \"channel_detach\" handler guards in-flight sends using `messages::channel_queue_entries(journal.connection(), &resolved.channel_id)?.iter().any(|entry| sync_runtime.being_sent.contains(&entry.operation_id))`. `messages::channel_queue_entries` (src/messages.rs:2613-2633, `WAITING_OF_CHANNEL`) queries ONLY `FROM outbox o WHERE +o.channel_id = ?1 AND o.state IN ('queued','uncertain')` and never inspects `held_drafts` or `sync_quarantine`. By contrast, `sync_runtime.being_sent` (src/service.rs:7321-7353) protects in-flight `DeferredKind::Publish`, `DeferredKind::QueueReconcile`, `PendingUpload` (`Publish`/`MarkUncertain`/`MarkAccepted`/`MarkHeld`), and `pending_accepted`/`pending_uncertain`/`pending_revoked_holds` operations whose rows can concurrently move from `outbox` to `held_drafts` (via `hold_older_generation_in_transaction`, `hold_retired_in_transaction`, `hold_channel_drafts`, or `hold_agent_drafts`) or to `sync_quarantine` (via `quarantine_regression` or `quarantine_purged`) — the exact concurrency paths LC41D-004 and LC42-001 reconciled in `messages::mark_accepted` (src/messages.rs:1174-1266). When `bindings::detach` runs with `--discard-pending` (src/bindings.rs:455-459, 536-559), `discard_pending_rows` unconditionally executes `DELETE FROM held_drafts WHERE channel_id = ?1`, `DELETE FROM sync_quarantine WHERE channel_id = ?1`, `DELETE FROM upload_progress WHERE channel_id = ?1`, and `DELETE FROM spool_files WHERE channel_id = ?1`, then deletes the spool files on disk. Furthermore, `resolve_channel(...).ok()` at src/service.rs:8983 discards a transient SQLite error before calling `bindings::detach`, which would also skip the `being_sent` check if SQLite recovered on the immediately following `resolve_lifecycle_channel` call.",
+      "reproduction": "1. Start a remote publish (`DeferredKind::Publish`, `DeferredKind::QueueReconcile`, or `PendingUpload` in `UploadPhase::Publish`) for operation `op1` on channel C (so `op1` is in `sync_runtime.being_sent` and its outbox row is `queued` with `may_have_arrived = 0`). 2. While `op1`'s HTTP request is in flight (or while `op1` is in `sync_runtime.pending_accepted` awaiting SQLite retry), deliver a sync page that triggers a generation bump (`hold_older_generation_in_transaction`), thread retirement (`hold_retired_in_transaction`), or server regression (`sync_quarantine::quarantine_regression`), moving `op1` from `outbox` to `held_drafts` or `sync_quarantine`. 3. Invoke `channel_detach` with `discard_pending = true` on channel C. 4. Observe `messages::channel_queue_entries` returns empty (ignoring `held_drafts` and `sync_quarantine`), so `channel_detach` bypasses `being_sent`, deletes `op1` from `held_drafts`/`sync_quarantine` along with `upload_progress` and `spool_files`, and returns `ok: true` with `may_have_arrived: 0`. 5. When the in-flight worker completes with `MessagePublished` / `QueueOutcome::Accepted` (or `drain_pending_revoked_holds` retries `pending_accepted`), `messages::mark_accepted` updates 0 rows in `outbox`, deletes 0 rows from `held_drafts`, and deletes 0 rows from `sync_quarantine`, silently discarding the server-committed receipt.",
+      "root_cause": "The `being_sent` guard in `channel_detach` (src/service.rs:8984-8991) only inspects `outbox` via `messages::channel_queue_entries`, whereas `bindings::detach --discard-pending` (src/bindings.rs:536-559) deletes rows across all three pending tables (`outbox`, `held_drafts`, and `sync_quarantine`), and `LC41D-004`/`LC42-001` allow in-flight `being_sent` operations to reside in `held_drafts` or `sync_quarantine` while awaiting worker completion or SQLite retry.",
+      "impact": "Violates PQ-064 and S4-R1: an operator running `channel detach --discard-pending` is told the operation was discarded (and `may_have_arrived: 0` if moved while `queued`) while the message is actively committed on the server. When the worker reply lands, `messages::mark_accepted` cannot reconcile the deleted `held_drafts`/`sync_quarantine` row back into `outbox`, permanently losing the accepted receipt (`agent receipt OPERATION_ID` returns `unknown_receipt` for a delivered message) and deleting upload progress / spool files while an upload publish is still settling.",
+      "recommendation": "In `channel_detach` (src/service.rs:8982-8991), propagate journal errors from channel resolution (instead of `.ok()`) and check `sync_runtime.being_sent` against every pending operation ID belonging to `resolved.channel_id` across `outbox` (`state IN ('queued','uncertain')`), `held_drafts`, and `sync_quarantine` (e.g., via a helper `messages::channel_pending_operation_ids(connection, &resolved.channel_id)` matching the exact union already used by `messages::count_may_have_arrived` in src/messages.rs:3049-3056) before calling `bindings::detach` whenever `options.keep_held || options.discard_pending` is set.",
+      "tradeoffs": "Adds two indexed `WHERE channel_id = ?1` lookups (`held_drafts_by_channel` and `sync_quarantine_by_channel`) on operator-initiated `channel detach` with `--keep-held` or `--discard-pending`, matching the exact work `bindings::pending_counts` and `messages::count_may_have_arrived` already perform on the same command. Zero impact on hot send/inbox paths.",
+      "verification": "Add a daemon unit test in `src/service.rs` where an operation `op1` is in `sync_runtime.being_sent` (both via an in-flight `DeferredKind::Publish` and via `pending_accepted`) while its journal row resides in (a) `held_drafts` and (b) `sync_quarantine`. Assert that dispatching `channel_detach` with `discard_pending: true` returns `being_sent` (exit 4, retryable) and leaves the row, `upload_progress`, and `spool_files` intact, and that once `op1` settles via `mark_accepted`, `outbox.state = 'accepted'` is preserved.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Shared pure retention engine (src/retention.rs::evaluate) enforces strict fractional-second cutoff comparisons (parse_utc_nanos), conservative time_confirmed checks, and high-water sequence pinning across both local and server scopes, with indexed per-thread savepoint eviction (apply_local_rows/trim_thread) and synchronous deterministic cache-path unlinking (LC37B-001).",
+    "Local journal schema migration and validation (src/journal.rs) verifies all 21 schema versions including v20 message/event ordering triggers and v21 drain_pending, applies each migration atomically in its own transaction, secures the file 0600 on Unix, and offers a strict read-only query_only diagnose() path.",
+    "Dedicated FilePool (src/file_io.rs) strictly isolates disk I/O from SQLite transactions, uses O_NOFOLLOW|O_NONBLOCK with fstat (dev, ino) identity verification before and after copy (LC38B-002), bounds import concurrency via RAII ImportPlace tokens, and falls back to synchronous unlink when the pool queue is saturated so spool deletions are never dropped.",
+    "Unix IPC (src/ipc/unix.rs) enforces peer UID checks via kernel credentials, bounds full request arrival within IO_TIMEOUT on accepted connections (CONC-01), handles macOS missed close wakeups via READ_SLICE (PQ-016), provides a private runtime fallback directory against /tmp squatting (LC-011), and decouples slow clients via bounded READING/ANSWERING attendant pools and Seat FD caps.",
+    "Shared contract table (src/contract.rs) and unified error/exit-code mapping (src/domain.rs) keep agent capability discovery, stdin field allowlists, server refusal mappings, and process exit codes consistent across CLI and daemon with safe identifier redaction."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-2200 and 2800-3717 in full. Verified pure evaluation engine, fractional timestamp parsing, local_preview_inner (including PQ-066 reply_to, LC42B-003 sync_quarantine, legacy share messages_on_share), HistoryPreviewStore, local_policy_set/status (LC38B-001), apply_local_rows/trim_thread, and unit tests. Verified LC43B-001 bounds check in src/service.rs:13093-13097 (and regression test at src/service.rs:43045-43062) and LC42B-002 detached-channel pause in src/service.rs:13831-13844."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-1100) plus src/schema.sql, src/schema_020.sql, src/schema_021.sql. Verified atomic per-version migrations, v1-v21 schema validation (including v20 triggers/columns/indexes and v21 sync_cursors.drain_pending), 0600 file permissions, and read-only diagnose()."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all 3053 lines in full. Verified LC-002 (cache files removed only when cache_cleared at lines 494-499), LC-007 (roster origin/binding_count tuple mapping at lines 1954-1986), LC-009 (sync_quarantine in export_pending lines 610-662 and discard_pending_rows lines 536-559), LC37B-001 (synchronous unlink of deterministic cache paths at lines 486-499), LC37B-002 (channel_purged before detached_at at lines 259-266), ARCH37-005/ARCH38-002/LC39B-001 (+channel_id hints in PENDING_COUNTS_SQL lines 365-371, discard_pending_rows line 548, export_pending line 587), LC39B-002 (journal_error preservation in validate_session_context lines 1284-1290), and LC42B-001 (adopt_remote_channel rename refresh lines 1831-1851). Found LC44B-001 in caller channel_detach + discard_pending_rows."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all 1165 lines in full. Verified quota enforcement (4 GiB scope, 512 MiB message, 256 MiB file, 16 files), stage_rows ownership/size guards, unreferenced_staged across all 5 referencing tables including sync_quarantine, and O(N) HashSet sweep (ARCH37-004)."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read production code (lines 1-825) and tests (lines 826-1600). Verified LC38B-002 (open_source_regular O_NOFOLLOW|O_NONBLOCK and fstat dev/ino verification), double-read hash+copy+fsync+re-stat, cache append/finalize/quarantine, ImportPlace RAII cap, and FilePool shutdown/remove fallback."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1998 lines in full. Verified Envelope JSON contract, SERVER_ERRORS mapping, remote_pending read vs mutation classification, and exit_code_for parity."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines in full. Verified COMMANDS, limits, capability_block, stdin allowlists, and unknown_field safe-identifier redaction."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read all 203 lines in full. Verified protocol limits, timeouts, error conversions, and timeout kind matching."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1067 lines in full. Verified CONC-01 (whole-request IO_TIMEOUT in read_message lines 39-66), PQ-016 (READ_SLICE retry), LC-011 (fallback_dirs + private_runtime_dir lines 344-420), peer UID/PID verification, O_NOFOLLOW service.lock, and self-pipe Waker."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read all 966 lines in full. Verified named pipe PIPE_REJECT_REMOTE_CLIENTS, protected user SID DACL, bidirectional peer SID verification, and overlapped I/O cancellation drain (noted Windows is unsupported in this release)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Followed all execution paths from assigned modules: daemon startup/shutdown and loop (lines 1-2400), PendingAttach/PendingHydration/PendingUpload/PendingChecksums/start_hydration (lines 4000-4900, 6000-7400), handle_request/dispatch_async including channel_detach/channel_reattach/queue_discard/bind/roster/send/reply/resolve (lines 7401-11600), history_preview/apply/policy/policy_status/retrieve and run_local_policy_due_at (lines 13000-14300), DeferredKind::Roster/Publish/QueueReconcile (lines 17000-18500), and Cycle 41-43 regression tests (lines 41500-43064). Verified LC-008 (line 17629), LC40B-001 (lines 9021-9025, 9074-9076), LC41B-001/LC41B-002, and LC43B-001 (lines 13093-13097). Confirmed LC44B-001 at lines 8984-8991."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering VerificationState, hydration transitions, cache/quarantine paths, channel_cache_files, orphan_cache_files, clear_channel_cache_rows, and portable name/manifest validation."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 800-3200 covering mark_accepted, mark_state, mark_unanswered, doubt_operation, expire_queued_excluding, channel_queue_entries, hold_draft/move_to_held, discard, count_may_have_arrived, and may_have_arrived to trace LC44B-001 and verify interactions with bindings/retention/spool."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 covering SyncRuntime, reset_channel (LC40B-001), pending_accepted/pending_uncertain/pending_revoked_holds, and epoch/purge/retirement state."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 covering quarantine_regression, quarantine_purged, quarantine_rows, discard, and count."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1600-2800 covering share_in_use, messages_on_share, enqueue_publication, apply_ingest, and status_value to verify legacy retention and spool interactions."
+    },
+    {
+      "module": "tests/local_trim.rs",
+      "depth": "full",
+      "note": "Read all 920 lines to verify local trim and preview/apply test contracts."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code inspection and end-to-end execution path tracing across all assigned files and connected callers/callees in /tmp/pq-audit/neon (commit 2fc4ef3); verified review-context/findings.md, evidence.md, baseline.md, coverage.md, and changes.diff."
+  ],
+  "limitations": [
+    "Strictly read-only audit with no build, test execution, git commands, or network access; runtime verification relies on static path tracing and inspection of reported evidence in review-context/evidence.md.",
+    "Windows platform is explicitly unsupported in this release and was audited statically only (src/ipc/windows.rs)."
+  ],
+  "release_blockers": []
+}

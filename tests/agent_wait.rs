@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 struct Harness {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
     infra_binding: String,
     owner_binding: String,
     infra_ws: PathBuf,
@@ -50,7 +50,7 @@ impl Harness {
         );
         Self {
             home,
-            _guard: guard,
+            guard: Some(guard),
             infra_binding,
             owner_binding,
             infra_ws,
@@ -97,6 +97,7 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        drop(self.guard.take());
         agent::cleanup(&self.home);
     }
 }

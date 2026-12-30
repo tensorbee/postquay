@@ -1,0 +1,118 @@
+{
+  "summary": "Completed a full read-only Round 44 audit of the server messaging subsystem at commit 2fc4ef3 (server schema 23), covering message publication, thread/reply rules, sync/snapshot/retirements feeds, sessions, agents, claims/leases/effects, coordination/transitions/duties/account-leave, resumable uploads and downloads, lifecycle/purge/retention/restore reconciliation, the single-writer/pooled-reader SQLite architecture, and WebSocket/SSE live feeds. Verified all prior fixed-pending-review items in this area (3SM43-001/ARCH43-001, 3SM43-002/ARCH43-002, 4SS43-001, ARCH43-003, ARCH40-001, ARCH40-002, WT-06/PERF-03/CONC-04, OPS-11). Found zero P0-P3 defects and two P4 query-efficiency defects: (1) purge::restored_reclaimable_blobs is a missed sibling of ARCH43-003 that still executes SELECT DISTINCT b.blob_id ... ORDER BY b.blob_id LIMIT ?2 over uploads_retired_pending(channel_id, upload_id) during restore startup, and (2) agents::replay_event / agents::replay_assign scan all historical channel events inside the single writer's BEGIN IMMEDIATE transaction on every non-replay org-admin rename or assign.",
+  "findings": [
+    {
+      "id": "3SM44-001",
+      "title": "purge::restored_reclaimable_blobs retains ARCH43-003's DISTINCT + ORDER BY b.blob_id temp B-tree sort over uploads_retired_pending",
+      "category": "Performance and scalability (incomplete ARCH43-003 fix)",
+      "location": "src/server/purge.rs:2441-2469 (restored_reclaimable_blobs), called at src/server/purge.rs:2705-2777 (reconcile_message_retired)",
+      "evidence": "src/server/schema/020_upload_retired.sql defines uploads_retired_pending on (channel_id, upload_id) WHERE state = 'complete' AND retired_at IS NOT NULL AND blob_id IS NOT NULL. ARCH43-003 fixed src/server/retention.rs:2978-3015 (reclaimable_blobs) to drop SQL DISTINCT and ORDER BY b.blob_id in favor of ORDER BY u.upload_id LIMIT ?2 with in-Rust BTreeSet deduplication so SQLite early-outs at LIMIT without a temp B-tree sort. Its sibling src/server/purge.rs:2441-2469 (restored_reclaimable_blobs, introduced alongside reclaimable_blobs in ARCH40-001) still runs `SELECT DISTINCT b.blob_id FROM uploads u INDEXED BY uploads_retired_pending ... ORDER BY b.blob_id LIMIT ?2` inside reconcile_message_retired's reclamation loop (src/server/purge.rs:2705-2777) in batches of TRIM_BATCH_BLOBS (100).",
+      "reproduction": "1. Take a server backup mid-trim after retire_batch has stamped uploads.retired_at on B >> 100 completed uploads (e.g. 5,000 attachment blobs) in one channel before reclaiming completes, or restore a database with a deletion log containing a MessageRetired record on a channel with many pending retired blobs. 2. Run restore reconciliation (reconcile_message_retired). 3. On each loop iteration of restored_reclaimable_blobs(..., TRIM_BATCH_BLOBS), EXPLAIN QUERY PLAN shows `SEARCH u USING INDEX uploads_retired_pending (channel_id=?)` followed by `USE TEMP B-TREE FOR DISTINCT` / `ORDER BY b.blob_id`, scanning all remaining pending retired uploads instead of stopping after 100 rows.",
+      "root_cause": "ARCH43-003 fixed retention::reclaimable_blobs and trim_files_done without updating the parallel restored_reclaimable_blobs query in src/server/purge.rs that shares the same uploads_retired_pending index.",
+      "impact": "During offline restore startup reconciliation before the server becomes ready, draining B pending retired blobs in a channel performs O(B^2 / 100) index scans and ceil(B / 100) temp B-tree sorts instead of O(B) indexed batch reads. Does not affect live request latency because reconciliation runs before serving, and bounded to channels with large pending retired-blob backlogs at backup time.",
+      "recommendation": "Align src/server/purge.rs::restored_reclaimable_blobs with src/server/retention.rs::reclaimable_blobs (zero schema migration): query `SELECT b.blob_id FROM uploads u INDEXED BY uploads_retired_pending ... ORDER BY u.upload_id LIMIT ?2` and deduplicate blob_id values in Rust using a BTreeSet while preserving order.",
+      "tradeoffs": "Zero schema migration and identical reclamation semantics; if duplicate uploads ever referenced the same blob_id inside one batch, in-Rust dedup could return fewer than TRIM_BATCH_BLOBS distinct blobs in that iteration, which still makes strictly monotonic progress because the subsequent UPDATE expires all uploads for each returned blob_id.",
+      "verification": "Add a unit test in src/server/purge.rs asserting EXPLAIN QUERY PLAN for restored_reclaimable_blobs uses uploads_retired_pending with no `USE TEMP B-TREE` and verifying multi-batch (> TRIM_BATCH_BLOBS) blob reclamation inside reconcile_message_retired.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "3SM44-002",
+      "title": "agents::replay_event and replay_assign scan all historical channel events inside the single writer transaction on every new rename/assign",
+      "category": "Performance and writer-thread concurrency",
+      "location": "src/server/agents.rs:141-151 (rename), src/server/agents.rs:362-370 (assign), src/server/agents.rs:535-570 (replay_event, replay_assign)",
+      "evidence": "In src/server/agents.rs:125-151 (rename) and 345-370 (assign), after coordination::stored_receipt finds no row in mutation_receipts (true for every non-replay request), both functions execute replay_event/replay_assign inside the single writer's BEGIN IMMEDIATE transaction: `SELECT json_extract(payload, '$.digest'), ... FROM events WHERE channel_id = ?1 AND kind = ?2 AND json_extract(payload, '$.operation_id') = ?3 ORDER BY seq DESC LIMIT 1`. Across server schemas 001..023 (001_init.sql, 018_transfer_index.sql, src/server/migrate.rs), events has only PRIMARY KEY(channel_id, seq), events_work_transferred(channel_id, seq) WHERE kind = 'work_transferred', and events_by_thread(channel_id, json_extract(payload, '$.thread_id'), seq) WHERE json_extract(payload, '$.thread_id') IS NOT NULL. No index covers kind IN ('agent_renamed', 'agent_assigned').",
+      "reproduction": "1. Accumulate a large history of immutable events in a channel (events rows persist across retention trims per server schema 014). 2. Issue a new org-admin POST /v1/channels/{channel_id}/agents/{agent_id}/rename or /assign with a fresh operation_id. 3. stored_receipt returns None and replay_event/replay_assign performs a reverse-seq scan across every event in the channel while holding the single writer thread's BEGIN IMMEDIATE lock.",
+      "root_cause": "After 3SM37-01 added mutation_receipts writes to agents::rename and agents::assign, the legacy fallback scan over events.payload was retained unconditionally on every non-replay call without a partial index matching agent_renamed/agent_assigned events.",
+      "impact": "Each org-admin agent rename or reassignment stalls the single SQLite writer thread for an O(E) scan over the channel's entire lifetime event log, delaying concurrent message publishes and risking the 10 s route timeout on very high-volume channels. Exposure is limited to org administrators and low-frequency administrative actions.",
+      "recommendation": "Add a partial index `CREATE INDEX events_agent_ops ON events(channel_id, kind, seq) WHERE kind IN ('agent_renamed', 'agent_assigned')` in the next server schema migration (mirroring events_work_transferred in 018_transfer_index.sql), or gate the fallback scan behind a channel-level/migration check once legacy pre-receipt events are backfilled into mutation_receipts.",
+      "tradeoffs": "Adding a partial index requires a schema version bump (schema 24) and parity updates across migrate.rs, pilot-check.sh, tests, and docs, while keeping write amplification near zero because only rename/assign events enter the partial index.",
+      "verification": "Run EXPLAIN QUERY PLAN on replay_event and replay_assign queries in a unit test and confirm SQLite searches the partial index rather than scanning PRIMARY KEY(channel_id, seq).",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer/WAL-pooled-reader architecture (src/server/db.rs) enforces strict transaction serialization, bounded write queue, monotonic write_epoch + cross-process PRAGMA data_version CAS for WAL-reader retention preparation (ARCH40-002/4SS41-001/4SS42-001), idle reader pooling (cap 8) with autocommit guard on drop, and graceful ordered shutdown with WAL TRUNCATE checkpoint.",
+    "Purge chunking and restore reconciliation (src/server/purge.rs) now use index-aligned keyset pagination across all 18 inventory tables (ARCH43-001/3SM43-001), per-thread FK-safe message deletion via messages_by_thread without TEMP B-TREE (ARCH43-002/3SM43-002), cached verify inventory totals across chunked retirement drains, and unconditional bounded retirement cleanup on restore even after channels deletion (4SS43-001).",
+    "Retention trimming and retirement propagation (src/server/retention.rs) bind retire_batch keyset cursors, use uploads_retired_pending without temp sorts in reclaimable_blobs and SELECT EXISTS in has_reclaimable_blobs (ARCH43-003), clamp complete_through_revision to channel_retention.revision so in-flight trims cannot cause clients to skip retired batches (PQ-012), and enforce human-admin + approval + legal-hold gates.",
+    "Message publication, reply rules, claims/leases/effects, coordination, transfers, and resumable attachment transport (src/server/{messages,claims,coordination,transitions,uploads,routes/uploads}.rs, src/threads.rs) consistently re-verify tenancy, membership, open sessions, fencing tokens, and upload locks inside BEGIN IMMEDIATE transactions, register download drain guards before file opens, and bound slow WebSocket/SSE/download consumers without leaking file descriptors or blocking server shutdown."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Read full production code (lines 1-3530). Verified 3SM43-001/ARCH43-001 (lines 1060-1545: index-aligned InventoryPage cursors across all 18 tables matching schemas 001..023), 3SM43-002/ARCH43-002 (lines 885-975 revoke_all narrowing; 1550-1695 DELETE_MESSAGES_THREAD_BATCH_SQL, has_remaining, count_live_rows excluding RETIREMENTS; 1700-1910 cached verify inventory totals), 4SS43-001 (lines 2367-2405 unconditional bounded RETIREMENTS drain in reconcile_channel_purge), and ARCH40-001 (lines 2560-2777). Found sibling ARCH43-003 gap in restored_reclaimable_blobs (lines 2441-2469) reported as 3SM44-001."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Read full production code (retention.rs lines 1-5320, routes/retention.rs lines 1-516). Verified ARCH43-003 (lines 2885-3020, 3280-3355: RETIRE_BATCH_SQL thread_id > ?2 cursor + SELECT EXISTS, RECLAIMABLE_BLOBS_SQL ORDER BY u.upload_id + BTreeSet dedup, HAS_RECLAIMABLE_BLOBS_SQL), ARCH40-001 (message_retirements_by_job + uploads_retired_pending usage), ARCH40-002 (lines 135-175 BY_RECEIPT, 580-950 earliest_open_expiry/ChannelStamp/WriterEpochGuard/prepared_matches, 1010-1280/1830-2170/4820-5280 WAL-reader prepare + writer CAS), retirements_feed complete_through_revision clamping (line 4002), and update_trim_job checkpoint merging (lines 1625-1660)."
+    },
+    {
+      "module": "src/server/db.rs, src/server/migrate.rs, src/server/mod.rs, src/server/shutdown.rs",
+      "depth": "full",
+      "note": "Read all production code. Verified WT-06/PERF-03/CONC-04 (db.rs:450-540 Readers pool cap 8 with autocommit Drop check; mod.rs:580-860 background JoinSet, stream.stop(), readers.close(), writer.shutdown()), ARCH40-002/4SS42-001 writer write_epoch + PRAGMA data_version tracking (db.rs:565-575, 1180-1220, 1410-1435, 1525, 1635), and OPS-11 (migrate.rs:720-760 validate_objects checks events_work_transferred and all schema 18-23 indexes)."
+    },
+    {
+      "module": "src/server/schema/001..023*.sql",
+      "depth": "full",
+      "note": "Verified all table constraints, triggers, foreign keys, and indexes against purge inventory cursors, delete order, retention queries, uploads sweep, and agents replay queries."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/routes/messages.rs, src/threads.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified publish transaction boundaries, receipt replay/conflict handling, claim/lease enforcement across threads, evidence validation, work_assignments creation, attachment manifest binding, and shared reply/resolution rules."
+    },
+    {
+      "module": "src/server/sync.rs, src/server/routes/channels.rs, src/server/membership.rs, src/server/invitations.rs, src/server/routes/invitations.rs, src/server/roster.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified exclusive events_page and fixed-head snapshot_page pagination, visibility clamping, retired-message markers, tombstones, invitation redemption/expiry sweep, channel creation/join bounds, and notice delivery triggering."
+    },
+    {
+      "module": "src/server/sessions.rs, src/server/agents.rs, src/server/routes/sessions.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified session creation/heartbeat/end, attribution snapshots, device label validation, and org-admin rename/assign receipts. Found unindexed full-channel events scan in agents::replay_event and replay_assign on every non-replay rename/assign (3SM44-002)."
+    },
+    {
+      "module": "src/server/claims.rs, src/server/routes/claims.rs, src/server/work.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified exclusive thread-wide claim grants, fencing counters, lease renewal/expiry/release, abandoned effect promotion, uncertain effect holds, effect resolution authority, and mutation_receipts lookup."
+    },
+    {
+      "module": "src/server/coordination.rs, src/server/routes/coordination.rs, src/server/transitions.rs, src/server/routes/transitions.rs, src/server/duties.rs, src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified bounded coordination_view_with omission counters, coordinator leases and role transitions, preview/proposal/override/leave state machines, stateless leave preview tokens, reconcile_required_for_work payload matching, duties, and human account_leave last-admin/uncertain-effect guards."
+    },
+    {
+      "module": "src/server/uploads.rs, src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified ARCH38-003/ARCH39-002 sweep_plan and apply_sweep pooled reader usage, per-upload UploadLocks, chunk size/offset/settle handling, verify_and_rename/restore safety, and download_attachment drain-guard ordering + slow-consumer recheck/PATIENCE cutoff."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/web/api.rs, src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read full production code for WebSocket /v1/events and SSE /web/api/live. Verified WT-06/PERF-03/CONC-04 per-account MAX_STREAMS_PER_ACCOUNT = 100 cap, bounded broadcast lag close/reload, REAUTH_INTERVAL rechecks, SEND_TIMEOUT slow-consumer drops, members_changed cache invalidation, and server shutdown wakeups."
+    },
+    {
+      "module": "src/server/lifecycle.rs, src/server/routes/lifecycle.rs, src/server/approvals.rs, src/server/events.rs, src/server/http.rs, src/server/error.rs",
+      "depth": "full",
+      "note": "Read full production code. Verified archive/restore/status lifecycle transitions, passkey/password approval binding and ticket expiry extension, per-route body limits and timeouts, drain_unread_body bounds, and structured error mapping."
+    }
+  ],
+  "checks_run": [
+    "Static read-only code audit of /tmp/pq-audit/neon (commit 2fc4ef3) across all server messaging, storage, live-event, and route modules and server schemas 001-023.",
+    "Cross-referenced review-context/findings.md, evidence.md, baseline.md, coverage.md, and changes.diff against actual code in /tmp/pq-audit/neon.",
+    "No compiler, cargo test, EXPLAIN QUERY PLAN runtime execution, or benchmark commands were run (strictly read-only audit environment)."
+  ],
+  "limitations": [
+    "Strictly read-only audit with no build, test execution, live SQLite EXPLAIN QUERY PLAN execution, or runtime load/latency benchmarking; query plans and concurrency behaviors were verified statically against schema definitions and SQLite query-planner semantics."
+  ],
+  "release_blockers": []
+}

@@ -321,7 +321,7 @@ pub fn set_resolved_state(
 /// Resolve a channel for detach/reattach. A local channel has no profile, so a
 /// profile-scoped lookup does not find it; recognise it by name and fail closed
 /// with `unsupported` instead of `unknown_channel` (F-039).
-fn resolve_lifecycle_channel(
+pub fn resolve_lifecycle_channel(
     connection: &Connection,
     channel: &str,
     profile: &str,

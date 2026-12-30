@@ -915,9 +915,17 @@ fn route_queue(args: &[String]) -> Route {
             }
             Route::QueueList { channel, profile }
         }
-        [operation, operation_id, flag]
-            if flag == "--json" && matches!(operation.as_str(), "discard" | "resubmit") =>
-        {
+        [operation, rest @ ..] if matches!(operation.as_str(), "discard" | "resubmit") => {
+            let (positionals, _, switches) = match parse_command_args(rest, &[], &["json"]) {
+                Ok(parsed) => parsed,
+                Err(error) => return Route::Failure(error),
+            };
+            if !switches.contains("json") {
+                return Route::Failure(ErrorBody::json_required());
+            }
+            let [operation_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             if Uuid::parse_str(operation_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
@@ -2431,71 +2439,43 @@ fn route_history(args: &[String]) -> Route {
                 thread,
             })
         }
-        [status, job_id, rest @ ..] if status == "status" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json {
+        [status, rest @ ..] if status == "status" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             if Uuid::parse_str(job_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::History(HistoryCommand::Status {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
-        [cancel, job_id, rest @ ..] if cancel == "cancel" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json {
+        [cancel, rest @ ..] if cancel == "cancel" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             if Uuid::parse_str(job_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
             Route::History(HistoryCommand::Cancel {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
@@ -2712,38 +2692,23 @@ fn route_job(args: &[String]) -> Route {
         return Route::Failure(ErrorBody::unsupported());
     }
     match args {
-        [status, job_id, rest @ ..] if status == "status" => {
-            let mut profile: Option<String> = None;
-            let mut json = false;
-            let mut index = 0;
-            while index < rest.len() {
-                match rest[index].as_str() {
-                    "--profile" => {
-                        if profile.is_some() {
-                            return Route::Failure(ErrorBody::unsupported());
-                        }
-                        match rest.get(index + 1) {
-                            Some(value) => profile = Some(value.clone()),
-                            None => return Route::Failure(ErrorBody::unsupported()),
-                        }
-                        index += 2;
-                    }
-                    "--json" => {
-                        json = true;
-                        index += 1;
-                    }
-                    _ => return Route::Failure(ErrorBody::unsupported()),
-                }
-            }
-            if !json {
+        [status, rest @ ..] if status == "status" => {
+            let (positionals, mut values, switches) =
+                match parse_command_args(rest, &["profile"], &["json"]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => return Route::Failure(error),
+                };
+            if !switches.contains("json") {
                 return Route::Failure(ErrorBody::json_required());
             }
+            let [job_id] = positionals.as_slice() else {
+                return Route::Failure(ErrorBody::unsupported());
+            };
             if Uuid::parse_str(job_id).is_err() {
                 return Route::Failure(ErrorBody::invalid_payload());
             }
-            let profile = profile;
             Route::Job(JobCommand::Status {
-                profile,
+                profile: values.remove("profile"),
                 job_id: job_id.clone(),
             })
         }
@@ -7233,8 +7198,8 @@ mod tests {
                 _ => panic!("expected invalid_payload for {command}"),
             }
             match route(&args(&["queue", command, &operation_id]), false) {
-                Route::Failure(error) => assert_eq!(error.code, "unsupported_command"),
-                _ => panic!("expected unsupported_command for {command}"),
+                Route::Failure(error) => assert_eq!(error.code, "json_required"),
+                _ => panic!("expected json_required for {command}"),
             }
         }
     }
@@ -8416,5 +8381,92 @@ mod tests {
             }
             _ => panic!("expected CoordinationOverridePreview"),
         }
+    }
+
+    #[test]
+    fn cycle44_job_history_and_queue_flag_order_and_missing_ids() {
+        let id = "00000000-0000-4000-8000-0000000000f1";
+
+        // 1. Missing ID with --json must never falsely report json_required.
+        for (label, route) in [
+            (
+                "job status --json",
+                route_job(&["status".into(), "--json".into()]),
+            ),
+            (
+                "history status --json",
+                route_history(&["status".into(), "--json".into()]),
+            ),
+            (
+                "history cancel --json",
+                route_history(&["cancel".into(), "--json".into()]),
+            ),
+        ] {
+            match route {
+                Route::Failure(err) => assert_eq!(
+                    err.code, "unsupported_command",
+                    "{label} must not return json_required"
+                ),
+                _ => panic!("{label}: expected Failure"),
+            }
+        }
+
+        // 2. Permuted --profile / --json before JOB_ID must route cleanly.
+        assert!(matches!(
+            route_job(&[
+                "status".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::Job(JobCommand::Status {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+        assert!(matches!(
+            route_history(&[
+                "status".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::History(HistoryCommand::Status {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+        assert!(matches!(
+            route_history(&[
+                "cancel".into(),
+                "--profile".into(),
+                "eng".into(),
+                id.into(),
+                "--json".into(),
+            ]),
+            Route::History(HistoryCommand::Cancel {
+                profile: Some(ref p),
+                ref job_id,
+            }) if p == "eng" && job_id == id
+        ));
+
+        // 3. queue discard/resubmit without --json must return json_required,
+        //    and --json before operation_id must route cleanly.
+        for op in ["discard", "resubmit"] {
+            match route_queue(&[op.into(), id.into()]) {
+                Route::Failure(err) => assert_eq!(err.code, "json_required", "queue {op}"),
+                _ => panic!("queue {op}: expected json_required"),
+            }
+        }
+        assert!(matches!(
+            route_queue(&["discard".into(), "--json".into(), id.into()]),
+            Route::QueueDiscard(ref op_id) if op_id == id
+        ));
+        assert!(matches!(
+            route_queue(&["resubmit".into(), "--json".into(), id.into()]),
+            Route::QueueResubmit(ref op_id) if op_id == id
+        ));
     }
 }

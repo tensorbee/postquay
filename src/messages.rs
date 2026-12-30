@@ -2666,6 +2666,33 @@ pub fn channel_queue_entries(
     Ok(entries)
 }
 
+/// Every pending operation ID for one channel across `outbox` (`queued`,
+/// `uploading`, `uncertain`), `held_drafts`, and `sync_quarantine` so
+/// `channel_detach` never discards an in-flight or `pending_accepted` operation
+/// that was concurrently moved out of `outbox` (LC44B-001).
+pub fn channel_pending_operation_ids(
+    connection: &Connection,
+    channel_id: &str,
+) -> Result<Vec<String>, ErrorBody> {
+    let mut statement = connection
+        .prepare(
+            "SELECT operation_id FROM outbox
+             WHERE channel_id = ?1 AND state IN ('queued', 'uploading', 'uncertain')
+             UNION
+             SELECT operation_id FROM held_drafts
+             WHERE channel_id = ?1
+             UNION
+             SELECT operation_id FROM sync_quarantine
+             WHERE channel_id = ?1",
+        )
+        .map_err(|_| journal_error())?;
+    let rows = statement
+        .query_map(params![channel_id], |row| row.get::<_, String>(0))
+        .map_err(|_| journal_error())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|_| journal_error())
+}
+
 fn age_seconds(timestamp: Option<&str>) -> Option<i64> {
     // Some times are stored with milliseconds.
     let whole = format!("{}Z", timestamp?.get(..19)?);

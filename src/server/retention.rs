@@ -111,6 +111,18 @@ fn work_ids(
     }
 }
 
+const ACTIVE_CLAIMS_SQL: &str =
+    "SELECT message_id FROM claims WHERE channel_id = ?1 AND state = 'active'";
+
+const EFFECTS_IN_PROGRESS_SQL: &str = "SELECT message_id FROM claim_effects
+WHERE channel_id = ?1 AND phase IN ('intent', 'started')";
+
+const EFFECTS_UNCERTAIN_SQL: &str = "SELECT message_id FROM claim_effects
+WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL";
+
+const OPEN_PREVIEWS_SQL: &str = "SELECT items_json FROM transition_previews
+WHERE channel_id = ?1 AND expires_at > ?2 AND consumed_at IS NULL";
+
 /// Read one channel's ordered threads, files and exclusion facts inside the
 /// caller's transaction; `only` limits it to these threads.
 fn load_input(
@@ -289,7 +301,7 @@ fn load_input(
     collect_fact(
         transaction,
         channel_id,
-        "SELECT message_id FROM claims WHERE channel_id = ?1 AND state = 'active'",
+        ACTIVE_CLAIMS_SQL,
         &[],
         &thread_of_message,
         &mut facts.active_claims,
@@ -297,8 +309,7 @@ fn load_input(
     collect_fact(
         transaction,
         channel_id,
-        "SELECT message_id FROM claim_effects
-         WHERE channel_id = ?1 AND phase IN ('intent', 'started')",
+        EFFECTS_IN_PROGRESS_SQL,
         &[],
         &thread_of_message,
         &mut facts.effects_in_progress,
@@ -306,8 +317,7 @@ fn load_input(
     collect_fact(
         transaction,
         channel_id,
-        "SELECT message_id FROM claim_effects
-         WHERE channel_id = ?1 AND phase = 'uncertain' AND resolution IS NULL",
+        EFFECTS_UNCERTAIN_SQL,
         &[],
         &thread_of_message,
         &mut facts.effects_uncertain,
@@ -330,10 +340,7 @@ fn load_input(
     // item is channel-level and never thread-scoped.
     {
         let mut statement = transaction
-            .prepare(
-                "SELECT items_json FROM transition_previews
-                 WHERE channel_id = ?1 AND expires_at > ?2 AND consumed_at IS NULL",
-            )
+            .prepare(OPEN_PREVIEWS_SQL)
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
             .query_map(params![channel_id, now_text], |row| row.get::<_, String>(0))
@@ -427,27 +434,22 @@ fn load_input(
     }
 
     // Server files: one blob per attachment, so a unique blob is reclaimable
-    // only when its message's thread is eligible.
-    let messages_wanted = only
-        .is_some()
-        .then(|| json!(thread_of_message.keys().collect::<Vec<_>>()).to_string());
+    // only when its message's thread is eligible. `retire_batch` passes
+    // `only = Some(&threads)` and discards both attachment byte totals and
+    // channel-wide `counts()`, so skip those whole-channel queries on batch
+    // evaluation inside the single SQLite writer (ARCH44-002).
     let mut attachments: Vec<RetentionAttachment> = Vec::new();
-    {
+    let counts = if only.is_none() {
         let mut statement = transaction
             .prepare(&format!(
                 "SELECT a.blob_id, b.size_bytes, a.message_id
                  FROM message_attachments a
                  JOIN blobs b ON b.channel_id = a.channel_id AND b.blob_id = a.blob_id
-                 WHERE a.channel_id = ?1 AND {}",
-                if only.is_some() {
-                    "a.message_id IN (SELECT value FROM json_each(?2))"
-                } else {
-                    threads_wanted
-                }
+                 WHERE a.channel_id = ?1 AND {threads_wanted}"
             ))
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
-            .query_map(params![channel_id, messages_wanted], |row| {
+            .query_map(params![channel_id, only], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -466,9 +468,10 @@ fn load_input(
                 thread_id: thread_id.clone(),
             });
         }
-    }
-
-    let counts = counts(transaction, channel_id, now_text)?;
+        counts(transaction, channel_id, now_text)?
+    } else {
+        Value::Null
+    };
     let input = RetentionInput {
         scope: RetentionScope::Server,
         cutoff: cutoff.to_owned(),
@@ -8906,5 +8909,189 @@ mod tests {
         let blobs = reclaimable_blobs(&tx, &channel_id, 100).unwrap();
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].1, 256);
+    }
+
+    #[test]
+    fn cycle44_batch_load_input_and_schema24_plans() {
+        let (dir, _db_path, mut conn) = temp_database();
+        let _keep = dir;
+        let org_id = Uuid::new_v4().to_string();
+        let account_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_010_000);
+        let now_text = rfc3339_utc(now);
+        let old_ts = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_000_100));
+        conn.execute(
+            "INSERT INTO organisations (org_id, name, created_at) VALUES (?1, 'o44', ?2)",
+            params![&org_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+             VALUES (?1, 'https://id.example.test', 'sub44', ?2, ?2)",
+            params![&account_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels (channel_id, org_id, name, display_name, visibility,
+                                   history_policy, created_by, state, head_seq,
+                                   generation, created_at)
+             VALUES (?1, ?2, 'ch44', 'ch44', 'private', 'full', ?3, 'open', 0, 1, ?4)",
+            params![&channel_id, &org_id, &account_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_agents (channel_id, agent_id, account_id, state, created_at)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            params![&channel_id, &agent_id, &account_id, &old_ts],
+        )
+        .unwrap();
+
+        // 1. ARCH44-002: Verify EXPLAIN QUERY PLAN for active claims,
+        //    in-progress effects, unresolved uncertain effects (schema 24
+        //    partial covering index), and open transition_previews (schema 24
+        //    partial index).
+        for (label, sql, uses_index) in [
+            ("active_claims", ACTIVE_CLAIMS_SQL, "claims_one_active"),
+            (
+                "effects_in_progress",
+                EFFECTS_IN_PROGRESS_SQL,
+                "claim_effects_by_phase",
+            ),
+            (
+                "effects_uncertain",
+                EFFECTS_UNCERTAIN_SQL,
+                "claim_effects_uncertain_open",
+            ),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params![&channel_id], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains(uses_index),
+                "{label} plan must use covering/partial index {uses_index}: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN claims") && !joined.contains("SCAN claim_effects"),
+                "{label} must not full-scan: {joined}"
+            );
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {OPEN_PREVIEWS_SQL}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params![&channel_id, &now_text], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("transition_previews_open"),
+                "OPEN_PREVIEWS_SQL must use schema 24 index transition_previews_open: {joined}"
+            );
+        }
+
+        // 2. Verify load_input(..., Some(&threads)) skips counts() and
+        //    attachments while preserving batch fact exclusion accuracy.
+        let m1 = Uuid::new_v4().to_string();
+        let t1 = m1.clone();
+        conn.execute(
+            "INSERT INTO events(channel_id, seq, event_id, kind, payload, created_at, actor_account_id)
+             VALUES (?1, 1, ?2, 'message_published', ?3, ?4, ?5)",
+            params![
+                &channel_id,
+                Uuid::new_v4().to_string(),
+                serde_json::json!({"message_id": &m1}).to_string(),
+                &old_ts,
+                &account_id,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
+            params![&channel_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                                  kind, subject, body, requires_response, created_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, 'status', 's', 'b', 0, ?5)",
+            params![&channel_id, &m1, &t1, &agent_id, &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_receipts(channel_id, sender_agent_id, operation_id, message_id, digest, seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![&channel_id, &agent_id, Uuid::new_v4().to_string(), &m1, &"d".repeat(64), &old_ts],
+        )
+        .unwrap();
+        let blob_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO blobs(channel_id, blob_id, sha256, size_bytes, created_at)
+             VALUES (?1, ?2, ?3, 512, ?4)",
+            params![&channel_id, &blob_id, &"e".repeat(64), &old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_attachments(channel_id, message_id, attachment_index, blob_id, name, size_bytes, sha256, created_at)
+             VALUES (?1, ?2, 1, ?3, 'a.bin', 512, ?4, ?5)",
+            params![&channel_id, &m1, &blob_id, &"e".repeat(64), &old_ts],
+        )
+        .unwrap();
+        let preview_id = Uuid::new_v4().to_string();
+        let future_ts = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_020_000));
+        conn.execute(
+            "INSERT INTO transition_previews(
+                channel_id, preview_id, actor_agent_id, actor_account_id, action,
+                body_digest, items_json, required_approvals_json, target_agent_id,
+                include_coordinator, handover_ref, reconcile_required, proposal_id,
+                created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, 'offer', ?5, ?6, '[]', ?3, 0, NULL, 0, NULL, ?7, ?8)",
+            params![
+                &channel_id,
+                &preview_id,
+                &agent_id,
+                &account_id,
+                &"f".repeat(64),
+                serde_json::json!([{"kind": "work", "id": &m1}]).to_string(),
+                &old_ts,
+                &future_ts
+            ],
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let cutoff = rfc3339_utc(SystemTime::UNIX_EPOCH + Duration::from_secs(1_780_005_000));
+        let (batch_input, batch_counts) = load_input(
+            &tx,
+            &channel_id,
+            &cutoff,
+            1,
+            &now_text,
+            false,
+            Some(std::slice::from_ref(&t1)),
+        )
+        .unwrap();
+        assert!(
+            batch_counts.is_null(),
+            "batch load_input must skip whole-channel counts()"
+        );
+        assert!(
+            batch_input.attachments.is_empty(),
+            "batch load_input must skip unused attachments query"
+        );
+        assert!(
+            batch_input.facts.unexpired_previews.contains(&t1),
+            "batch load_input must still detect unexpired transition_previews"
+        );
     }
 }

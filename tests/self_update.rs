@@ -1719,12 +1719,48 @@ fn cycle43_rollback_enforces_paused_before_spawning_target() {
         .open(sdir.join("service.lock"))
         .expect("open service.lock");
     lock_file.try_lock().expect("lock service.lock");
+    struct StubServiceGuard {
+        sock_path: PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl StubServiceGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.sock_path) {
+                let _ =
+                    stream.write_all(br#"{"version":1,"request_id":"teardown","command":"stop"}"#);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    impl Drop for StubServiceGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+    struct StopInstalledOnDrop<'a>(&'a Path);
+    impl Drop for StopInstalledOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = run_installed(self.0, &["service", "stop"]);
+        }
+    }
+
     let listener = UnixListener::bind(&sock_path).expect("bind stub service.sock");
     let sock_for_thread = sock_path.clone();
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_in_thread = std::sync::Arc::clone(&stop_flag);
     let stub = std::thread::spawn(move || {
         let _lock = lock_file;
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            if stop_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = fs::remove_file(&sock_for_thread);
+                break;
+            }
             let mut raw = Vec::new();
             let _ = stream.read_to_end(&mut raw);
             let req: Value = serde_json::from_slice(&raw).unwrap_or_default();
@@ -1774,10 +1810,15 @@ fn cycle43_rollback_enforces_paused_before_spawning_target() {
             let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
+    let mut stub_guard = StubServiceGuard {
+        sock_path,
+        stop: stop_flag,
+        handle: Some(stub),
+    };
+    let _stop_daemon = StopInstalledOnDrop(&directory);
 
     let rolled = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
-    let _ = stub.join();
-    let _ = run_installed(&directory, &["service", "stop"]);
+    stub_guard.stop_and_join();
     assert_eq!(rolled.status.code(), Some(0), "rollback failed: {rolled:?}");
 
     let captured = read_json(&observed_lifecycle);
@@ -1791,5 +1832,166 @@ fn cycle43_rollback_enforces_paused_before_spawning_target() {
         final_lc["paused"],
         Value::Bool(false),
         "lifecycle must be unpaused again after rollback health check succeeds"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cycle44_update_enforces_paused_before_dropping_lock() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    let guard = start_service(&directory);
+    let _ = run_installed(&directory, &["service", "stop"]);
+    stop_service(&directory, guard);
+
+    let sdir = state_dir(&directory);
+    let lifecycle_path = sdir.join("lifecycle.json");
+    let mut lc = read_json(&lifecycle_path);
+    lc["paused"] = Value::Bool(false);
+    fs::write(&lifecycle_path, lc.to_string()).expect("write unpaused lifecycle");
+
+    // Package a wrapped 0.1.1 binary that snapshots lifecycle.json during
+    // `--version`, which runs right after `run_update` drops `service.lock`
+    // and BEFORE `finish_replacement` writes `paused = true` (C44-OPS-001).
+    let observed_at_version = directory.join("observed-at-version-lifecycle.json");
+    let wrapped_011 = directory.join("wrapped-011-postquay");
+    let wrapper = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ] && [ ! -e '{}' ]; then\n  cp '{}' '{}'\nfi\nexec '{}' \"$@\"\n",
+        observed_at_version.display(),
+        lifecycle_path.display(),
+        observed_at_version.display(),
+        binary.display(),
+    );
+    fs::write(&wrapped_011, wrapper).expect("write 0.1.1 wrapper");
+    set_executable(&wrapped_011);
+    promote_011(&mirror, &key, &wrapped_011);
+
+    let sock_path = sdir.join("service.sock");
+    let _ = fs::remove_file(&sock_path);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sdir.join("service.lock"))
+        .expect("open service.lock");
+    lock_file.try_lock().expect("lock service.lock");
+
+    struct StubServiceGuard {
+        sock_path: PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl StubServiceGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.sock_path) {
+                let _ =
+                    stream.write_all(br#"{"version":1,"request_id":"teardown","command":"stop"}"#);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    impl Drop for StubServiceGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+    struct StopInstalledOnDrop<'a>(&'a Path);
+    impl Drop for StopInstalledOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = run_installed(self.0, &["service", "stop"]);
+        }
+    }
+
+    let listener = UnixListener::bind(&sock_path).expect("bind stub service.sock");
+    let sock_for_thread = sock_path.clone();
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_in_thread = std::sync::Arc::clone(&stop_flag);
+    let stub = std::thread::spawn(move || {
+        let _lock = lock_file;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if stop_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = fs::remove_file(&sock_for_thread);
+                break;
+            }
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let req: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let req_id = req["request_id"].as_str().unwrap_or("0").to_owned();
+            let cmd = req["command"].as_str().unwrap_or("");
+            let resp = match cmd {
+                "status" => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": true,
+                    "data": {"state": "running"}
+                }),
+                "pause" => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": {
+                        "code": "service_busy",
+                        "retryable": true,
+                        "message": "busy"
+                    }
+                }),
+                "stop" => {
+                    let reply = serde_json::json!({
+                        "version": 1,
+                        "request_id": req_id,
+                        "ok": true,
+                        "data": {"stopping": true}
+                    });
+                    let _ = stream.write_all(reply.to_string().as_bytes());
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = fs::remove_file(&sock_for_thread);
+                    break;
+                }
+                _ => serde_json::json!({
+                    "version": 1,
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": {
+                        "code": "unsupported",
+                        "retryable": false,
+                        "message": "unsupported"
+                    }
+                }),
+            };
+            let _ = stream.write_all(resp.to_string().as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    let mut stub_guard = StubServiceGuard {
+        sock_path,
+        stop: stop_flag,
+        handle: Some(stub),
+    };
+    let _stop_daemon = StopInstalledOnDrop(&directory);
+
+    let updated = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    stub_guard.stop_and_join();
+    assert_eq!(updated.status.code(), Some(0), "update failed: {updated:?}");
+
+    let captured = read_json(&observed_at_version);
+    assert_eq!(
+        captured["paused"],
+        Value::Bool(true),
+        "run_update must persist paused=true while holding service.lock before --version runs"
+    );
+    let final_lc = read_json(&lifecycle_path);
+    assert_eq!(
+        final_lc["paused"],
+        Value::Bool(false),
+        "lifecycle must be unpaused again after update health check succeeds"
     );
 }

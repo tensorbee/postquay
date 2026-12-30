@@ -581,6 +581,7 @@ pub enum OperatorAction {
     },
     /// Apply one unexpired server preview with the exact phrase (F-046).
     HistoryTrim {
+        channel_id: String,
         channel: String,
         profile: String,
         preview_id: String,
@@ -674,6 +675,7 @@ impl OperatorAction {
 /// The approval is for exactly this preview, so the trim is sent again with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrimApproval {
+    pub channel_id: String,
     pub channel: String,
     pub profile: String,
     pub preview_id: String,
@@ -3892,6 +3894,13 @@ impl LiveState {
                 self.history_loading = false;
                 self.history_apply_after_preview = false;
                 self.history_trim_after_preview = false;
+                if matches!(
+                    self.pending_action,
+                    Some(OperatorAction::HistoryPolicyStatus { .. })
+                ) {
+                    self.pending_action = None;
+                    self.history_policy_loading = false;
+                }
             }
             OperatorAction::HistoryPolicyStatus { .. } => {
                 self.history_policy_loading = false;
@@ -3927,13 +3936,14 @@ impl LiveState {
         // response whose resolved channel_id does not match the pinned view
         // target so a concurrent sibling rename can never auto-apply local
         // eviction or populate a confirmation modal for the wrong channel
-        // (WT42-001).
+        // (WT42-001, WT44-001).
         if self.pinned_channel_mismatch(action, &outcome) {
+            let reason = "The selected channel changed; close and reopen this view.";
             self.clear_pinned_read_flags(action);
-            self.action_error = true;
-            self.action_uncertain = false;
-            self.action_notice =
-                Some("The selected channel changed; close and reopen this view.".to_owned());
+            if matches!(action, OperatorAction::HistoryPolicyStatus { .. }) {
+                self.policy_form_says(reason);
+            }
+            self.set_action_notice(reason, true, false);
             return;
         }
         // A read that ends right after a change does not hide what became of it.
@@ -3950,6 +3960,7 @@ impl LiveState {
         }
         self.change_told |= action.changes_something();
         if let OperatorAction::HistoryTrim {
+            channel_id,
             channel,
             profile,
             preview_id,
@@ -3964,6 +3975,7 @@ impl LiveState {
             };
             self.trim_approval =
                 (error("/code") == Some("approval_required")).then(|| TrimApproval {
+                    channel_id: channel_id.clone(),
                     channel: channel.clone(),
                     profile: profile.clone(),
                     preview_id: preview_id.clone(),
@@ -4597,6 +4609,13 @@ impl LiveState {
                 // Whoever asks for the next preview may only want to look.
                 self.history_apply_after_preview = false;
                 self.history_trim_after_preview = false;
+                if matches!(
+                    self.pending_action,
+                    Some(OperatorAction::HistoryPolicyStatus { .. })
+                ) {
+                    self.pending_action = None;
+                    self.history_policy_loading = false;
+                }
             }
             OperatorAction::HistoryPolicyStatus { .. } => {
                 self.history_policy_loading = false;
@@ -5608,10 +5627,10 @@ impl LiveState {
 
     /// The trim of the open channel that only waits for its approval.
     pub fn waiting_trim(&self) -> Option<&TrimApproval> {
-        let (_, channel, profile) = self.history_target.as_ref()?;
-        self.trim_approval
-            .as_ref()
-            .filter(|trim| trim.channel == *channel && trim.profile == *profile)
+        let (channel_id, channel, profile) = self.history_target.as_ref()?;
+        self.trim_approval.as_ref().filter(|trim| {
+            trim.channel_id == *channel_id && trim.channel == *channel && trim.profile == *profile
+        })
     }
 
     fn preview_history_trim(&mut self) -> KeyAction {
@@ -6549,6 +6568,7 @@ impl LiveState {
                 }
                 self.coord_form = None;
                 KeyAction::Submit(OperatorAction::HistoryTrim {
+                    channel_id: form.channel_id.clone(),
                     channel: form.channel_name.clone(),
                     profile: form.profile.clone(),
                     preview_id: preview_id.clone(),
@@ -7216,6 +7236,7 @@ fn execute(action: &OperatorAction) -> ActionOutcome {
         ),
         OperatorAction::HistoryApply { preview_id } => service::history_apply(preview_id),
         OperatorAction::HistoryTrim {
+            channel_id: _,
             channel,
             profile,
             preview_id,
@@ -7683,7 +7704,15 @@ pub fn run(
                     }
                     worker.request();
                     if let Some(next) = state.pending_action.take() {
-                        submit_action(&mut state, &actions, next);
+                        if let Some(reason) = state.pinned_error_for_dropped_read(&next) {
+                            state.clear_pinned_read_flags(&next);
+                            if matches!(next, OperatorAction::HistoryPolicyStatus { .. }) {
+                                state.policy_form_says(reason);
+                            }
+                            state.set_action_notice(reason, true, false);
+                        } else {
+                            submit_action(&mut state, &actions, next);
+                        }
                     }
                 }
                 terminal.draw(|frame| ui::draw_live(frame, &state, render))?;
@@ -9957,6 +9986,7 @@ mod tests {
     fn an_approved_trim_is_sent_again_with_the_same_preview() {
         let mut state = history_state();
         let action = OperatorAction::HistoryTrim {
+            channel_id: "c1".into(),
             channel: "remote".into(),
             profile: "ops".into(),
             preview_id: "00000000-0000-4000-8000-0000000000a1".into(),
@@ -12469,6 +12499,7 @@ mod tests {
 
         for action in [
             OperatorAction::HistoryTrim {
+                channel_id: "c1".to_owned(),
                 channel: "ops".to_owned(),
                 profile: "p".to_owned(),
                 preview_id: "prev-1".to_owned(),
@@ -12959,6 +12990,189 @@ mod tests {
                 st.lifecycle_loading,
                 "stale response for another closed channel must not clear active view's loading flag"
             );
+        }
+    }
+
+    #[test]
+    fn cycle44_history_preview_pending_action_and_trim_approval_pinning() {
+        let ch_json = |id: &str, name: &str| {
+            serde_json::json!({
+                "channel_id": id,
+                "name": name,
+                "profile_id": "p1",
+                "profile": "p",
+                "remote_channel_id": format!("rc-{id}"),
+                "desired": "running",
+                "observed": "connected",
+                "generation": 1,
+                "bindings": [],
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+            })
+        };
+        let snap_initial = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops"), ch_json("c2", "other")],
+                "bindings": [],
+            }
+        }))
+        .expect("initial");
+        let snap_swapped = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops-old"), ch_json("c2", "ops")],
+                "bindings": [],
+            }
+        }))
+        .expect("swapped");
+
+        let ok_outcome = |channel_id: Option<&str>| ActionOutcome {
+            ok: true,
+            message: "ok".into(),
+            channel_id: channel_id.map(str::to_owned),
+            uncertain: false,
+            data: Some(serde_json::json!({})),
+        };
+
+        // 1. WT44-001 (a): Dropped or channel_id-mismatched HistoryPreview must
+        //    clear paired pending_action (HistoryPolicyStatus) and
+        //    history_policy_loading.
+        for mismatched_only in [false, true] {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::History;
+            st.history_scope = "server".into();
+            st.history_target = Some(("c1".into(), "ops".into(), "p".into()));
+            let submitted = st.preview_history("server");
+            let KeyAction::Submit(action) = submitted else {
+                panic!("expected HistoryPreview submit");
+            };
+            assert!(st.history_policy_loading);
+            assert!(matches!(
+                st.pending_action,
+                Some(OperatorAction::HistoryPolicyStatus { .. })
+            ));
+            if !mismatched_only {
+                st.apply(snap_swapped.clone());
+            }
+            st.apply_action(&action, ok_outcome(Some("c2")));
+            assert!(
+                st.pending_action.is_none(),
+                "paired HistoryPolicyStatus pending_action must clear (mismatched_only={mismatched_only})"
+            );
+            assert!(
+                !st.history_policy_loading,
+                "history_policy_loading must clear (mismatched_only={mismatched_only})"
+            );
+            assert!(st.action_error);
+        }
+
+        // 2. WT44-001 (b): action_refused(HistoryPreview) must also clear
+        //    paired pending_action (HistoryPolicyStatus) and
+        //    history_policy_loading.
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::History;
+            st.history_scope = "server".into();
+            st.history_target = Some(("c1".into(), "ops".into(), "p".into()));
+            let KeyAction::Submit(action) = st.preview_history("server") else {
+                panic!("expected HistoryPreview submit");
+            };
+            st.action_refused(&action, "refused");
+            assert!(st.pending_action.is_none());
+            assert!(!st.history_policy_loading);
+        }
+
+        // 3. WT44-001 (c): pinned_channel_mismatch on HistoryPolicyStatus while
+        //    CoordFormKind::HistoryPolicy is open must update form.error.
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial.clone());
+            st.view = LiveView::History;
+            st.history_scope = "server".into();
+            st.history_target = Some(("c1".into(), "ops".into(), "p".into()));
+            st.history_policy_loading = true;
+            st.coord_form = Some(CoordForm {
+                channel_id: "c1".into(),
+                channel_name: "ops".into(),
+                profile: "p".into(),
+                fields: vec![],
+                focus: 0,
+                error: "Reading the policy again before it is changed…".into(),
+                kind: CoordFormKind::HistoryPolicy {
+                    server_channel: "ops".into(),
+                    server_channel_id: "rc-c1".into(),
+                    basis: None,
+                },
+            });
+            let action = OperatorAction::HistoryPolicyStatus {
+                channel: "ops".into(),
+                profile: Some("p".into()),
+                scope: "server".into(),
+            };
+            st.apply_action(&action, ok_outcome(Some("c2")));
+            assert!(!st.history_policy_loading);
+            assert_eq!(
+                st.coord_form.as_ref().unwrap().error,
+                "The selected channel changed; close and reopen this view."
+            );
+        }
+
+        // 4. WT44-002: TrimApproval must pin immutable channel_id so renaming
+        //    c1 -> ops-old and c2 -> ops never attaches c1's approval banner or
+        //    T confirmation modal to sibling c2.
+        {
+            let mut st = LiveState::default();
+            st.apply(snap_initial);
+            st.view = LiveView::History;
+            st.history_scope = "server".into();
+            st.history_target = Some(("c1".into(), "ops".into(), "p".into()));
+            let trim_action = OperatorAction::HistoryTrim {
+                channel_id: "c1".into(),
+                channel: "ops".into(),
+                profile: "p".into(),
+                preview_id: "00000000-0000-4000-8000-0000000000c1".into(),
+                confirm: "TRIM ops 1".into(),
+            };
+            let asked = serde_json::json!({"ok": false, "error": {
+                "code": "approval_required",
+                "description": "Approve it first.",
+                "details": {"approval_url": "https://comms.example.test/approve/c1"},
+            }});
+            st.apply_action(&trim_action, outcome_from_envelope(&trim_action, &asked));
+            assert!(
+                st.waiting_trim().is_some(),
+                "c1 should see its own trim approval"
+            );
+
+            st.apply(snap_swapped);
+            st.history_target = Some(("c2".into(), "ops".into(), "p".into()));
+            st.history = None;
+            assert!(
+                st.waiting_trim().is_none(),
+                "sibling c2 renamed to 'ops' must not inherit c1's TrimApproval"
+            );
+            let next = st.handle_key(KeyCode::Char('t'));
+            assert!(
+                matches!(
+                    next,
+                    KeyAction::Submit(OperatorAction::HistoryPreview { .. })
+                ),
+                "pressing T on c2 must request a fresh server preview, not open c1's TrimApproval modal"
+            );
+            assert!(st.coord_form.is_none());
         }
     }
 }
