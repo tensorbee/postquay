@@ -24,6 +24,7 @@ import {
 } from '@/lib/api'
 import { useLive } from '@/lib/live'
 import { useTitle } from '@/lib/router'
+import { stripBidi } from '@/lib/utils'
 import {
   coalesced,
   groupThreads,
@@ -530,7 +531,8 @@ function Conversation({
                 {message.kind === 'question' && message.recipient ? ` ${message.recipient}` : ''}
               </span>
               <span className="text-sm text-quiet">
-                {message.attribution.username} on {message.attribution.hostname},{' '}
+                {stripBidi(message.attribution.username)} on{' '}
+                {stripBidi(message.attribution.hostname)},{' '}
                 <time dateTime={message.created_at}>{clock(message.created_at)}</time>
               </span>
             </p>

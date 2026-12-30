@@ -1,9 +1,11 @@
 import { expect, it } from 'vitest'
-import { clock, fileName } from './utils'
+import { clock, fileName, stripBidi } from './utils'
 
 it('shows the real ending of a file name', () => {
   expect(fileName('report\u202efdp.sh\u202c')).toBe('reportfdp.sh')
   expect(fileName('تقرير 1.pdf')).toBe('تقرير 1.pdf')
+  expect(stripBidi(null)).toBe('')
+  expect(stripBidi(undefined)).toBe('')
 })
 
 it('names the year of an old message only', () => {

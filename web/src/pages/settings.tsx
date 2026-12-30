@@ -89,7 +89,7 @@ export function Settings({
         <Problem>{keys.late ?? (removing ? undefined : (keys.error ?? passkeys.error))}</Problem>
         <Confirm
           open={removing !== undefined}
-          title={`Remove ${removing?.label ?? ''}?`}
+          title={`Remove ${removing ? stripBidi(removing.label) : ''}?`}
           description="It no longer signs you in, and every browser it signed in is signed out now."
           action="Remove"
           busy={keys.busy}
@@ -104,7 +104,7 @@ export function Settings({
               await api('DELETE', `/passkeys/${removing.passkey_id}`)
               setRemoving((now) => (now === removing ? undefined : now))
               await Promise.all([passkeys.reload(), onChanged()])
-            }, `Remove ${removing.label}`)
+            }, `Remove ${stripBidi(removing.label)}`)
           }}
         />
         {state.passkeys_work ? null : (
@@ -112,29 +112,32 @@ export function Settings({
         )}
         {passkeys.data?.passkeys.length ? (
           <Rows>
-            {passkeys.data.passkeys.map((passkey) => (
-              <Row
-                key={passkey.passkey_id}
-                title={passkey.label}
-                detail={`Added ${day(passkey.created_at)}, ${passkey.last_used_at ? `last used ${ago(passkey.last_used_at)}` : 'not used yet'}`}
-                action={
-                  me.can_change && (me.has_password || passkeys.data!.passkeys.length > 1) ? (
-                    <Button
-                      variant="outline"
-                      size="small"
-                      disabled={keys.busy}
-                      aria-label={`Remove ${passkey.label}`}
-                      onClick={() => {
-                        keys.clear()
-                        setRemoving(passkey)
-                      }}
-                    >
-                      Remove
-                    </Button>
-                  ) : null
-                }
-              />
-            ))}
+            {passkeys.data.passkeys.map((passkey) => {
+              const label = stripBidi(passkey.label)
+              return (
+                <Row
+                  key={passkey.passkey_id}
+                  title={label}
+                  detail={`Added ${day(passkey.created_at)}, ${passkey.last_used_at ? `last used ${ago(passkey.last_used_at)}` : 'not used yet'}`}
+                  action={
+                    me.can_change && (me.has_password || passkeys.data!.passkeys.length > 1) ? (
+                      <Button
+                        variant="outline"
+                        size="small"
+                        disabled={keys.busy}
+                        aria-label={`Remove ${label}`}
+                        onClick={() => {
+                          keys.clear()
+                          setRemoving(passkey)
+                        }}
+                      >
+                        Remove
+                      </Button>
+                    ) : null
+                  }
+                />
+              )
+            })}
           </Rows>
         ) : null}
       </Section>
@@ -183,7 +186,7 @@ export function Settings({
 
 /** One plain sentence for each recorded action. */
 function sentence({ action, person, computer }: Activity): string {
-  const who = person ?? 'someone'
+  const who = person ? stripBidi(person) : 'someone'
   const what = computer ? stripBidi(computer) : 'a computer'
   const sentences: Record<string, string> = {
     bootstrap_admin: `set up the server for ${who}`,
@@ -305,7 +308,8 @@ function ActivityLog({ everyone }: { everyone: boolean }) {
           {log.data.activity.map((entry, index) => (
             <li key={index} className="flex flex-wrap justify-between gap-x-6">
               <span>
-                <strong>{entry.actor ?? 'The server operator'}</strong> {sentence(entry)}
+                <strong>{entry.actor ? stripBidi(entry.actor) : 'The server operator'}</strong>{' '}
+                {sentence(entry)}
               </span>
               <time dateTime={entry.at} className="text-sm text-quiet">
                 {clock(entry.at)}

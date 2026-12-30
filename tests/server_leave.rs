@@ -1591,7 +1591,7 @@ fn no_server_migration_is_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 24, "a new server migration must update this check");
+    assert_eq!(version, 25, "a new server migration must update this check");
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",

@@ -461,7 +461,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
             .expect("manifest");
     assert_eq!(manifest["format_version"].as_i64(), Some(1));
     assert_eq!(manifest["complete"].as_bool(), Some(true));
-    assert_eq!(manifest["schema_version"].as_i64(), Some(24));
+    assert_eq!(manifest["schema_version"].as_i64(), Some(25));
     assert_eq!(manifest["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(manifest["encryption"].as_str(), Some("none"));
     assert_eq!(manifest["deletions_available"].as_bool(), Some(true));
@@ -563,7 +563,7 @@ fn restore_an_interrupted_pilot_on_a_fresh_host() {
         String::from_utf8_lossy(&restored.stdout)
     );
     let report = restored_report(&restored);
-    assert_eq!(report["schema_version"].as_i64(), Some(24));
+    assert_eq!(report["schema_version"].as_i64(), Some(25));
     assert_eq!(report["application_version"].as_str(), Some("0.1.0"));
     assert_eq!(report["revocations"].as_u64(), Some(2));
     assert_eq!(report["deletions"].as_u64(), Some(0));
@@ -779,7 +779,10 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
         let connection = support::server::open_db(&database);
         connection
             .execute_batch(
-                "DROP INDEX events_agent_ops;
+                "DROP INDEX agent_sessions_open_by_account;
+                 DROP INDEX agent_sessions_open_by_device;
+                 DROP INDEX device_org_grants_by_device;
+                 DROP INDEX events_agent_ops;
                  DROP INDEX channel_agents_by_channel;
                  DROP INDEX events_work_transferred;
                  DROP INDEX access_tokens_by_expiry;
@@ -905,7 +908,7 @@ fn an_older_schema_set_is_migrated_forward_by_serve() {
     let restored_database = restored_data.join("server.sqlite3");
     assert_eq!(
         row_count(&restored_database, "PRAGMA user_version"),
-        24,
+        25,
         "serve migrates the restored set forward"
     );
     assert_eq!(
@@ -1148,7 +1151,7 @@ fi
     );
     assert_eq!(
         restored_report(&restored)["schema_version"].as_i64(),
-        Some(24)
+        Some(25)
     );
     let restored_server = TestServer::start(&restored_config, _replacement_dir);
     wait_until_ready(restored_server.address);

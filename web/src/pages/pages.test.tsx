@@ -1301,3 +1301,139 @@ test('Computers and Settings Activity strip Unicode bidi controls from computer 
   await screen.findByText(/connected boxspoof/)
   expect(screen.queryByText(/box\u2066spoof/)).toBeNull()
 })
+
+test('WT47-001: script key, passkey, person, org, and attribution labels strip bidi controls', async () => {
+  const me: Me = {
+    account_id: 'a',
+    handle: 'alex',
+    name: 'Alex\u202eAdmin',
+    organisation_id: 'o',
+    organisation: 'Acme\u2066Corp',
+    admin: true,
+    can_change: true,
+    has_passkey: true,
+    has_password: true,
+  }
+  const serverState = {
+    needs_setup: false,
+    passkeys_work: true,
+    address: 'https://postquay.example',
+    address_is_set: true,
+    version: '0.1.0',
+    me,
+  }
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /keys'] = () => ({
+    keys: [
+      {
+        key_id: 'k-bidi',
+        person: 'Bot\u202eOwner',
+        label: 'build\u202etxt',
+        created_at: '2026-01-01T00:00:00Z',
+        expires_at: '2027-01-01T00:00:00Z',
+        last_used_at: null,
+      },
+    ],
+  })
+  answers['GET /people'] = () => ({
+    people: [
+      {
+        account_id: 'p-bidi',
+        handle: 'sam',
+        name: 'Sam\u202eLee',
+        role: 'member',
+        state: 'active',
+        has_computer: false,
+        can_sign_in: false,
+        workload: false,
+      },
+    ],
+  })
+  answers['GET /passkeys'] = () => ({
+    passkeys: [
+      {
+        passkey_id: 'pk-bidi',
+        label: 'Key\u202efob',
+        created_at: '2026-01-01T00:00:00Z',
+        last_used_at: null,
+      },
+    ],
+  })
+  answers['GET /activity'] = () => ({
+    activity: [
+      {
+        action: 'member_add',
+        actor: 'Boss\u202eOne',
+        person: 'New\u2066Hire',
+        computer: null,
+        at: '2026-01-01T00:00:00Z',
+      },
+    ],
+  })
+  answers['GET /channels'] = () => ({
+    channels: [
+      {
+        channel_id: 'c-bidi',
+        name: 'ops',
+        state: 'open',
+        head_seq: 1,
+        member_count: 1,
+      },
+    ],
+  })
+  answers['GET /channels/c-bidi'] = () => ({
+    channel_id: 'c-bidi',
+    name: 'ops',
+    state: 'open',
+    head_seq: 1,
+    members: [],
+    agents: [],
+  })
+  answers['GET /channels/c-bidi/messages'] = () => ({
+    messages: [
+      {
+        message_id: 'm-1',
+        seq: 1,
+        thread_id: 'm-1',
+        kind: 'question',
+        subject: 'Hello',
+        body: 'World',
+        created_at: '2026-01-01T00:00:00Z',
+        retired: false,
+        attribution: {
+          username: 'Sender\u202eName',
+          hostname: 'host\u2066box',
+          agent_name: 'agent-1',
+        },
+        attachments: [],
+      },
+    ],
+    next_before: null,
+  })
+
+  const v1 = render(<Computers me={me} />)
+  await screen.findByText('buildtxt')
+  await screen.findByText(/BotOwner/)
+  expect(screen.queryByText(/build\u202etxt/)).toBeNull()
+  v1.unmount()
+
+  const v2 = render(<People me={me} onChanged={async () => {}} />)
+  await screen.findByText('SamLee')
+  expect(screen.queryByText(/Sam\u202eLee/)).toBeNull()
+  v2.unmount()
+
+  const v3 = render(<Settings me={me} state={serverState} onChanged={async () => {}} />)
+  await screen.findByText('Keyfob')
+  await screen.findByText('BossOne')
+  await screen.findByText(/added NewHire/)
+  expect(screen.queryByText(/Key\u202efob/)).toBeNull()
+  v3.unmount()
+
+  window.history.replaceState(null, '', '/channels/c-bidi')
+  const v4 = render(<Channels />)
+  const threadBtn = await screen.findByRole('button', { name: /Hello/ })
+  fireEvent.click(threadBtn)
+  await screen.findByText(/SenderName on hostbox/)
+  expect(screen.queryByText(/Sender\u202eName/)).toBeNull()
+  v4.unmount()
+})

@@ -949,6 +949,7 @@ fn daemon_loop(
                 apply_or_queue_sign_in_lost(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &status,
@@ -994,6 +995,7 @@ fn daemon_loop(
                 apply_or_queue_sign_in_lost(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &status,
@@ -1230,7 +1232,7 @@ fn daemon_loop(
 
         // Ask each profile with running channels to open its hint socket once.
         let targets = sync::running_targets(journal.connection()).unwrap_or_default();
-        start_streams(&targets, workers, sync_runtime);
+        start_streams(&targets, profiles, workers, sync_runtime);
         for deferred in poll_sync(
             journal,
             &targets,
@@ -1432,7 +1434,7 @@ fn daemon_loop(
     };
     let mut answers: Vec<(String, Option<Connection>, ErrorBody)> = Vec::new();
     let mut waiting: Vec<(String, Option<Connection>)> = Vec::new();
-    drain_pending_logout(journal, profiles, workers, sync_runtime, Some(wake));
+    drain_pending_logout(journal, profiles, workers, sync_runtime, Some(wake), None);
     drain_pending_stream_auth(journal, profiles, workers, sync_runtime, Some(wake));
     for entry in pending.drain(..) {
         settle_unanswered(
@@ -7479,15 +7481,19 @@ fn queue_pending_auth_loss(
     }
 }
 
-/// Retry any explicit logouts whose OS keychain secret was already deleted
-/// before a transient SQLite error interrupted `set_observed_and_pause_channels`
-/// (LC45D-002). Runs on every daemon tick and at shutdown.
+/// Retry any explicit logouts whose server revocation succeeded but whose
+/// local draft-holding, keychain-deletion, or SQLite state-update steps could
+/// not finish transiently (LC45D-002 / LC47D-002). Runs on every daemon tick
+/// (`store = None`, retrying draft holding and SQLite without prompting the OS
+/// keychain), on explicit `profile logout` retries (`store = Some(store)`),
+/// and at shutdown.
 fn drain_pending_logout(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
     wake: Option<&crate::wake::WakeSupervisor>,
+    store: Option<&dyn CredentialStore>,
 ) {
     if sync_runtime.pending_logout.is_empty() {
         return;
@@ -7497,9 +7503,54 @@ fn drain_pending_logout(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    for (profile_id, item) in pending {
+    for (profile_id, mut item) in pending {
         workers.stop(&profile_id);
+        sync_runtime.note_stream(
+            &profile_id,
+            crate::client::ws::StreamState::Polling.as_str(),
+            0,
+        );
+        sync_runtime.stream_started.remove(&profile_id);
         sync_runtime.note_stream_paused(&profile_id);
+        if !item.drafts_held {
+            if messages::hold_profile_drafts_with_reason(
+                journal.connection_mut(),
+                &profile_id,
+                &sync_runtime.being_sent,
+                item.logout_reason,
+            )
+            .is_ok()
+            {
+                item.drafts_held = true;
+                if let Some(entry) = sync_runtime.pending_logout.get_mut(&profile_id) {
+                    entry.drafts_held = true;
+                }
+            } else {
+                continue;
+            }
+        }
+        if !item.secret_deleted {
+            let Some(store) = store else {
+                // Avoid probing a locked OS credential store on the 100 ms tick;
+                // an explicit `profile logout` retry passes `Some(store)`, and
+                // `login_complete` overwrites the entry under the same ref.
+                continue;
+            };
+            match item.credential_ref.as_deref() {
+                None => {
+                    item.secret_deleted = true;
+                }
+                Some(reference) => match store.delete(reference) {
+                    Ok(()) | Err(CredentialError::NotFound) => {
+                        item.secret_deleted = true;
+                    }
+                    Err(_) => continue,
+                },
+            }
+            if let Some(entry) = sync_runtime.pending_logout.get_mut(&profile_id) {
+                entry.secret_deleted = true;
+            }
+        }
         if profiles::set_observed_and_pause_channels(
             journal.connection_mut(),
             &profile_id,
@@ -7608,9 +7659,11 @@ fn settle_pending_auth_loss(
 /// Apply a `PendingUpload`/`PendingHydration` sign-in loss immediately, or
 /// queue it into `sync_runtime.pending_stream_auth` (and bump
 /// `revocation_epoch` on revocation) if SQLite fails transiently (LC42C-004).
+#[allow(clippy::too_many_arguments)]
 fn apply_or_queue_sign_in_lost(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
@@ -7619,6 +7672,7 @@ fn apply_or_queue_sign_in_lost(
     let _ = apply_worker_status_guarded(
         journal,
         profiles,
+        workers,
         sync_runtime,
         profile_id,
         status,
@@ -7831,6 +7885,7 @@ fn dispatch_async(
         journal,
         profiles,
         workers,
+        store,
         sessions,
         &session_token,
         coordination,
@@ -12254,6 +12309,7 @@ fn remote_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    store: &dyn CredentialStore,
     sessions: &mut Sessions,
     session_token: &str,
     coordination: &mut snapshot::CoordinationCache,
@@ -12463,6 +12519,7 @@ fn remote_command(
             journal,
             profiles,
             workers,
+            store,
             sync_runtime,
             wake,
         )),
@@ -15010,12 +15067,14 @@ fn channel_list_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn profile_logout_command(
     value: &Value,
     request_id: &str,
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    store: &dyn CredentialStore,
     sync_runtime: &mut SyncRuntime,
     wake: Option<&crate::wake::WakeSupervisor>,
 ) -> DispatchResult {
@@ -15029,10 +15088,14 @@ fn profile_logout_command(
             .map_err(profile_error_body)?
             .ok_or_else(|| ClientError::InvalidProfile.to_error_body())?;
         if sync_runtime.has_pending_logout(&row.profile_id) {
-            // The OS keychain secret is already deleted; retry the pending
-            // SQLite commit locally without respawning a worker (LC46-001).
-            drain_pending_logout(journal, profiles, workers, sync_runtime, wake);
-            if sync_runtime.has_pending_logout(&row.profile_id) {
+            // The server already revoked credentials; retry the remaining local
+            // draft-hold, keychain-delete, and SQLite-commit steps locally
+            // without respawning a worker (LC46-001 / LC47D-002).
+            drain_pending_logout(journal, profiles, workers, sync_runtime, wake, Some(store));
+            if let Some(pending) = sync_runtime.pending_logout.get(&row.profile_id) {
+                if pending.drafts_held && !pending.secret_deleted {
+                    return Err(credential_store_unavailable());
+                }
                 return Err(bindings::journal_error());
             }
             return Ok(DispatchResult::Reply(
@@ -17465,6 +17528,38 @@ fn apply_worker_status(
     }
 }
 
+/// Stop the current profile worker and pause/clear stream tracking whenever a
+/// `ReauthRequired` or `Locked` auth loss is observed—whether from WebSocket
+/// `StreamAuth`, an HTTP job, an upload/hydration, or `StoreCheck` (LC47D-001).
+fn stop_auth_lost_worker(
+    workers: &mut WorkerRegistry,
+    sync_runtime: &mut SyncRuntime,
+    profile_id: &str,
+    status: &WorkerStatus,
+) {
+    match status {
+        WorkerStatus::ReauthRequired { .. } => {
+            sync_runtime.note_stream(
+                profile_id,
+                crate::client::ws::StreamState::Polling.as_str(),
+                0,
+            );
+            sync_runtime.note_stream_paused(profile_id);
+            workers.stop_current(profile_id);
+        }
+        WorkerStatus::Locked => {
+            sync_runtime.note_stream(
+                profile_id,
+                crate::client::ws::StreamState::Polling.as_str(),
+                0,
+            );
+            sync_runtime.stream_started.remove(profile_id);
+            workers.stop_current(profile_id);
+        }
+        _ => {}
+    }
+}
+
 /// Apply one worker report without letting a stale `Connected` report clear a
 /// stream pause. A socket that closed with 1008 or a refused upgrade keeps only
 /// its own profile `reauth_required` until re-login clears the pause.
@@ -17472,6 +17567,7 @@ fn apply_worker_status(
 fn apply_worker_status_guarded(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
+    workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
     profile_id: &str,
     status: &WorkerStatus,
@@ -17483,11 +17579,13 @@ fn apply_worker_status_guarded(
             && profiles::is_revoked(Some(error))
         {
             pending_logout.preserved_error = error.clone();
+            pending_logout.logout_reason = "grant_revoked";
             if let Some(entry) = profiles.by_id_mut(profile_id) {
                 entry.last_error = Some(error.clone());
             }
             sync_runtime.bump_revocation_epoch_with_reason(profile_id, "grant_revoked");
         }
+        stop_auth_lost_worker(workers, sync_runtime, profile_id, status);
         return Ok(());
     }
     if let Some(pending) = sync_runtime.pending_auth_loss(profile_id) {
@@ -17507,9 +17605,11 @@ fn apply_worker_status_guarded(
             return Ok(());
         }
         if profiles::is_revoked(Some(pending)) && !incoming_revoked {
+            stop_auth_lost_worker(workers, sync_runtime, profile_id, status);
             return Ok(());
         }
         if pending != "credential_store_unavailable" && matches!(status, WorkerStatus::Locked) {
+            stop_auth_lost_worker(workers, sync_runtime, profile_id, status);
             return Ok(());
         }
     }
@@ -17543,6 +17643,7 @@ fn apply_worker_status_guarded(
             queue_pending_auth_loss(profiles, sync_runtime, profile_id, status);
         }
     }
+    stop_auth_lost_worker(workers, sync_runtime, profile_id, status);
     result
 }
 
@@ -17750,6 +17851,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -17838,6 +17940,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -17875,6 +17978,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -17921,6 +18025,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -17967,6 +18072,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -17998,6 +18104,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18051,6 +18158,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18078,6 +18186,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18105,6 +18214,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18155,6 +18265,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -18189,55 +18300,80 @@ fn resolve_deferred(
                         "profile_logged_out"
                     };
                     sync_runtime.bump_revocation_epoch_with_reason(&row.profile_id, logout_reason);
+                    // Stop the worker immediately once the server confirmed
+                    // logout so no download/background thread can use or renew
+                    // the revoked credential or trigger invalid_token downgrade
+                    // (LC47D-002).
+                    workers.stop(&row.profile_id);
+                    let mut first_error: Option<ErrorBody> = None;
                     // Hold pre-logout (or pre-revocation) drafts before clearing
                     // profile state so a later `connect` never silently replays
                     // them (S4-R3, LC40D-003).
-                    if let Err(error) = messages::hold_profile_drafts_with_reason(
+                    let drafts_held = match messages::hold_profile_drafts_with_reason(
                         journal.connection_mut(),
                         &row.profile_id,
                         &sync_runtime.being_sent,
                         logout_reason,
                     ) {
-                        return failure(request_id, error);
-                    }
-                    // First, so a download still running cannot store a renewed
-                    // secret after it was deleted.
-                    workers.stop(&row.profile_id);
-                    if let Some(reference) = row.credential_ref.as_deref() {
-                        match store.delete(reference) {
-                            Ok(()) | Err(CredentialError::NotFound) => {}
-                            Err(_) => {
-                                return failure(request_id, credential_store_unavailable());
-                            }
+                        Ok(()) => true,
+                        Err(error) => {
+                            first_error = Some(error);
+                            false
                         }
-                    }
+                    };
+                    let secret_deleted = match row.credential_ref.as_deref() {
+                        None => true,
+                        Some(reference) => match store.delete(reference) {
+                            Ok(()) | Err(CredentialError::NotFound) => true,
+                            Err(_) => {
+                                first_error.get_or_insert_with(credential_store_unavailable);
+                                false
+                            }
+                        },
+                    };
                     let preserved_error = live_error
                         .as_deref()
                         .filter(|error| profiles::is_revoked(Some(error)))
                         .or_else(|| is_revoked.then_some("grant_revoked"))
                         .or(Some("profile_logged_out"));
-                    if let Err(error) = profiles::set_observed_and_pause_channels(
-                        journal.connection_mut(),
-                        &row.profile_id,
-                        profiles::SIGNED_OUT,
-                        profiles::LOGGED_OUT,
-                        preserved_error,
-                        profiles::REAUTH_REQUIRED,
-                        SystemTime::now(),
-                    )
-                    .map_err(profile_error_body)
-                    {
-                        // The OS keychain secret is already deleted. Record a
+                    let persisted = if drafts_held && secret_deleted {
+                        match profiles::set_observed_and_pause_channels(
+                            journal.connection_mut(),
+                            &row.profile_id,
+                            profiles::SIGNED_OUT,
+                            profiles::LOGGED_OUT,
+                            preserved_error,
+                            profiles::REAUTH_REQUIRED,
+                            SystemTime::now(),
+                        )
+                        .map_err(profile_error_body)
+                        {
+                            Ok(()) => true,
+                            Err(error) => {
+                                first_error.get_or_insert(error);
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !persisted {
+                        // The server already revoked this sign-in. Record a
                         // durable in-memory logout barrier, cancel wakes, pause
                         // the stream, and mark ProfileRuntime logged out so no
-                        // worker can respawn or stage drafts under the bumped
-                        // epoch while SQLite recovers (LC45D-002).
+                        // worker can respawn, stage drafts, or downgrade to
+                        // invalid_token while SQLite/keychain recovers
+                        // (LC45D-002 / LC47D-002).
                         let error_text = preserved_error.unwrap_or("profile_logged_out").to_owned();
                         sync_runtime.pending_logout.insert(
                             row.profile_id.clone(),
                             sync::PendingLogout {
                                 name: row.name.clone(),
                                 preserved_error: error_text.clone(),
+                                logout_reason,
+                                credential_ref: row.credential_ref.clone(),
+                                drafts_held,
+                                secret_deleted,
                             },
                         );
                         let bindings =
@@ -18250,6 +18386,11 @@ fn resolve_deferred(
                         if let Some(supervisor) = wake {
                             supervisor.cancel(&bindings);
                         }
+                        sync_runtime.note_stream(
+                            &row.profile_id,
+                            crate::client::ws::StreamState::Polling.as_str(),
+                            0,
+                        );
                         sync_runtime.stream_started.remove(&row.profile_id);
                         sync_runtime.note_stream_paused(&row.profile_id);
                         sync_runtime.pending_stream_auth.remove(&row.profile_id);
@@ -18272,7 +18413,10 @@ fn resolve_deferred(
                                 last_error: Some(error_text),
                             });
                         }
-                        return failure(request_id, error);
+                        return failure(
+                            request_id,
+                            first_error.unwrap_or_else(bindings::journal_error),
+                        );
                     }
                     // F-051: logout cancels the profile's pending wakes with a
                     // content-free class and stops their launchers (finding 6).
@@ -18340,6 +18484,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18813,6 +18958,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -18869,6 +19015,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19049,6 +19196,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19202,6 +19350,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -19226,6 +19375,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19304,6 +19454,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19361,6 +19512,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19446,6 +19598,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19518,6 +19671,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19623,6 +19777,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19678,6 +19833,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19722,6 +19878,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19776,6 +19933,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19843,6 +20001,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19888,6 +20047,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -19943,6 +20103,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20034,6 +20195,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20077,6 +20239,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20120,6 +20283,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20163,6 +20327,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20201,6 +20366,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20285,6 +20451,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20327,6 +20494,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20370,6 +20538,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20408,6 +20577,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20506,6 +20676,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20541,6 +20712,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20585,6 +20757,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20631,6 +20804,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -20689,6 +20863,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -20755,6 +20930,7 @@ fn resolve_deferred(
             if let Err(error) = apply_worker_status_guarded(
                 journal,
                 profiles,
+                workers,
                 sync_runtime,
                 &profile_id,
                 &report.status,
@@ -20878,6 +21054,7 @@ fn resolve_deferred(
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &report.status,
@@ -21081,8 +21258,18 @@ impl StoreCheck {
                 let _ = match state {
                     Ok(()) => reopen_profile(journal, profiles, workers, sync_runtime, &profile_id),
                     Err(crate::client::credential::CredentialError::NotFound) => {
-                        let error = "credential_not_found";
-                        mark_profile_reauth(journal, profiles, &profile_id, error, wake)
+                        apply_worker_status_guarded(
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            &profile_id,
+                            &WorkerStatus::ReauthRequired {
+                                error: "credential_not_found".to_owned(),
+                            },
+                            None,
+                            wake,
+                        )
                     }
                     Err(_) => Ok(()),
                 };
@@ -22858,7 +23045,7 @@ fn drain_worker_events(
     // Retry any StreamAuth transitions whose SQLite write failed transiently
     // on an earlier tick so revocations and locks are never dropped (LC39D-03 /
     // LC44-001 / SC44-001).
-    drain_pending_logout(journal, profiles, workers, sync_runtime, wake);
+    drain_pending_logout(journal, profiles, workers, sync_runtime, wake, None);
     drain_pending_stream_auth(journal, profiles, workers, sync_runtime, wake);
     if !sync_runtime.unread.is_empty()
         && let Ok(targets) = sync::running_targets(journal.connection())
@@ -22944,28 +23131,20 @@ fn drain_worker_events(
                 };
                 // Route through `apply_worker_status_guarded` so a non-revocation
                 // or lock StreamAuth event cannot overwrite an unpersisted queued
-                // revocation or pending logout (LC45D-001 / SC45-002 / LC45D-002).
+                // revocation or pending logout (LC45D-001 / SC45-002 / LC45D-002),
+                // and `stop_auth_lost_worker` stops the current worker and
+                // transitions stream state consistently without superseding
+                // `latest_sign_in` (LC42-003 / LC47D-001).
                 let _ = apply_worker_status_guarded(
                     journal,
                     profiles,
+                    workers,
                     sync_runtime,
                     &profile_id,
                     &status,
                     None,
                     wake,
                 );
-                sync_runtime.note_stream(
-                    &profile_id,
-                    crate::client::ws::StreamState::Polling.as_str(),
-                    0,
-                );
-                sync_runtime.note_stream_paused(&profile_id);
-                // Stop the worker without superseding `latest_sign_in` so a
-                // concurrent HTTP/upload/hydration reply from the SAME sign-in
-                // carrying `device_revoked` / `grant_revoked` can still
-                // escalate a non-revocation StreamAuth pause to full S4-R3
-                // revocation (LC42-003 / LC42D-003).
-                workers.stop_current(&profile_id);
             }
             WorkerEvent::DownloadProgress {
                 channel_id,
@@ -22994,15 +23173,17 @@ fn drain_worker_events(
 /// worker reconnects itself afterwards with capped backoff.
 fn start_streams(
     targets: &[sync::SyncTarget],
+    profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
 ) {
-    let mut profiles: HashSet<String> = HashSet::new();
+    let mut profile_ids: HashSet<String> = HashSet::new();
     for target in targets {
-        profiles.insert(target.profile_id.clone());
+        profile_ids.insert(target.profile_id.clone());
     }
-    for profile_id in profiles {
-        if sync_runtime.stream_started.contains(&profile_id)
+    for profile_id in profile_ids {
+        if profile_auth_stopped(profiles, sync_runtime, &profile_id)
+            || sync_runtime.stream_started.contains(&profile_id)
             || sync_runtime.stream_paused(&profile_id)
         {
             continue;
@@ -37715,6 +37896,7 @@ mod tests {
             apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &status,
@@ -42634,6 +42816,7 @@ mod tests {
             apply_or_queue_sign_in_lost(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &revoked_status,
@@ -42660,6 +42843,7 @@ mod tests {
             apply_or_queue_sign_in_lost(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &revoked_status,
@@ -43208,6 +43392,7 @@ mod tests {
             let res = apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &WorkerStatus::ReauthRequired {
@@ -43687,6 +43872,7 @@ mod tests {
             let err = apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &WorkerStatus::ReauthRequired {
@@ -43731,6 +43917,7 @@ mod tests {
             apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &WorkerStatus::Connected,
@@ -44165,6 +44352,7 @@ mod tests {
             apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &WorkerStatus::ReauthRequired {
@@ -44207,6 +44395,7 @@ mod tests {
             apply_worker_status_guarded(
                 &mut harness.journal,
                 &mut harness.runtime,
+                &mut harness.workers,
                 &mut harness.sync_runtime,
                 &profile_id,
                 &WorkerStatus::ReauthRequired {
@@ -44498,6 +44687,7 @@ mod tests {
                 &mut harness.workers,
                 &mut harness.sync_runtime,
                 None,
+                None,
             );
             assert!(!harness.sync_runtime.has_pending_logout(&profile_id));
             let (desired, observed, last_error): (String, String, Option<String>) = harness
@@ -44596,6 +44786,10 @@ mod tests {
                     sync::PendingLogout {
                         name: row.name.clone(),
                         preserved_error: "profile_logged_out".to_owned(),
+                        logout_reason: "profile_logged_out",
+                        credential_ref: row.credential_ref.clone(),
+                        drafts_held: true,
+                        secret_deleted: true,
                     },
                 );
             } else {
@@ -44720,6 +44914,10 @@ mod tests {
                 sync::PendingLogout {
                     name: "p-c46-bg-logout".to_owned(),
                     preserved_error: "profile_logged_out".to_owned(),
+                    logout_reason: "profile_logged_out",
+                    credential_ref: None,
+                    drafts_held: true,
+                    secret_deleted: true,
                 },
             );
             if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
@@ -44849,6 +45047,7 @@ mod tests {
                 &mut harness.journal,
                 &mut harness.runtime,
                 &mut harness.workers,
+                harness.store.as_ref(),
                 &mut harness.sync_runtime,
                 None,
             ) {
@@ -45070,6 +45269,534 @@ mod tests {
                 "in-flight DeferredKind::Sync must suppress wake launches and notifications during pending_stream_auth"
             );
             supervisor.stop();
+        }
+    }
+
+    #[test]
+    fn cycle47_logout_fault_barriers_http_auth_stop_and_probe_revocation() {
+        let remote_channel_in = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let cred_ref = credential_ref(&profile_id);
+            harness
+                .store
+                .store(&cred_ref, "pqr_synthetic_c47_secret")
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET name = ?1, credential_ref = ?2,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?3",
+                    rusqlite::params![name, &cred_ref, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET name = 'ops', desired_state = 'running', observed_state = 'connected'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC47D-002 Path A: transient SQLite failure on hold_profile_drafts_with_reason
+        //    during DeferredKind::Logout must still stop the worker, queue pending_logout
+        //    (drafts_held=false), mark ProfileRuntime LOGGED_OUT, reject invalid_token
+        //    downgrade, and hold pre-logout drafts once drain_pending_logout recovers.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                remote_channel_in(&mut harness, "p-c47-lo-hold-fail");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            let now = "2026-01-01T00:00:00Z";
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, retry_at, expires_at, created_at,
+                      updated_at, allow_queue, queued_at, payload)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued', ?5, '2099-01-01T00:00:00Z',
+                             ?5, ?5, 1, ?5,
+                             '{\"kind\":\"question\",\"subject\":\"subj\",\"body\":\"body\"}')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id, now],
+                )
+                .unwrap();
+            // Inject transient SQLite error on inserting into held_drafts.
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER block_c47_held BEFORE INSERT ON held_drafts
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap();
+            let (_tx, rx) = mpsc::channel();
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            let reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c47-lo-a".to_owned(),
+                    kind: DeferredKind::Logout {
+                        sign_in: harness.sync_runtime.sign_in(&profile_id),
+                        revocation_epoch: rev_epoch,
+                        row: row.clone(),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::LoggedOut,
+                            status: WorkerStatus::Offline {
+                                error: "logged_out".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(reply.error.is_some(), "logout must report the SQLite error");
+            assert!(
+                !harness.workers.is_running(&profile_id),
+                "worker must be stopped immediately after server logout"
+            );
+            let pending = harness
+                .sync_runtime
+                .pending_logout
+                .get(&profile_id)
+                .expect("pending_logout barrier must be queued on hold failure");
+            assert!(!pending.drafts_held);
+            assert!(pending.secret_deleted);
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::LOGGED_OUT)
+            );
+
+            // Subsequent invalid_token must NOT downgrade pending_logout or clear LOGGED_OUT.
+            let _ = apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: "invalid_token".to_owned(),
+                },
+                None,
+                None,
+            );
+            assert!(harness.sync_runtime.has_pending_logout(&profile_id));
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::LOGGED_OUT)
+            );
+
+            // Once SQLite recovers, drain_pending_logout holds the draft and commits LOGGED_OUT.
+            harness
+                .journal
+                .connection()
+                .execute("DROP TRIGGER block_c47_held", [])
+                .unwrap();
+            drain_pending_logout(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                None,
+                None,
+            );
+            assert!(!harness.sync_runtime.has_pending_logout(&profile_id));
+            let held: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| r.get(0),
+                )
+                .expect("pre-logout draft must be moved to held_drafts");
+            assert_eq!(held, "profile_logged_out");
+        }
+
+        // 2. LC47D-002 Path B: CredentialError::Unavailable on store.delete during
+        //    DeferredKind::Logout must still stop the worker, queue pending_logout
+        //    (secret_deleted=false), block profile_sendable, survive 100ms tick drains,
+        //    and complete cleanly on explicit profile_logout retry once unlocked.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _channel_id, _agent_id) =
+                remote_channel_in(&mut harness, "p-c47-lo-store-fail");
+            let cred_ref = credential_ref(&profile_id);
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
+            harness.store.lock();
+            let (_tx, rx) = mpsc::channel();
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            let reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c47-lo-b".to_owned(),
+                    kind: DeferredKind::Logout {
+                        sign_in: harness.sync_runtime.sign_in(&profile_id),
+                        revocation_epoch: rev_epoch,
+                        row: row.clone(),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::LoggedOut,
+                            status: WorkerStatus::Offline {
+                                error: "logged_out".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                reply.error.as_ref().map(|e| e.code),
+                Some("credential_store_unavailable")
+            );
+            assert!(!harness.workers.is_running(&profile_id));
+            let pending = harness
+                .sync_runtime
+                .pending_logout
+                .get(&profile_id)
+                .expect("pending_logout must be queued on store.delete failure");
+            assert!(pending.drafts_held);
+            assert!(!pending.secret_deleted);
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::LOGGED_OUT)
+            );
+            assert!(!profile_sendable(
+                harness.journal.connection(),
+                &harness.runtime,
+                &harness.sync_runtime,
+                &profile_id,
+            ));
+
+            // Background tick drain (store=None) must NOT drop pending_logout while secret remains.
+            drain_pending_logout(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                None,
+                None,
+            );
+            assert!(harness.sync_runtime.has_pending_logout(&profile_id));
+
+            // Explicit profile_logout retry while locked still reports credential_store_unavailable.
+            let logout_req = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "profile_logout",
+                "profile": "p-c47-lo-store-fail",
+            });
+            match profile_logout_command(
+                &logout_req,
+                "req-c47-lo-b2",
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                None,
+            ) {
+                DispatchResult::Reply(r, false) => {
+                    assert_eq!(
+                        r.error.as_ref().map(|e| e.code),
+                        Some("credential_store_unavailable")
+                    );
+                }
+                _ => panic!("expected immediate Reply while locked"),
+            }
+
+            // Unlock store and retry profile_logout: secret is deleted and DB commits SIGNED_OUT.
+            harness.store.unlock();
+            match profile_logout_command(
+                &logout_req,
+                "req-c47-lo-b3",
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                None,
+            ) {
+                DispatchResult::Reply(r, false) => {
+                    assert_eq!(r.error, None, "retry after unlock must succeed: {r:?}");
+                }
+                _ => panic!("expected immediate Reply after unlock"),
+            }
+            assert!(!harness.sync_runtime.has_pending_logout(&profile_id));
+            assert!(matches!(
+                harness.store.load(&cred_ref),
+                Err(CredentialError::NotFound)
+            ));
+            let desired: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(desired, profiles::SIGNED_OUT);
+        }
+
+        // 3. LC47D-001: HTTP-observed ReauthRequired & Locked (with SQLite succeeding)
+        //    must stop the running worker, pause/clear stream tracking, and start_streams
+        //    must skip profile_auth_stopped profiles.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _channel_id, _agent_id) =
+                remote_channel_in(&mut harness, "p-c47-http-auth");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "connected", 0);
+            harness
+                .sync_runtime
+                .stream_started
+                .insert(profile_id.clone());
+
+            // Locked: stops worker, resets stream to polling, clears stream_started.
+            apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::Locked,
+                None,
+                None,
+            )
+            .expect("locked");
+            assert!(
+                !harness.workers.is_running(&profile_id),
+                "HTTP-observed Locked must stop the running worker"
+            );
+            assert!(
+                !harness.sync_runtime.stream_connected(&profile_id),
+                "HTTP-observed Locked must clear connected stream state"
+            );
+            assert!(!harness.sync_runtime.stream_started.contains(&profile_id));
+
+            // Even if a worker exists, start_streams must skip profile_auth_stopped profiles.
+            assert!(harness.workers.ensure(WorkerIdentity::from_row(&row), None));
+            let targets = sync::running_targets(harness.journal.connection()).unwrap();
+            start_streams(
+                &targets,
+                &harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+            );
+            assert!(
+                !harness.sync_runtime.stream_started.contains(&profile_id),
+                "start_streams must skip locked/auth-stopped profiles"
+            );
+
+            // ReauthRequired: stops worker and sets stream_paused.
+            apply_worker_status_guarded(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                &profile_id,
+                &WorkerStatus::ReauthRequired {
+                    error: "grant_revoked".to_owned(),
+                },
+                None,
+                None,
+            )
+            .expect("reauth");
+            assert!(
+                !harness.workers.is_running(&profile_id),
+                "HTTP-observed ReauthRequired must stop the running worker"
+            );
+            assert!(harness.sync_runtime.stream_paused(&profile_id));
+
+            // StoreCheck::run on CredentialError::NotFound stops surviving worker + pauses stream.
+            let mut harness2 = Harness::new();
+            let (p2, _, _) = remote_channel_in(&mut harness2, "p-c47-storecheck");
+            let row2 = profiles::find_by_id(harness2.journal.connection(), &p2)
+                .unwrap()
+                .unwrap();
+            assert!(
+                harness2
+                    .workers
+                    .ensure(WorkerIdentity::from_row(&row2), None)
+            );
+            harness2.runtime.by_id_mut(&p2).unwrap().status = profiles::LOCKED.to_owned();
+            let (tx, rx) = mpsc::channel();
+            tx.send(vec![(p2.clone(), Err(CredentialError::NotFound))])
+                .unwrap();
+            let mut check = StoreCheck {
+                answer: Some(rx),
+                ..StoreCheck::default()
+            };
+            check.run(
+                &mut harness2.journal,
+                &mut harness2.runtime,
+                &mut harness2.workers,
+                &mut harness2.sync_runtime,
+                None,
+            );
+            assert!(!harness2.workers.is_running(&p2));
+            assert!(harness2.sync_runtime.stream_paused(&p2));
+            assert_eq!(
+                harness2.runtime.status(&p2),
+                Some(profiles::REAUTH_REQUIRED)
+            );
+        }
+
+        // 4. SC47-001 daemon integration: Tombstone/Retirements with GrantRevoked
+        //    enforces S4-R3 revocation, while Unavailable never promotes OFFLINE -> CONNECTED.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, _agent_id) =
+                remote_channel_in(&mut harness, "p-c47-probe");
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Put profile OFFLINE first; Unavailable tombstone probe must leave it OFFLINE.
+            set_profile_offline(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &profile_id,
+                "remote_unavailable",
+            )
+            .unwrap();
+            let epoch = harness.sync_runtime.epoch(&channel_id);
+            let (_tx1, rx1) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c47-tomb-503".to_owned(),
+                    kind: DeferredKind::Tombstone {
+                        channel_id: channel_id.clone(),
+                        device_id: "dev".to_owned(),
+                        epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx1, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::Unavailable),
+                            status: WorkerStatus::Offline {
+                                error: "remote_unavailable".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::OFFLINE),
+                "Unavailable tombstone probe must not promote OFFLINE to CONNECTED"
+            );
+
+            // GrantRevoked on Retirements must pause profile and bump revocation_epoch.
+            let rev_before = harness.sync_runtime.revocation_epoch(&profile_id);
+            let (_tx2, rx2) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c47-ret-403".to_owned(),
+                    kind: DeferredKind::Retirements {
+                        channel_id: channel_id.clone(),
+                        remote_channel_id,
+                        after_revision: 0,
+                        after_message_id: None,
+                        epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx2, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::GrantRevoked),
+                            status: WorkerStatus::ReauthRequired {
+                                error: "device_revoked".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::REAUTH_REQUIRED)
+            );
+            assert!(harness.sync_runtime.revocation_epoch(&profile_id) > rev_before);
         }
     }
 }

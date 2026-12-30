@@ -681,6 +681,10 @@ pub fn create_key(
         return Err(AuthError::InvalidPayload);
     }
     let label = clean_name(label, MAX_KEY_LABEL)?;
+    // Script key labels become `devices.hostname_label` and are re-checked by
+    // `sessions::create_session` (`validate_hostname_label`), so enforce the
+    // same hostname/bidi rules at creation time (WT47-001).
+    crate::server::sessions::validate_hostname_label(&label)?;
     let org = org_context(transaction, org_id, account_id)?;
     let now_text = rfc3339_utc(now);
     let expires_at = rfc3339_utc(now + lifetime);
@@ -913,6 +917,12 @@ pub fn can_sign_in(
     ))
 }
 
+const HAS_JOINED_COMPUTER_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM devices d CROSS JOIN device_org_grants g
+                       ON g.device_id = d.device_id
+                   WHERE d.account_id = ?2 AND d.revoked_at IS NULL
+                     AND g.org_id = ?1 AND g.account_id = ?2 AND g.state = 'active')";
+
 /// True when this person can already get in by themselves. An administrator then
 /// cannot make another link that would act as them without them noticing.
 pub fn has_joined(
@@ -921,9 +931,7 @@ pub fn has_joined(
     account_id: &str,
 ) -> Result<bool, AuthError> {
     let has_computer: bool = internal(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM device_org_grants g JOIN devices d
-                           ON d.device_id = g.device_id AND d.revoked_at IS NULL
-                       WHERE g.org_id = ?1 AND g.account_id = ?2 AND g.state = 'active')",
+        HAS_JOINED_COMPUTER_SQL,
         params![org_id, account_id],
         |row| row.get(0),
     ))?;
@@ -1042,6 +1050,45 @@ pub fn list_keys(connection: &Connection, org_id: &str) -> Result<Vec<ScriptKey>
             revoked_at: row.get(7)?,
         })
     }))?;
+    rows.map(internal).collect()
+}
+
+pub(crate) const LIST_ACTIVE_KEYS_SQL: &str =
+    "SELECT k.key_id, k.account_id, COALESCE(a.username, a.subject), k.label, k.created_at,
+            k.expires_at, k.last_used_at
+     FROM script_keys k
+     JOIN accounts a ON a.account_id = k.account_id
+     JOIN devices d ON d.device_id = k.device_id
+     LEFT JOIN device_org_grants g ON g.device_id = k.device_id AND g.org_id = k.org_id
+     WHERE k.org_id = ?1 AND k.revoked_at IS NULL
+       AND d.revoked_at IS NULL AND g.revoked_at IS NULL
+       AND (?2 IS NULL OR k.account_id = ?2)
+     ORDER BY k.created_at DESC, k.key_id
+     LIMIT ?3";
+
+/// List only active (non-revoked) script keys for the web API, filtered and
+/// bounded in SQL using `script_keys_active_by_org` (ARCH47-002).
+pub(crate) fn list_active_keys(
+    connection: &Connection,
+    org_id: &str,
+    account_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ScriptKey>, AuthError> {
+    let mut statement = internal(connection.prepare(LIST_ACTIVE_KEYS_SQL))?;
+    let rows = internal(
+        statement.query_map(params![org_id, account_id, limit as i64], |row| {
+            Ok(ScriptKey {
+                key_id: row.get(0)?,
+                account_id: row.get(1)?,
+                name: row.get(2)?,
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+                expires_at: row.get(5)?,
+                last_used_at: row.get(6)?,
+                revoked_at: None,
+            })
+        }),
+    )?;
     rows.map(internal).collect()
 }
 
@@ -1488,6 +1535,98 @@ mod tests {
         assert_eq!(
             exchange_key(&mut connection, &secret, LIFETIMES, at(2)).err(),
             Some(AuthError::DeviceRevoked)
+        );
+    }
+
+    #[test]
+    fn cycle47_clean_name_rejects_bidi_and_key_and_joined_plans() {
+        let mut connection = migrated_connection();
+        let outcome = set_up(&mut connection);
+        let (org_id, account_id) = (outcome.org_id, outcome.account_id);
+        // WT47-001: script key labels become devices.hostname_label and must
+        // reject Unicode bidi controls just like sessions::validate_hostname_label,
+        // while normal RTL scripts remain allowed.
+        for bad in ["build\u{202e}txt", "name\u{2066}iso"] {
+            let bidi_key = write(&mut connection, |tx| {
+                create_key(tx, &org_id, &account_id, bad, DAY * 10, None, at(0))
+            });
+            assert_eq!(bidi_key.err(), Some(AuthError::InvalidPayload));
+        }
+        let (rtl_key, _) = write(&mut connection, |tx| {
+            create_key(tx, &org_id, &account_id, "שלום", DAY * 10, None, at(0))
+        })
+        .expect("normal RTL script key label must be allowed");
+        write(&mut connection, |tx| {
+            revoke_key(tx, &org_id, &rtl_key.key_id, None, at(0))
+        })
+        .expect("revoke rtl");
+
+        // ARCH47-002: list_active_keys filters revoked keys and non-admin owner in SQL.
+        let (k1, _) = write(&mut connection, |tx| {
+            create_key(
+                tx,
+                &org_id,
+                &account_id,
+                "active-key",
+                DAY * 10,
+                None,
+                at(0),
+            )
+        })
+        .expect("k1");
+        let (k2, _) = write(&mut connection, |tx| {
+            create_key(
+                tx,
+                &org_id,
+                &account_id,
+                "revoked-key",
+                DAY * 10,
+                None,
+                at(1),
+            )
+        })
+        .expect("k2");
+        write(&mut connection, |tx| {
+            revoke_key(tx, &org_id, &k2.key_id, None, at(2))
+        })
+        .expect("revoke k2");
+        let active = list_active_keys(&connection, &org_id, None, 100).expect("active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].key_id, k1.key_id);
+        let other =
+            list_active_keys(&connection, &org_id, Some("other-account"), 100).expect("other");
+        assert!(other.is_empty());
+
+        // ARCH47-001 & ARCH47-002 EXPLAIN QUERY PLAN checks.
+        let plan_joined: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {HAS_JOINED_COMPUTER_SQL}"))
+            .unwrap()
+            .query_map(params![&org_id, &account_id], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_joined.contains("devices_by_account")
+                && !plan_joined.contains("device_org_grants_by_org"),
+            "HAS_JOINED_COMPUTER_SQL must drive from devices_by_account:\n{plan_joined}"
+        );
+
+        let plan_keys: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_ACTIVE_KEYS_SQL}"))
+            .unwrap()
+            .query_map(params![&org_id, Option::<&str>::None, 100i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan_keys.contains("script_keys_active_by_org")
+                && plan_keys.contains("device_org_grants_by_device")
+                && !plan_keys.contains("TEMP B-TREE"),
+            "LIST_ACTIVE_KEYS_SQL must use script_keys_active_by_org + device_org_grants_by_device:\n{plan_keys}"
         );
     }
 }

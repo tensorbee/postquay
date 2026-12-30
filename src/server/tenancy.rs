@@ -534,7 +534,7 @@ pub fn delete_member_if(
 /// End every open agent session of one device in one organisation. The rows stay
 /// as history and are omitted by the roster; a revoked grant or membership never
 /// leaves a live-looking row behind.
-fn end_device_sessions(
+pub(crate) fn end_device_sessions(
     transaction: &rusqlite::Transaction<'_>,
     org_id: &str,
     device_id: &str,
@@ -643,7 +643,13 @@ pub(crate) fn revoke_device_transaction(
         .map_err(|_| AuthError::Internal)?;
     match state.as_deref() {
         None => return Err(AuthError::NotFound),
-        Some("revoked") => return Ok(()),
+        Some("revoked") => {
+            // Even when the grant was already marked revoked (for example, by a
+            // prior refresh-reuse event or an upgraded database), ensure no
+            // lingering open agent sessions, leases, or claims survive (4SS47-001).
+            end_device_sessions(transaction, org_id, device_id, now_text)?;
+            return Ok(());
+        }
         Some(_) => {}
     }
     transaction
@@ -729,6 +735,12 @@ pub(crate) fn remove_member(
     )
 }
 
+const REVOKE_ACCOUNT_GRANTS_SQL: &str = "UPDATE device_org_grants
+ SET state = 'revoked', revoked_at = ?1,
+     revoked_by_account_id = COALESCE(?2, account_id)
+ WHERE device_id IN (SELECT device_id FROM devices WHERE account_id = ?3)
+   AND account_id = ?3 AND +org_id = ?4 AND state = 'active'";
+
 const REVOKE_ACCOUNT_REFRESH_SQL: &str = "UPDATE refresh_credentials SET revoked_at = ?1
  WHERE device_id IN (SELECT device_id FROM devices WHERE account_id = ?2)
    AND account_id = ?2 AND org_id = ?3 AND revoked_at IS NULL";
@@ -752,10 +764,7 @@ fn revoke_account(
 ) -> Result<(), AuthError> {
     transaction
         .execute(
-            "UPDATE device_org_grants
-             SET state = 'revoked', revoked_at = ?1,
-                 revoked_by_account_id = COALESCE(?2, account_id)
-             WHERE account_id = ?3 AND org_id = ?4 AND state = 'active'",
+            REVOKE_ACCOUNT_GRANTS_SQL,
             params![now_text, actor, account_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
@@ -1886,6 +1895,29 @@ mod tests {
                 && p_keys.contains("devices_by_account")
                 && !p_keys.contains("SCAN script_keys"),
             "REVOKE_ACCOUNT_SCRIPT_KEYS_SQL must use script_keys_by_device + devices_by_account, got:\n{p_keys}"
+        );
+    }
+
+    #[test]
+    fn cycle47_revoke_account_grants_uses_device_index() {
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {REVOKE_ACCOUNT_GRANTS_SQL}"))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(
+                params!["2026-01-01T00:00:00Z", "actor-1", "acc-1", "org-1"],
+                |row| row.get::<_, String>(3),
+            )
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("devices_by_account")
+                && !plan.contains("device_org_grants_by_org")
+                && !plan.contains("SCAN device_org_grants"),
+            "REVOKE_ACCOUNT_GRANTS_SQL must drive via devices_by_account:\n{plan}"
         );
     }
 }

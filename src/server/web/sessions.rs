@@ -146,6 +146,21 @@ enum Opened<'a> {
     Passkey(&'a str),
 }
 
+const PRUNE_EXPIRED_WEB_SESSIONS_SQL: &str = "DELETE FROM web_sessions WHERE rowid IN (
+         SELECT rowid FROM web_sessions WHERE expires_at < ?1
+         ORDER BY expires_at LIMIT 100)";
+
+const PRUNE_EXPIRED_CHALLENGES_SQL: &str = "DELETE FROM passkey_challenges WHERE rowid IN (
+         SELECT rowid FROM passkey_challenges WHERE expires_at < ?1
+         ORDER BY expires_at LIMIT 100)";
+
+const PRUNE_EXPIRED_WEB_LINKS_SQL: &str = "DELETE FROM web_links WHERE rowid IN (
+         SELECT rowid FROM web_links WHERE expires_at < ?1
+         ORDER BY expires_at LIMIT 100)";
+
+const REVOKE_PASSKEY_SESSIONS_SQL: &str = "UPDATE web_sessions SET revoked_at = ?1
+     WHERE account_id = ?2 AND org_id = ?3 AND passkey_id = ?4 AND revoked_at IS NULL";
+
 fn new_session(
     transaction: &Transaction<'_>,
     org_id: &str,
@@ -161,10 +176,7 @@ fn new_session(
         Opened::Passkey(passkey_id) => (PERSON_SESSION, Some(passkey_id)),
     };
     let now_text = rfc3339_utc(now);
-    internal(transaction.execute(
-        "DELETE FROM web_sessions WHERE expires_at < ?1",
-        params![now_text],
-    ))?;
+    internal(transaction.execute(PRUNE_EXPIRED_WEB_SESSIONS_SQL, params![now_text]))?;
     internal(transaction.execute(
         "INSERT INTO web_sessions
              (session_hash, csrf_hash, org_id, account_id, device_id, strong, passkey_id,
@@ -347,10 +359,7 @@ pub fn new_challenge(
     now: SystemTime,
 ) -> Result<String, AuthError> {
     let challenge = random();
-    internal(connection.execute(
-        "DELETE FROM passkey_challenges WHERE expires_at < ?1",
-        params![rfc3339_utc(now)],
-    ))?;
+    internal(connection.execute(PRUNE_EXPIRED_CHALLENGES_SQL, params![rfc3339_utc(now)]))?;
     // Only the newest are kept: for one person, or for everyone signing in.
     let keep = if account_id.is_some() {
         MAX_CHALLENGES_PER_PERSON
@@ -990,9 +999,10 @@ pub fn create_link(
     }
     membership::require_active_member(&transaction, context)?;
     let code = people::new_code();
+    internal(transaction.execute(PRUNE_EXPIRED_WEB_LINKS_SQL, params![now_text]))?;
     internal(transaction.execute(
-        "DELETE FROM web_links WHERE expires_at < ?1 OR device_id = ?2",
-        params![now_text, context.device_id],
+        "DELETE FROM web_links WHERE device_id = ?1",
+        params![context.device_id],
     ))?;
     internal(transaction.execute(
         "INSERT INTO web_links (code_hash, org_id, account_id, device_id, expires_at)
@@ -1115,8 +1125,8 @@ pub fn remove_passkey(
         params![passkey_id],
     ))?;
     internal(transaction.execute(
-        "UPDATE web_sessions SET revoked_at = ?1 WHERE passkey_id = ?2 AND revoked_at IS NULL",
-        params![now_text, passkey_id],
+        REVOKE_PASSKEY_SESSIONS_SQL,
+        params![now_text, context.account_id, context.org.org_id, passkey_id],
     ))?;
     end_computer_links(
         &transaction,
@@ -1888,5 +1898,77 @@ mod tests {
         }
         let gone = redeem_link(&mut connection, &link3, None, at(8));
         assert!(matches!(gone, Err(AuthError::InviteNotFound)));
+    }
+
+    #[test]
+    fn cycle47_browser_auth_queries_use_schema25_indexes() {
+        let mut connection = Connection::open_in_memory().expect("db");
+        crate::server::migrate::run(&mut connection).expect("migrate");
+        let plan_for = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> String {
+            connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(args.iter().copied()), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let now = "2026-01-01T00:00:00Z";
+        let acc = "acc-1";
+        let org = "org-1";
+        let pk = "pk-1";
+        let dev = "dev-1";
+        let offset = 10i64;
+
+        let p_sess = plan_for(PRUNE_EXPIRED_WEB_SESSIONS_SQL, &[&now]);
+        assert!(
+            p_sess.contains("web_sessions_by_expiry") && !p_sess.contains("SCAN web_sessions"),
+            "PRUNE_EXPIRED_WEB_SESSIONS_SQL must use web_sessions_by_expiry:\n{p_sess}"
+        );
+        let p_chal = plan_for(PRUNE_EXPIRED_CHALLENGES_SQL, &[&now]);
+        assert!(
+            p_chal.contains("passkey_challenges_by_expiry")
+                && !p_chal.contains("SCAN passkey_challenges"),
+            "PRUNE_EXPIRED_CHALLENGES_SQL must use passkey_challenges_by_expiry:\n{p_chal}"
+        );
+        let p_cap = plan_for(
+            "DELETE FROM passkey_challenges WHERE rowid IN (
+                 SELECT rowid FROM passkey_challenges WHERE account_id IS ?1
+                 ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
+            &[&Some(acc), &offset],
+        );
+        assert!(
+            p_cap.contains("passkey_challenges_by_account")
+                && !p_cap.contains("SCAN passkey_challenges")
+                && !p_cap.contains("TEMP B-TREE"),
+            "new_challenge cap query must use passkey_challenges_by_account without TEMP B-TREE:\n{p_cap}"
+        );
+        let p_links_exp = plan_for(PRUNE_EXPIRED_WEB_LINKS_SQL, &[&now]);
+        assert!(
+            p_links_exp.contains("web_links_by_expiry") && !p_links_exp.contains("SCAN web_links"),
+            "PRUNE_EXPIRED_WEB_LINKS_SQL must use web_links_by_expiry:\n{p_links_exp}"
+        );
+        let p_links_dev = plan_for("DELETE FROM web_links WHERE device_id = ?1", &[&dev]);
+        assert!(
+            p_links_dev.contains("web_links_by_device") && !p_links_dev.contains("SCAN web_links"),
+            "create_link device delete must use web_links_by_device:\n{p_links_dev}"
+        );
+        let p_links_acc = plan_for(
+            "DELETE FROM web_links WHERE org_id = ?1 AND account_id = ?2",
+            &[&org, &acc],
+        );
+        assert!(
+            p_links_acc.contains("web_links_by_account") && !p_links_acc.contains("SCAN web_links"),
+            "end_account_sessions web_links delete must use web_links_by_account:\n{p_links_acc}"
+        );
+        let p_rm_pk = plan_for(REVOKE_PASSKEY_SESSIONS_SQL, &[&now, &acc, &org, &pk]);
+        assert!(
+            p_rm_pk.contains("web_sessions_by_account") && !p_rm_pk.contains("SCAN web_sessions"),
+            "REVOKE_PASSKEY_SESSIONS_SQL must use web_sessions_by_account:\n{p_rm_pk}"
+        );
     }
 }

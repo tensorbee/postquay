@@ -1,0 +1,96 @@
+{
+  "summary": "Audited the Postquay sync client surface in snapshot 2b631f1 (src/sync.rs, src/workers.rs, src/client/*, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, and their integration in src/service.rs and supporting modules). Verified all Cycle 46 and earlier pending-review fixes in this area directly against source code (LC46-001/SC46-001/LC46C-001/LC46D-001, LC46-002/SC46-002/LC46C-002/LC46D-002, SC46-003, SC40-004, LC-001, LC-003/SYNC-001, LC-004/SYNC-008, LC-005/SYNC-005, LC-006/SYNC-010, LC-010, LC-012, SYNC-002, SYNC-004, SYNC-006, SYNC-007, SYNC-009, SYNC-013, SYNC-014, PERF-02). Identified 1 confirmed P2 defect (SC47-001): workers::fetch_tombstone and workers::fetch_retirements bypass remote_failure() for all non-401 HTTP responses and unconditionally report WorkerStatus::Connected with a fresh last_sync timestamp, swallowing HTTP 403 account_disabled revocations (missing S4-R3 profile pause, draft holding, and wake cancellation) and falsely promoting OFFLINE profiles to CONNECTED on 403 and 5xx/429 error responses.",
+  "findings": [
+    {
+      "id": "SC47-001",
+      "title": "fetch_tombstone and fetch_retirements swallow HTTP 403 account_disabled revocations and 5xx/429 errors as WorkerStatus::Connected",
+      "category": "messaging_integrity_and_auth_enforcement",
+      "location": "src/workers.rs:2888-2915, src/workers.rs:2995-3037, src/service.rs:20653-20755",
+      "evidence": "On the server, tokens::lookup_context (src/server/auth/tokens.rs:514-516) returns Err(AuthError::AccountDisabled) whenever org_memberships.state != 'active' before checking device or grant revocation, and AuthError::status (src/server/error.rs:365-374) maps AccountDisabled to HTTP 403 Forbidden with {\"error\":{\"code\":\"account_disabled\"}}. On the client, http::refusal (src/client/http.rs:157-177) returns Ok(HttpResponse { status: 403, body }) for Postquay 403 responses and Ok(HttpResponse { status, body: Value::Null }) for proxy 408/429/500/502/503/504 responses. workers::call_with_token (src/workers.rs:3146-3148) only intercepts status == 401 and returns every other status as Ok(response). Unlike fetch_events (src/workers.rs:2950-2960) and fetch_snapshot (src/workers.rs:2978-2988), which route non-expected statuses (including 403 and 500/502/504) through Err(remote_failure(&response)), fetch_tombstone (src/workers.rs:2995-3011) and fetch_retirements (src/workers.rs:3016-3037) unconditionally return Ok(RemotePage { status: response.status, ... }) for every non-401 status. run_job (src/workers.rs:2888-2915) then wraps Ok(page) in WorkerReport { status: WorkerStatus::Connected, last_sync: Some(now_text()), ... }. In resolve_deferred, DeferredKind::Tombstone (src/service.rs:20653-20671) and DeferredKind::Retirements (src/service.rs:20704-20722) pass that WorkerStatus::Connected to apply_worker_status_guarded -> set_profile_connected (src/service.rs:21272-21319), while apply_tombstone (src/service.rs:22495-22501) and apply_retirements_page (src/service.rs:22378-22384) fall into _ => Ok(\"inconclusive\") and schedule a 30 s retry.",
+      "reproduction": "1. Sign in profile P with a cached access token in TokenCache and a channel C due for a tombstone probe or retirement feed fetch (e.g., after reconnect/unlock or a retention_revision bump, or with a stopped channel that still holds queued/uncertain outbox rows). 2. Have an org admin disable or remove P's account so the server responds to GET /v1/channels/{id}/tombstone or GET /v1/channels/{id}/retirements with HTTP 403 {\"error\":{\"code\":\"account_disabled\"}} (or have a proxy/server return HTTP 500/502/503/504). 3. Observe that fetch_tombstone/fetch_retirements returns Ok(RemotePage { status: 403 }) and run_job emits WorkerStatus::Connected with last_sync = Some(now). 4. DeferredKind::Tombstone/Retirements applies WorkerStatus::Connected: P is never transitioned to reauth_required, revocation_epoch is not bumped, queued drafts are not held under grant_revoked, wakes are not cancelled, and if P was OFFLINE, set_profile_connected flips P to CONNECTED (online), clears last_error, sets last_sync, and arms reconcile_due.",
+      "root_cause": "fetch_tombstone and fetch_retirements assumed call_with_token rejects all auth/server errors and returned Ok(RemotePage) unconditionally so the service thread could treat non-200/404 statuses as inconclusive under S7-R6/F-047. Because call_with_token only intercepts 401 and http::refusal returns Ok(HttpResponse) for Postquay 403s and proxy 5xx/429s, 403 account_disabled and 5xx/429 errors bypassed remote_failure() and were reported as WorkerStatus::Connected.",
+      "impact": "1) S4-R3 revocation enforcement gap: while an access token remains unexpired (up to its TTL), an account_disabled (403) refusal on tombstone or retirement checks fails to pause the profile (reauth_required), fails to bump revocation_epoch, fails to hold queued/uncertain drafts under grant_revoked, and fails to cancel pending host wakes/launchers. 2) False online state & reconnect churn: both 403 account_disabled and 500/502/503/504/429 responses on tombstone/retirement checks emit WorkerStatus::Connected with a fresh last_sync timestamp; when the profile is OFFLINE, set_profile_connected falsely transitions it to CONNECTED (online), clears last_error, makes profile_sendable return true for non-consented sends, and re-arms reconcile_due and purge/retirement checks on a failing or disabled backend.",
+      "recommendation": "In workers::fetch_tombstone (src/workers.rs:2995-3011) and workers::fetch_retirements (src/workers.rs:3016-3037), match response.status explicitly like fetch_events/fetch_snapshot: return Ok(RemotePage { ... }) only for statuses that prove the server processed the request for an active account (200 | 404 for fetch_tombstone; 200 | 404 for fetch_retirements), and route every other status (including 403 account_disabled and 5xx/429) through Err(remote_failure(&response)). In DeferredKind::Tombstone and DeferredKind::Retirements (src/service.rs:20653-20755), WorkerOutcome::Failed already preserves S7-R6/F-047 inconclusiveness (backing off 30 s without proving a purge or releasing replay) while ignoring WorkerStatus::Offline and enforcing WorkerStatus::ReauthRequired (including GrantRevoked -> device_revoked) and WorkerStatus::Locked through apply_worker_status_guarded.",
+      "tradeoffs": "Routing 429/5xx through remote_failure maps Postquay JSON 503/429 to WorkerFailure::Remote (which status_for maps to Connected unless explicitly mapped to Unavailable/Unchanged for probes) and proxy 5xx/429 to WorkerFailure::Unavailable (Offline, ignored by Tombstone/Retirements per S7-R6). Mapping 429 | 500..=599 directly to Err(WorkerFailure::Unavailable) in fetch_tombstone/fetch_retirements (while keeping 403 -> Err(remote_failure(&response))) avoids falsely promoting an OFFLINE profile to CONNECTED on server overload while preserving S7-R6's rule that inconclusive probes never mark a connected profile offline.",
+      "verification": "Add unit tests in src/workers.rs and src/service.rs verifying that: (1) FetchTombstone and FetchRetirements receiving HTTP 403 {\"error\":{\"code\":\"account_disabled\"}} return WorkerOutcome::Failed(WorkerFailure::GrantRevoked) with WorkerStatus::ReauthRequired { error: \"device_revoked\" }, and resolving DeferredKind::Tombstone/Retirements pauses the profile as reauth_required, bumps revocation_epoch, holds queued drafts under grant_revoked, cancels wakes, and leaves the channel probe/retirement inconclusive (replay still gated); (2) HTTP 502/503/500 responses on FetchTombstone/FetchRetirements do not promote an OFFLINE profile to CONNECTED or update last_sync, while also not marking a CONNECTED profile OFFLINE.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict thread isolation and single-writer journal discipline: network I/O stays on per-profile workers (main + downloads + uploads + histories threads), file hashing/copying/caching runs on the bounded FilePool, and all SQLite mutations execute in short transactions on the service thread.",
+    "Comprehensive S4-R1/S4-R3 outbox durability and auth-loss monotonicity: WorkerReply sign-in epoch tagging, monotonic auth-loss ranking (logged_out > revoked > reauth_required > locked), pending_logout / pending_stream_auth / pending_revoked_holds / pending_accepted / pending_uncertain recovery queues, and revocation_epoch fencing prevent silent replay and stale-worker corruption across transient SQLite failures and re-login.",
+    "Well-hardened Cycle 46 fixes verified in code: SyncRuntime::allows_relogin and profiles::upsert_signed_in_replacing unblock immediate reconnect during pending_logout/non-lock pending_stream_auth; profile_auth_stopped gates all five background session/lease/effect/heartbeat schedulers and channel_list_command; profile_logout_command settles pending_logout locally without respawning a worker; and DeferredKind::Sync suppresses wake launches via suppress_wake during unpersisted auth/logout loss.",
+    "Strong memory and wire-budget hygiene: streaming chunked uploads and Range-resumable downloads with monotonic high-water retry bounding (SC40-004/SC41-001), Zeroizing secret handling with no plaintext fallback when the OS credential store is locked, strict content-free WebSocket hint parsing, and staged snapshot::enforce_wire_budget truncation.",
+    "Clean per-thread FIFO queue ordering across direct replies, background QueueReconcile, PendingAttach, and resume_uploads, plus deterministic process-group wake supervision in src/wake.rs."
+  ],
+  "coverage": [
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5465). Verified WorkerRegistry/WorkerHandle 4-thread split (SYNC-007), TokenCache/SignIn/while_current refresh locking, open_stream/call_with_token retry logic, queue_pass/reconcile_publish S4-R1/S4-R3 handling (SYNC-002, SYNC-004, SYNC-006), read_thread/HistoryRetrieve (SYNC-013), download_attachment Range-200 single-pass fallback and empty-200 FileFailure::Io check (SC40-004 at lines 4753-4826). Identified confirmed P2 defect SC47-001 in fetch_tombstone (lines 2995-3011), fetch_retirements (lines 3016-3037), and run_job (lines 2888-2915)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3545). Verified SyncRuntime::allows_relogin (lines 647-652, LC46-001/SC46-001), pending_logout/pending_stream_auth/pending_revoked_holds/pending_accepted/pending_uncertain state, ingest_events_notifying, ingest_snapshot, apply_retirements, rehydrate_thread (SYNC-013 at lines 2911-3043), and drain_pending/follow_up_target."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all 2189 lines. Verified kept_agent/streaming_agent/completion_agent timeouts and no-redirect policy (PERF-02 at lines 60-125), DownloadSink (status, chunk) signature (SC40-004 at lines 943-982), refusal/decided_elsewhere/from_a_proxy handling, and per-route response size caps across UreqRemoteApi."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all 860 lines. Verified TungsteniteStreamClient bounded connect/handshake/poll/write timeouts, IPv6 bracket handling, 401/403 Postquay error_code vs proxy classification, CLOSE_TOKEN_EXPIRED (4001) vs CLOSE_POLICY (1008), strict content-free parse_frame, and StreamBackoff."
+    },
+    {
+      "module": "src/client/mod.rs & src/client/credential.rs",
+      "depth": "full",
+      "note": "Read all lines (mod.rs 1-489, credential.rs 1-274). Verified origin/profile/invite validation, secret zeroization, and OS credential store fail-closed semantics."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-780). Verified upsert_signed_in_replacing (lines 178-262, LC46-001/SC46-001) enforcing existing_id == profile.profile_id, ProfileRuntime::restore fail-closed locked/missing secret handling (LC-001 at lines 416-481), and profile_values."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1450). Verified bounded channel/thread/roster/binding snapshots, CoordinationCache invalidation, content-free queue/held_drafts summaries, and staged enforce_wire_budget."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-850). Verified portable_name, validate_relative_path, NFC/case-folded duplicate detection, manifest_digest/outbox_digest, evidence parsing, and cache/quarantine path helpers."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1735). Verified WakeSupervisor single-cwd serialization, sequence-ordered cancellation, process-group SIGTERM-then-SIGKILL teardown, stop_closed, coalesce/rate-limit gates, and content-free wake records."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read all sync/client/worker/upload/hydration/profile/background/shutdown production paths (lines 1-3700, 3701-10900, 11000-25500, and Cycle 46 regression tests lines 44500-45075). Verified Cycle 46 fixes directly: LC46-001/SC46-001/LC46C-001/LC46D-001 (login_preflight :9437-9442, login_complete :9528-9655, profile_logout_command :15035-15055); LC46-002/SC46-002/LC46C-002/LC46D-002 (profile_auth_stopped :21772-21783 wired into session_background_for :21807, background_lease_renewals :21895, release_leases_for :21968, background_effect_reports :22060, background_heartbeats :22146, channel_list_command :14975; implicit single-profile lookups excluding has_pending_logout in history_cancel_command :14870-14874 and job_status_command :14924-14928; queue_resubmit_command pending_logout_reason check :15149-15157); SC46-003 (suppress_wake = paused || profile_auth_stopped in DeferredKind::Sync :20776 passed to apply_events_page/apply_snapshot_page). Also verified earlier pending-review fixes: LC-003/SYNC-001 (PendingUpload auth/pause checks :5142-5162), LC-004/SYNC-008 (PendingChecksums), LC-005/SYNC-005 (keep_for_a_late_result + settle_unanswered), LC-006/SYNC-010 (start_hydration :6902-6999 + settle_hydration), LC-010 (resume_uploads), LC-012 (daemon_loop shutdown :1421-1507), SYNC-009 (start_streams :22995-23015), SYNC-014 (DeferredKind::Tombstone/Retirements :20653-20755). Confirmed SC47-001 impact in DeferredKind::Tombstone (:20653-20703), DeferredKind::Retirements (:20704-20755), set_profile_connected (:21272-21319), apply_retirements_page (:22378-22384), and apply_tombstone (:22495-22501)."
+    },
+    {
+      "module": "src/messages.rs, src/sync_quarantine.rs, src/spool.rs, src/file_io.rs, src/journal.rs, src/schema_013.sql, src/server/auth/tokens.rs, src/server/error.rs, src/server/coordination.rs, src/server/transitions.rs",
+      "depth": "partial",
+      "note": "Cross-checked callees and server wire contracts directly to trace end-to-end paths (outbox/held_drafts/sync_quarantine reconciliation, waits_behind FIFO ordering, spool reservation/release, FilePool cache I/O, schema 13 remote_seq backfill, server coordination MAX_VIEW_BYTES=60KiB, transition response bounds, and server AccountDisabled HTTP 403 contract confirming SC47-001)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static code audit and end-to-end path tracing across snapshot /tmp/pq-audit/neon (commit 2b631f1).",
+    "Direct source verification of all Cycle 46 and earlier pending-review findings in the sync-client area from /tmp/pq-audit/neon/review-context/findings.md."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, tests, runtime fault injection, or network calls were executed.",
+    "Did not audit unrelated modules outside the sync-client execution paths (e.g., web frontend, TUI rendering, installer/self-update scripts, legacy share adapter internals)."
+  ],
+  "release_blockers": []
+}

@@ -607,13 +607,20 @@ pub fn profile_values(
     let rows = list(connection)?;
     let mut values = Vec::new();
     for row in rows {
-        if !all && row.desired_state != SIGNED_IN {
+        let entry = runtime.by_id(&row.profile_id);
+        let (desired_state, observed_state) = match entry {
+            Some(entry) if entry.status == LOGGED_OUT => (SIGNED_OUT, LOGGED_OUT),
+            Some(entry) if row.desired_state == SIGNED_IN => {
+                (row.desired_state.as_str(), entry.status.as_str())
+            }
+            _ => (row.desired_state.as_str(), row.observed_state.as_str()),
+        };
+        if !all && desired_state != SIGNED_IN {
             continue;
         }
-        let entry = runtime.by_id(&row.profile_id);
         let connection_label = match entry {
-            Some(entry) if row.desired_state == SIGNED_IN => entry.connection(),
-            _ => connection_label(&row.observed_state),
+            Some(entry) if desired_state == SIGNED_IN => entry.connection(),
+            _ => connection_label(observed_state),
         };
         let last_sync = entry.and_then(|entry| entry.last_sync.clone());
         let last_error = entry
@@ -646,8 +653,8 @@ pub fn profile_values(
             "subject": subject,
             "account_id": account_id,
             "device_id": device_id,
-            "desired_state": row.desired_state,
-            "observed_state": row.observed_state,
+            "desired_state": desired_state,
+            "observed_state": observed_state,
             "connection": connection_label,
             "last_sync": last_sync,
             "last_error": last_error,
@@ -1172,5 +1179,67 @@ mod tests {
         assert_eq!(connection_label(REAUTH_REQUIRED), "reauth_required");
         assert_eq!(connection_label(LOCKED), "reauth_required");
         assert_eq!(connection_label("signed_out"), "offline");
+    }
+
+    #[test]
+    fn cycle47_profile_values_overlays_runtime_logout_and_auth_loss() {
+        let mut journal = journal();
+        let connection = journal.connection_mut();
+        let row = upsert_signed_in(connection, &profile("acme")).expect("profile");
+        // SQLite still says signed_in/connected (transient SQLite write failure).
+        set_observed(
+            connection,
+            &row.profile_id,
+            SIGNED_IN,
+            CONNECTED,
+            None,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        )
+        .expect("connected");
+
+        // 1. Runtime LOGGED_OUT (pending_logout) must omit from default list
+        //    and emit signed_out/logged_out in `--all`.
+        let mut runtime = ProfileRuntime::empty();
+        runtime.insert(RuntimeProfile {
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            organisation_id: row.organisation_id.clone(),
+            organisation_name: row.organisation_name.clone(),
+            subject: row.subject.clone(),
+            account_id: row.account_id.clone(),
+            device_id: row.device_id.clone(),
+            credential_ref: row.credential_ref.clone(),
+            status: LOGGED_OUT.to_owned(),
+            last_sync: None,
+            last_error: Some("profile_logged_out".to_owned()),
+        });
+        assert!(
+            profile_values(connection, &runtime, false)
+                .unwrap()
+                .is_empty(),
+            "pending_logout profile must be omitted when all=false"
+        );
+        let all_vals = profile_values(connection, &runtime, true).unwrap();
+        assert_eq!(all_vals.len(), 1);
+        assert_eq!(all_vals[0]["desired_state"], SIGNED_OUT);
+        assert_eq!(all_vals[0]["observed_state"], LOGGED_OUT);
+        assert_eq!(all_vals[0]["connection"], "offline");
+
+        // 2. Runtime REAUTH_REQUIRED (pending_stream_auth) must emit
+        //    observed_state='reauth_required' matching connection='reauth_required'.
+        runtime.by_id_mut(&row.profile_id).unwrap().status = REAUTH_REQUIRED.to_owned();
+        runtime.by_id_mut(&row.profile_id).unwrap().last_error = Some("device_revoked".to_owned());
+        let reauth_vals = profile_values(connection, &runtime, false).unwrap();
+        assert_eq!(reauth_vals.len(), 1);
+        assert_eq!(reauth_vals[0]["desired_state"], SIGNED_IN);
+        assert_eq!(reauth_vals[0]["observed_state"], REAUTH_REQUIRED);
+        assert_eq!(reauth_vals[0]["connection"], "reauth_required");
+
+        // 3. Runtime LOCKED must emit observed_state='locked'.
+        runtime.by_id_mut(&row.profile_id).unwrap().status = LOCKED.to_owned();
+        let locked_vals = profile_values(connection, &runtime, false).unwrap();
+        assert_eq!(locked_vals[0]["observed_state"], LOCKED);
+        assert_eq!(locked_vals[0]["connection"], "reauth_required");
     }
 }

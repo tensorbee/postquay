@@ -28,7 +28,7 @@ Required:
 Optional:
   --restore-host     SSH target of a replacement host already restored by the
                      backup drill (F-032); verifies it is live and ready.
-  --expected-schema  Expected server schema version (default 24).
+  --expected-schema  Expected server schema version (default 25).
 
 The script needs curl, openssl and ssh on the workstation and BatchMode SSH
 access to the host. It never reads or prints a token, invitation code or key.
@@ -49,7 +49,7 @@ need_arg() {
 DOMAIN=""
 HOST=""
 RESTORE_HOST=""
-EXPECTED_SCHEMA="24"
+EXPECTED_SCHEMA="25"
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in

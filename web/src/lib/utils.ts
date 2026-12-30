@@ -38,8 +38,8 @@ export function clock(value: string): string {
 }
 
 /** Strip Unicode bidi controls that can spoof filenames or device labels. */
-export function stripBidi(text: string): string {
-  return text.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+export function stripBidi(text: string | null | undefined): string {
+  return (text ?? '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
 /** Characters that change the direction of text can hide the real ending of a file name. */

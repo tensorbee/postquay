@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import type { Me } from '@/lib/api'
 import { useTitle } from '@/lib/router'
-import { cn } from '@/lib/utils'
+import { cn, stripBidi } from '@/lib/utils'
 import { Link } from './link'
 import { Logo } from './logo'
 
@@ -74,7 +74,7 @@ export function Frame({
       <header className="on-ink flex shrink-0 flex-col gap-4 bg-ink p-4 text-white md:w-56 md:gap-8 md:p-6">
         <Link href="/" className="flex items-center gap-3">
           <Logo className="w-8 shrink-0" />
-          <span className="leading-tight font-bold">{me.organisation}</span>
+          <span className="leading-tight font-bold">{stripBidi(me.organisation)}</span>
         </Link>
         <nav aria-label="Main" className="-mx-2 flex gap-1 overflow-x-auto md:flex-col">
           {places.map((place) => {
@@ -94,7 +94,9 @@ export function Frame({
             )
           })}
         </nav>
-        <p className="hidden text-sm text-line md:mt-auto md:block">Signed in as {me.name}</p>
+        <p className="hidden text-sm text-line md:mt-auto md:block">
+          Signed in as {stripBidi(me.name)}
+        </p>
       </header>
       <div className="flex min-w-0 flex-1 flex-col md:overflow-hidden">
         {banner}

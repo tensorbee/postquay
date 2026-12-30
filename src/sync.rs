@@ -302,13 +302,21 @@ pub struct PendingRevokedHold {
     pub archived: bool,
 }
 
-/// An explicit logout whose keychain secret was already deleted but whose
-/// local SQLite `set_observed_and_pause_channels` failed transiently
-/// (LC45D-002). Retried on every daemon tick and at shutdown.
+/// An explicit logout whose server revocation already succeeded but whose
+/// local draft-holding, keychain-deletion, or SQLite state-update steps could
+/// not all finish transiently (LC45D-002 / LC47D-002). Retried on daemon ticks
+/// (drafts + SQLite), explicit `profile logout` retries (including keychain
+/// deletion), and shutdown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingLogout {
     pub name: String,
     pub preserved_error: String,
+    pub logout_reason: &'static str,
+    pub credential_ref: Option<String>,
+    /// True once `messages::hold_profile_drafts_with_reason` succeeded.
+    pub drafts_held: bool,
+    /// True once the OS credential store entry was deleted (or absent).
+    pub secret_deleted: bool,
 }
 
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`

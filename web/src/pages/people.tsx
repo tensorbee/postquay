@@ -7,6 +7,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
 import { Menu, MenuItem } from '@/components/ui/menu'
 import { api, ApiError, useAction, useData, type Me } from '@/lib/api'
+import { stripBidi } from '@/lib/utils'
 
 interface Person {
   account_id: string
@@ -63,11 +64,11 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       await people.reload()
     }, what)
   const change = (person: Person, body: object) =>
-    act(`Change ${person.name}`, () =>
+    act(`Change ${stripBidi(person.name)}`, () =>
       recently(() => api('PATCH', `/people/${person.account_id}`, body)),
     )
   const link = (person: Person, purpose: 'person' | 'passkey') =>
-    act(`Make a link for ${person.name}`, async () => {
+    act(`Make a link for ${stripBidi(person.name)}`, async () => {
       const made = await recently(async () => {
         try {
           return await api<{ link: string }>('POST', `/people/${person.account_id}/link`, {
@@ -75,14 +76,16 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
           })
         } catch (cause) {
           if (cause instanceof ApiError && cause.code === 'account_disabled') {
-            throw new Error(`${person.name} is turned off. Turn them on before making a link.`)
+            throw new Error(
+              `${stripBidi(person.name)} is turned off. Turn them on before making a link.`,
+            )
           }
           throw cause
         }
       })
       setOpen({
         kind: 'link',
-        title: `Send this link to ${person.name}`,
+        title: `Send this link to ${stripBidi(person.name)}`,
         description:
           purpose === 'passkey'
             ? 'They choose a new password or passkey, and the old ones stop working. It works once and lasts 1 day.'
@@ -92,14 +95,14 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
     })
   // The answer may come late, when the form is about somebody else.
   const add = (person: NewPerson, returning?: 'restore' | 'new') =>
-    act(`Add ${person.name}`, async () => {
+    act(`Add ${stripBidi(person.name)}`, async () => {
       try {
         const made = await recently(() =>
           api<{ link: string }>('POST', '/people', { ...person, returning }),
         )
         setOpen({
           kind: 'link',
-          title: `Send this link to ${person.name}`,
+          title: `Send this link to ${stripBidi(person.name)}`,
           description: 'It works once and lasts 7 days.',
           link: made.link,
         })
@@ -129,14 +132,16 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       <Problem>{late ?? (open ? people.error : (error ?? people.error))}</Problem>
       {people.data ? (
         <Rows>
-          {people.data.people.map((person) => (
-            <Row
-              key={person.account_id}
-              title={person.name}
-              detail={detail(person)}
-              action={
-                manage ? (
-                  <Menu label={`Change ${person.name}`}>
+          {people.data.people.map((person) => {
+            const label = stripBidi(person.name)
+            return (
+              <Row
+                key={person.account_id}
+                title={label}
+                detail={detail(person)}
+                action={
+                  manage ? (
+                    <Menu label={`Change ${label}`}>
                     {person.state === 'active' &&
                     (person.workload || !(person.has_computer || person.can_sign_in)) ? (
                       <MenuItem onSelect={() => link(person, 'person')}>
@@ -179,7 +184,8 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
                 ) : null
               }
             />
-          ))}
+            )
+          })}
         </Rows>
       ) : null}
 
@@ -235,7 +241,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       <Dialog
         open={open?.kind === 'returning'}
         onClose={() => show()}
-        title={`Is this the same ${open?.kind === 'returning' ? open.person.name : ''}?`}
+        title={`Is this the same ${open?.kind === 'returning' ? stripBidi(open.person.name) : ''}?`}
         description="Someone with that name was removed from here. Bringing them back also gives back their history and their private channels."
       >
         <Problem>{error}</Problem>
@@ -269,7 +275,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
             onClick={() => {
               if (open?.kind !== 'step-down') return
               const { person } = open
-              act(`Change ${person.name}`, async () => {
+              act(`Change ${stripBidi(person.name)}`, async () => {
                 await api('PATCH', `/people/${person.account_id}`, {
                   role: 'member',
                 })
@@ -289,7 +295,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
       <Dialog
         open={open?.kind === 'remove'}
         onClose={() => show()}
-        title={open?.kind === 'remove' ? `Remove ${open.person.name}?` : ''}
+        title={open?.kind === 'remove' ? `Remove ${stripBidi(open.person.name)}?` : ''}
         description="Their computers, keys, password and passkeys stop working now. Their messages stay."
       >
         <Problem>{error}</Problem>
@@ -299,7 +305,7 @@ export function People({ me, onChanged }: { me: Me; onChanged: () => Promise<voi
             onClick={() => {
               if (open?.kind !== 'remove') return
               const { person } = open
-              act(`Remove ${person.name}`, async () => {
+              act(`Remove ${stripBidi(person.name)}`, async () => {
                 await api('DELETE', `/people/${person.account_id}`)
                 // Another dialog may have been opened since.
                 setOpen((now) => (now === open ? undefined : now))

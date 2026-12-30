@@ -2989,9 +2989,11 @@ fn fetch_snapshot(
     }
 }
 
-/// Probe one channel's purge tombstone. Every status is returned to the service
-/// so only a 200 tombstone proves a purge; 404, 401, 403, 5xx, a timeout and a
-/// transport failure never do (S7-R6).
+/// Probe one channel's purge tombstone. Only 200 (tombstone) and 404 (not
+/// purged / non-member) count as conclusive responses; 429/5xx map to
+/// `Unavailable` (leaving online/offline state unchanged per S7-R6), and 403
+/// revocations route through `remote_failure` so S4-R3 revocation enforcement
+/// still runs (SC47-001).
 fn fetch_tombstone(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -3002,16 +3004,21 @@ fn fetch_tombstone(
     let response = call_with_token(cache, identity, store, remote, |token| {
         remote.fetch_tombstone(&identity.origin, token, channel_id)
     })?;
-    Ok(RemotePage {
-        status: response.status,
-        body: response.body.to_string(),
-        retry_after: response.retry_after,
-    })
+    match response.status {
+        200 | 404 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+            retry_after: response.retry_after,
+        }),
+        429 | 500..=599 => Err(WorkerFailure::Unavailable),
+        _ => Err(remote_failure(&response)),
+    }
 }
 
-/// Read one retirement feed page (F-047). Every status is returned to the
-/// service so only a 200 page advances the applied cursor; a uniform 404 holds
-/// replay without cleanup and an inconclusive answer is retried.
+/// Read one retirement feed page (F-047). Only 200 and 404 are returned as
+/// conclusive pages; 429/5xx map to `Unavailable` and 403 revocations route
+/// through `remote_failure` so S4-R3 revocation enforcement still runs
+/// (SC47-001).
 fn fetch_retirements(
     cache: &mut TokenCache,
     identity: &WorkerIdentity,
@@ -3030,11 +3037,15 @@ fn fetch_retirements(
             after_message_id,
         )
     })?;
-    Ok(RemotePage {
-        status: response.status,
-        body: response.body.to_string(),
-        retry_after: response.retry_after,
-    })
+    match response.status {
+        200 | 404 => Ok(RemotePage {
+            status: response.status,
+            body: response.body.to_string(),
+            retry_after: response.retry_after,
+        }),
+        429 | 500..=599 => Err(WorkerFailure::Unavailable),
+        _ => Err(remote_failure(&response)),
+    }
 }
 
 fn now_text() -> String {
@@ -5461,7 +5472,7 @@ fn queue_reconcile(
 /// Revoke the sign-in this worker was started for. No other thread may exchange
 /// its secret meanwhile, and a stopped worker must not touch a newer one.
 fn logout(
-    cache: &TokenCache,
+    cache: &mut TokenCache,
     identity: &WorkerIdentity,
     store: &dyn CredentialStore,
     auth_http: &dyn AuthHttp,
@@ -5469,12 +5480,12 @@ fn logout(
     let Some(reference) = identity.credential_ref.as_deref() else {
         return Ok(());
     };
-    let _exchange = cache
+    let mut shared = cache
         .shared
         .token
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    match cache.shared.while_current(|| store.load(reference))? {
+    let result = match cache.shared.while_current(|| store.load(reference))? {
         Ok(secret) => match auth_http.logout(&identity.origin, secret.as_str()) {
             Ok(()) | Err(ClientError::InvalidToken) => Ok(()),
             Err(ClientError::ServiceUnavailable) => Err(WorkerFailure::Unavailable),
@@ -5482,7 +5493,13 @@ fn logout(
         },
         Err(CredentialError::NotFound) => Ok(()),
         Err(_) => Err(WorkerFailure::Locked),
+    };
+    if result.is_ok() {
+        *shared = None;
+        drop(shared);
+        cache.forget();
     }
+    result
 }
 
 fn failure_code(failure: &WorkerFailure) -> String {
@@ -8217,15 +8234,130 @@ mod tests {
         let store = crate::client::credential::MemoryStore::new();
         store.store("postquay/profile", "pqr_NEWER").expect("store");
         let auth = Revokes(AtomicUsize::new(0));
-        let (cache, _) = cached_state();
-        assert_eq!(logout(&cache, &identity(), &store, &auth), Ok(()));
+        let (mut cache, _) = cached_state();
+        assert_eq!(logout(&mut cache, &identity(), &store, &auth), Ok(()));
         assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.access_token.is_none() && cache.shared.token.lock().unwrap().is_none(),
+            "logout must forget cached access tokens once server revocation succeeds"
+        );
         cache.shared.end();
         assert_eq!(
-            logout(&cache, &identity(), &store, &auth),
+            logout(&mut cache, &identity(), &store, &auth),
             Err(WorkerFailure::Unavailable)
         );
         assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cycle47_tombstone_and_retirements_enforce_403_revocation_and_5xx_unavailable() {
+        struct ProbeRemote(u16, &'static str);
+        impl RemoteApi for ProbeRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                Err(ClientError::ServiceUnavailable)
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unreachable!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unreachable!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unreachable!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unreachable!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unreachable!()
+            }
+            fn fetch_tombstone(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(refused_response(self.0, self.1))
+            }
+            fn fetch_retirements(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: i64,
+                _: Option<&str>,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(refused_response(self.0, self.1))
+            }
+        }
+
+        let store = crate::client::credential::MemoryStore::new();
+        let (mut cache, _) = cached_state();
+        cache.access_token = Some(Zeroizing::new("pqa_cached".to_owned()));
+
+        // HTTP 403 account_disabled must map to GrantRevoked -> ReauthRequired, never Connected.
+        let disabled = ProbeRemote(403, "account_disabled");
+        let tomb_err =
+            fetch_tombstone(&mut cache, &identity(), &store, &disabled, "ch-1").unwrap_err();
+        assert_eq!(tomb_err, WorkerFailure::GrantRevoked);
+        assert!(matches!(
+            WorkerReport::failed(tomb_err).status,
+            WorkerStatus::ReauthRequired { .. }
+        ));
+        let ret_err =
+            fetch_retirements(&mut cache, &identity(), &store, &disabled, "ch-1", 0, None)
+                .unwrap_err();
+        assert_eq!(ret_err, WorkerFailure::GrantRevoked);
+        assert!(matches!(
+            WorkerReport::failed(ret_err).status,
+            WorkerStatus::ReauthRequired { .. }
+        ));
+
+        // HTTP 502/503/429 must map to Unavailable -> Offline (never promoting OFFLINE to Connected).
+        for status in [429, 500, 502, 503] {
+            let overloaded = ProbeRemote(status, "rate_limited");
+            assert_eq!(
+                fetch_tombstone(&mut cache, &identity(), &store, &overloaded, "ch-1").unwrap_err(),
+                WorkerFailure::Unavailable,
+                "tombstone status {status}"
+            );
+            assert_eq!(
+                fetch_retirements(
+                    &mut cache,
+                    &identity(),
+                    &store,
+                    &overloaded,
+                    "ch-1",
+                    0,
+                    None
+                )
+                .unwrap_err(),
+                WorkerFailure::Unavailable,
+                "retirements status {status}"
+            );
+        }
     }
 
     #[test]

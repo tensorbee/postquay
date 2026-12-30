@@ -277,7 +277,10 @@ fn has_credentials(
                            WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
                  OR EXISTS(SELECT 1 FROM web_sessions
                            WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
-                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)",
+                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)
+                 OR EXISTS(SELECT 1 FROM agent_sessions
+                           WHERE org_id = ?2 AND device_id = ?1
+                             AND ended_at IS NULL AND revoked_at IS NULL)",
             params![device_id, org_id],
             |row| row.get(0),
         )
@@ -869,6 +872,10 @@ fn revoke_device_credentials(
             params![device_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
+    // Ending device credentials (refresh reuse, logout, or invite reconnect)
+    // must also end open agent sessions, coordinator leases, and work claims
+    // in the same IMMEDIATE transaction (4SS47-001).
+    crate::server::tenancy::end_device_sessions(transaction, org_id, device_id, now_text)?;
     Ok(())
 }
 
@@ -1609,6 +1616,333 @@ mod tests {
             plan.contains("access_by_device (device_id=? AND org_id=?)")
                 && !plan.contains("SCAN access_tokens"),
             "REVOKE_REPEAT_ACCESS_TOKENS_SQL must probe access_by_device, got:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn cycle47_reuse_logout_reconnect_and_revoke_end_sessions_leases_and_claims() {
+        let mut connection = migrated_connection();
+        seed(&connection);
+        let now_text = "2026-01-01T00:00:00Z";
+        let expires_text = "2026-01-01T00:05:00Z";
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+        let event_id = Uuid::new_v4().to_string();
+
+        let issued = connect(&mut connection, 1_767_225_600, None).expect("exchange");
+        let org_id = issued.organisation_id.clone().unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels (channel_id, org_id, name, state, head_seq, created_at)
+                 VALUES (?1, ?2, 'ops', 'open', 0, ?3)",
+                params![&channel_id, &org_id, now_text],
+            )
+            .expect("channel");
+        connection
+            .execute(
+                "INSERT INTO channel_agents (agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &issued.account_id, now_text],
+            )
+            .expect("agent");
+        connection
+            .execute(
+                "INSERT INTO events (event_id, channel_id, seq, kind, created_at, payload)
+                 VALUES (?1, ?2, 1, 'message_published', ?3, '{}')",
+                params![&event_id, &channel_id, now_text],
+            )
+            .expect("event");
+        connection
+            .execute(
+                "UPDATE channels SET head_seq = 1 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .expect("head_seq");
+        connection
+            .execute(
+                "INSERT INTO messages
+                 (channel_id, message_id, thread_id, parent_id, sender_agent_id,
+                  recipient_agent_id, kind, requires_response, subject, body, created_at)
+                 VALUES (?1, ?2, ?2, NULL, ?3, ?3, 'question', 1, 'subj', 'hi', ?4)",
+                params![&channel_id, &msg_id, &agent_id, now_text],
+            )
+            .expect("msg");
+
+        let seed_open = |conn: &Connection, device_id: &str| -> (String, String, String, String) {
+            let sid = Uuid::new_v4().to_string();
+            let lid = Uuid::new_v4().to_string();
+            let cid = Uuid::new_v4().to_string();
+            let eid = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO agent_sessions
+                 (session_id, org_id, channel_id, account_id, agent_id, device_id,
+                  hostname_label, tool_label, started_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'dev-host', 'cli', ?7, ?7)",
+                params![
+                    &sid,
+                    &org_id,
+                    &channel_id,
+                    &issued.account_id,
+                    &agent_id,
+                    device_id,
+                    now_text
+                ],
+            )
+            .expect("session");
+            conn.execute(
+                "INSERT INTO coordinator_leases
+                 (channel_id, lease_id, holder_agent_id, session_id, device_id,
+                  fencing, granted_at, expires_at, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, 'active')",
+                params![
+                    &channel_id,
+                    &lid,
+                    &agent_id,
+                    &sid,
+                    device_id,
+                    now_text,
+                    expires_text
+                ],
+            )
+            .expect("lease");
+            conn.execute(
+                "INSERT INTO claims
+                 (channel_id, message_id, lease_id, holder_agent_id, session_id, device_id,
+                  fencing, state, granted_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'active', ?7, ?8)",
+                params![
+                    &channel_id,
+                    &msg_id,
+                    &cid,
+                    &agent_id,
+                    &sid,
+                    device_id,
+                    now_text,
+                    expires_text
+                ],
+            )
+            .expect("claim");
+            conn.execute(
+                "INSERT INTO claim_effects
+                 (channel_id, effect_id, message_id, lease_id, fencing, holder_agent_id,
+                  effect_ref, phase, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, 'ext-1', 'started', ?6, ?6)",
+                params![&channel_id, &eid, &msg_id, &cid, &agent_id, now_text],
+            )
+            .expect("effect");
+            (sid, lid, cid, eid)
+        };
+        let assert_all_ended =
+            |conn: &Connection, sid: &str, lid: &str, cid: &str, eid: &str, label: &str| {
+                let revoked: Option<String> = conn
+                    .query_row(
+                        "SELECT revoked_at FROM agent_sessions WHERE session_id = ?1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(revoked.is_some(), "{label}: agent_session must be revoked");
+                let lease_state: String = conn
+                    .query_row(
+                        "SELECT state FROM coordinator_leases WHERE lease_id = ?1",
+                        params![lid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_ne!(lease_state, "active", "{label}: coordinator_lease must end");
+                let claim_state: String = conn
+                    .query_row(
+                        "SELECT state FROM claims WHERE lease_id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_ne!(claim_state, "active", "{label}: claim must end");
+                let effect_phase: String = conn
+                    .query_row(
+                        "SELECT phase FROM claim_effects WHERE effect_id = ?1",
+                        params![eid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    effect_phase, "uncertain",
+                    "{label}: started effect must become uncertain"
+                );
+            };
+
+        // 1. Refresh-token reuse revokes open session, lease, claim, and promotes effect.
+        let at_sec = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let access_ttl = Duration::from_secs(900);
+        let refresh_ttl = Duration::from_secs(86_400);
+        let rotated = refresh(
+            &mut connection,
+            &issued.refresh_secret,
+            at_sec(1_767_225_610),
+            access_ttl,
+            refresh_ttl,
+        )
+        .expect("rotate");
+        // Mark the replacement credential arrived so replay is treated as reuse, not lost-response repeat.
+        let _ = lookup_context(
+            &connection,
+            &hash_secret(&rotated.access_token),
+            at_sec(1_767_225_615),
+        )
+        .expect("lookup");
+        let (sid, lid, cid, eid) = seed_open(&connection, &issued.device_id);
+        let reuse = refresh(
+            &mut connection,
+            &issued.refresh_secret,
+            at_sec(1_767_225_620),
+            access_ttl,
+            refresh_ttl,
+        );
+        assert_eq!(reuse.err(), Some(AuthError::RefreshReuse));
+        assert_all_ended(&connection, &sid, &lid, &cid, &eid, "refresh_reuse");
+
+        // 2. revoke_device_transaction even on an already-revoked grant ends lingering sessions.
+        let (sid2, lid2, cid2, eid2) = seed_open(&connection, &issued.device_id);
+        {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            crate::server::tenancy::revoke_device_transaction(
+                &tx,
+                &org_id,
+                &issued.device_id,
+                Some(&issued.account_id),
+                "2026-01-01T00:01:00Z",
+            )
+            .expect("idempotent revoke");
+            tx.commit().unwrap();
+        }
+        assert_all_ended(
+            &connection,
+            &sid2,
+            &lid2,
+            &cid2,
+            &eid2,
+            "already_revoked_device",
+        );
+
+        // 3. logout ends open session/lease/claim, and settled_logout does not
+        //    short-circuit while an open agent session remains.
+        let reconnected = connect(
+            &mut connection,
+            1_767_225_700,
+            Some(issued.device_id.clone()),
+        )
+        .expect("reconnect");
+        let (sid3, lid3, cid3, eid3) = seed_open(&connection, &reconnected.device_id);
+        // Simulate credentials already revoked while an open agent session remains.
+        connection
+            .execute(
+                "UPDATE refresh_credentials SET revoked_at = ?1 WHERE device_id = ?2",
+                params!["2026-01-01T00:02:00Z", &reconnected.device_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE access_tokens SET revoked_at = ?1 WHERE device_id = ?2",
+                params!["2026-01-01T00:02:00Z", &reconnected.device_id],
+            )
+            .unwrap();
+        assert!(
+            settled_logout(
+                &connection,
+                &reconnected.refresh_secret,
+                at_sec(1_767_225_710)
+            )
+            .expect("settled_logout")
+            .is_none(),
+            "settled_logout must not short-circuit while an open agent session remains"
+        );
+        logout(
+            &mut connection,
+            &reconnected.refresh_secret,
+            at_sec(1_767_225_710),
+        )
+        .expect("logout");
+        assert_all_ended(&connection, &sid3, &lid3, &cid3, &eid3, "logout");
+
+        // 4. forget_device_credentials (invite reconnect) ends open session/lease/claim.
+        let (sid4, lid4, cid4, eid4) = seed_open(&connection, &reconnected.device_id);
+        {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            forget_device_credentials(&tx, &reconnected.device_id, &org_id, "2026-01-01T00:03:00Z")
+                .expect("forget");
+            tx.commit().unwrap();
+        }
+        assert_all_ended(
+            &connection,
+            &sid4,
+            &lid4,
+            &cid4,
+            &eid4,
+            "forget_device_credentials",
+        );
+    }
+
+    #[test]
+    fn cycle47_device_org_grants_and_has_credentials_plans() {
+        let connection = migrated_connection();
+        let plan_for = |sql: &str, params_vec: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(
+                rusqlite::params_from_iter(params_vec.iter().copied()),
+                |row| row.get::<_, String>(3),
+            )
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let hash = [0u8; 32];
+        let hash_slice = hash.as_slice();
+        let lookup_plan = plan_for(
+            "SELECT t.account_id, g.state
+             FROM access_tokens t
+             JOIN devices d ON d.device_id = t.device_id
+             JOIN organisations o ON o.org_id = t.org_id
+             LEFT JOIN org_memberships m ON m.org_id = t.org_id AND m.account_id = t.account_id
+             LEFT JOIN device_org_grants g ON g.device_id = t.device_id AND g.org_id = t.org_id
+             WHERE t.token_hash = ?1",
+            &[&hash_slice],
+        );
+        assert!(
+            lookup_plan.contains("device_org_grants_by_device")
+                && !lookup_plan.contains("device_org_grants_by_org"),
+            "lookup_context must probe device_org_grants_by_device:\n{lookup_plan}"
+        );
+
+        let dev = "dev-1";
+        let org = "org-1";
+        let creds_plan = plan_for(
+            "SELECT EXISTS(SELECT 1 FROM refresh_credentials
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM access_tokens
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_sessions
+                           WHERE device_id = ?1 AND org_id = ?2 AND revoked_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM web_links WHERE device_id = ?1 AND org_id = ?2)
+                 OR EXISTS(SELECT 1 FROM agent_sessions
+                           WHERE org_id = ?2 AND device_id = ?1
+                             AND ended_at IS NULL AND revoked_at IS NULL)",
+            &[&dev, &org],
+        );
+        assert!(
+            creds_plan.contains("web_links_by_device")
+                && creds_plan.contains("agent_sessions_open_by_device")
+                && !creds_plan.contains("SCAN web_links")
+                && !creds_plan.contains("SCAN agent_sessions"),
+            "has_credentials must use schema 25 indexes:\n{creds_plan}"
         );
     }
 }

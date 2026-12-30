@@ -65,7 +65,7 @@ export function Computers({ me }: { me: Me }) {
               <Row
                 key={computer.device_id}
                 title={label}
-                detail={`${computer.mine ? 'Yours' : computer.person}, last used ${ago(computer.last_seen_at)}`}
+                detail={`${computer.mine ? 'Yours' : stripBidi(computer.person)}, last used ${ago(computer.last_seen_at)}`}
                 action={
                   me.can_change ? (
                     <Button
@@ -120,7 +120,7 @@ export function Computers({ me }: { me: Me }) {
         }}
         title={
           leaving && isBrowser(leaving)
-            ? `Sign ${leaving.mine ? 'out' : `${leaving.person} out`} of every browser?`
+            ? `Sign ${leaving.mine ? 'out' : `${stripBidi(leaving.person)} out`} of every browser?`
             : `Disconnect ${leaving ? stripBidi(leaving.name) : ''}?`
         }
         description={
@@ -215,34 +215,37 @@ function Keys({ me }: { me: Me }) {
       <Problem>{late ?? (adding || ending ? undefined : (error ?? keys.error))}</Problem>
       {keys.data?.keys.length ? (
         <Rows>
-          {keys.data.keys.map((key) => (
-            <Row
-              key={key.key_id}
-              title={key.label}
-              detail={`${key.person}, ${key.last_used_at ? `last used ${ago(key.last_used_at)}` : 'never used'}, expires ${day(key.expires_at)}`}
-              action={
-                me.can_change ? (
-                  <Button
-                    variant="outline"
-                    size="small"
-                    disabled={busy}
-                    aria-label={`Turn off ${key.label}`}
-                    onClick={() => {
-                      clear()
-                      setEnding(key)
-                    }}
-                  >
-                    Turn off
-                  </Button>
-                ) : null
-              }
-            />
-          ))}
+          {keys.data.keys.map((key) => {
+            const label = stripBidi(key.label)
+            return (
+              <Row
+                key={key.key_id}
+                title={label}
+                detail={`${stripBidi(key.person)}, ${key.last_used_at ? `last used ${ago(key.last_used_at)}` : 'never used'}, expires ${day(key.expires_at)}`}
+                action={
+                  me.can_change ? (
+                    <Button
+                      variant="outline"
+                      size="small"
+                      disabled={busy}
+                      aria-label={`Turn off ${label}`}
+                      onClick={() => {
+                        clear()
+                        setEnding(key)
+                      }}
+                    >
+                      Turn off
+                    </Button>
+                  ) : null
+                }
+              />
+            )
+          })}
         </Rows>
       ) : null}
       <Confirm
         open={ending !== undefined}
-        title={`Turn off ${ending?.label ?? ''}?`}
+        title={`Turn off ${ending ? stripBidi(ending.label) : ''}?`}
         description="Scripts that use this key stop working now. It cannot be turned on again."
         action="Turn off"
         busy={busy}
@@ -257,7 +260,7 @@ function Keys({ me }: { me: Me }) {
             await api('DELETE', `/keys/${ending.key_id}`)
             setEnding((now) => (now === ending ? undefined : now))
             await keys.reload()
-          }, `Turn off ${ending.label}`)
+          }, `Turn off ${stripBidi(ending.label)}`)
         }}
       />
       <Dialog

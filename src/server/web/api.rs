@@ -783,41 +783,40 @@ async fn activity(
     Ok(json_reply(json!({ "activity": entries })))
 }
 
+const LIST_PEOPLE_SQL: &str =
+    "SELECT a.account_id, a.subject, COALESCE(a.username, a.subject), m.role, m.state,
+            EXISTS(SELECT 1 FROM devices d CROSS JOIN device_org_grants g
+                       ON g.device_id = d.device_id
+                   WHERE d.account_id = m.account_id
+                     AND g.org_id = m.org_id AND g.account_id = m.account_id
+                     AND g.state = 'active' AND COALESCE(d.platform, '') <> 'web'),
+            EXISTS(SELECT 1 FROM passkeys p
+                   WHERE p.account_id = m.account_id AND p.org_id = m.org_id)
+            OR EXISTS(SELECT 1 FROM passwords w
+                   WHERE w.account_id = m.account_id AND w.org_id = m.org_id),
+            m.kind
+     FROM org_memberships m JOIN accounts a ON a.account_id = m.account_id
+     WHERE m.org_id = ?1 AND m.state <> 'removed'
+     ORDER BY COALESCE(a.username, a.subject) COLLATE NOCASE";
+
 async fn list_people(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
 ) -> Reply {
     let people = runtime(&state)?
         .read(move |connection| {
-            rows(
-                connection,
-                "SELECT a.account_id, a.subject, COALESCE(a.username, a.subject), m.role, m.state,
-                        EXISTS(SELECT 1 FROM device_org_grants g JOIN devices d
-                                   ON d.device_id = g.device_id
-                               WHERE g.org_id = m.org_id AND g.account_id = m.account_id
-                                 AND g.state = 'active' AND COALESCE(d.platform, '') <> 'web'),
-                        EXISTS(SELECT 1 FROM passkeys p
-                               WHERE p.account_id = m.account_id AND p.org_id = m.org_id)
-                        OR EXISTS(SELECT 1 FROM passwords w
-                               WHERE w.account_id = m.account_id AND w.org_id = m.org_id),
-                        m.kind
-                 FROM org_memberships m JOIN accounts a ON a.account_id = m.account_id
-                 WHERE m.org_id = ?1 AND m.state <> 'removed'
-                 ORDER BY COALESCE(a.username, a.subject) COLLATE NOCASE",
-                &[&context.org.org_id],
-                |row| {
-                    Ok(json!({
-                        "account_id": row.get::<_, String>(0)?,
-                        "handle": row.get::<_, String>(1)?,
-                        "name": row.get::<_, String>(2)?,
-                        "role": row.get::<_, String>(3)?,
-                        "state": row.get::<_, String>(4)?,
-                        "has_computer": row.get::<_, bool>(5)?,
-                        "can_sign_in": row.get::<_, bool>(6)?,
-                        "workload": row.get::<_, String>(7)? == "workload",
-                    }))
-                },
-            )
+            rows(connection, LIST_PEOPLE_SQL, &[&context.org.org_id], |row| {
+                Ok(json!({
+                    "account_id": row.get::<_, String>(0)?,
+                    "handle": row.get::<_, String>(1)?,
+                    "name": row.get::<_, String>(2)?,
+                    "role": row.get::<_, String>(3)?,
+                    "state": row.get::<_, String>(4)?,
+                    "has_computer": row.get::<_, bool>(5)?,
+                    "can_sign_in": row.get::<_, bool>(6)?,
+                    "workload": row.get::<_, String>(7)? == "workload",
+                }))
+            })
         })
         .await?;
     Ok(json_reply(json!({ "people": people })))
@@ -1101,22 +1100,27 @@ fn key_json(key: &people::ScriptKey) -> Value {
     })
 }
 
+const MAX_WEB_KEYS: usize = 1000;
+const KEY_OWNER_SQL: &str = "SELECT EXISTS(SELECT 1 FROM script_keys WHERE key_id = ?1 AND org_id = ?2 AND account_id = ?3)";
+
 /// Administrators see every key; everyone else sees the keys that act as them.
 async fn list_keys(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
 ) -> Reply {
-    let everyone = context.org.role.is_admin();
-    let account_id = context.account_id;
+    let owner = (!context.org.role.is_admin()).then_some(context.account_id);
     let keys = runtime(&state)?
-        .read(move |connection| people::list_keys(connection, &context.org.org_id))
+        .read(move |connection| {
+            people::list_active_keys(
+                connection,
+                &context.org.org_id,
+                owner.as_deref(),
+                MAX_WEB_KEYS,
+            )
+        })
         .await?;
     Ok(json_reply(json!({
-        "keys": keys.iter()
-            .filter(|key| key.revoked_at.is_none())
-            .filter(|key| everyone || key.account_id == account_id)
-            .map(key_json)
-            .collect::<Vec<_>>(),
+        "keys": keys.iter().map(key_json).collect::<Vec<_>>(),
     })))
 }
 
@@ -1179,9 +1183,13 @@ async fn remove_key(
         move |connection, now| {
             in_transaction(connection, |transaction| {
                 sessions::goes_on(transaction, &session.session_hash, now)?;
-                let mine = people::list_keys(transaction, &context.org.org_id)?
-                    .iter()
-                    .any(|key| key.key_id == key_id && key.account_id == context.account_id);
+                let mine: bool = transaction
+                    .query_row(
+                        KEY_OWNER_SQL,
+                        params![key_id, context.org.org_id, context.account_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| AuthError::Internal)?;
                 if !mine {
                     require_admin(transaction, &context)?;
                 }
@@ -1673,5 +1681,41 @@ mod tests {
         }
         assert!(next_event(&mut live).await.is_none());
         assert!(live.hidden.is_empty(), "it may see new channels now");
+    }
+
+    #[test]
+    fn cycle47_web_api_people_and_key_owner_plans() {
+        let mut connection = rusqlite::Connection::open_in_memory().expect("db");
+        crate::server::migrate::run(&mut connection).expect("migrate");
+
+        let people_plan: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_PEOPLE_SQL}"))
+            .unwrap()
+            .query_map(params!["org-1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            people_plan.contains("devices_by_account")
+                && !people_plan.contains("device_org_grants_by_org"),
+            "LIST_PEOPLE_SQL must drive via devices_by_account:\n{people_plan}"
+        );
+
+        let key_owner_plan: String = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {KEY_OWNER_SQL}"))
+            .unwrap()
+            .query_map(params!["key-1", "org-1", "acc-1"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            key_owner_plan.contains("sqlite_autoindex_script_keys_1")
+                && !key_owner_plan.contains("SCAN script_keys"),
+            "KEY_OWNER_SQL must probe script_keys PK:\n{key_owner_plan}"
+        );
     }
 }

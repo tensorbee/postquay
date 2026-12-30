@@ -1,0 +1,114 @@
+{
+  "summary": "Round 47 read-only static audit of Postquay web app (web/src, web/dist), server web layer (src/server/web/), terminal interface (src/tui.rs, src/ui.rs), cross-module server/service contracts, and user guides (docs/guide/) at commit 2b631f1. All 16 prior fixed-pending-review findings in scope (WT-01 through WT-13, WT35-01, WT38-03, and 4SS46-001) were verified directly in source code. One confirmed P4 defect (WT47-001) was found: the exact sibling of 4SS46-001 in people::clean_name (src/server/people.rs:172-177), which omits Unicode bidi control rejection, letting POST /web/api/keys store bidi controls in devices.hostname_label and script_keys.label that subsequently fail POST /v1/sessions with 400 invalid_payload and render raw in web/src/pages/computers.tsx (along with other clean_name-backed labels and message attribution fields across the web UI). No P0-P3 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "WT47-001",
+      "title": "people::clean_name omits Unicode bidi control rejection, wedging script-key POST /v1/sessions and leaving script-key, person, passkey, org, and attribution labels unstripped in the web UI",
+      "category": "security/input-validation",
+      "location": "src/server/people.rs:172-177,640-650; src/server/web/api.rs:692-696,1136-1166; src/server/web/sessions.rs:774; web/src/pages/computers.tsx:247-272; web/src/pages/channels.tsx:524; web/src/pages/people.tsx:128,133; web/src/pages/settings.tsx:100,122,129,179,296; web/src/components/layout.tsx:77,96",
+      "evidence": "1. src/server/people.rs:172-177 defines clean_name checking only `name.chars().any(char::is_control)` (Unicode Cc) and NOT `crate::server::sessions::is_bidi_control` (Unicode Cf bidi controls U+200E, U+200F, U+202A..=U+202E, U+2066..=U+2069). 2. POST /web/api/keys (src/server/web/api.rs:1136-1166) calls people::create_key (src/server/people.rs:629-676), which validates `label` only via `clean_name(label, MAX_KEY_LABEL)` and passes `&label` as `hostname_label` to `tokens::resolve_device` (src/server/auth/tokens.rs:616-658), writing the raw bidi-bearing string into both `devices.hostname_label` and `script_keys.label`. 3. Exchanging that key via POST /v1/auth/exchange (people::exchange_key, src/server/people.rs:821-854) issues an access token pinned to that device_id, but calling POST /v1/sessions (sessions::create_session, src/server/sessions.rs:274-297) executes `validate_hostname_label(&hostname_label)?` (src/server/sessions.rs:84-122), which rejects `is_bidi_control` with HTTP 400 invalid_payload. 4. In the web UI, 4SS46-001 added `stripBidi` only to `computer.name` in web/src/pages/computers.tsx:66,119,138 and `computer` in web/src/pages/settings.tsx:180, leaving `key.label` (computers.tsx:247-272), `person.name` (people.tsx:128,133, computers.tsx:70,123,251, settings.tsx:179,296, layout.tsx:96), `passkey.label` (settings.tsx:100,122,129), `me.organisation` (layout.tsx:77), and `message.attribution.username`/`message.attribution.hostname` (channels.tsx:524, including any pre-4SS46-001 historical device rows) rendered raw.",
+      "reproduction": "1. As an authenticated admin in the web app (or via POST /web/api/keys), create a script key with label `build\\u202etxt` for self or a workload account; the server returns 200 and stores `build\\u202etxt` in `devices.hostname_label` and `script_keys.label`. 2. Open /computers in the web app: the Script keys row, its Turn off aria-label, and its confirmation dialog render the raw RLO character `build\\u202etxt` instead of `buildtxt` (reordering surrounding text in the UI). 3. Exchange the returned `pqk_...` key via POST /v1/auth/exchange (succeeds 200) and call POST /v1/sessions on an open channel with that bearer token: the server fails with 400 `invalid_payload` because `sessions::create_session` enforces `validate_hostname_label`.",
+      "root_cause": "4SS46-001 unified `POST /v1/auth/exchange` (`http::parse_exchange`) onto `sessions::validate_hostname_label` and added `stripBidi` to `computer.name` in `computers.tsx` and `settings.tsx`, but left `people::clean_name` using only `char::is_control` (missing `sessions::is_bidi_control`) and omitted `stripBidi` on script key labels and other user-controlled display fields in the web UI.",
+      "impact": "Any script key created with a Unicode bidi control character in its label (e.g. pasted from a terminal or crafted by a compromised admin/workload flow) succeeds at key creation and token exchange yet permanently fails `POST /v1/sessions` with 400 `invalid_payload`, making the key unusable for agent messaging. Additionally, bidi controls in script key labels, person names, passkey labels, organisation names, or pre-4SS46-001 historical attribution hostnames can visually spoof labels and confirmation titles in the web UI.",
+      "recommendation": "1. Reject Unicode bidi controls (`crate::server::sessions::is_bidi_control`) in `people::clean_name` (`src/server/people.rs:172-177`) so `create_key`, `add_person`, `setup`, `PATCH /web/api/organisation`, and `finish_registration` enforce the same control-character policy as `sessions::validate_hostname_label`. 2. Apply `stripBidi` defensively in the web UI for `key.label` (`web/src/pages/computers.tsx:247-272`), `message.attribution.hostname` and `message.attribution.username` (`web/src/pages/channels.tsx:524`), `passkey.label` and activity `actor`/`person` (`web/src/pages/settings.tsx`), `person.name` (`web/src/pages/people.tsx`), and `me.organisation`/`me.name` (`web/src/components/layout.tsx`) so pre-existing database rows cannot spoof rendered text, then rebuild `web/dist`.",
+      "tradeoffs": "Rejecting Unicode bidi formatting characters (LRM/RLM/LRE/RLE/PDF/LRO/RLO/LRI/RLI/FSI/PDI) in short administrative identifiers (display names, org names, key/passkey labels) matches the existing hostname/tool-label policy and does not block normal RTL scripts (Arabic/Hebrew letters remain allowed). Stripping bidi controls on display protects pre-existing DB rows with negligible runtime cost.",
+      "verification": "Add a Rust unit/integration test asserting `people::clean_name` and `POST /web/api/keys` (plus `POST /web/api/people`, `PATCH /web/api/organisation`, and `finish_registration`) reject `\\u{202e}` and `\\u{2066}` with `invalid_payload`, and extend `web/src/pages/pages.test.tsx` to assert `Computers` strips bidi controls from `key.label` and `Channels` strips bidi controls from `message.attribution.hostname`/`username`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strong browser session and CSRF architecture in src/server/web/: HttpOnly SameSite=Strict __Host- cookies over HTTPS, per-session constant-time CSRF double-submit header, strict Origin validation against persisted public_origin, per-request CSP nonce with script-src 'self' and frame-ancestors 'none', strict separation of browser sessions from /v1 bearer tokens, and view-only enforcement for CLI web links.",
+    "Robust multi-tab and identity-switch isolation in web/src/lib/session.ts and web/src/main.tsx: CSRF cookie snapshot comparison catches cross-tab sign-ins, remounts SignedIn with a fresh key, clears form state, and notifies the user.",
+    "Well-engineered accessibility and contrast in web/src/: computed contrast ratios for all foreground/background pairs exceed WCAG 2.2 AA (ink #4c4648 on paper #fbfbfb 8.92:1, quiet #696264 on white #ffffff 5.95:1 and on line #e4e4e4 4.68:1, line #e4e4e4 on ink #4c4648 7.26:1), single-pane focus handoff in Channels, Radix Dialog aria-describedby handling, and clear role='status'/role='alert' announcements.",
+    "Thorough channel-identity pinning and mutation gating in src/tui.rs and src/ui.rs: immutable channel_id pinning across lifecycle, history, coordination, wake, and trim approval flows prevents background snapshot refreshes or concurrent renames from retargeting reads, previews, or destructive confirmations; all untrusted snapshot text is sanitized for C0/C1 and bidi controls before terminal rendering.",
+    "Self-contained offline guides in docs/guide/index.html and docs/guide/operator-reference.html align accurately with the implemented CLI verbs, TUI keys/layout, web flows, and documented release limits."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read all 485 lines. Verified CSP nonce generation, security headers (nosniff, no-referrer, DENY, COOP, CORP, no-store), static asset ETag caching, require_origin, require_session (CSRF + strong session gate), cookie parsing, and /join/{code} script/HTML negotiation."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all 1677 lines. Verified WT-02 (state/address use runtime.public_origin().await backed by server_settings in src/server/mod.rs:101-106), WT-06 (live SSE acquires state.stream().open(&account_id) capped at MAX_STREAMS_PER_ACCOUNT=100 in src/server/stream.rs:105,147-159, uses pooled runtime.read readers, and caches non-visible channel IDs in hidden: HashSet<String>), tenant/admin/recent-sign-in authorization across all routes, and traced WT47-001 through add_key (1136-1166) and rename (687-722)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read all 1892 lines. Verified session lifecycle, replace/goes_on chain (prevents cross-account download inheritance), require_recent/still_recent checks, challenge caps and single-use consumption, password/passkey reset revocation of browsers and computer links, and finish_registration clean_name call (line 774, WT47-001)."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read all 393 lines. Verified WebAuthn CBOR/COSE ES256 and RS256 parsing, origin/rpIdHash/UV/UP flags, sign_count monotonic verification, and Site validation."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read all 652 lines. Verified Argon2id concurrency gate, 12-char minimum/length bounds, dummy hash timing equalization, and password change concurrency check (is_current)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 and 600-950. Verified WT-12: attachment downloads emit X-Content-Type-Options: nosniff, Cache-Control: no-store, and Content-Disposition: attachment via disposition(&record.name) (lines 664-706) stripping bidi controls and sanitizing filename characters."
+    },
+    {
+      "module": "src/server/people.rs & src/server/http.rs & src/server/sessions.rs & src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Verified 4SS46-001 fix in http::parse_exchange (src/server/http.rs:1071-1077 delegating to sessions::validate_hostname_label in src/server/sessions.rs:84-122). Traced WT47-001 end-to-end across people::clean_name (src/server/people.rs:172-177), people::create_key (629-676), tokens::resolve_device (src/server/auth/tokens.rs:616-658), people::exchange_key (821-854), and sessions::create_session (src/server/sessions.rs:274-297)."
+    },
+    {
+      "module": "src/server/mod.rs & src/server/stream.rs & src/server/sync.rs & src/server/routes/channels.rs & src/server/routes/admin.rs & src/server/tenancy.rs & src/server/db.rs",
+      "depth": "partial",
+      "note": "Cross-module verification of WT-02 (AuthRuntime::public_origin at src/server/mod.rs:101-106), WT-06 (StreamHub::open MAX_STREAMS_PER_ACCOUNT=100 at src/server/stream.rs:105,147-159 and pooled Readers in AuthRuntime::read at src/server/mod.rs:109-119), events_page bounds/thread_id/after_seq<0 validation in src/server/sync.rs:165-320, and admin/channel JSON contracts."
+    },
+    {
+      "module": "web/src/ (all pages, components, libs, CSS, and Vitest suites)",
+      "depth": "full",
+      "note": "Read every file under web/src/ plus package.json, index.html, vite.config.ts, tsconfig.json, and web/dist/index.html. Verified WT-05 (web/src/pages/channels.tsx:103-128 threadsWithoutStart + inBatches per-thread start fetch and web/src/lib/threads.ts:46-75), WT-10 (web/src/pages/welcome.tsx:104-110 Setup step=-1 reset preserving answers, web/src/lib/api.ts:138-165 useAction form ref/clear/late, people.tsx:58-61, computers.tsx:38,76,112,200,229), WT-11 (web/src/lib/live.ts:10,20-28,53 initial 'Connecting' state, channels.tsx:227-256,327-329 h1 in all views, dialog.tsx:55 conditional aria-describedby), WT35-01 (web/src/pages/people.tsx:70-85,134-142 active-state menu gating and account_disabled translation inside recently()), and 4SS46-001 (utils.ts:39-41 stripBidi, computers.tsx:66,119,138, settings.tsx:180, pages.test.tsx:1252-1303). Identified WT47-001 unstripped key.label and other display fields."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7767) plus Cycle 41-44 regression tests (lines 12500-13178). Verified WT-01 (OperatorAction::is_mutation/changes_something/may_exchange_the_program at 584-621, block_for at 3310-3328, History F key size_block/pinned_channel_error at 5271-5303), WT-03 (channel_action 3443-3455, open_bind_form 3465-3479, execute 7140-7151 capturing and forwarding profile), WT-04 (open_view Departure CoordinationRead 4988-5023, selected_successor 5499-5508), WT-07 (show_roster key interception 6948-6958), WT-13 (Enter -> Pane::Detail 6968-6971), and WT38-03 plus follow-ups WT39-01..WT44-002 (immutable channel_id pinning, pinned_channel_error, pinned_channel_mismatch, pinned_error_for_dropped_read, clear_pinned_read_flags, TrimApproval.channel_id)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3447 lines. Verified WT-08 (live_sidebar scrolling keeps both lines of selected channel visible at 2565-2633), WT-09 (draw_popup/draw_scrolled_popup wrapped height measurement at 425-457 and draw_coord_form at 2492), WT-13 (History footer wording at 617-620), narrow/too-small layout behavior, NO_COLOR/plain ASCII fallback, and view rendering parity."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Verified daemon resolve_deferred response shapes (lines 18200-22200) for Coordination (local_channel_id) and Lifecycle/History/Transition/Receipt (channel_id overwritten with local channel_id), confirming outcome_from_envelope and pinned_channel_mismatch in src/tui.rs compare local IDs consistently."
+    },
+    {
+      "module": "docs/guide/index.html & docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read operator-reference.html (all 965 lines) and all prose sections of index.html (#why, #ideas, #architecture, #install, #use, #agents, #screen, #team, #web, #commands, #problems, #status). Verified factual accuracy against src/tui.rs, src/ui.rs, web/src/, and docs/release/RELEASE_DECISION.md."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300 and 1300-1641 to verify HTTP integration test coverage for CSP/headers, CSRF/Origin enforcement, view-only link restrictions, attachment download headers/isolation, approvals, and first-run setup."
+    }
+  ],
+  "checks_run": [
+    "Strictly read-only static code inspection of /tmp/pq-audit/neon at commit 2b631f1 (no builds, no cargo test, no vitest, no network, no git commands, no file edits).",
+    "End-to-end static trace of web authentication, CSRF/Origin middleware, SSE live stream, attachment download headers, and React state/lifecycle hooks.",
+    "End-to-end static trace of TUI LiveState key handling, ActionWorker dispatch, pinned-channel guards, and daemon IPC response contracts.",
+    "Manual WCAG 2.2 AA relative-luminance contrast calculation for all web/src/app.css color tokens.",
+    "Direct source-code verification of all 16 fixed-pending-review findings in scope from review-context/findings.md."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no Rust or TypeScript build, cargo test, vitest, axe-core, live Chromium keyboard/screen-reader walkthrough, or live PTY terminal resize/rendering test was executed.",
+    "web/dist/app.js minified bundle was not decompiled line-by-line; verification of web frontend behavior is based on web/src/ and web/dist/index.html."
+  ],
+  "release_blockers": []
+}

@@ -1,0 +1,91 @@
+{
+  "summary": "Round 47 adversarial read-only audit of server identity, authorisation, browser sign-in/message handling, and data deletion against snapshot commit 2b631f1. Verified all Cycle 46 and earlier fixed-pending-review findings in this area directly against code (4SS46-001, ARCH46-002, ARCH46-001, ARCH40-001, ARCH40-002, PQ-074, WT-02, WT-06, WT-10, WT-11, WT-12, CONC-04, PERF-03). Confirmed one P2 credential-revocation lifecycle defect (4SS47-001): refresh-token reuse revocation, device logout, and invite device reconnect do not end open agent_sessions, coordinator_leases, or claims (or promote unfinished claim_effects to uncertain), and a subsequent admin revoke_device silently no-ops once refresh reuse has already marked device_org_grants revoked.",
+  "findings": [
+    {
+      "id": "4SS47-001",
+      "title": "Refresh-token reuse revocation, logout, and device reconnect do not end open agent sessions, coordinator leases, or work claims",
+      "category": "identity-and-authorization",
+      "location": "src/server/auth/tokens.rs:359-367, 389-396, 455-473, 826-903; src/server/tenancy.rs:645-649",
+      "evidence": "In src/server/auth/tokens.rs:359-367 and 389-396, refresh-token reuse detection calls revoke_grant (lines 889-903, setting device_org_grants.state = 'revoked', revoked_at = ?1, revoked_by_account_id = NULL) and revoke_device_credentials (lines 841-874, updating refresh_credentials, access_tokens, web_sessions and deleting web_links), without calling tenancy::end_device_sessions (src/server/tenancy.rs:537-557). tokens::logout (lines 455-473) and tokens::forget_device_credentials (lines 826-839, called by people::redeem_invite at src/server/people.rs:619) likewise call only revoke_device_credentials, and tokens::settled_logout (lines 236-244) / has_credentials (lines 259-275) ignore open agent_sessions. Furthermore, once tokens::revoke_grant marks device_org_grants.state = 'revoked', an explicit admin or owner revoke via tenancy::revoke_device_transaction hits `Some(\"revoked\") => return Ok(())` at src/server/tenancy.rs:647 and returns without calling end_device_sessions. Consequently: (1) coordination::lease (src/server/coordination.rs:1417-1425) rejects another device/session with 409 coordinator_lease_conflict until the unended lease's expires_at (up to 300 s); (2) active claims remain state = 'active' (blocking with 409 claim_held for up to 120 s) and unfinished claim_effects ('intent'/'started') are not promoted to 'uncertain' at revocation; (3) roster::roster_part (src/server/roster.rs:101-102) continues returning the unended session row; and (4) reconnecting the same device_id via people::redeem_invite (src/server/people.rs:607-627) reuses the unrevoked devices row via tokens::resolve_device (src/server/auth/tokens.rs:611-658), reactivates device_org_grants via tenancy::ensure_device_grant (src/server/tenancy.rs:140-145), and lets sessions::create_session (src/server/sessions.rs:311-339) reuse and extend the pre-compromise session and coordinator lease if within 300 s.",
+      "reproduction": "1. Connect device D1 in org O1, open an agent session S1 in channel C1, and acquire a coordinator lease (300 s) and/or a message claim (120 s) with a 'started' claim_effect. 2. Rotate D1's refresh secret once, use the replacement access token, then replay the consumed refresh secret to POST /v1/auth/refresh (triggering RefreshReuse). 3. Observe device_org_grants.state = 'revoked', while agent_sessions.revoked_at IS NULL, coordinator_leases.state = 'active', claims.state = 'active', and claim_effects.phase = 'started'. 4. Call POST /v1/admin/devices/{D1}/revoke (or DELETE /web/api/computers/{D1}); it returns 204/200 without ending S1, the lease, or the claim. 5. From a second device D2 for the same agent, call POST /v1/channels/{C1}/coordination/lease; it fails with 409 coordinator_lease_conflict. Alternatively, reconnect D1 with requested_device_id = D1 within 300 s and call POST /v1/sessions; S1 is reused and its pre-compromise lease is extended.",
+      "root_cause": "Credential revocation in src/server/auth/tokens.rs (revoke_device_credentials / revoke_grant / logout / forget_device_credentials) was never updated to call tenancy::end_device_sessions when agent sessions, coordinator leases, and claims were added, and tenancy::revoke_device_transaction treats an already-revoked device_org_grants row as an early no-op assuming all session cleanup already ran.",
+      "impact": "Violates the documented invariant (docs/system.md) that revoking a device grant ends the device's open agent sessions in the same writer transaction. After a detected refresh-token compromise or device logout, the revoked device blocks legitimate coordinator lease failover for up to 300 s and claim failover for up to 120 s, delays promoting interrupted external effects to 'uncertain', leaves an offline ghost row on the channel roster, prevents an admin's explicit device revoke from clearing those rows, and allows a reconnected device with the same device_id to revive its pre-compromise session within 300 s.",
+      "recommendation": "Expose tenancy::end_device_sessions as pub(crate) and call it inside tokens::revoke_device_credentials (covering refresh-reuse revocation, logout, and forget_device_credentials/reconnect in the same IMMEDIATE transaction). Also update tokens::has_credentials (used by settled_refresh and settled_logout) to check for open agent_sessions on (org_id, device_id) so a direct logout or reuse retry does not short-circuit on a reader while open sessions remain. Optionally ensure tenancy::revoke_device_transaction still runs end_device_sessions if an already-revoked grant has lingering open sessions.",
+      "tradeoffs": "Adding end_device_sessions to revoke_device_credentials adds three indexed per-device updates inside the existing IMMEDIATE transaction on logout, reuse detection, and reconnect (all rare control-plane writes), and one EXISTS check on agent_sessions in has_credentials on the reader path; index coverage on agent_sessions and ARCH46-001's correlated EXISTS lease query keep this cheap.",
+      "verification": "Add server unit/integration tests covering: (1) refresh-token reuse revokes agent_sessions, ends coordinator_leases, revokes active claims, promotes 'intent'/'started' claim_effects to 'uncertain', omits the session from roster_part, and lets a second device immediately acquire the coordinator lease; (2) POST /v1/auth/logout with an open session/lease/claim ends all three even if credentials were partially revoked; (3) reconnecting the same device_id after reuse or logout cannot revive the prior session; and (4) EXPLAIN QUERY PLAN confirms the new queries stay indexed.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict route auth classification in src/server/http.rs (Public, PreAuth, Tenant) with mandatory non-optional OrgContext on every tenant route and uniform 404 responses for cross-organisation or non-member lookups.",
+    "Browser security architecture in src/server/web/ enforces __Host- SameSite=Strict HttpOnly cookies over HTTPS, strict Origin checks, constant-time hashed CSRF tokens, nonce-based CSP blocking inline/external scripts, plain-text React rendering with stripBidi on display labels, and strong-session + 10-minute recent-sign-in re-verification for privilege-escalating actions.",
+    "Argon2id password verification runs off the writer thread with a bounded 2-slot concurrency pool, constant-time dummy verification for unknown handles, per-account 10-failure/15-minute lockouts, and per-IP rate limiting.",
+    "Deletion and retention pipelines (lifecycle, purge, retention, approvals) enforce actor-bound one-use tickets, person-present browser/operator approvals recorded atomically via approvals::record on the single writer, cross-process PRAGMA data_version + WriterEpochGuard CAS for off-writer WAL-reader preparations, legal_hold guards, and immutable-row delete triggers.",
+    "Download streaming rechecks bearer token/web session, device grant, org membership, and channel membership every 16 MiB or 30 s (including stalled readers bounded by PATIENCE), emits Content-Disposition: attachment with bidi stripping and nosniff, and integrates cleanly with purge drain counting."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Read end-to-end. Verified ARCH46-002 in src/server/auth/tokens.rs:31-33,369-374,1597-1614 (REVOKE_REPEAT_ACCESS_TOKENS_SQL scoped by device_id and org_id onto access_by_device). Confirmed 4SS47-001 in tokens::refresh (359-367,389-396), tokens::logout (455-473), forget_device_credentials (826-839), revoke_device_credentials (841-874), and revoke_grant (889-903)."
+    },
+    {
+      "module": "src/server/{people,tenancy,invitations,approvals,limiter,context,config,error,fs}.rs",
+      "depth": "full",
+      "note": "Read all production code end-to-end. Verified ARCH46-002 in src/server/tenancy.rs:727-737,765-775,1852-1890 (REVOKE_ACCOUNT_{REFRESH,ACCESS,SCRIPT_KEYS}_SQL scoped via devices_by_account). Confirmed tenancy::revoke_device_transaction early return at line 647 amplifies 4SS47-001. Verified filesystem 0700/0600 hardening and O_NOFOLLOW lock acquisition in src/server/fs.rs."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "full",
+      "note": "Read lines 1-2014 in full. Verified 4SS46-001 at src/server/http.rs:1043 (parse_exchange validates device.hostname_label via sessions::validate_hostname_label) and regression test at lines 1986-2013. Verified route table auth classes, body caps, timeouts, and error mapping."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passkeys,passwords}.rs",
+      "depth": "full",
+      "note": "Read all five modules end-to-end. Verified WT-02 (src/server/mod.rs:107-112, src/server/web/api.rs:254-262), WT-06/PERF-03 (src/server/web/api.rs:1436-1522 live SSE stream caps and reader pool), and PQ-074 (src/server/web/passwords.rs:596-637 deterministic mpsc gating). Verified Origin, CSRF, cookie flags, CSP nonce, WebAuthn challenge bounds, and Argon2id concurrency limits."
+    },
+    {
+      "module": "src/server/{lifecycle,purge,retention,account_leave,membership}.rs",
+      "depth": "full",
+      "note": "Read all production code across lifecycle, purge, retention, account_leave, and membership. Verified ARCH40-001, ARCH40-002, CONC-04 (off-writer WAL reads, blocking file deletion, WriterEpochGuard + PRAGMA data_version CAS, message_retirements_by_job and uploads_retired_pending usage, and bounded deletion batches), legal_hold enforcement, and approval/ticket binding."
+    },
+    {
+      "module": "src/server/routes/{mod,org,admin,invitations,channels,sessions,messages,claims,coordination,transitions,lifecycle,retention,uploads}.rs",
+      "depth": "full",
+      "note": "Read all route handlers and request parsers. Verified WT-12 in src/server/routes/uploads.rs:645-687 (Content-Disposition: attachment with bidi stripping and X-Content-Type-Options: nosniff) and download stream recheck (lines 800-875)."
+    },
+    {
+      "module": "src/server/{db,mod,stream,agents,sessions,roster,sync,uploads,messages,coordination,claims}.rs",
+      "depth": "partial",
+      "note": "Read production paths followed from server-security area: db.rs writer loop (verified write_epoch increment on every write arm and approvals::record wrapping on all five approval-gated variants, plus Readers pool for WT-06/PERF-03), mod.rs startup/sweep/shutdown (CONC-04), stream.rs (WT-06 MAX_STREAMS_PER_ACCOUNT), uploads.rs (download_record, recheck_stream, sweep_plan, apply_sweep, reclaim_disk_blobs), sync.rs (events_page, snapshot_page), sessions.rs, roster.rs, messages.rs, claims.rs, and coordination.rs (verified ARCH46-001 at lines 2002-2026)."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "partial",
+      "note": "Read backup/restore manifest, revocation, deletion log, and post-restore cleanup logic (lines 1-800, 1250-2000). Verified restore clears web_sessions, web_links, passkey_challenges, approvals, revokes invites/invitations, consumes tickets/previews, advances retention revisions, pauses policies, ends agent_sessions/claims/leases, and expires in-flight uploads."
+    },
+    {
+      "module": "web/src/{main.tsx,lib/*,components/*,pages/*} and web/index.html",
+      "depth": "full",
+      "note": "Read all browser sign-in, session, approval, channel/message rendering, people, computers, and settings sources. Verified 4SS46-001 (web/src/lib/utils.ts:39-46 stripBidi applied in computers.tsx:64,122,140 and settings.tsx:180) and WT-10/WT-11 (welcome.tsx:96-100, api.ts:132-160, live.ts:10-22, channels.tsx:241,254,347). Verified no dangerouslySetInnerHTML, safe same-origin next redirect validation, and plain-text message rendering."
+    },
+    {
+      "module": "docs/{system.md,hld/17-keys-and-web-app.md} and review-context/{findings,coverage,evidence,changes.diff}",
+      "depth": "full",
+      "note": "Read documented security invariants, deliberate limits, prior cycle findings, coverage matrix, and recent changes diff."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code review of /tmp/pq-audit/neon at commit 2b631f1 (strictly read-only; no builds, no cargo/vitest test execution, no git commands, no network access)."
+  ],
+  "limitations": [
+    "Read-only static audit only: no compilation, unit/integration test execution, fuzzing, or live HTTP/WebSocket probing was performed.",
+    "Prebuilt web/dist bundle was not byte-diffed against web/src sources (cannot run vite build in read-only mode), though web/src files and Cycle 46 evidence were inspected directly.",
+    "Non-assigned client/daemon modules outside paths traced from server-security were not audited."
+  ],
+  "release_blockers": []
+}

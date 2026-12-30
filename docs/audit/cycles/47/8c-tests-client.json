@@ -1,0 +1,62 @@
+{
+  "summary": "Read-only Round 47 specialist audit (8c-tests-client) of commit 2b631f1 across all 45 client integration test suites (tests/*.rs excluding server*/exit_*/web/operational_drills/backup/purge_job/retention_policy), all 9 shared support modules (tests/support/*.rs), all 5 Python integration suites (tests/test_*.py), all 8 repository scripts and script unit tests (scripts/*.py), GitHub Actions workflows (.github/workflows/preview.yml, .github/workflows/release.yml), and .gitattributes. Found zero new proven defects. Independently verified TESTB46-001 temp-dir RAII cleanup across all seven remediated client suites, verified Cycle 46 regression tests for C46-OPS-001 and C46-OPS-002, and verified prior test/workflow fixes (TESTB35-001, TESTB43-003, TESTB44-001, TESTB44-002, TESTB37-004, TEST-01, OPS-10, BUILD-01) directly against code.",
+  "findings": [],
+  "strengths": [
+    "Consistent RAII process and directory teardown across client suites: ServiceGuard, DaemonGuard, ChildGuard, GroupGuard, StubServiceGuard, StopInstalledOnDrop, Node::drop, and TempHome::drop stop/reap child processes before removing POSTQUAY_HOME.",
+    "All live SQLite inspection helpers across client suites configure a 5 s busy_timeout (via support::server::open_db or local open_db) and avoid DEFERRED read-to-write lock upgrades against live daemons or servers.",
+    "Deterministic synchronization throughout the client test harness: zero free_port() TOCTOU helpers (ephemeral 127.0.0.1:0 listeners or pre-bound DroppingProxy listeners), bounded readiness/exit polling loops, BrokenPipe-tolerant stdin writes, and deterministic service.lock gating in tests/self_update.rs.",
+    "Strong Cycle 46 regression coverage: tests/installer.rs::cycle46_symlinked_parent_dir_install_update_and_uninstall tests the full symlinked-parent install/update/rollback/login-unit/binary-uninstall/fallback-uninstall matrix, and tests/self_update.rs::cycle46_rollback_health_abort_after_snapshot_restore_ends_pending validates terminal pending.json and doctor parity after rollback health-check abort.",
+    "Hardened CI and release pipelines in .github/workflows/preview.yml and .github/workflows/release.yml: SHA-pinned GitHub Actions, digest-pinned manylinux_2_28 images, pinned Rust 1.98.1, SHA-256 verified cargo-deny and rustup-init downloads, SOURCE_DATE_EPOCH reproducibility, preview.yml check gate before release builds, and mandatory Secret Service execution on Linux CI (POSTQUAY_REQUIRE_SECRET_SERVICE=1)."
+  ],
+  "coverage": [
+    {
+      "module": "tests/legacy_adapter.rs, tests/legacy_cutover.rs, tests/detach.rs, tests/tui_coordination.rs, tests/tui_lifecycle.rs, tests/cli_lifecycle.rs, tests/trim_job.rs",
+      "depth": "full",
+      "note": "Verified TESTB46-001 (fixed pending review) in full across all 7 suites: tests/legacy_adapter.rs:138-150 (Drop for Node drops guard before agent::cleanup) and :694 (remove_dir_all(&root).ok()); tests/legacy_cutover.rs:183-193 (Drop for Node); tests/detach.rs:224-225 (seed_channel workspace inside home); tests/tui_coordination.rs:95-122,669-672 (TempHome declared before ServiceGuard); tests/tui_lifecycle.rs:93-124,654-655 (TempHome declared before ServiceGuard); tests/cli_lifecycle.rs:102-135,321-322 (TempHome declared before ServiceGuard); tests/trim_job.rs:102-135,325-326 (TempHome declared before ServiceGuard)."
+    },
+    {
+      "module": "tests/installer.rs, tests/self_update.rs, tests/release.rs, tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Verified C46-OPS-001 regression test at tests/installer.rs:1525-1688 (cycle46_symlinked_parent_dir_install_update_and_uninstall) and C46-OPS-002 regression test at tests/self_update.rs:2044-2111 (cycle46_rollback_health_abort_after_snapshot_restore_ends_pending). Also verified TESTB37-004 at tests/self_update.rs:1000-1035 and TESTB44-001 RAII StubServiceGuard/StopInstalledOnDrop."
+    },
+    {
+      "module": "tests/support/mod.rs, agent.rs, host.rs, leak.rs, proxy.rs, scratch.rs, server.rs, skip.rs, terminal.rs",
+      "depth": "full",
+      "note": "Read all 9 support modules in full. Verified support::server::open_db (5 s busy_timeout at tests/support/server.rs:536-542), pin_origin/pin_origin_as (tests/support/server.rs:106-148), terminal.rs concurrent stdout/stderr/PTY draining (tests/support/terminal.rs:53-119), and scratch::dir thread-local cleanup."
+    },
+    {
+      "module": "tests/agent_contract.rs, tests/agent_wait.rs, tests/attachments.rs, tests/attribution.rs, tests/auth.rs, tests/claims.rs, tests/cli.rs, tests/coordination.rs, tests/deploy.rs, tests/doctor.rs, tests/guide.rs, tests/journal_schema.rs, tests/leave.rs, tests/legacy_import.rs, tests/legacy_inventory.rs, tests/lifecycle.rs, tests/lifecycle_admin.rs, tests/local_trim.rs, tests/native_macos.rs, tests/onboard.rs, tests/profiles.rs, tests/queue.rs, tests/restore_regression.rs, tests/retention_eligibility.rs, tests/retirement_convergence.rs, tests/service.rs, tests/session.rs, tests/skills.rs, tests/sync.rs, tests/threads.rs, tests/transitions.rs, tests/tui.rs, tests/tui_retention.rs, tests/wake.rs",
+      "depth": "full",
+      "note": "Read all remaining 34 client integration test suites in full. Verified TESTB44-002 teardown order in agent_contract.rs, agent_wait.rs, and legacy_import.rs; verified GroupGuard/SessionChild/ChildGuard/PtyRun/ServiceGuard cleanup, busy_timeout usage, BrokenPipe stdin tolerance, and synthetic-only isolation across all suites."
+    },
+    {
+      "module": "tests/test_deploy.py, tests/test_installer.py, tests/test_pipe_install.py, tests/test_preview.py, tests/test_release.py, .gitattributes",
+      "depth": "full",
+      "note": "Verified TESTB35-001 at .gitattributes:5 (*.sh text eol=lf) and tests/test_deploy.py:67-93 (@unittest.skipIf(os.name != 'posix', ...) on shell syntax/shellcheck tests and test_gitattributes_pins_shell_scripts_to_lf); Windows execution remains CI-only. Verified TESTB43-003 at tests/test_pipe_install.py:29-74 (try/finally fd close, killpg SIGKILL fallback, waitpid, os._exit(127))."
+    },
+    {
+      "module": "scripts/verify.py, scripts/release.py, scripts/host_pilot.py, scripts/sprint_workflow.py, scripts/sync_agent_skills.py, scripts/test_host_pilot.py, scripts/test_sprint_workflow.py, scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Read all 8 Python scripts and unit test suites in full. Verified TEST-01 at scripts/verify.py:12-34,65 (npm test and npm run build byte-for-byte web/dist parity check when npm and web/node_modules are present)."
+    },
+    {
+      "module": ".github/workflows/preview.yml, .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Read both workflow files in full. Verified OPS-10 and BUILD-01 controls: SHA-pinned actions, digest-pinned manylinux_2_28 containers, pinned Rust 1.98.1, SHA-256 verified cargo-deny and rustup-init, SOURCE_DATE_EPOCH, preview.yml check gate before release build, rehearsal vs release environment separation, and four-target pipe-install verification."
+    }
+  ],
+  "checks_run": [
+    "Static read-only audit of all 45 assigned client Rust integration test suites in /tmp/pq-audit/neon/tests/",
+    "Static read-only audit of all 9 shared test support helpers in /tmp/pq-audit/neon/tests/support/",
+    "Static read-only audit of all 5 Python test suites in /tmp/pq-audit/neon/tests/test_*.py and .gitattributes",
+    "Static read-only audit of all 8 repository scripts and unit tests in /tmp/pq-audit/neon/scripts/",
+    "Static read-only audit of .github/workflows/preview.yml and .github/workflows/release.yml",
+    "Cross-check of all fixed-pending-review items in our scope from /tmp/pq-audit/neon/review-context/findings.md against commit 2b631f1"
+  ],
+  "limitations": [
+    "Strictly read-only static code audit: no cargo test, python unittest, shellcheck, or CI workflow execution was performed in this pass.",
+    "Platform-specific runtime execution for macOS (tests/native_macos.rs, installer/self_update on Darwin), Windows CI (TESTB35-001, preview.yml python-reference/ratatui on windows-latest), and live GitHub Actions runs (release.yml sign/try/publish) cannot be verified by static inspection alone.",
+    "Tooling in this audit environment provides read_file without directory listing; all known tests/*.rs, tests/support/*.rs, tests/test_*.py, scripts/*.py, and .github/workflows/*.yml files in scope were enumerated from repository references and verified directly, though any newly added unreferenced filename outside those manifests could not be discovered via directory listing."
+  ],
+  "release_blockers": []
+}
