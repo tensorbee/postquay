@@ -668,7 +668,7 @@ pub fn leave_local(connection: &Connection, channel_id: &str) -> Result<Value, E
     let mut barriers: Vec<&'static str> = Vec::new();
     if let Some((Some(profile_id), generation)) = scope
         && let Some(reason) =
-            messages::barrier_for(connection, &profile_id, channel_id, generation)?
+            messages::barrier_for(connection, &profile_id, channel_id, None, generation)?
     {
         barriers.push(reason);
     }

@@ -177,6 +177,9 @@ pub enum IngestResult {
         /// Binding IDs whose agent departed or was reassigned to another account
         /// on this page so the wake supervisor can stop their launchers (SC38-003).
         cancelled_bindings: Vec<String>,
+        /// True when any `remote_self` agent was demoted on this page so the
+        /// caller can bump the channel epoch (SC54-001).
+        demoted: bool,
     },
     Duplicate,
     Gap {
@@ -209,10 +212,12 @@ pub enum SnapshotResult {
         has_more: bool,
         addressed: Vec<AddressedItem>,
         cancelled_bindings: Vec<String>,
+        demoted: bool,
     },
     Complete {
         addressed: Vec<AddressedItem>,
         cancelled_bindings: Vec<String>,
+        demoted: bool,
     },
     /// The channel was detached while this page was in flight (F-039). Nothing
     /// was stored and the cursor was not touched.
@@ -2165,6 +2170,7 @@ pub fn ingest_events_notifying(
     let mut own = own_agents(connection, channel_id)?;
     let mut addressed: Vec<AddressedItem> = Vec::new();
     let mut cancelled_bindings: Vec<String> = Vec::new();
+    let mut any_demoted = false;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     // Recheck inside the applying transaction so a detach cannot land between
     // the check above and the first write (F-039).
@@ -2214,6 +2220,16 @@ pub fn ingest_events_notifying(
                     &own,
                     &mut cancelled_bindings,
                 );
+                for agent_id in &previous_own {
+                    if !own.contains(agent_id) {
+                        any_demoted = true;
+                        crate::messages::hold_demoted_agent_in_transaction(
+                            &transaction,
+                            channel_id,
+                            agent_id,
+                        )?;
+                    }
+                }
             }
             "agent_renamed" => follow_rename(&transaction, channel_id, &event.payload)?,
             "member_left" | "account_left" => {
@@ -2227,6 +2243,16 @@ pub fn ingest_events_notifying(
                     &own,
                     &mut cancelled_bindings,
                 );
+                for agent_id in &previous_own {
+                    if !own.contains(agent_id) {
+                        any_demoted = true;
+                        crate::messages::hold_demoted_agent_in_transaction(
+                            &transaction,
+                            channel_id,
+                            agent_id,
+                        )?;
+                    }
+                }
             }
             _ => {}
         }
@@ -2302,7 +2328,11 @@ pub fn ingest_events_notifying(
     if lifecycle.is_none() && page.has_more && page.generation > known_generation {
         lifecycle = Some("raised");
     }
-    if lifecycle.is_some() && page.has_more && was_running {
+    let channel_revoked = any_demoted && own.is_empty();
+    if channel_revoked {
+        crate::messages::mark_channel_membership_revoked_in_transaction(&transaction, channel_id)?;
+    }
+    if lifecycle.is_some() && page.has_more && was_running && !channel_revoked {
         // Record durable auto-drain continuation so remaining pages survive
         // transient `blocked` states, 409/410/gap snapshot restarts, and daemon
         // restarts without auto-syncing manually stopped channels (SC42-001).
@@ -2343,6 +2373,22 @@ pub fn ingest_events_notifying(
                 channel_id,
                 page.generation,
             )?;
+            let final_observed: String = transaction
+                .query_row(
+                    "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                    params![channel_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| journal_error())?;
+            if final_observed == "archived" {
+                // Hold remaining same-generation waiting rows atomically when
+                // the channel is now observed archived (LC54D-001).
+                crate::messages::hold_waiting_channel_in_transaction(
+                    &transaction,
+                    channel_id,
+                    "stale_generation",
+                )?;
+            }
         }
         Some(_) => {
             // The computer that restored the channel already recorded this and
@@ -2397,6 +2443,7 @@ pub fn ingest_events_notifying(
         has_more: page.has_more,
         addressed,
         cancelled_bindings,
+        demoted: any_demoted,
     })
 }
 
@@ -2451,6 +2498,17 @@ pub fn ingest_snapshot(
         &own,
         &mut cancelled_bindings,
     );
+    let mut any_demoted = false;
+    for agent_id in &previous_own {
+        if !own.contains(agent_id) {
+            any_demoted = true;
+            crate::messages::hold_demoted_agent_in_transaction(&transaction, channel_id, agent_id)?;
+        }
+    }
+    let channel_revoked = any_demoted && own.is_empty();
+    if channel_revoked {
+        crate::messages::mark_channel_membership_revoked_in_transaction(&transaction, channel_id)?;
+    }
     let mut addressed = Vec::new();
     for message in &page.messages {
         let inserted = insert_message(
@@ -2546,7 +2604,8 @@ pub fn ingest_snapshot(
         )?;
     }
     // A snapshot page whose phase is `archived` stops and marks the channel
-    // archived immediately, even before the last page arrives.
+    // archived immediately, even before the last page arrives, and atomically
+    // holds all waiting rows on that channel (LC54D-001).
     if page.phase == "archived" {
         transaction
             .execute(
@@ -2570,6 +2629,20 @@ pub fn ingest_snapshot(
                 params![channel_id, now_text()],
             )
             .map_err(|_| journal_error())?;
+        let final_observed: String = transaction
+            .query_row(
+                "SELECT observed_state FROM channels WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        if final_observed == "archived" {
+            crate::messages::hold_waiting_channel_in_transaction(
+                &transaction,
+                channel_id,
+                "stale_generation",
+            )?;
+        }
     }
     // The final page carries the channel's lifecycle phase. A device that
     // rebuilt from a snapshot never saw the archive event, so the phase must
@@ -2609,7 +2682,10 @@ pub fn ingest_snapshot(
             page.generation,
         )?;
     }
-    if was_running && (raised > 0 || page.phase == "archived" || restored_stopped > 0) {
+    if was_running
+        && (raised > 0 || page.phase == "archived" || restored_stopped > 0)
+        && !channel_revoked
+    {
         // Keep auto-drain active across remaining snapshot pages AND the
         // mandatory post-snapshot tail events replay (`state = 'idle'`), until
         // `ingest_events_notifying` finishes with `has_more = false` (SC42-001).
@@ -2640,11 +2716,13 @@ pub fn ingest_snapshot(
             has_more: true,
             addressed,
             cancelled_bindings,
+            demoted: any_demoted,
         })
     } else {
         Ok(SnapshotResult::Complete {
             addressed,
             cancelled_bindings,
+            demoted: any_demoted,
         })
     }
 }
@@ -4385,6 +4463,7 @@ mod tests {
                 has_more: true,
                 addressed: Vec::new(),
                 cancelled_bindings: Vec::new(),
+                demoted: false,
             }
         );
         let inbox: i64 = journal
@@ -4685,10 +4764,15 @@ mod tests {
                 .collect::<Result<_, _>>()
                 .unwrap()
         };
+        // An archived channel bars all waiting rows (including same-generation
+        // waiting rows that can never publish while archived, LC54D-001).
         assert_eq!(
             held,
-            vec![(older.clone(), 1, "stale_generation".to_owned())],
-            "only rows older than the archived generation are held"
+            vec![
+                (older.clone(), 1, "stale_generation".to_owned()),
+                (newer.clone(), 3, "stale_generation".to_owned()),
+            ],
+            "all waiting rows on an archived channel are held atomically"
         );
         let remaining: i64 = journal
             .connection()
@@ -4698,7 +4782,74 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(remaining, 1, "a row at the new generation survives");
+        assert_eq!(
+            remaining, 0,
+            "same-generation waiting row leaves outbox on archive"
+        );
+
+        // On restore to generation 4, only rows strictly older than generation 4
+        // are held; a row queued at generation 4 survives in outbox.
+        let pre_restore = Uuid::new_v4().to_string();
+        let at_restore = Uuid::new_v4().to_string();
+        for (rowid, op, gen_n) in [(10i64, &pre_restore, 3i64), (11i64, &at_restore, 4i64)] {
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at, allow_queue,
+                      queued_at, payload)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'digest', '[]', 'queued',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                             '2026-01-01T00:00:00Z', '{\"kind\":\"status\"}')",
+                    params![
+                        rowid,
+                        &channel_id,
+                        &agent_id,
+                        op,
+                        Uuid::new_v4().to_string(),
+                        gen_n
+                    ],
+                )
+                .unwrap();
+        }
+        let restore_page = EventsPage {
+            events: vec![lifecycle_event(
+                2,
+                "channel_restored",
+                "{\"restored_at\":\"2026-01-03T00:00:00Z\",\"generation\":4,\"actor_account_id\":\"account\"}",
+            )],
+            next_after_seq: 2,
+            head_seq: 2,
+            generation: 4,
+            visible_from_seq: 1,
+            has_more: false,
+            retention_revision: 0,
+        };
+        let restored =
+            ingest_events(journal.connection_mut(), &channel_id, DEVICE, &restore_page).unwrap();
+        assert!(matches!(restored, IngestResult::Advanced { .. }));
+        let pre_held: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM held_drafts WHERE channel_id = ?1 AND operation_id = ?2 AND reason = 'stale_generation'",
+                params![channel_id, pre_restore],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_held, 1);
+        let at_restore_remaining: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE channel_id = ?1 AND operation_id = ?2",
+                params![channel_id, at_restore],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            at_restore_remaining, 1,
+            "a row at the restored generation survives"
+        );
     }
 
     #[test]
@@ -5013,6 +5164,7 @@ mod tests {
             SnapshotResult::Complete {
                 addressed: Vec::new(),
                 cancelled_bindings: Vec::new(),
+                demoted: false,
             }
         );
         let recorded: i64 = journal
@@ -7461,5 +7613,388 @@ mod tests {
             parse_snapshot_page(&bad_own_agent).unwrap_err().code,
             "invalid_response"
         );
+    }
+
+    #[test]
+    fn cycle54_archive_and_demotion_ingest_hold_waiting_rows() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let empty_attr = || Attribution {
+            account_id: String::new(),
+            device_id: String::new(),
+            agent_id: String::new(),
+            agent_name: String::new(),
+            username: String::new(),
+            hostname: String::new(),
+            session_id: String::new(),
+        };
+        let insert_outbox = |conn: &Connection,
+                             rowid: i64,
+                             ch: &str,
+                             ag: &str,
+                             generation: i64,
+                             allow_queue: i64,
+                             staged: &str,
+                             state: &str,
+                             payload: &str| {
+            let op = Uuid::new_v4().to_string();
+            let msg = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at, allow_queue,
+                  queued_at, expires_at, payload, may_have_arrived)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'd', ?7, ?8,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?9,
+                         '2026-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?10, 0)",
+                params![
+                    rowid,
+                    ch,
+                    ag,
+                    &op,
+                    &msg,
+                    generation,
+                    staged,
+                    state,
+                    allow_queue,
+                    payload
+                ],
+            )
+            .unwrap();
+            (op, msg)
+        };
+        let setup_ch = |conn: &Connection, name: &str, gen_n: i64| {
+            let profile_id = Uuid::new_v4().to_string();
+            let channel_id = Uuid::new_v4().to_string();
+            let remote_id = Uuid::new_v4().to_string();
+            let agent_a = Uuid::new_v4().to_string();
+            let agent_b = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO profiles (profile_id, name, origin, account_id, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, 'https://example.test', 'acct-self', 'signed_in', 'connected', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&profile_id, name],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channels (channel_id, profile_id, remote_channel_id, name, generation, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&channel_id, &profile_id, &remote_id, name, gen_n],
+            )
+            .unwrap();
+            for (ag, dn) in [(&agent_a, "agent-a"), (&agent_b, "agent-b")] {
+                conn.execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                    params![ag, dn],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                     VALUES (?1, ?2, ?3, 'remote_self', '2026-01-01T00:00:00Z')",
+                    params![&channel_id, ag, dn],
+                )
+                .unwrap();
+            }
+            (profile_id, channel_id, remote_id, agent_a, agent_b)
+        };
+
+        // 1. LC54D-001 (events): channel_archived at same generation == outbox.generation
+        //    atomically holds consented & queued-attachment rows while leaving
+        //    non-consented receipt-only rows in outbox.
+        {
+            let (_p, ch, _r, ag_a, _ag_b) = setup_ch(journal.connection(), "c54-ev-arch", 2);
+            let (op_c, _) = insert_outbox(
+                journal.connection(),
+                1,
+                &ch,
+                &ag_a,
+                2,
+                1,
+                "[]",
+                "queued",
+                r#"{"body":"c"}"#,
+            );
+            let (op_f, _) = insert_outbox(
+                journal.connection(),
+                2,
+                &ch,
+                &ag_a,
+                2,
+                0,
+                r#"["f1"]"#,
+                "queued",
+                r#"{"body":"f"}"#,
+            );
+            let (op_nc, _) = insert_outbox(
+                journal.connection(),
+                3,
+                &ch,
+                &ag_a,
+                2,
+                0,
+                "[]",
+                "uncertain",
+                r#"{"body":"nc"}"#,
+            );
+            let page = EventsPage {
+                events: vec![RemoteEvent {
+                    seq: 1,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "channel_archived".to_owned(),
+                    payload: json!({"generation": 2}).to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    attribution: empty_attr(),
+                    message: None,
+                }],
+                next_after_seq: 1,
+                head_seq: 1,
+                generation: 2,
+                visible_from_seq: 1,
+                has_more: false,
+                retention_revision: 0,
+            };
+            ingest_events(journal.connection_mut(), &ch, DEVICE, &page).unwrap();
+            let _ = crate::messages::expire_queued(journal.connection());
+            for op in [&op_c, &op_f] {
+                let reason: String = journal
+                    .connection()
+                    .query_row(
+                        "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                        params![op],
+                        |r| r.get(0),
+                    )
+                    .expect("same-gen waiting row must be held on archived events page");
+                assert_eq!(reason, "stale_generation");
+            }
+            let nc_in_outbox: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1 AND state = 'uncertain'",
+                    params![&op_nc],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(nc_in_outbox, 1);
+        }
+
+        // 2. LC54D-001 (snapshot has_more=true, raised=0): archived snapshot
+        //    page 1 holds same-gen waiting rows immediately.
+        {
+            let (_p, ch, rch, ag_a, _ag_b) = setup_ch(journal.connection(), "c54-snap-arch", 2);
+            let (op_c, _) = insert_outbox(
+                journal.connection(),
+                10,
+                &ch,
+                &ag_a,
+                2,
+                1,
+                "[]",
+                "queued",
+                r#"{"body":"c"}"#,
+            );
+            let page = SnapshotPage {
+                channel_id: rch,
+                phase: "archived".to_owned(),
+                generation: 2,
+                snapshot_head: 5,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 2,
+                has_more: true,
+                retention_revision: 0,
+                own_agents: None,
+            };
+            ingest_snapshot(journal.connection_mut(), &ch, DEVICE, &page, false).unwrap();
+            let _ = crate::messages::expire_queued(journal.connection());
+            let reason: String = journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    params![&op_c],
+                    |r| r.get(0),
+                )
+                .expect("has_more=true archived snapshot page must hold waiting rows immediately");
+            assert_eq!(reason, "stale_generation");
+        }
+
+        // 3. SC54-001 (events): member_left in multi-agent channel holds demoted
+        //    agent's waiting rows + dependent replies while leaving surviving
+        //    agent's unrelated rows queued; agent_assigned away of last agent
+        //    marks channel membership_revoked and holds remaining waiting rows.
+        {
+            let (_p, ch, _r, ag_a, ag_b) = setup_ch(journal.connection(), "c54-ev-demote", 1);
+            let (op_a, msg_a) = insert_outbox(
+                journal.connection(),
+                20,
+                &ch,
+                &ag_a,
+                1,
+                1,
+                "[]",
+                "queued",
+                r#"{"body":"a"}"#,
+            );
+            let reply_payload = json!({"body": "r", "reply_to": msg_a}).to_string();
+            let (op_r, _) = insert_outbox(
+                journal.connection(),
+                21,
+                &ch,
+                &ag_b,
+                1,
+                1,
+                "[]",
+                "queued",
+                &reply_payload,
+            );
+            let (op_b, _) = insert_outbox(
+                journal.connection(),
+                22,
+                &ch,
+                &ag_b,
+                1,
+                1,
+                "[]",
+                "queued",
+                r#"{"body":"b"}"#,
+            );
+            let page1 = EventsPage {
+                events: vec![RemoteEvent {
+                    seq: 1,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "member_left".to_owned(),
+                    payload: json!({"agent_id": ag_a}).to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    attribution: empty_attr(),
+                    message: None,
+                }],
+                next_after_seq: 1,
+                head_seq: 1,
+                generation: 1,
+                visible_from_seq: 1,
+                has_more: false,
+                retention_revision: 0,
+            };
+            let res = ingest_events(journal.connection_mut(), &ch, DEVICE, &page1).unwrap();
+            assert!(matches!(res, IngestResult::Advanced { demoted: true, .. }));
+            for op in [&op_a, &op_r] {
+                let reason: String = journal
+                    .connection()
+                    .query_row(
+                        "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                        params![op],
+                        |r| r.get(0),
+                    )
+                    .expect("demoted agent row and dependent reply must be held");
+                assert_eq!(reason, "membership_revoked");
+            }
+            let b_queued: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                    params![&op_b],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(b_queued, 1);
+
+            // Reassign surviving agent_b to another account -> channel becomes membership_revoked.
+            let page2 = EventsPage {
+                events: vec![RemoteEvent {
+                    seq: 2,
+                    event_id: Uuid::new_v4().to_string(),
+                    kind: "agent_assigned".to_owned(),
+                    payload:
+                        json!({"agent_id": ag_b, "account_id": "acct-other", "agent": "agent-b"})
+                            .to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_owned(),
+                    attribution: empty_attr(),
+                    message: None,
+                }],
+                next_after_seq: 2,
+                head_seq: 2,
+                generation: 1,
+                visible_from_seq: 1,
+                has_more: false,
+                retention_revision: 0,
+            };
+            ingest_events(journal.connection_mut(), &ch, DEVICE, &page2).unwrap();
+            let _ = crate::messages::expire_queued(journal.connection());
+            let (desired, observed): (String, String) = journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                    params![&ch],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (desired.as_str(), observed.as_str()),
+                ("stopped", "membership_revoked")
+            );
+            let b_reason: String = journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    params![&op_b],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(b_reason, "membership_revoked");
+        }
+
+        // 4. SC54-001 (snapshot): own_agents empty demotes all own agents,
+        //    marks channel membership_revoked, and holds waiting rows.
+        {
+            let (_p, ch, rch, ag_a, _ag_b) = setup_ch(journal.connection(), "c54-snap-demote", 1);
+            let (op_a, _) = insert_outbox(
+                journal.connection(),
+                30,
+                &ch,
+                &ag_a,
+                1,
+                1,
+                "[]",
+                "queued",
+                r#"{"body":"snap"}"#,
+            );
+            let page = SnapshotPage {
+                channel_id: rch,
+                phase: "open".to_owned(),
+                generation: 1,
+                snapshot_head: 3,
+                visible_from_seq: 1,
+                messages: Vec::new(),
+                next_after_seq: 3,
+                has_more: false,
+                retention_revision: 0,
+                own_agents: Some(Vec::new()),
+            };
+            let res = ingest_snapshot(journal.connection_mut(), &ch, DEVICE, &page, false).unwrap();
+            assert!(matches!(
+                res,
+                SnapshotResult::Complete { demoted: true, .. }
+            ));
+            let _ = crate::messages::expire_queued(journal.connection());
+            let (desired, observed): (String, String) = journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                    params![&ch],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (desired.as_str(), observed.as_str()),
+                ("stopped", "membership_revoked")
+            );
+            let reason: String = journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    params![&op_a],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reason, "membership_revoked");
+        }
     }
 }

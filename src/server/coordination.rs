@@ -69,6 +69,56 @@ pub const MAX_VIEW_BYTES: usize = 60 * 1024;
 /// More than one receipt takes in it.
 const MAX_RECEIPT_BYTES: usize = 320;
 
+/// Conservative lower bounds on serialized JSON sizes used to cap SQL `LIMIT`
+/// clauses in `coordination_view_with` (ARCH54-001). Actual entries are larger,
+/// so `bounded_push` always remains the authoritative byte cap while SQLite
+/// never sorts unbounded channel history.
+const MIN_RECEIPT_BYTES: usize = 100;
+const MIN_ASSIGNMENT_BYTES: usize = 80;
+
+const HAS_UNACKNOWLEDGED_RECEIPT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM notice_receipts
+ WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND acknowledged_at IS NULL)";
+
+const PINNED_RECEIPT_SQL: &str = "SELECT event_id, revision, notice, delivered_at,
+        acknowledged_at, recipient_agent_id, created_at
+ FROM notice_receipts
+ WHERE channel_id = ?1 AND event_id = ?2 AND recipient_agent_id = ?3";
+
+const UNACKNOWLEDGED_RECEIPTS_SQL: &str = "SELECT event_id, revision, notice, delivered_at,
+        acknowledged_at, recipient_agent_id, created_at
+ FROM notice_receipts
+ WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND acknowledged_at IS NULL
+ ORDER BY created_at DESC, event_id
+ LIMIT ?3";
+
+const ACKNOWLEDGED_RECEIPTS_SQL: &str = "SELECT event_id, revision, notice, delivered_at,
+        acknowledged_at, recipient_agent_id, created_at
+ FROM notice_receipts
+ WHERE channel_id = ?1 AND recipient_agent_id = ?2 AND acknowledged_at IS NOT NULL
+ ORDER BY created_at DESC, event_id
+ LIMIT ?3";
+
+const OWNED_ASSIGNMENTS_SQL: &str = "SELECT work_id, holder_agent_id, revision,
+        reconcile_required, updated_at
+ FROM work_assignments
+ WHERE channel_id = ?1 AND holder_agent_id = ?2
+ ORDER BY updated_at DESC, work_id
+ LIMIT ?3";
+
+const UNASSIGNED_ASSIGNMENTS_SQL: &str = "SELECT work_id, holder_agent_id, revision,
+        reconcile_required, updated_at
+ FROM work_assignments
+ WHERE channel_id = ?1 AND holder_agent_id IS NULL
+ ORDER BY updated_at DESC, work_id
+ LIMIT ?2";
+
+const HELD_ASSIGNMENTS_SQL: &str = "SELECT work_id, holder_agent_id, revision,
+        reconcile_required, updated_at
+ FROM work_assignments
+ WHERE channel_id = ?1 AND holder_agent_id IS NOT NULL
+ ORDER BY updated_at DESC, work_id
+ LIMIT ?2";
+
 /// How many unsettled effects one view shows, so they leave room for the rest.
 const MAX_VIEW_EFFECTS: usize = 100;
 
@@ -1799,18 +1849,23 @@ pub fn coordination_view_with(
     let mut used = transitions.to_string().len();
     // The receipts that were asked for come last, but their place is kept.
     let kept: usize = match event_id {
-        Some(event_id) => connection
-            .query_row(
-                &format!(
-                    "SELECT count(*) FROM notice_receipts
-                     WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
-                       AND event_id = ?3"
-                ),
-                params![channel_id, context.account_id, event_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count as usize * MAX_RECEIPT_BYTES)
-            .map_err(|_| AuthError::Internal)?,
+        Some(pinned) => {
+            let mut count = 0usize;
+            for agent_id in &caller_agents {
+                let exists: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM notice_receipts
+                         WHERE channel_id = ?1 AND event_id = ?2 AND recipient_agent_id = ?3)",
+                        params![channel_id, pinned, agent_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| AuthError::Internal)?;
+                if exists {
+                    count += 1;
+                }
+            }
+            count * MAX_RECEIPT_BYTES
+        }
         None => 0,
     };
     used += kept;
@@ -1915,44 +1970,43 @@ pub fn coordination_view_with(
     let mut receipts = Vec::new();
     let mut has_unacknowledged = false;
     if !caller_agents.is_empty() {
-        has_unacknowledged = connection
-            .query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM notice_receipts
-                     WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
-                       AND acknowledged_at IS NULL)"
-                ),
-                params![channel_id, context.account_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| AuthError::Internal)?;
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT event_id, revision, notice, delivered_at, acknowledged_at,
-                        recipient_agent_id
-                 FROM notice_receipts
-                 WHERE channel_id = ?1 AND recipient_agent_id IN ({OWN_AGENTS})
-                 ORDER BY event_id IS ?3 DESC, acknowledged_at IS NULL DESC,
-                          created_at DESC, event_id, recipient_agent_id"
+        for agent_id in &caller_agents {
+            let found: bool = connection
+                .query_row(
+                    HAS_UNACKNOWLEDGED_RECEIPT_SQL,
+                    params![channel_id, agent_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AuthError::Internal)?;
+            if found {
+                has_unacknowledged = true;
+                break;
+            }
+        }
+        type ReceiptRow = (
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        );
+        let read_receipt = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptRow> {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
             ))
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, context.account_id, event_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        for row in rows {
-            let (event_id, revision, notice, delivered_at, acknowledged_at, recipient) =
-                row.map_err(|_| AuthError::Internal)?;
-            if !bounded_push(
-                &mut receipts,
+        };
+        let push_receipt = |receipts: &mut Vec<Value>, used: &mut usize, row: ReceiptRow| {
+            let (event_id, revision, notice, delivered_at, acknowledged_at, recipient, _) = row;
+            bounded_push(
+                receipts,
                 json!({
                     "event_id": event_id,
                     "recipient_agent_id": recipient,
@@ -1961,51 +2015,173 @@ pub fn coordination_view_with(
                     "delivered_at": delivered_at,
                     "acknowledged_at": acknowledged_at,
                 }),
-                &mut used,
-            ) {
+                used,
+            )
+        };
+        let mut full = false;
+        // Tier 1: pinned event_id receipts (if requested), ordered identically
+        // to the original `acknowledged_at IS NULL DESC, created_at DESC, event_id, recipient_agent_id`.
+        if let Some(pinned) = event_id {
+            let mut tier = Vec::new();
+            let mut statement = connection
+                .prepare(PINNED_RECEIPT_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            for agent_id in &caller_agents {
+                if let Some(row) = statement
+                    .query_row(params![channel_id, pinned, agent_id], read_receipt)
+                    .optional()
+                    .map_err(|_| AuthError::Internal)?
+                {
+                    tier.push(row);
+                }
+            }
+            tier.sort_by(|a, b| {
+                a.4.is_some()
+                    .cmp(&b.4.is_some())
+                    .then_with(|| b.6.cmp(&a.6))
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.5.cmp(&b.5))
+            });
+            for row in tier {
+                if !push_receipt(&mut receipts, &mut used, row) {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        // Tiers 2 and 3: unacknowledged receipts, then acknowledged receipts,
+        // each bounded by remaining `MAX_VIEW_BYTES` budget using indexed scans
+        // with zero temp-B-tree sorting (ARCH54-001).
+        for sql in [UNACKNOWLEDGED_RECEIPTS_SQL, ACKNOWLEDGED_RECEIPTS_SQL] {
+            if full {
                 break;
+            }
+            let limit = ((MAX_VIEW_BYTES.saturating_sub(used)) / MIN_RECEIPT_BYTES + 2) as i64;
+            let mut tier = Vec::new();
+            let mut statement = connection.prepare(sql).map_err(|_| AuthError::Internal)?;
+            for agent_id in &caller_agents {
+                let rows = statement
+                    .query_map(params![channel_id, agent_id, limit], read_receipt)
+                    .map_err(|_| AuthError::Internal)?;
+                for row in rows {
+                    let row = row.map_err(|_| AuthError::Internal)?;
+                    if event_id.is_some_and(|pinned| row.0 == pinned) {
+                        continue;
+                    }
+                    tier.push(row);
+                }
+            }
+            tier.sort_by(|a, b| {
+                b.6.cmp(&a.6)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.5.cmp(&b.5))
+            });
+            for row in tier {
+                if !push_receipt(&mut receipts, &mut used, row) {
+                    full = true;
+                    break;
+                }
             }
         }
     }
 
     let mut assignments = Vec::new();
     {
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT work_id, holder_agent_id, revision, reconcile_required
-                 FROM work_assignments
-                 WHERE channel_id = ?1
-                 ORDER BY (holder_agent_id IN ({OWN_AGENTS})) IS TRUE DESC,
-                          holder_agent_id IS NULL DESC, updated_at DESC, work_id"
+        type AssignmentRow = (String, Option<String>, i64, bool, String);
+        let read_assignment = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AssignmentRow> {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)? == 1,
+                row.get(4)?,
             ))
-            .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![channel_id, context.account_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)? == 1,
-                ))
-            })
-            .map_err(|_| AuthError::Internal)?;
-        for row in rows {
-            let (work_id, holder_agent_id, revision, reconcile_flag) =
-                row.map_err(|_| AuthError::Internal)?;
-            // Work that never moved has nothing to reconcile (ARCH51-002).
-            let reconcile_required =
-                revision > crate::server::work::INITIAL_REVISION && reconcile_flag;
-            if !bounded_push(
-                &mut assignments,
-                json!({
-                    "work_id": work_id,
-                    "holder_agent_id": holder_agent_id,
-                    "revision": revision,
-                    "reconcile_required": reconcile_required,
-                }),
-                &mut used,
-            ) {
-                break;
+        };
+        let push_assignment =
+            |assignments: &mut Vec<Value>, used: &mut usize, row: AssignmentRow| {
+                let (work_id, holder_agent_id, revision, reconcile_flag, _) = row;
+                // Work that never moved has nothing to reconcile (ARCH51-002).
+                let reconcile_required =
+                    revision > crate::server::work::INITIAL_REVISION && reconcile_flag;
+                bounded_push(
+                    assignments,
+                    json!({
+                        "work_id": work_id,
+                        "holder_agent_id": holder_agent_id,
+                        "revision": revision,
+                        "reconcile_required": reconcile_required,
+                    }),
+                    used,
+                )
+            };
+        let mut full = false;
+        let mut owned_shown = 0usize;
+        // Tier 1: assignments held by caller's own agents.
+        if !caller_agents.is_empty() {
+            let limit = ((MAX_VIEW_BYTES.saturating_sub(used)) / MIN_ASSIGNMENT_BYTES + 2) as i64;
+            let mut tier = Vec::new();
+            let mut statement = connection
+                .prepare(OWNED_ASSIGNMENTS_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            for agent_id in &caller_agents {
+                let rows = statement
+                    .query_map(params![channel_id, agent_id, limit], read_assignment)
+                    .map_err(|_| AuthError::Internal)?;
+                for row in rows {
+                    tier.push(row.map_err(|_| AuthError::Internal)?);
+                }
+            }
+            tier.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+            for row in tier {
+                if !push_assignment(&mut assignments, &mut used, row) {
+                    full = true;
+                    break;
+                }
+                owned_shown += 1;
+            }
+        }
+        // Tier 2: unassigned work items (`holder_agent_id IS NULL`).
+        if !full {
+            let limit = ((MAX_VIEW_BYTES.saturating_sub(used)) / MIN_ASSIGNMENT_BYTES + 2) as i64;
+            let mut statement = connection
+                .prepare(UNASSIGNED_ASSIGNMENTS_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            let rows = statement
+                .query_map(params![channel_id, limit], read_assignment)
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                let row = row.map_err(|_| AuthError::Internal)?;
+                if !push_assignment(&mut assignments, &mut used, row) {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        // Tier 3: work items held by other agents. Because Tier 1 exhausted all
+        // caller-owned assignments whenever `!full`, at most `owned_shown`
+        // caller-owned rows can appear in the channel's held-assignments index.
+        if !full {
+            let limit = ((MAX_VIEW_BYTES.saturating_sub(used)) / MIN_ASSIGNMENT_BYTES
+                + 2
+                + owned_shown) as i64;
+            let mut statement = connection
+                .prepare(HELD_ASSIGNMENTS_SQL)
+                .map_err(|_| AuthError::Internal)?;
+            let rows = statement
+                .query_map(params![channel_id, limit], read_assignment)
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                let row = row.map_err(|_| AuthError::Internal)?;
+                if row
+                    .1
+                    .as_ref()
+                    .is_some_and(|holder| caller_agents.contains(holder))
+                {
+                    continue;
+                }
+                if !push_assignment(&mut assignments, &mut used, row) {
+                    break;
+                }
             }
         }
     }
@@ -4318,6 +4494,72 @@ mod tests {
                     && !p.contains("SCAN agent_sessions")
                     && !p.contains("agent_sessions_by_channel"),
                 "{label} must probe agent_sessions PK via correlated EXISTS without scanning session history, got:\n{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn cycle54_coordination_view_uses_bounded_indexed_queries_and_preserves_order() {
+        let connection = migrated_connection();
+        let plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(rusqlite::params_from_iter(args.iter().copied()), |row| {
+                Ok(format!(
+                    "{}:{}",
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(3)?
+                ))
+            })
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        for (label, sql, params, expected_index) in [
+            (
+                "HAS_UNACKNOWLEDGED_RECEIPT_SQL",
+                HAS_UNACKNOWLEDGED_RECEIPT_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &"a-1"][..],
+                "notice_receipts_unacknowledged",
+            ),
+            (
+                "UNACKNOWLEDGED_RECEIPTS_SQL",
+                UNACKNOWLEDGED_RECEIPTS_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &"a-1", &10i64][..],
+                "notice_receipts_unacknowledged",
+            ),
+            (
+                "ACKNOWLEDGED_RECEIPTS_SQL",
+                ACKNOWLEDGED_RECEIPTS_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &"a-1", &10i64][..],
+                "notice_receipts_acknowledged",
+            ),
+            (
+                "OWNED_ASSIGNMENTS_SQL",
+                OWNED_ASSIGNMENTS_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &"a-1", &10i64][..],
+                "work_assignments_by_holder_updated",
+            ),
+            (
+                "UNASSIGNED_ASSIGNMENTS_SQL",
+                UNASSIGNED_ASSIGNMENTS_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &10i64][..],
+                "work_assignments_unassigned_updated",
+            ),
+            (
+                "HELD_ASSIGNMENTS_SQL",
+                HELD_ASSIGNMENTS_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &10i64][..],
+                "work_assignments_held_updated",
+            ),
+        ] {
+            let p = plan(sql, params);
+            assert!(
+                p.contains(expected_index) && !p.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "{label} must use {expected_index} without TEMP B-TREE sort, got:\n{p}"
             );
         }
     }

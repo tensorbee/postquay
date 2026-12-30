@@ -1,0 +1,62 @@
+{
+  "summary": "Completed a full read-only Round 54 specialist audit (pass 1c-local-core-service) of src/service.rs lines 4515..14037 (PendingHydration through history_policy_command) and traced all outbound execution paths across daemon_loop, resolve_deferred, give_up, prepare_queue_entries, PendingAttach, src/messages.rs, src/bindings.rs, src/sync.rs, and src/retention.rs. Independently verified all Cycle 53 fixes (LC53-001/LC53B-002/LC53C-001/LC53D-001, LC53-002/LC53B-001, LC53D-002/LC53C-002/SC53-001, LC53D-003) and earlier fixed-pending-review items in scope (LC-003/SYNC-001, LC-004/SYNC-008/CONC-02, LC-005/SYNC-005, LC-006/SYNC-010, LC-008, LC-010, LC-012, SYNC-009, SYNC-014) directly against /tmp/pq-audit/neon. Found zero new actionable defects.",
+  "findings": [],
+  "strengths": [
+    "Consistent S4-R3 holding and waiting-row semantics across all channel and profile barrier paths: is_waiting_for_hold (allow_queue || (state == 'queued' && staged_files != '[]')) is applied uniformly in src/messages.rs (hold_waiting_channel_in_transaction, revoke_agent_in_transaction, hold_draft_archived, hold_profile_drafts_with_reason), src/bindings.rs (set_observed_lifecycle), and src/service.rs (prepare_queue_entries, drain_pending_revoked_holds, hold_after_revocation).",
+    "Durable transient-SQLite recovery without losing delivery doubt or S4-R3 barriers: PendingUpload preserves MarkAccepted, MarkUncertain, and MarkHeld under being_sent and commits best-effort on shutdown (stop_on_shutdown), while SyncRuntime preserves pending_accepted, pending_uncertain, pending_revoked_holds, pending_stream_auth, and pending_logout across ticks and shutdown.",
+    "Clean separation of blocking file I/O from the single-threaded daemon event loop: PendingHydration, PendingUpload, PendingChecksums, PendingAttach, PendingIngest, PendingImport, and PendingCutover keep hashing, copying, scanning, and export off the service thread while holding only short SQLite transactions.",
+    "Strict monotonic auth-loss ranking and sign-in generation fencing prevent stale worker replies, superseded sign-ins, or non-revocation errors from overwriting revocations, pending logouts, or newly connected profiles.",
+    "Atomic hydration and local-trim races are closed by BEGIN IMMEDIATE checks (settle_hydration verifying m.evicted_at IS NULL and !channel_detached, synchronous unlink on stale deterministic cache paths, and attachments_only trimming only verified remote rows)."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4515..14037, assigned area)",
+      "depth": "full",
+      "note": "Read end-to-end: PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, UploadEntry/UploadPhase/PendingUpload, release_settled_uploads, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, handle_request/dispatch_async, needs_a_remote_slot, changes_the_server, keep_for_a_late_result, settle_unanswered, operations_being_sent/refresh_being_sent, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, wake/queue/session/snapshot/channel/profile/login/agent commands, legacy_attach/detach/status/import/cutover commands, PendingIngest, PendingImport, PendingCutover, remote_command, channel_create_remote/join/leave/account_leave/lifecycle_preview/history_preview/history_apply/finish_local_trim. Verified prior fixed-pending-review findings: LC-003/SYNC-001 (src/service.rs:5266-5278, 5508-5514, 5736-5785, 6267-6359), LC-004/SYNC-008/CONC-02 (src/service.rs:6335-6604, 6742-7018, 10234-10250, 10356-10373), LC-005/SYNC-005 (src/service.rs:7421-7564), LC-006/SYNC-010 (src/service.rs:4867-4909, 7030-7098, 8016-8022), LC-010 (src/service.rs:6267-6375)."
+    },
+    {
+      "module": "src/service.rs (lines 1..4514 and 14038..25360, outbound paths and daemon wiring)",
+      "depth": "partial",
+      "note": "Read run_daemon, daemon_loop, rearm_stale_sync, channel_owes_purge_probe, rearm_stale_tombstone, rearm_stale_retirements, give_up, AcceptLoop, client_read_timeout, DeferredKind, PendingAttach, history_policy/status/retrieve, run_local_policy_due_at, profile_logout_command, queue_resubmit_command, apply_worker_status/guarded, resolve_deferred, StoreCheck, reopen_profile, profile_access/remote_profile/ready_profile/worker_profile/profile_sendable, deliver_staged, apply_regression, apply_retirements_page, apply_tombstone, apply_events_page, apply_snapshot_page, drain_worker_events, poll_sync, submit_sync, follow_up_sync, prepare_queue_entries, background_purge_checks, background_retirement_checks, background_queue_reconcile, profile_barrier_reason, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, apply_queue_outcomes, wait_command, start_attachment. Verified Cycle 53 fixes: LC53-001/LC53B-002/LC53C-001/LC53D-001 (src/service.rs:23836-23874, prepare_queue_entries computes waits_for_files and holds on entry.allow_queue || waits_for_files under barrier_for), LC53D-003 (src/service.rs:1545-1595, channel_owes_purge_probe gates rearm_stale_tombstone so freshly reattached stopped channels without pending work or membership_revoked do not re-arm purge_due). Verified earlier fixed-pending-review items: LC-008 (src/service.rs:17672-17706, 18290-18310), LC-012 (src/service.rs:1456-1522), SYNC-009 (src/service.rs:23493-23510), SYNC-014 (src/service.rs:21145-21245). Unit test module (lines 25361..49881) mostly not read beyond lines 25361..26100."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 600..3200 covering stage_remote, pending_upload_operations, upload_progress helpers, mark_accepted, mark_state, mark_refused, mark_unanswered, waiting_upload, reconciliation_entries, waits_behind, operation_target, queue_entry, replay_fields, expire_queued_excluding, mark_unanswered_by_operation, doubt_operation, settled_upload_operations, barrier_for, hold_draft, is_waiting_for_hold, revoke_agent_in_transaction, record_membership_revoked, hold_agent_drafts, hold_draft_archived, hold_waiting_channel_in_transaction, hold_retired_in_transaction, hold_older_generation_in_transaction, move_to_held, hold_profile_drafts_with_reason, channel_pending_operation_ids, queue_values, discard. Verified Cycle 53 LC53-002/LC53B-001 (src/messages.rs:2272-2472): is_waiting_for_hold, revoke_agent_in_transaction, hold_draft_archived, hold_waiting_channel_in_transaction atomically hold sibling waiting rows while preserving non-consented receipt-only rows."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1600 covering channel creation/resolution, set_resolved_state, detach/export_pending/reattach, channel_purged, apply_purged, set_observed_lifecycle, bind_resolved, validate_session_context, resting_remote_channel. Verified Cycle 53 LC53-002/LC53B-001 (src/bindings.rs:977-1042): set_observed_lifecycle atomically calls hold_waiting_channel_in_transaction whenever post-update observed_state == 'archived' regardless of generation, and hold_older_generation_in_transaction when observed_state is neither purged/detached nor archived and generation > 0."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..1600 covering SyncRuntime, PendingAccepted, PendingRevokedHold, PendingLogout, PendingUncertain, parse_events_page, parse_snapshot_page, parse_retirement_feed, apply_retirements. Verified Cycle 53 LC53D-002/LC53C-002/SC53-001 (src/sync.rs:1110-1197): parse_events_page rejects negative head_seq/visible_from_seq/next_after_seq, generation < 1, empty has_more pages, and next_after_seq > head_seq on non-empty or has_more pages while preserving empty !has_more restore-regression pages; parse_snapshot_page rejects generation < 1, negative sequence bounds, has_more && next_after_seq > snapshot_head, and negative own_agents[*].visible_from_seq."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1..2000 covering evaluate, local_preview_inner, HistoryPreviewStore, local_policy_set/status/due/record_run/pause, apply_local_rows, trim_thread. Confirmed attachments_only trims only verified remote rows (never racing hydrating rows) and local_preview_inner protects outbox, held_drafts, sync_quarantine, spool_files, and handover_evidence."
+    },
+    {
+      "module": "docs/removal.md and tests/detach.rs",
+      "depth": "partial",
+      "note": "Read docs/removal.md (full) and tests/detach.rs (lines 1..400) to confirm documented local detach, history preview/apply/retrieve, and cache eviction contracts."
+    },
+    {
+      "module": "review-context/{findings.md,baseline.md,coverage.md,evidence.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read baseline.md, coverage.md, evidence.md (full), findings.md (lines 1..800 and 1500..1814 covering Cycle 1 and Cycles 40..53), and changes.diff (lines 1..800)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection and end-to-end execution path tracing inside /tmp/pq-audit/neon only (no builds, tests, git, or shell commands executed)."
+  ],
+  "limitations": [
+    "Strict read-only static audit without network or shell execution: cargo test, cargo clippy, scripts/verify.py, benchmarks, and runtime fault-injection were not run by this pass.",
+    "Modules outside the 1c-local-core-service scope (server, web UI, TUI, CLI, installer/self-update, workers transport internals, and test suites) belong to other specialist passes and were not fully audited here.",
+    "macOS and Windows platform-specific runtime paths were not executed or verified."
+  ],
+  "release_blockers": []
+}

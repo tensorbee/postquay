@@ -2168,16 +2168,21 @@ pub fn barrier_reason(
         connection,
         &entry.profile_id,
         &entry.channel_id,
+        Some(&entry.sender_agent_id),
         entry.generation,
     )
 }
 
-/// The same barrier evaluated for a resubmit source or a stored row. It reads
-/// only the profile and channel state the server last reported.
+/// The same barrier evaluated for a resubmit source, a stored row, or a
+/// channel-wide summary (`sender_agent_id == None`). When `sender_agent_id` is
+/// supplied, per-agent ownership (`memberships.origin = 'remote_self'`) is also
+/// enforced so demoted agents cannot bypass S4-R3 barriers on multi-agent or
+/// rejoined channels (SC54-002).
 pub fn barrier_for(
     connection: &Connection,
     profile_id: &str,
     channel_id: &str,
+    sender_agent_id: Option<&str>,
     generation: i64,
 ) -> Result<Option<&'static str>, ErrorBody> {
     let profile: Option<(String, String, Option<String>)> = connection
@@ -2222,6 +2227,19 @@ pub fn barrier_for(
     }
     if channel.2 != generation {
         return Ok(Some("stale_generation"));
+    }
+    if let Some(agent_id) = sender_agent_id {
+        let owns_agent: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memberships
+                 WHERE channel_id = ?1 AND agent_id = ?2 AND origin = 'remote_self')",
+                params![channel_id, agent_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| journal_error())?;
+        if !owns_agent {
+            return Ok(Some("membership_revoked"));
+        }
     }
     Ok(None)
 }
@@ -2270,10 +2288,19 @@ fn revoke_agent_in_transaction(
     let has_other = has_another_agent(transaction, channel_id, agent_id)?;
     give_up_agent(transaction, channel_id, agent_id)?;
     if !has_other {
-        mark_membership_revoked(transaction, channel_id)?;
-        hold_waiting_channel_in_transaction(transaction, channel_id, "membership_revoked")?;
-        return Ok(());
+        return mark_channel_membership_revoked_in_transaction(transaction, channel_id);
     }
+    hold_demoted_agent_in_transaction(transaction, channel_id, agent_id)
+}
+
+/// Hold waiting (consented or queued attachment-staged) outbox rows and
+/// dependent replies for an agent that was demoted from `remote_self` to
+/// `remote_peer` inside a caller-owned transaction (SC54-001).
+pub(crate) fn hold_demoted_agent_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(), ErrorBody> {
     let entries = channel_queue_entries(transaction, channel_id)?;
     let mut held = HashSet::new();
     for entry in &entries {
@@ -2284,6 +2311,18 @@ fn revoke_agent_in_transaction(
             hold_answer(transaction, entry, &mut held, "membership_revoked")?;
         }
     }
+    Ok(())
+}
+
+/// Mark a channel `membership_revoked` (stopping it unless already purged) and
+/// atomically hold all waiting outbox rows on that channel inside a caller-
+/// owned transaction (LC53-002, SC54-001).
+pub(crate) fn mark_channel_membership_revoked_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+) -> Result<(), ErrorBody> {
+    mark_membership_revoked(transaction, channel_id)?;
+    hold_waiting_channel_in_transaction(transaction, channel_id, "membership_revoked")?;
     Ok(())
 }
 
@@ -3507,6 +3546,20 @@ pub fn resubmit_commit(
 ) -> Result<String, ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     refuse_before_older(&transaction, source)?;
+    // Re-check per-agent ownership inside the committing transaction so a
+    // concurrent agent departure or reassignment during `FetchOperation` cannot
+    // move a revoked agent's held draft back into `outbox` (SC54-002).
+    let owns_agent: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE channel_id = ?1 AND agent_id = ?2 AND origin = 'remote_self')",
+            params![&source.channel_id, &source.sender_agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if !owns_agent {
+        return Err(ErrorBody::membership_revoked());
+    }
     // The operation ID stays. An agent that repeats its send then finds this
     // one, and the server's reservation of files is keyed by it, so an upload
     // resumes instead of reserving the bytes again.
@@ -6681,12 +6734,27 @@ mod tests {
         let refused = send_as(&mut journal, &peer_context, Some(&reply.message_id)).unwrap_err();
         assert_eq!(refused.code, "invalid_parent");
 
-        // They go back in their order only, and to their places.
+        // They go back in their order only, and to their places. While
+        // `context` is still demoted (`remote_peer`), resubmitting `one` is
+        // refused with `membership_revoked` (SC54-002); once `context` is owned
+        // as `remote_self` again, ordered resubmission succeeds.
         for (younger, older) in [(&three, &one), (&two, &one)] {
             let refused = resubmit(&mut journal, younger).unwrap_err();
             assert_eq!(refused.code, "not_resubmittable");
             assert_eq!(refused.details.unwrap()["operation_id"], json!(older));
         }
+        assert_eq!(
+            resubmit(&mut journal, &one).unwrap_err().code,
+            "membership_revoked"
+        );
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET origin = 'remote_self'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![&context.channel_id, &context.agent_id],
+            )
+            .unwrap();
         resubmit(&mut journal, &one).unwrap();
         assert_eq!(
             resubmit(&mut journal, &three).unwrap_err().code,
@@ -7111,7 +7179,7 @@ mod tests {
         };
         let barred = |journal: &crate::journal::Journal| {
             let profile = context.profile_id.as_deref().unwrap();
-            barrier_for(journal.connection(), profile, &context.channel_id, 1).unwrap()
+            barrier_for(journal.connection(), profile, &context.channel_id, None, 1).unwrap()
         };
         for left in [false, true] {
             let refused = Uuid::new_v4().to_string();
@@ -8726,5 +8794,104 @@ mod tests {
                 .unwrap();
             assert_eq!(still_queued, 1);
         }
+    }
+
+    #[test]
+    fn cycle54_barrier_and_resubmit_enforce_per_agent_remote_self() {
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let profile = context.profile_id.as_deref().unwrap();
+        let agent_b = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'agent-b', '2026-01-01T00:00:00Z')",
+                params![&agent_b],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'agent-b', 'remote_self', '2026-01-01T00:00:00Z')",
+                params![&context.channel_id, &agent_b],
+            )
+            .unwrap();
+
+        let op_a = Uuid::new_v4().to_string();
+        send_remote(
+            journal.connection_mut(),
+            &context,
+            &send_fields(&op_a, true, "from a"),
+        )
+        .unwrap();
+        record_membership_revoked(
+            journal.connection_mut(),
+            &context.channel_id,
+            &context.agent_id,
+        )
+        .unwrap();
+
+        // Channel itself is not barred (agent_b survives), but agent_a IS barred.
+        assert_eq!(
+            barrier_for(journal.connection(), profile, &context.channel_id, None, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            barrier_for(
+                journal.connection(),
+                profile,
+                &context.channel_id,
+                Some(&agent_b),
+                1
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            barrier_for(
+                journal.connection(),
+                profile,
+                &context.channel_id,
+                Some(&context.agent_id),
+                1
+            )
+            .unwrap(),
+            Some("membership_revoked")
+        );
+
+        // resubmit_commit refuses demoted agent_a even if FetchOperation ran.
+        let src = resubmit_source(journal.connection(), &op_a).unwrap();
+        assert_eq!(
+            resubmit_commit(journal.connection_mut(), &src)
+                .unwrap_err()
+                .code,
+            "membership_revoked"
+        );
+        // Reassigning agent_a back to remote_self allows resubmitting its draft.
+        journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET origin = 'remote_self'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                params![&context.channel_id, &context.agent_id],
+            )
+            .unwrap();
+        assert_eq!(
+            barrier_for(
+                journal.connection(),
+                profile,
+                &context.channel_id,
+                Some(&context.agent_id),
+                1
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            resubmit_commit(journal.connection_mut(), &src).unwrap(),
+            op_a
+        );
     }
 }

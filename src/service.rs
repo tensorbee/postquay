@@ -5284,6 +5284,7 @@ impl PendingUpload {
             journal.connection(),
             &self.profile_id,
             &self.channel_id,
+            Some(&self.agent_id),
             self.generation,
         ) {
             Ok(Some(reason)) => {
@@ -15406,6 +15407,7 @@ fn queue_resubmit_command(
             journal.connection(),
             &source.profile_id,
             &source.channel_id,
+            Some(&source.sender_agent_id),
             source.generation,
         )? {
             if !source.held
@@ -19530,6 +19532,7 @@ fn resolve_deferred(
                         journal.connection(),
                         &source.profile_id,
                         &source.channel_id,
+                        Some(&source.sender_agent_id),
                         source.generation,
                     ) {
                         Ok(Some(reason)) => {
@@ -23068,7 +23071,11 @@ fn apply_events_page(
                     has_more,
                     addressed,
                     cancelled_bindings,
+                    demoted,
                 } => {
+                    if demoted {
+                        sync_runtime.bump_epoch(channel_id);
+                    }
                     if let Some(supervisor) = wake
                         && !cancelled_bindings.is_empty()
                     {
@@ -23250,7 +23257,11 @@ fn apply_snapshot_page(
                     has_more,
                     addressed,
                     cancelled_bindings,
+                    demoted,
                 } => {
+                    if demoted {
+                        sync_runtime.bump_epoch(channel_id);
+                    }
                     if let Some(supervisor) = wake
                         && !cancelled_bindings.is_empty()
                     {
@@ -23265,7 +23276,11 @@ fn apply_snapshot_page(
                 sync::SnapshotResult::Complete {
                     addressed,
                     cancelled_bindings,
+                    demoted,
                 } => {
+                    if demoted {
+                        sync_runtime.bump_epoch(channel_id);
+                    }
                     if let Some(supervisor) = wake
                         && !cancelled_bindings.is_empty()
                     {
@@ -23864,6 +23879,7 @@ fn prepare_queue_entries(
             journal.connection(),
             &entry.profile_id,
             &entry.channel_id,
+            Some(&entry.sender_agent_id),
             entry.generation,
         ) {
             Ok(Some(reason)) => {
@@ -47838,6 +47854,7 @@ mod tests {
                             harness.journal.connection(),
                             &profile_id,
                             &channel_id,
+                            None,
                             1
                         )
                         .unwrap(),
@@ -49877,5 +49894,152 @@ mod tests {
                 "membership_revoked channel with !purge_held must re-arm purge_due"
             );
         }
+    }
+
+    #[test]
+    fn cycle54_per_agent_revocation_resubmit_and_sync_epoch_bump() {
+        let mut harness = Harness::new();
+        let (journal, profile_id, channel_id, agent_a) = queue_environment();
+        harness.journal = journal;
+        let agent_b = Uuid::new_v4().to_string();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'agent-b', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&agent_b],
+            )
+            .unwrap();
+        harness
+            .journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'agent-b', 'remote_self', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&channel_id, &agent_b],
+            )
+            .unwrap();
+
+        // Demote agent_a while agent_b survives, leaving a queued row for agent_a.
+        let op_a = queue_row(&harness.journal, &channel_id, &agent_a, true, "queued");
+        harness
+            .journal
+            .connection()
+            .execute(
+                "UPDATE memberships SET origin = 'remote_peer'
+                 WHERE channel_id = ?1 AND agent_id = ?2",
+                rusqlite::params![&channel_id, &agent_a],
+            )
+            .unwrap();
+
+        // SC54-002: prepare_queue_entries enforces per-agent barrier_for and
+        // moves agent_a's row to held_drafts instead of preparing it for publish.
+        let entries =
+            messages::reconciliation_entries(harness.journal.connection(), &profile_id).unwrap();
+        let (prepared, _) = prepare_queue_entries(&mut harness.journal, entries, HashSet::new());
+        assert!(prepared.is_empty());
+        let reason: String = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&op_a],
+                |r| r.get(0),
+            )
+            .expect("demoted agent row must be held locally by prepare_queue_entries");
+        assert_eq!(reason, "membership_revoked");
+
+        // SC54-002: queue_resubmit_command refuses agent_a's held draft locally
+        // with membership_revoked without dispatching FetchOperation.
+        let spool_root = tempfile::tempdir().unwrap();
+        let spool_dir = Spool::open(spool_root.path()).unwrap();
+        let mut lifecycle = Lifecycle::load(spool_root.path()).expect("lifecycle");
+        let mut sessions = Sessions::default();
+        let mut preflight = HashMap::new();
+        let active_imports = HashSet::new();
+        let outcome = dispatch_async(
+            &json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "queue_resubmit",
+                "operation_id": op_a,
+            }),
+            &mut harness.journal,
+            &mut lifecycle,
+            &mut sessions,
+            harness.store.as_ref(),
+            &mut harness.runtime,
+            &mut harness.workers,
+            &mut preflight,
+            &mut harness.sync_runtime,
+            &harness.files,
+            &spool_dir,
+            &mut harness.coordination,
+            None,
+            None,
+            &active_imports,
+        );
+        match outcome {
+            DispatchResult::Reply(resp, _) => {
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code),
+                    Some("membership_revoked")
+                );
+            }
+            _ => panic!("expected immediate membership_revoked refusal on demoted agent resubmit"),
+        }
+        let held_count: i64 = harness
+            .journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM held_drafts WHERE operation_id = ?1",
+                rusqlite::params![&op_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_count, 1);
+
+        // SC54-001: apply_events_page bumps channel epoch when a remote_self
+        // agent is demoted on a synced events page.
+        let device_id = "00000000-0000-4000-8000-0000000000d1";
+        sync::ensure_cursor(harness.journal.connection(), &channel_id, device_id, 1).unwrap();
+        let ep_before = harness.sync_runtime.epoch(&channel_id);
+        apply_events_page(
+            &mut harness.journal,
+            &mut harness.sync_runtime,
+            &mut harness.coordination,
+            &channel_id,
+            device_id,
+            &crate::workers::RemotePage {
+                status: 200,
+                body: json!({
+                    "events": [{
+                        "seq": 1,
+                        "event_id": Uuid::new_v4().to_string(),
+                        "kind": "member_left",
+                        "payload": { "agent_id": agent_b },
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "attribution": {},
+                    }],
+                    "next_after_seq": 1,
+                    "head_seq": 1,
+                    "generation": 1,
+                    "visible_from_seq": 1,
+                    "has_more": false,
+                    "retention_revision": 0,
+                })
+                .to_string(),
+                retry_after: None,
+            },
+            "2026-01-01T00:00:00Z",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            harness.sync_runtime.epoch(&channel_id) > ep_before,
+            "demotion during apply_events_page must bump channel epoch"
+        );
     }
 }

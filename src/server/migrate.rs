@@ -10,7 +10,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 pub const APPLICATION_ID: i64 = 0x5051_5356;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -55,6 +55,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("schema/028_agent_names_and_work_holder_indexes.sql"),
     ),
     (29, include_str!("schema/029_work_reconcile_required.sql")),
+    (30, include_str!("schema/030_coordination_view_indexes.sql")),
 ];
 
 const V1_TABLES: &[&str] = &["organisations", "channels", "events"];
@@ -831,6 +832,19 @@ fn validate_objects(connection: &Connection, version: i64) -> Result<(), Migrati
     }
     if version >= 29 && !column_exists(connection, "work_assignments", "reconcile_required")? {
         missing.push("column work_assignments.reconcile_required".to_owned());
+    }
+    if version >= 30 {
+        for index in [
+            "notice_receipts_unacknowledged",
+            "notice_receipts_acknowledged",
+            "work_assignments_by_holder_updated",
+            "work_assignments_unassigned_updated",
+            "work_assignments_held_updated",
+        ] {
+            if !object_exists(connection, "index", index)? {
+                missing.push(format!("index {index}"));
+            }
+        }
     }
     if !missing.is_empty() {
         return Err(MigrationError::InvalidSchema { missing });
