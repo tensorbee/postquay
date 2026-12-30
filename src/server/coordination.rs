@@ -2074,9 +2074,24 @@ const END_LEASE_FOR_SESSION_SQL: &str = "UPDATE coordinator_leases SET state = '
  WHERE channel_id = ?1 AND session_id = ?2 AND state = 'active'";
 
 const END_LEASES_FOR_AGENT_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
- WHERE channel_id = ?1 AND state = 'active' AND session_id IN (
-     SELECT session_id FROM agent_sessions
-     WHERE channel_id = ?1 AND agent_id = ?2
+ WHERE channel_id = ?1 AND state = 'active' AND EXISTS (
+     SELECT 1 FROM agent_sessions s
+     WHERE s.session_id = coordinator_leases.session_id
+       AND s.channel_id = ?1 AND s.agent_id = ?2
+ )";
+
+const END_LEASES_FOR_DEVICE_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE state = 'active' AND EXISTS (
+     SELECT 1 FROM agent_sessions s
+     WHERE s.session_id = coordinator_leases.session_id
+       AND s.org_id = ?1 AND s.device_id = ?2 AND s.revoked_at IS NOT NULL
+ )";
+
+const END_LEASES_FOR_ACCOUNT_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE state = 'active' AND EXISTS (
+     SELECT 1 FROM agent_sessions s
+     WHERE s.session_id = coordinator_leases.session_id
+       AND s.org_id = ?1 AND s.account_id = ?2 AND s.revoked_at IS NOT NULL
  )";
 
 /// Extend the live role lease of one session to `now + 300 s` after a
@@ -2130,14 +2145,7 @@ pub fn end_leases_for_device(
     device_id: &str,
 ) -> Result<(), AuthError> {
     connection
-        .execute(
-            "UPDATE coordinator_leases SET state = 'ended'
-             WHERE state = 'active' AND session_id IN (
-                 SELECT session_id FROM agent_sessions
-                 WHERE org_id = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL
-             )",
-            params![org_id, device_id],
-        )
+        .execute(END_LEASES_FOR_DEVICE_SQL, params![org_id, device_id])
         .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
@@ -2150,14 +2158,7 @@ pub fn end_leases_for_account(
     account_id: &str,
 ) -> Result<(), AuthError> {
     connection
-        .execute(
-            "UPDATE coordinator_leases SET state = 'ended'
-             WHERE state = 'active' AND session_id IN (
-                 SELECT session_id FROM agent_sessions
-                 WHERE org_id = ?1 AND account_id = ?2 AND revoked_at IS NOT NULL
-             )",
-            params![org_id, account_id],
-        )
+        .execute(END_LEASES_FOR_ACCOUNT_SQL, params![org_id, account_id])
         .map_err(|_| AuthError::Internal)?;
     Ok(())
 }
@@ -4228,5 +4229,52 @@ mod tests {
                 && !p_claims.contains("claims_by_expiry"),
             "close_session claim cleanup must scope claims by channel/agent index, got:\n{p_claims}"
         );
+    }
+
+    #[test]
+    fn cycle46_lease_revocation_queries_use_session_pk_exists() {
+        let connection = migrated_connection();
+        let plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(rusqlite::params_from_iter(args.iter().copied()), |row| {
+                Ok(format!(
+                    "{}:{}",
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(3)?
+                ))
+            })
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        for (label, sql, params) in [
+            (
+                "END_LEASES_FOR_AGENT_SQL",
+                END_LEASES_FOR_AGENT_SQL,
+                &[&"ch-1" as &dyn rusqlite::ToSql, &"a-1"][..],
+            ),
+            (
+                "END_LEASES_FOR_DEVICE_SQL",
+                END_LEASES_FOR_DEVICE_SQL,
+                &[&"org-1" as &dyn rusqlite::ToSql, &"dev-1"][..],
+            ),
+            (
+                "END_LEASES_FOR_ACCOUNT_SQL",
+                END_LEASES_FOR_ACCOUNT_SQL,
+                &[&"org-1" as &dyn rusqlite::ToSql, &"acc-1"][..],
+            ),
+        ] {
+            let p = plan(sql, params);
+            assert!(
+                p.contains("sqlite_autoindex_agent_sessions_1 (session_id=?)")
+                    && !p.contains("SCAN agent_sessions")
+                    && !p.contains("agent_sessions_by_channel"),
+                "{label} must probe agent_sessions PK via correlated EXISTS without scanning session history, got:\n{p}"
+            );
+        }
     }
 }

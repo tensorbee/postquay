@@ -1154,9 +1154,14 @@ fn daemon_loop(
             });
         }
 
-        for deferred in
-            background_lease_renewals(journal, profiles, workers, pending, &mut renewals_due)
-        {
+        for deferred in background_lease_renewals(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            pending,
+            &mut renewals_due,
+        ) {
             pending.push(PendingRemote {
                 deferred,
                 connection: None,
@@ -1164,9 +1169,14 @@ fn daemon_loop(
                 waited_longer: false,
             });
         }
-        for deferred in
-            background_effect_reports(journal, profiles, workers, pending, &mut effects_due)
-        {
+        for deferred in background_effect_reports(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            pending,
+            &mut effects_due,
+        ) {
             pending.push(PendingRemote {
                 deferred,
                 connection: None,
@@ -1185,9 +1195,14 @@ fn daemon_loop(
                 }
             }
         }
-        for deferred in
-            background_heartbeats(journal, profiles, workers, pending, &mut heartbeats_due)
-        {
+        for deferred in background_heartbeats(
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
+            pending,
+            &mut heartbeats_due,
+        ) {
             pending.push(PendingRemote {
                 deferred,
                 connection: None,
@@ -7820,6 +7835,7 @@ fn dispatch_async(
         &session_token,
         coordination,
         sync_runtime,
+        wake,
     ) {
         return result;
     }
@@ -9042,9 +9058,14 @@ fn dispatch_async(
                         if let Some(profile_id) = data.get("profile_id").and_then(Value::as_str) {
                             sync_runtime.reconcile_due.insert(profile_id.to_owned());
                         }
-                        if let Some(deferred) =
-                            session_background(journal, profiles, workers, channel_id, true)
-                        {
+                        if let Some(deferred) = session_background(
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            channel_id,
+                            true,
+                        ) {
                             background.push(deferred);
                         }
                         if let Ok(Some(target)) = sync::target(journal.connection(), channel_id)
@@ -9114,11 +9135,20 @@ fn dispatch_async(
                         // Release claims before ending the session; a local stop
                         // never waits on the network (docs/experience.md).
                         background.extend(release_channel_leases(
-                            journal, profiles, workers, channel_id,
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            channel_id,
                         ));
-                        if let Some(deferred) =
-                            session_background(journal, profiles, workers, channel_id, false)
-                        {
+                        if let Some(deferred) = session_background(
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            channel_id,
+                            false,
+                        ) {
                             background.push(deferred);
                         }
                     }
@@ -9231,11 +9261,21 @@ fn dispatch_async(
                         // A local detach never waits on the network: an offline
                         // or signed-out profile simply skips both steps.
                         background.extend(release_leases_for(
-                            journal, profiles, workers, &target, &leases,
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            &target,
+                            &leases,
                         ));
-                        if let Some(deferred) =
-                            session_background_for(journal, profiles, workers, &target, false)
-                        {
+                        if let Some(deferred) = session_background_for(
+                            journal,
+                            profiles,
+                            workers,
+                            sync_runtime,
+                            &target,
+                            false,
+                        ) {
                             background.push(deferred);
                         }
                     }
@@ -9415,10 +9455,9 @@ fn dispatch_async(
 
                 let existing = profiles::find_by_name(journal.connection(), profile)
                     .map_err(profile_error_body)?;
-                if existing
-                    .as_ref()
-                    .is_some_and(profiles::ProfileRow::is_connected)
-                {
+                if existing.as_ref().is_some_and(|row| {
+                    row.is_connected() && !sync_runtime.allows_relogin(&row.profile_id)
+                }) {
                     profiles.look_for_open_store();
                     return Err(ClientError::ProfileExists.to_error_body());
                 }
@@ -9530,9 +9569,7 @@ fn dispatch_async(
                                 && row.organisation_id == organisation_id
                                 && row.origin == origin =>
                         {
-                            if row.is_connected()
-                                && !sync_runtime.has_pending_logout(&row.profile_id)
-                            {
+                            if row.is_connected() && !sync_runtime.allows_relogin(&row.profile_id) {
                                 return Err(ClientError::ProfileExists.to_error_body());
                             }
                             break row.profile_id;
@@ -9609,7 +9646,12 @@ fn dispatch_async(
                     credential_ref: &reference,
                     now: SystemTime::now(),
                 };
-                let row = match profiles::upsert_signed_in(journal.connection_mut(), &new_profile) {
+                let replace_connected = sync_runtime.allows_relogin(&profile_id);
+                let row = match if replace_connected {
+                    profiles::upsert_signed_in_replacing(journal.connection_mut(), &new_profile)
+                } else {
+                    profiles::upsert_signed_in(journal.connection_mut(), &new_profile)
+                } {
                     Ok(row) => row,
                     Err(error) => {
                         let _ = store.delete(&reference);
@@ -12216,6 +12258,7 @@ fn remote_command(
     session_token: &str,
     coordination: &mut snapshot::CoordinationCache,
     sync_runtime: &mut SyncRuntime,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> Option<DispatchResult> {
     match command {
         "receipt" if session_token.is_empty() => Some(receipt_operator_command(
@@ -12388,13 +12431,23 @@ fn remote_command(
             value, request_id, journal, profiles, workers,
         )),
         "job_status" => Some(job_status_command(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         "history_trim" => Some(history_trim_command(
             value, request_id, journal, profiles, workers,
         )),
         "history_cancel" => Some(history_cancel_command(
-            value, request_id, journal, profiles, workers,
+            value,
+            request_id,
+            journal,
+            profiles,
+            workers,
+            sync_runtime,
         )),
         "channel_list" => Some(channel_list_command(
             value,
@@ -12411,6 +12464,7 @@ fn remote_command(
             profiles,
             workers,
             sync_runtime,
+            wake,
         )),
         "device_set_label" => Some(device_set_label_command(
             value, request_id, journal, profiles, workers,
@@ -14773,6 +14827,7 @@ fn history_cancel_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DeferredRemote, ErrorBody> {
         reject_fields(
@@ -14783,9 +14838,10 @@ fn history_cancel_command(
             Some(Value::String(profile)) => profile.to_owned(),
             None | Some(Value::Null) => {
                 let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
-                let mut signed_in = rows
-                    .into_iter()
-                    .filter(|row| row.desired_state == profiles::SIGNED_IN);
+                let mut signed_in = rows.into_iter().filter(|row| {
+                    row.desired_state == profiles::SIGNED_IN
+                        && !sync_runtime.has_pending_logout(&row.profile_id)
+                });
                 let first = signed_in.next().ok_or_else(ErrorBody::profile_offline)?;
                 if signed_in.next().is_some() {
                     return Err(ErrorBody::ambiguous_profile());
@@ -14839,6 +14895,7 @@ fn job_status_command(
     journal: &mut Journal,
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
 ) -> DispatchResult {
     let result = (|| -> Result<DeferredRemote, ErrorBody> {
         reject_fields(
@@ -14849,9 +14906,10 @@ fn job_status_command(
             Some(Value::String(profile)) => profile.to_owned(),
             None | Some(Value::Null) => {
                 let rows = profiles::list(journal.connection()).map_err(profile_error_body)?;
-                let mut signed_in = rows
-                    .into_iter()
-                    .filter(|row| row.desired_state == profiles::SIGNED_IN);
+                let mut signed_in = rows.into_iter().filter(|row| {
+                    row.desired_state == profiles::SIGNED_IN
+                        && !sync_runtime.has_pending_logout(&row.profile_id)
+                });
                 let first = signed_in.next().ok_or_else(ErrorBody::profile_offline)?;
                 if signed_in.next().is_some() {
                     return Err(ErrorBody::ambiguous_profile());
@@ -14909,14 +14967,7 @@ fn channel_list_command(
             if row.desired_state != profiles::SIGNED_IN {
                 continue;
             }
-            let paused = sync_runtime.has_pending_auth_loss(&row.profile_id)
-                || profiles
-                    .by_id(&row.profile_id)
-                    .map(|entry| entry.status.clone())
-                    .is_some_and(|status| {
-                        status == profiles::REAUTH_REQUIRED || status == profiles::LOCKED
-                    });
-            if paused {
+            if profile_auth_stopped(profiles, sync_runtime, &row.profile_id) {
                 continue;
             }
             let identity = WorkerIdentity::from_row(&row);
@@ -14966,6 +15017,7 @@ fn profile_logout_command(
     profiles: &mut ProfileRuntime,
     workers: &mut WorkerRegistry,
     sync_runtime: &mut SyncRuntime,
+    wake: Option<&crate::wake::WakeSupervisor>,
 ) -> DispatchResult {
     let result = (|| -> Result<DispatchResult, ErrorBody> {
         reject_fields(value, &["version", "request_id", "command", "profile"])?;
@@ -14976,6 +15028,25 @@ fn profile_logout_command(
         let row = profiles::find_by_name(journal.connection(), profile)
             .map_err(profile_error_body)?
             .ok_or_else(|| ClientError::InvalidProfile.to_error_body())?;
+        if sync_runtime.has_pending_logout(&row.profile_id) {
+            // The OS keychain secret is already deleted; retry the pending
+            // SQLite commit locally without respawning a worker (LC46-001).
+            drain_pending_logout(journal, profiles, workers, sync_runtime, wake);
+            if sync_runtime.has_pending_logout(&row.profile_id) {
+                return Err(bindings::journal_error());
+            }
+            return Ok(DispatchResult::Reply(
+                success(
+                    request_id.to_owned(),
+                    json!({
+                        "profile": row.name,
+                        "logged_out": true,
+                        "state": profiles::LOGGED_OUT,
+                    }),
+                ),
+                false,
+            ));
+        }
         if row.desired_state != profiles::SIGNED_IN {
             // Idempotently clear any lingering runtime state on retry (LC38D-02).
             sync_runtime.stream_started.remove(&row.profile_id);
@@ -15077,6 +15148,14 @@ fn queue_resubmit_command(
         // next publish will refuse.
         if source.held && source.reason.as_deref() == Some("stale_generation") {
             return Err(barrier_body("stale_generation"));
+        }
+        if let Some(reason) = sync_runtime.pending_logout_reason(&source.profile_id) {
+            if !source.held
+                && let Some(entry) = messages::queue_entry(journal.connection(), operation_id)?
+            {
+                messages::hold_draft(journal.connection_mut(), &entry, reason)?;
+            }
+            return Err(barrier_body(reason));
         }
         if let Some(error) = sync_runtime.pending_auth_loss(&source.profile_id) {
             if error == "credential_store_unavailable" {
@@ -20709,6 +20788,7 @@ fn resolve_deferred(
                 WorkerOutcome::Panicked => true,
                 _ => false,
             };
+            let suppress_wake = paused || profile_auth_stopped(profiles, sync_runtime, &profile_id);
             let result = match report.outcome {
                 WorkerOutcome::EventsPage {
                     channel_id: _remote_channel_id,
@@ -20721,7 +20801,7 @@ fn resolve_deferred(
                     &device_id,
                     &page,
                     &last_sync,
-                    paused,
+                    suppress_wake,
                     wake,
                 ),
                 WorkerOutcome::SnapshotPage {
@@ -20735,7 +20815,7 @@ fn resolve_deferred(
                     &device_id,
                     &page,
                     &last_sync,
-                    paused,
+                    suppress_wake,
                     wake,
                 ),
                 WorkerOutcome::Failed(WorkerFailure::ReauthRequired) => {
@@ -21752,17 +21832,34 @@ fn submit_mutation_receipt(
     })
 }
 
+/// Whether a profile has an unpersisted auth/logout loss or a runtime status
+/// that forbids spawning background workers or host wakes (LC46-002 / SC46-003).
+fn profile_auth_stopped(
+    profiles: &ProfileRuntime,
+    sync_runtime: &SyncRuntime,
+    profile_id: &str,
+) -> bool {
+    sync_runtime.has_pending_auth_loss(profile_id)
+        || profiles.by_id(profile_id).is_some_and(|entry| {
+            matches!(
+                entry.status.as_str(),
+                profiles::REAUTH_REQUIRED | profiles::LOCKED | profiles::LOGGED_OUT
+            )
+        })
+}
+
 /// Submit a background start or end of the profile's server agent session.
 /// The local `channel start|stop` answer is never delayed by this job.
 fn session_background(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     channel_id: &str,
     start: bool,
 ) -> Option<DeferredRemote> {
     let target = bindings::remote_session_target(journal.connection(), channel_id).ok()??;
-    session_background_for(journal, profiles, workers, &target, start)
+    session_background_for(journal, profiles, workers, sync_runtime, &target, start)
 }
 
 /// The same session job from an already resolved `(profile_id,
@@ -21772,6 +21869,7 @@ fn session_background_for(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     target: &(String, String, String),
     start: bool,
 ) -> Option<DeferredRemote> {
@@ -21780,12 +21878,7 @@ fn session_background_for(
     if row.desired_state != profiles::SIGNED_IN {
         return None;
     }
-    if let Some(entry) = profiles.by_id(profile_id)
-        && matches!(
-            entry.status.as_str(),
-            profiles::REAUTH_REQUIRED | profiles::LOCKED
-        )
-    {
+    if profile_auth_stopped(profiles, sync_runtime, profile_id) {
         return None;
     }
     if !workers.ensure(WorkerIdentity::from_row(&row), None) {
@@ -21863,6 +21956,7 @@ fn background_lease_renewals(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     pending: &[PendingRemote],
     due: &mut Vec<crate::claims::LeaseRow>,
 ) -> Vec<DeferredRemote> {
@@ -21896,12 +21990,7 @@ fn background_lease_renewals(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED
-            )
-        {
+        if profile_auth_stopped(profiles, sync_runtime, &profile_id) {
             continue;
         }
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
@@ -21945,6 +22034,7 @@ fn release_channel_leases(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     channel_id: &str,
 ) -> Vec<DeferredRemote> {
     let Ok(leases) = crate::claims::active_leases(journal.connection()) else {
@@ -21957,7 +22047,7 @@ fn release_channel_leases(
         .into_iter()
         .filter(|lease| lease.channel_id == channel_id)
         .collect();
-    release_leases_for(journal, profiles, workers, &target, &leases)
+    release_leases_for(journal, profiles, workers, sync_runtime, &target, &leases)
 }
 
 /// The same best-effort release from a pre-resolved target and lease set. A
@@ -21967,6 +22057,7 @@ fn release_leases_for(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     target: &(String, String, String),
     leases: &[crate::claims::LeaseRow],
 ) -> Vec<DeferredRemote> {
@@ -21977,12 +22068,7 @@ fn release_leases_for(
     if row.desired_state != profiles::SIGNED_IN {
         return Vec::new();
     }
-    if let Some(entry) = profiles.by_id(profile_id)
-        && matches!(
-            entry.status.as_str(),
-            profiles::REAUTH_REQUIRED | profiles::LOCKED
-        )
-    {
+    if profile_auth_stopped(profiles, sync_runtime, profile_id) {
         return Vec::new();
     }
     if !workers.ensure(WorkerIdentity::from_row(&row), None) {
@@ -22027,6 +22113,7 @@ fn background_effect_reports(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     pending: &[PendingRemote],
     due: &mut Vec<crate::claims::EffectRow>,
 ) -> Vec<DeferredRemote> {
@@ -22069,12 +22156,7 @@ fn background_effect_reports(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED
-            )
-        {
+        if profile_auth_stopped(profiles, sync_runtime, &profile_id) {
             continue;
         }
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
@@ -22120,6 +22202,7 @@ fn background_heartbeats(
     journal: &Journal,
     profiles: &ProfileRuntime,
     workers: &mut WorkerRegistry,
+    sync_runtime: &SyncRuntime,
     pending: &[PendingRemote],
     due: &mut Vec<(String, String, String)>,
 ) -> Vec<DeferredRemote> {
@@ -22155,12 +22238,7 @@ fn background_heartbeats(
         if row.desired_state != profiles::SIGNED_IN {
             continue;
         }
-        if let Some(entry) = profiles.by_id(&profile_id)
-            && matches!(
-                entry.status.as_str(),
-                profiles::REAUTH_REQUIRED | profiles::LOCKED
-            )
-        {
+        if profile_auth_stopped(profiles, sync_runtime, &profile_id) {
             continue;
         }
         if !workers.ensure(WorkerIdentity::from_row(&row), None) {
@@ -26402,19 +26480,23 @@ mod tests {
         let mut leases = crate::claims::active_leases(connection).expect("leases");
         let mut effects = crate::claims::uncertain_effects(connection).expect("effects");
         assert_eq!((leases.len(), effects.len()), (count, count));
-        let (journal, profiles) = (&harness.journal, &harness.runtime);
+        let (journal, profiles, sync_runtime) =
+            (&harness.journal, &harness.runtime, &harness.sync_runtime);
         let workers = &mut harness.workers;
-        let jobs = background_lease_renewals(journal, profiles, workers, &[], &mut leases);
+        let jobs =
+            background_lease_renewals(journal, profiles, workers, sync_runtime, &[], &mut leases);
         assert_eq!((jobs.len(), leases.len()), (MAX_PROFILE_BACKGROUND, 4));
-        let jobs = background_effect_reports(journal, profiles, workers, &[], &mut effects);
+        let jobs =
+            background_effect_reports(journal, profiles, workers, sync_runtime, &[], &mut effects);
         assert_eq!((jobs.len(), effects.len()), (MAX_PROFILE_BACKGROUND, 4));
         // One that ended meanwhile is not asked about.
         crate::claims::set_state(connection, &leases[0].lease_id, crate::claims::RELEASED)
             .expect("released");
-        let jobs = background_lease_renewals(journal, profiles, workers, &[], &mut leases);
+        let jobs =
+            background_lease_renewals(journal, profiles, workers, sync_runtime, &[], &mut leases);
         assert_eq!((jobs.len(), leases.len()), (3, 0));
         // Nor does stopping the channel ask for more than that at once.
-        let jobs = release_channel_leases(journal, profiles, workers, &channel_id);
+        let jobs = release_channel_leases(journal, profiles, workers, sync_runtime, &channel_id);
         assert_eq!(jobs.len(), MAX_PROFILE_BACKGROUND);
         harness.workers.stop_all();
     }
@@ -26434,8 +26516,14 @@ mod tests {
         let mut run = |pending: &[PendingRemote]| {
             let journal = &harness.journal;
             let profiles = &harness.runtime;
-            let beats =
-                background_heartbeats(journal, profiles, &mut harness.workers, pending, &mut due);
+            let beats = background_heartbeats(
+                journal,
+                profiles,
+                &mut harness.workers,
+                &harness.sync_runtime,
+                pending,
+                &mut due,
+            );
             let pages = follow_up_sync(
                 journal,
                 profiles,
@@ -44442,6 +44530,546 @@ mod tests {
                 Some("invalid_request"),
                 "wake_status IPC with binding + profile must fail with invalid_request"
             );
+        }
+    }
+
+    #[test]
+    fn cycle46_pending_logout_reconnect_background_and_sync_wake_regressions() {
+        let remote_channel_in = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET name = ?1 WHERE profile_id = ?2",
+                    rusqlite::params![name, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET name = 'ops' WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC46-001 / SC46-001: login_preflight and login_complete must both
+        //    succeed while pending_logout OR non-lock pending_stream_auth is
+        //    active (even while SQLite still holds desired_state='signed_in',
+        //    observed_state='connected'), keeping the new secret in the store.
+        for use_pending_logout in [true, false] {
+            let mut harness = Harness::new();
+            let pname = if use_pending_logout {
+                "p-c46-relogin-lo"
+            } else {
+                "p-c46-relogin-sa"
+            };
+            let (profile_id, _channel_id, _agent_id) = remote_channel_in(&mut harness, pname);
+            let account_uuid = Uuid::new_v4().to_string();
+            let device_uuid = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET account_id = ?2, device_id = ?3,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id, &account_uuid, &device_uuid],
+                )
+                .unwrap();
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            assert!(row.is_connected());
+            if use_pending_logout {
+                harness.sync_runtime.pending_logout.insert(
+                    profile_id.clone(),
+                    sync::PendingLogout {
+                        name: row.name.clone(),
+                        preserved_error: "profile_logged_out".to_owned(),
+                    },
+                );
+            } else {
+                harness
+                    .sync_runtime
+                    .pending_stream_auth
+                    .insert(profile_id.clone(), "device_revoked".to_owned());
+            }
+
+            let pre = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_preflight",
+                "profile": row.name,
+                "origin": row.origin,
+            }));
+            assert_eq!(
+                pre.error, None,
+                "login_preflight must succeed during pending auth/logout loss (logout={use_pending_logout}): {pre:?}"
+            );
+            let new_refresh = "pqr_synthetic_refresh_secret_c46_ok";
+            let done = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "login_complete",
+                "profile": row.name,
+                "origin": row.origin,
+                "access_token": "pqa_synthetic_access_token_c46_ok",
+                "refresh_secret": new_refresh,
+                "access_expires_at": "2027-01-01T00:00:00Z",
+                "account": {
+                    "account_id": account_uuid,
+                    "subject": "sub-c46",
+                },
+                "device": {
+                    "device_id": device_uuid,
+                    "hostname_label": "host-c46",
+                },
+            }));
+            assert_eq!(
+                done.error, None,
+                "login_complete must replace stale SQLite connected row (logout={use_pending_logout}): {done:?}"
+            );
+            assert!(!harness.sync_runtime.has_pending_logout(&profile_id));
+            assert!(
+                harness
+                    .sync_runtime
+                    .pending_auth_loss(&profile_id)
+                    .is_none()
+            );
+            let stored = harness
+                .store
+                .load(&credential_ref(&profile_id))
+                .expect("fresh refresh secret must remain stored");
+            assert_eq!(&*stored, new_refresh);
+            harness.workers.stop_all();
+        }
+
+        // 2. LC46-002 / SC46-002 / LC46-001 (profile_logout retry, background
+        //    worker spawners, queue_resubmit, implicit single-profile lookup).
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                remote_channel_in(&mut harness, "p-c46-bg-logout");
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Seed an active lease, an uncertain effect, and a queued outbox row.
+            let msg_id = Uuid::new_v4().to_string();
+            let op_id = Uuid::new_v4().to_string();
+            let lease_id = Uuid::new_v4().to_string();
+            let effect_id = Uuid::new_v4().to_string();
+            let now = "2026-01-01T00:00:00Z";
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, retry_at, expires_at, created_at,
+                      updated_at, allow_queue, queued_at, payload)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued', ?5, '2099-01-01T00:00:00Z',
+                             ?5, ?5, 1, ?5,
+                             '{\"kind\":\"question\",\"subject\":\"subj\",\"body\":\"body\"}')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id, now],
+                )
+                .unwrap();
+            crate::claims::record_grant(
+                harness.journal.connection(),
+                &lease_id,
+                &channel_id,
+                &msg_id,
+                1,
+                &agent_id,
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+            crate::claims::record_effect(
+                harness.journal.connection(),
+                &effect_id,
+                &lease_id,
+                &channel_id,
+                &msg_id,
+                crate::claims::PHASE_INTENT,
+                "synthetic-c46",
+            )
+            .unwrap();
+            crate::claims::mark_interrupted_uncertain(harness.journal.connection()).unwrap();
+
+            // Put profile into pending_logout while SQLite stays signed_in/connected.
+            harness.workers.stop(&profile_id);
+            harness.sync_runtime.pending_logout.insert(
+                profile_id.clone(),
+                sync::PendingLogout {
+                    name: "p-c46-bg-logout".to_owned(),
+                    preserved_error: "profile_logged_out".to_owned(),
+                },
+            );
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::LOGGED_OUT.to_owned();
+                entry.last_error = Some("profile_logged_out".to_owned());
+            }
+
+            let target = (profile_id.clone(), remote_channel_id, agent_id.clone());
+            assert!(
+                session_background_for(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    &harness.sync_runtime,
+                    &target,
+                    true,
+                )
+                .is_none(),
+                "session_background_for must skip pending_logout profile"
+            );
+            let mut leases = crate::claims::active_leases(harness.journal.connection()).unwrap();
+            assert!(
+                background_lease_renewals(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    &harness.sync_runtime,
+                    &[],
+                    &mut leases,
+                )
+                .is_empty(),
+                "background_lease_renewals must skip pending_logout profile"
+            );
+            let leases = crate::claims::active_leases(harness.journal.connection()).unwrap();
+            assert!(
+                release_leases_for(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    &harness.sync_runtime,
+                    &target,
+                    &leases,
+                )
+                .is_empty(),
+                "release_leases_for must skip pending_logout profile"
+            );
+            let mut effects =
+                crate::claims::uncertain_effects(harness.journal.connection()).unwrap();
+            assert!(
+                background_effect_reports(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    &harness.sync_runtime,
+                    &[],
+                    &mut effects,
+                )
+                .is_empty(),
+                "background_effect_reports must skip pending_logout profile"
+            );
+            let mut beats = vec![target];
+            assert!(
+                background_heartbeats(
+                    &harness.journal,
+                    &harness.runtime,
+                    &mut harness.workers,
+                    &harness.sync_runtime,
+                    &[],
+                    &mut beats,
+                )
+                .is_empty(),
+                "background_heartbeats must skip pending_logout profile"
+            );
+            assert!(
+                !harness.workers.is_running(&profile_id),
+                "background helpers must never respawn a worker for a pending_logout profile"
+            );
+
+            // Implicit single-profile commands must skip pending_logout profiles.
+            let job_reply = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "job_status",
+                "job_id": Uuid::new_v4().to_string(),
+            }));
+            assert_eq!(
+                job_reply.error.as_ref().map(|e| e.code),
+                Some("profile_offline"),
+                "job_status must skip pending_logout profile"
+            );
+
+            // queue_resubmit must enforce profile_logged_out (exit 5) and hold
+            // the queued row rather than returning retryable profile_offline.
+            let resubmit_reply = harness.dispatch(&json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "queue_resubmit",
+                "operation_id": op_id,
+            }));
+            assert_eq!(
+                resubmit_reply.error.as_ref().map(|e| e.code),
+                Some("profile_logged_out"),
+                "queue_resubmit during pending_logout must return profile_logged_out: {resubmit_reply:?}"
+            );
+            let held_reason: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| r.get(0),
+                )
+                .expect("queue_resubmit must hold queued row during pending_logout");
+            assert_eq!(held_reason, "profile_logged_out");
+
+            // Retrying profile_logout during pending_logout must settle
+            // locally with an immediate Reply (never Deferred/respawning a worker).
+            let logout_req = json!({
+                "version": PROTOCOL_VERSION,
+                "request_id": Uuid::new_v4().to_string(),
+                "command": "profile_logout",
+                "profile": "p-c46-bg-logout",
+            });
+            match profile_logout_command(
+                &logout_req,
+                "req-c46-logout",
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                &mut harness.sync_runtime,
+                None,
+            ) {
+                DispatchResult::Reply(reply, false) => {
+                    assert_eq!(reply.error, None, "logout retry must commit locally");
+                }
+                _ => panic!(
+                    "profile_logout during pending_logout must return immediate Reply, not Deferred/worker spawn"
+                ),
+            }
+            assert!(!harness.workers.is_running(&profile_id));
+            assert!(!harness.sync_runtime.has_pending_logout(&profile_id));
+        }
+
+        // 3. SC46-003: in-flight DeferredKind::Sync pages must suppress host
+        //    wake launches while pending_logout or pending_stream_auth is set.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                remote_channel_in(&mut harness, "p-c46-sync-wake");
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let device_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT device_id FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let ws_dir = tempfile::tempdir().unwrap();
+            let binding_id = Uuid::new_v4().to_string();
+            let now = "2026-01-01T00:00:00Z";
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    rusqlite::params![
+                        &binding_id,
+                        &channel_id,
+                        &agent_id,
+                        ws_dir.path().to_str().unwrap(),
+                        now
+                    ],
+                )
+                .unwrap();
+            crate::wake::configure(
+                harness.journal.connection(),
+                &crate::wake::ConfigureRequest {
+                    binding_id: &binding_id,
+                    enable: true,
+                    disable: false,
+                    host: Some("codex"),
+                    launcher: Some("/bin/true"),
+                    launcher_args: &[],
+                    coalesce_seconds: None,
+                    rate_limit_per_hour: None,
+                    max_runtime_seconds: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO sync_cursors (channel_id, device_id, last_seq, state, updated_at)
+                 VALUES (?1, ?2, 0, 'idle', ?3)",
+                    rusqlite::params![&channel_id, &device_id, now],
+                )
+                .unwrap();
+
+            // Ensure SQLite genuinely shows connected/running (as happens when a
+            // transient fault blocks `UPDATE profiles` during StreamAuth/Logout).
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE profiles SET desired_state = 'signed_in', observed_state = 'connected', last_error = NULL WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET desired_state = 'running', observed_state = 'running', last_error = NULL WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+
+            // Queue pending_stream_auth(device_revoked) while SQLite still shows
+            // profiles.observed_state='connected' and channels.observed_state='running'.
+            harness
+                .sync_runtime
+                .pending_stream_auth
+                .insert(profile_id.clone(), "device_revoked".to_owned());
+
+            let mut supervisor = crate::wake::WakeSupervisor::start();
+            let sender_id = Uuid::new_v4().to_string();
+            let message_id = Uuid::new_v4().to_string();
+            let attribution = json!({
+                "account_id": "account-sender",
+                "device_id": "device-sender",
+                "agent_id": sender_id,
+                "session_id": "session-sender",
+                "username": "sender",
+                "hostname": "host",
+                "agent": "peer",
+            });
+            let message = json!({
+                "seq": 1,
+                "message_id": message_id,
+                "thread_id": message_id,
+                "parent_id": null,
+                "sender_agent_id": sender_id,
+                "recipient_agent_id": agent_id,
+                "sender": "peer",
+                "recipient": "worker",
+                "kind": "question",
+                "requires_response": true,
+                "subject": "wake test",
+                "body": "should not wake while revoked",
+                "created_at": now,
+                "attribution": attribution,
+                "attachments": [],
+            });
+            let page_body = json!({
+                "next_after_seq": 1,
+                "head_seq": 1,
+                "generation": 1,
+                "visible_from_seq": 1,
+                "has_more": false,
+                "events": [{
+                    "seq": 1,
+                    "event_id": Uuid::new_v4().to_string(),
+                    "kind": "message_published",
+                    "payload": json!({"message_id": message_id}).to_string(),
+                    "created_at": now,
+                    "attribution": attribution,
+                    "message": message,
+                }]
+            });
+            let (_tx, rx) = mpsc::channel();
+            let epoch = harness.sync_runtime.epoch(&channel_id);
+            let sync_reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: Uuid::new_v4().to_string(),
+                    kind: DeferredKind::Sync {
+                        channel_id: channel_id.clone(),
+                        device_id,
+                        epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::EventsPage {
+                                channel_id: remote_channel_id,
+                                page: crate::workers::RemotePage {
+                                    status: 200,
+                                    body: page_body.to_string(),
+                                    retry_after: None,
+                                },
+                            },
+                            status: WorkerStatus::Connected,
+                            last_sync: Some(now.to_owned()),
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                Some(&supervisor),
+            );
+            assert_eq!(
+                sync_reply.error, None,
+                "EventsPage must ingest cleanly: {sync_reply:?}"
+            );
+            let ingested: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE message_id = ?1",
+                    rusqlite::params![&message_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                ingested, 1,
+                "EventsPage must have stored the addressed message"
+            );
+            let wakes: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM wake_records WHERE wake_requested_at IS NOT NULL OR notified_at IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                wakes, 0,
+                "in-flight DeferredKind::Sync must suppress wake launches and notifications during pending_stream_auth"
+            );
+            supervisor.stop();
         }
     }
 }

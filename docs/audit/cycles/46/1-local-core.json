@@ -1,0 +1,100 @@
+{
+  "summary": "Full read-only Round 46 audit of `src/messages.rs` (non-test) and `src/service.rs:1..4385` plus traced execution paths into `src/service.rs` (dispatch, worker resolution, auth-loss/logout recovery, background schedulers), `src/profiles.rs`, `src/sync.rs`, and `src/workers.rs`. All Cycle 45 fixes in this area (`LC45-001`/`LC45B-001`/`LC45C-002`, `LC45C-001`, `LC45D-001`, `SC45-002`, `CLI45-001`) and prior pending fixes were verified directly against the snapshot, with one exception: `LC45D-002` (`pending_logout`) is reopened by two confirmed P2 defects (`LC46-001`, `LC46-002`). First, immediate reconnect while `pending_logout` is active still fails unconditionally with `profile_exists` in both `login_preflight` and `profiles::upsert_signed_in` (causing `login_complete` to delete the freshly stored keychain secret), and retrying `profile_logout` respawns a worker after secret deletion instead of committing the pending logout. Second, five background worker-spawners omit `profiles::LOGGED_OUT` / `has_pending_auth_loss`, respawning worker threads for a `pending_logout` profile, while `queue_resubmit_command` checks `pending_auth_loss` (which omits `pending_logout`) instead of holding queued rows with `profile_logged_out`/`grant_revoked`.",
+  "findings": [
+    {
+      "id": "LC46-001",
+      "title": "LC45D-002 incomplete: login_preflight and profiles::upsert_signed_in still fail immediate reconnect with profile_exists while pending_logout is active, and profile_logout retry respawns a worker after secret deletion",
+      "category": "Reliability and recovery / Functional correctness",
+      "location": "src/service.rs:9415-9422 (login_preflight), src/service.rs:9533-9615 (login_complete), src/profiles.rs:179-192 (upsert_signed_in), src/service.rs:14974-15014 (profile_logout_command)",
+      "evidence": "In `DeferredKind::Logout` (`src/service.rs:18150-18204`), when `profiles::set_observed_and_pause_channels` fails transiently after `store.delete(reference)`, SQLite `profiles` retains `desired_state = 'signed_in'` and `observed_state = 'connected'` while `sync_runtime.pending_logout` records the pending logout. `LC45D-002` added `&& !sync_runtime.has_pending_logout(&row.profile_id)` to `login_complete` (`src/service.rs:9533-9538`) to allow immediate reconnect, but two mandatory gates on the same path still reject it: (1) `login_preflight` (`src/service.rs:9415-9422`) checks `existing.as_ref().is_some_and(profiles::ProfileRow::is_connected)` without checking `!sync_runtime.has_pending_logout(&row.profile_id)` (or non-lock `pending_stream_auth`), returning `profile_exists` before `login_complete` can be reached; (2) even if `login_complete` is reached, line 9593 writes the new refresh secret to `store.store(&reference, refresh_secret)` and line 9611 calls `profiles::upsert_signed_in(journal.connection_mut(), &new_profile)`, whose query at `src/profiles.rs:179-192` checks `SELECT profile_id, desired_state = ?2 AND observed_state <> ?3 FROM profiles WHERE name = ?1` and unconditionally returns `Err(ProfileError::Conflict)` (`profile_exists`), causing `login_complete` at line 9613 to delete the newly stored keychain secret (`let _ = store.delete(&reference)`) and fail with `profile_exists`. Additionally, `profile_logout_command` (`src/service.rs:14974-15014`) checks only `row.desired_state != profiles::SIGNED_IN` (still false in SQLite) without checking `sync_runtime.has_pending_logout(&row.profile_id)`, so retrying `postquay profile logout` respawns a worker (`workers.ensure` at line 14995) and submits `WorkerRequest::Logout` after the refresh secret was already deleted, failing with `reauth_required` instead of completing the pending SQLite logout.",
+      "reproduction": "1. Trigger `DeferredKind::Logout` (`WorkerOutcome::LoggedOut`) for a signed-in profile while a transient SQLite fault aborts `UPDATE profiles` inside `set_observed_and_pause_channels` (as in `cycle45_stream_auth_reauth_logout_publish_and_wake_status` section 4), so `store.delete` succeeds and `sync_runtime.pending_logout` holds the profile. 2. Before `drain_pending_logout` succeeds (e.g. in the same tick or while SQLite writes fail), send `login_preflight` for the same profile name: it fails with `profile_exists`. 3. Even with a pre-existing valid `Preflight` entry and SQLite writes recovered, invoke `login_complete` directly for the same account/org/origin before `drain_pending_logout` runs: `src/service.rs:9534` allows it, `store.store` writes the new secret, then `profiles::upsert_signed_in` returns `ProfileError::Conflict`, `login_complete` deletes the new secret and returns `profile_exists`. 4. Alternatively, invoke `profile_logout` while `pending_logout` is active: `profile_logout_command` spawns a worker and fails with `reauth_required` (`MissingSecret`) instead of committing the pending logout.",
+      "root_cause": "The `LC45D-002` fix added a `has_pending_logout` exemption only to the name-resolution loop in `login_complete` (`src/service.rs:9534`), leaving `login_preflight`, `profiles::upsert_signed_in`, and `profile_logout_command` still relying solely on SQLite's `desired_state`/`observed_state` columns, which have not yet been updated while `pending_logout` is active.",
+      "impact": "Immediate reconnect (`postquay connect`) after a logout that hit a transient SQLite write error is still blocked with `profile_exists` (defeating the reconnect goal of `LC45D-002`) and deletes a freshly stored refresh secret on `login_complete` failure; retrying `postquay profile logout` fails with a misleading `reauth_required` instead of idempotently finishing logout.",
+      "recommendation": "1. In `login_preflight` (`src/service.rs:9415-9422`), treat a row as disconnected when `sync_runtime.has_pending_logout(&row.profile_id)` (or when `sync_runtime.pending_auth_loss(&row.profile_id).is_some_and(|e| e != \"credential_store_unavailable\")`). 2. In `login_complete`, either flush `drain_pending_logout` before `store.store` or pass an explicit `allow_replace_pending_logout: bool` flag (set only when `sync_runtime.has_pending_logout(&profile_id)` is true) into `profiles::upsert_signed_in` so the SQLite `Conflict` guard permits replacing that exact profile row atomically. 3. In `profile_logout_command`, if `sync_runtime.has_pending_logout(&row.profile_id)`, call `drain_pending_logout` immediately (and return success with `logged_out: true, state: \"logged_out\"` if it commits, or `journal_error` if SQLite still refuses writes) without spawning a worker.",
+      "tradeoffs": "Adding a `replace_logged_out` / `drain_pending_logout` check in `login_complete` and `profile_logout_command` keeps all state transitions atomic and preserves `ProfileError::Conflict` for genuinely connected profiles, with minimal code complexity.",
+      "verification": "Extend `cycle45_stream_auth_reauth_logout_publish_and_wake_status` section 4 in `src/service.rs` to: (a) run `login_preflight` while `pending_logout` is active and assert `ok == true`; (b) drop the fault trigger and run `login_complete` while `pending_logout` is still populated (without calling `drain_pending_logout` first) and assert `ok == true`, the new refresh secret remains in the credential store, and `pending_logout` is cleared; (c) run `profile_logout` while `pending_logout` is active (with DB recovered) and assert idempotent `logged_out: true` without spawning a worker or returning `reauth_required`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC46-002",
+      "title": "LC45D-002 incomplete: five background worker-spawners omit profiles::LOGGED_OUT / pending_logout and queue_resubmit_command bypasses pending_logout draft holding",
+      "category": "Resource lifecycle and concurrency / Messaging integrity and durability",
+      "location": "src/service.rs:21783-21790 (session_background_for), src/service.rs:21882-21889 (background_lease_renewals), src/service.rs:21984-21991 (release_leases_for), src/service.rs:22078-22085 (background_effect_reports), src/service.rs:22164-22171 (background_heartbeats), src/service.rs:15080-15095 (queue_resubmit_command)",
+      "evidence": "When `DeferredKind::Logout` records `sync_runtime.pending_logout` after a transient SQLite failure (`src/service.rs:18162-18203`), it sets `ProfileRuntime` `entry.status = profiles::LOGGED_OUT` while SQLite `profiles.desired_state` remains `'signed_in'`. However, five background worker-spawning functions (`session_background_for` at lines 21783-21794, `background_lease_renewals` at lines 21882-21891, `release_leases_for` at lines 21984-21994, `background_effect_reports` at lines 22078-22087, and `background_heartbeats` at lines 22164-22173) only skip profiles when `row.desired_state != profiles::SIGNED_IN` or `matches!(entry.status.as_str(), profiles::REAUTH_REQUIRED | profiles::LOCKED)` — omitting `profiles::LOGGED_OUT` and `sync_runtime.has_pending_auth_loss`. Consequently, any heartbeat tick, lease renewal/release, effect report, or `channel_start`/`channel_stop`/`channel_detach` on a channel of that profile calls `workers.ensure(WorkerIdentity::from_row(&row), None)`, spawning 4 new worker OS threads (`postquay-profile-*`, `downloads`, `uploads`, `histories`) for a logged-out profile whose keychain secret was already deleted, only for `drain_pending_logout` to call `workers.stop` on the next tick and churn threads repeatedly while SQLite remains unavailable. Separately, in `queue_resubmit_command` (`src/service.rs:15061-15095`), `messages::barrier_for` reads SQLite (`Ok(None)`), and line 15080 calls `sync_runtime.pending_auth_loss(&source.profile_id)` (`src/sync.rs:549-551`, which inspects only `pending_stream_auth`, NOT `pending_logout`), falling through to `worker_profile` which returns retryable `profile_offline` (exit 4) instead of holding a non-held queued row under `profile_logged_out`/`grant_revoked` and returning the documented non-retryable S4-R3 barrier error (exit 5).",
+      "reproduction": "1. Put a signed-in profile with a running channel (or an active lease / queued message) into `pending_logout` via a transient SQLite `UPDATE profiles` failure during `DeferredKind::Logout` (`ProfileRuntime.status == LOGGED_OUT`, SQLite `desired_state == 'signed_in'`). 2. Call `background_heartbeats` (or `session_background_for`, `background_lease_renewals`, `release_leases_for`, `background_effect_reports`): `workers.ensure` spawns a fresh 4-thread worker and submits a remote job despite `pending_logout` and `LOGGED_OUT`. 3. Call `queue_resubmit` on a queued outbox row of that profile: `queue_resubmit_command` skips `pending_logout` and returns retryable `profile_offline` instead of holding the row in `held_drafts` and returning `profile_logged_out` (or `grant_revoked`).",
+      "root_cause": "`LC45D-002` introduced `profiles::LOGGED_OUT` in `ProfileRuntime` alongside `sync_runtime.pending_logout`, and updated `has_pending_auth_loss` and foreground profile helpers (`profile_access`, `worker_profile`, `remote_profile`, `profile_sendable`), but did not add `profiles::LOGGED_OUT` to the five background worker-spawners' status match arms and did not check `pending_logout_reason` in `queue_resubmit_command`.",
+      "impact": "While SQLite recovery is delayed after a logout, background schedulers and local channel commands repeatedly spawn and tear down 4-thread worker groups for a logged-out profile whose keychain secret is already gone, submitting doomed remote jobs; `queue_resubmit` returns a retryable `profile_offline` error instead of enforcing the non-retryable S4-R3 `profile_logged_out`/`grant_revoked` barrier.",
+      "recommendation": "Include `profiles::LOGGED_OUT` in the status skip guard (or extract a shared `profile_paused_or_logged_out(profiles, sync_runtime, profile_id)` helper checking `has_pending_auth_loss` and `matches!(status, REAUTH_REQUIRED | LOCKED | LOGGED_OUT)`) across `session_background_for`, `background_lease_renewals`, `release_leases_for`, `background_effect_reports`, and `background_heartbeats` (and also exclude `has_pending_logout` profiles when selecting the implicit single signed-in profile in `history_cancel_command` and `job_status_command`). In `queue_resubmit_command`, check `sync_runtime.pending_logout_reason(&source.profile_id)` before `pending_auth_loss` / `worker_profile`, holding non-held queued rows with that reason and returning `barrier_body(reason)`.",
+      "tradeoffs": "Centralizing the check into one helper eliminates future drift between foreground and background worker-spawning paths with zero behavioral impact on signed-in profiles.",
+      "verification": "Add unit tests in `src/service.rs` with a profile in `pending_logout` (`entry.status == LOGGED_OUT`, SQLite still `SIGNED_IN`): verify `session_background_for`, `background_lease_renewals`, `release_leases_for`, `background_effect_reports`, and `background_heartbeats` return empty/`None` without spawning a worker (`workers.current_sign_in` unchanged), and verify `queue_resubmit` returns `profile_logged_out` (or `grant_revoked`) instead of `profile_offline`.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer journal architecture with bounded IPC concurrency (`MAX_CALLS = 128`, `MAX_SLOW_CLIENTS = 32` via `Attendants` + `Seat`, `MAX_PENDING_REMOTE = 64` with per-profile background quotas `Room`), preventing head-of-line blocking on local channels or slow local clients.",
+    "Strong S4-R1/S4-R3 durability across `src/messages.rs` and `src/service.rs`: `expire_queued_excluding` uses a single UTC timestamp with complementary `may_have_arrived` + `upload_progress` guards (`LC38-02`), `mark_accepted`/`mark_state`/`mark_unanswered`/`doubt_operation`/`accept_held` atomically reconcile rows concurrently moved to `held_drafts` or `sync_quarantine` (`LC41D-004`, `LC42-001`, `LC43-003`), and `PendingUpload` retries `MarkAccepted`/`MarkUncertain`/`MarkHeld` under `being_sent` without contacting the server again.",
+    "Clean startup failure ordering in `run_daemon` (`src/service.rs:498-568`): all fallible SQLite startup crash-recovery and state reads execute via `at_start` before `AcceptLoop::start`, clearing `manual_stop`, advertising readiness, or launching workers/adapters (`LC37-03`, `LC38-01`).",
+    "Strict monotonic auth-loss ranking (`SC45-002`) and `WorkerEvent::StreamAuth` routing through `apply_worker_status_guarded` (`LC45D-001`) cleanly prevent lower-ranked lock/offline/connected statuses from downgrading persisted or queued revocations.",
+    "Indexed outbox/inbox/thread query discipline in `src/messages.rs`: `+channel_id = ?1` planner hints (`LC45-001`, `ARCH37-005`, `ARCH38-002`), bounded `PAGE_BYTES` / `QUEUE_ROWS` pagination, and exact `ONLY_HERE` cursor partitioning after server restores."
+  ],
+  "coverage": [
+    {
+      "module": "src/messages.rs (non-test, lines 1..4910)",
+      "depth": "full",
+      "note": "Read end-to-end. Verified `LC45-001`/`LC45B-001`/`LC45C-002` (`CHANNEL_PENDING_OPERATION_IDS_SQL` at lines 2651-2672 uses `+channel_id = ?1` and `state IN ('queued', 'uncertain')`), `ARCH37-005`/`ARCH38-002` (`+channel_id = ?1` hints at lines 2624, 2651, 3120), `LC36D-03`/`LC37-01` (`mark_archived_in_transaction` lines 2414-2435, `mark_membership_revoked` lines 2602-2620), `LC38-02` (`expire_queued_with_timestamps_excluding` lines 1966-2010), `LC35-01`/`LC41D-004`/`LC42-001`/`LC43-003` (`mark_accepted` lines 1089-1155, `mark_state` lines 1157-1202, `mark_unanswered` lines 1221-1255, `doubt_operation` lines 2020-2055, `accept_held` lines 3515-3575), `LC35D-03` (`resubmit_commit` lines 3420-3485), `PQ-005`/`PQ-007`/`PQ-008`."
+    },
+    {
+      "module": "src/service.rs (lines 1..4385)",
+      "depth": "full",
+      "note": "Read end-to-end: `ServiceError`, `state_dir`, `lock_after_a_stop`, `run_foreground`, `run_daemon`, `Room`, `daemon_loop` (including shutdown settling/draining), `give_up`, `Attendants`, `Seat`, `AcceptLoop`, client IPC wrappers, `change_lifecycle`, `client_read_timeout`, `request_at_with`, `validate_response`, `DeferredKind`, `PendingAttach`. Verified `LC-004`, `LC-005`, `LC-006`, `LC-012`, `LC35-02`/`LC37-03`/`LC38-01`, `LC38-03`, `LC39-01`, `LC40-001`, `LC41-004`/`LC41D-003`."
+    },
+    {
+      "module": "src/service.rs (traced paths beyond line 4385: lines 4386..24400 and 43900..44447)",
+      "depth": "partial",
+      "note": "Followed all execution paths out of lines 1..4385 and verified Cycle 45 and prior pending fixes: `LC45C-001` verified (`src/service.rs:18641-18691`), `LC45D-001` verified (`src/service.rs:22845-22885`), `SC45-002` verified (`src/service.rs:7392-7533`, `17306-17435`, `21048-21115`), `CLI45-001` verified (`src/service.rs:7680-7690`), `LC-003`/`LC-008`/`LC-010`/`LC36-01`/`LC36C-01`/`LC36C-02`/`LC36D-04`/`LC36D-05`/`LC38C-01`/`LC38D-01`/`LC39C-01`/`LC39D-01`/`LC40-002`/`LC40B-001`/`LC40C-001`/`LC40D-003` verified; `LC45D-002` REOPENED by `LC46-001` (`src/service.rs:9415-9422`, `9533-9615`, `14974-15014`) and `LC46-002` (`src/service.rs:21783-22173`, `15080-15095`). Did not read lines 24401..43899 (unit test body beyond Cycle 45 test)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1..650 (non-test). Verified `LC-001` (`pause_profile_channels`/`resume_profile_channels` lines 425-465) and `LC38D-02` (`set_observed_and_pause_channels`/`set_observed_and_reopen_channels` lines 265-305). Confirmed `upsert_signed_in` (`src/profiles.rs:179-192`) causes `LC46-001` conflict on `pending_logout` reconnect."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1..750 (`SyncRuntime`, `PendingLogout`, `PendingAccepted`, `PendingRevokedHold`, `has_pending_logout`, `pending_logout_reason`, `pending_auth_loss`, `has_pending_auth_loss`, `reset_channel`). Confirmed `pending_auth_loss` omits `pending_logout` (`LC46-002`)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 250..450 and 750..1410 (`WorkerRequest`, `WorkerOutcome`, `WorkerStatus`, `SignIn`, `WorkerRegistry::ensure`/`submit`/`stop`/`stop_current`/`has_newer`). Verified `LC41D-001` and `LC42-003` worker sign-in generation fencing."
+    },
+    {
+      "module": "src/contract.rs and src/ipc/mod.rs",
+      "depth": "partial",
+      "note": "Read `src/contract.rs:1..200` and `src/ipc/mod.rs:1..120` to verify IPC timeouts, limits, and `may_be_deferred`/`needs_a_remote_slot` alignment."
+    },
+    {
+      "module": "review-context/findings.md and review-context/changes.diff",
+      "depth": "partial",
+      "note": "Read `findings.md` (lines 1..800, 801..1666 including all Cycle 32-45 entries) and `changes.diff` header (lines 1..800) to map every `fixed pending review` finding in scope."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code trace of `src/messages.rs` (lines 1..4910) and `src/service.rs` (lines 1..4385 plus traced execution paths in lines 4386..24400 and test verification at 43900..44447).",
+    "Cross-module trace into `src/profiles.rs`, `src/sync.rs`, `src/workers.rs`, `src/contract.rs`, and `src/ipc/mod.rs`.",
+    "Direct line-by-line verification of all Cycle 45 and earlier `fixed pending review` findings in the local-core scope against `/tmp/pq-audit/neon`."
+  ],
+  "limitations": [
+    "Read-only static audit per Round 46 sandbox rules: did not run `cargo test`, `cargo clippy`, benchmarks, or live daemon/server binaries.",
+    "Did not audit modules owned by other specialist passes (e.g. `src/server/*`, `src/cli.rs`, `src/tui.rs`, `web/*`, `src/self_update.rs`, `src/backup.rs`, `src/retention.rs`, `src/bindings.rs` internals) except where traced from `src/messages.rs` and `src/service.rs`."
+  ],
+  "release_blockers": []
+}

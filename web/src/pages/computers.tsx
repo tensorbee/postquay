@@ -7,7 +7,7 @@ import { Confirm } from '@/components/confirm'
 import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem, SelectField } from '@/components/ui/field'
 import { ApiError, api, useAction, useData, type Me } from '@/lib/api'
-import { ago, day } from '@/lib/utils'
+import { ago, day, stripBidi } from '@/lib/utils'
 
 interface Computer {
   device_id: string
@@ -59,28 +59,31 @@ export function Computers({ me }: { me: Me }) {
       <Problem>{late ?? (leaving ? undefined : (error ?? computers.error))}</Problem>
       {computers.data ? (
         <Rows>
-          {computers.data.computers.map((computer) => (
-            <Row
-              key={computer.device_id}
-              title={computer.name}
-              detail={`${computer.mine ? 'Yours' : computer.person}, last used ${ago(computer.last_seen_at)}`}
-              action={
-                me.can_change ? (
-                  <Button
-                    variant="outline"
-                    size="small"
-                    aria-label={`${isBrowser(computer) ? 'Sign out' : 'Disconnect'} ${computer.name}`}
-                    onClick={() => {
-                      clear()
-                      setLeaving(computer)
-                    }}
-                  >
-                    {isBrowser(computer) ? 'Sign out' : 'Disconnect'}
-                  </Button>
-                ) : null
-              }
-            />
-          ))}
+          {computers.data.computers.map((computer) => {
+            const label = stripBidi(computer.name)
+            return (
+              <Row
+                key={computer.device_id}
+                title={label}
+                detail={`${computer.mine ? 'Yours' : computer.person}, last used ${ago(computer.last_seen_at)}`}
+                action={
+                  me.can_change ? (
+                    <Button
+                      variant="outline"
+                      size="small"
+                      aria-label={`${isBrowser(computer) ? 'Sign out' : 'Disconnect'} ${label}`}
+                      onClick={() => {
+                        clear()
+                        setLeaving(computer)
+                      }}
+                    >
+                      {isBrowser(computer) ? 'Sign out' : 'Disconnect'}
+                    </Button>
+                  ) : null
+                }
+              />
+            )
+          })}
         </Rows>
       ) : null}
       <Keys me={me} />
@@ -118,7 +121,7 @@ export function Computers({ me }: { me: Me }) {
         title={
           leaving && isBrowser(leaving)
             ? `Sign ${leaving.mine ? 'out' : `${leaving.person} out`} of every browser?`
-            : `Disconnect ${leaving?.name ?? ''}?`
+            : `Disconnect ${leaving ? stripBidi(leaving.name) : ''}?`
         }
         description={
           leaving && isBrowser(leaving)
@@ -137,7 +140,7 @@ export function Computers({ me }: { me: Me }) {
                 // Another one may have been chosen since.
                 setLeaving((now) => (now === leaving ? undefined : now))
                 await computers.reload()
-              }, `Disconnect ${leaving.name}`)
+              }, `Disconnect ${stripBidi(leaving.name)}`)
             }}
           >
             {leaving && isBrowser(leaving) ? 'Sign out' : 'Disconnect'}

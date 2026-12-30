@@ -45,7 +45,6 @@ pub const COMPLETION_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The unread request bytes and time spent before an early response is sent.
 const DRAIN_LIMIT: usize = 2 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-pub const MAX_HOSTNAME_LABEL: usize = 128;
 pub const MAX_PLATFORM_LENGTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1076,13 +1075,10 @@ fn parse_exchange(value: &Value) -> Result<Exchange, AuthError> {
     let hostname_label = device
         .get("hostname_label")
         .and_then(Value::as_str)
-        .filter(|value| {
-            !value.trim().is_empty()
-                && value.len() <= MAX_HOSTNAME_LABEL
-                && !value.chars().any(char::is_control)
-        })
-        .map(|value| value.trim().to_owned())
+        .map(str::trim)
         .ok_or(AuthError::InvalidPayload)?;
+    crate::server::sessions::validate_hostname_label(hostname_label)?;
+    let hostname_label = hostname_label.to_owned();
 
     let platform = match device.get("platform") {
         None | Some(Value::Null) => None,
@@ -1982,6 +1978,33 @@ mod tests {
                 "device": {"hostname_label": "laptop"}
             }),
         ] {
+            match parse_exchange(&body) {
+                Err(err) => assert_eq!(err, AuthError::InvalidPayload, "{body}"),
+                Ok(_) => panic!("expected InvalidPayload for {body}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cycle46_parse_exchange_enforces_session_hostname_label_rules() {
+        let valid_invite = "A".repeat(24);
+        let ok_label = "a".repeat(64);
+        let ok_body = json!({
+            "invite": valid_invite,
+            "device": {"hostname_label": ok_label}
+        });
+        assert!(parse_exchange(&ok_body).is_ok(), "64-char label must pass");
+
+        for bad_label in [
+            "a".repeat(65),
+            "laptop\u{202e}txt".to_owned(),
+            "laptop\u{2066}spoof".to_owned(),
+            "laptop\u{200f}".to_owned(),
+        ] {
+            let body = json!({
+                "invite": valid_invite,
+                "device": {"hostname_label": bad_label}
+            });
             match parse_exchange(&body) {
                 Err(err) => assert_eq!(err, AuthError::InvalidPayload, "{body}"),
                 Ok(_) => panic!("expected InvalidPayload for {body}"),

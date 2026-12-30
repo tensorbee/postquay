@@ -1,0 +1,102 @@
+{
+  "summary": "Round 46 read-only specialist audit (7-web-tui) of the Postquay web application (web/src/, web/dist/index.html), server web backend (src/server/web/, plus stream.rs, server/mod.rs, and routes/uploads.rs boundaries), terminal user interface (src/tui.rs, src/ui.rs, src/terminal.rs, src/model.rs, and src/service.rs IPC envelope boundaries), and operator/user guides (docs/guide/index.html, docs/guide/operator-reference.html) at commit 6ab5852. Zero actionable defects were proven in this pass. All prior fixed-pending-review findings in scope (WT-01 through WT-13, WT35-01, WT38-01/02/03, WT39-01, WT40-001/002/003, WT41-001, WT42-001, WT43-001, WT44-001/002, and CLI45-002) were directly verified in code and found cleanly resolved.",
+  "findings": [],
+  "strengths": [
+    "Strict browser security posture in src/server/web/mod.rs: per-request cryptographic CSP nonce injected into index.html, no unsafe-inline/unsafe-eval, X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Referrer-Policy: no-referrer, COOP/CORP isolation, Cache-Control: no-store on HTML/API, SameSite=Lax HttpOnly cookies with __Host- prefix on HTTPS origins, and server-side Origin enforcement on mutating routes.",
+    "Fail-closed authentication and session re-verification in src/server/web/{api.rs,sessions.rs,passwords.rs,passkeys.rs}: Argon2id concurrency gate (AT_ONCE=2) with NFKC normalization and per-person/per-name rate limiting, ES256/RS256 WebAuthn verification, recent sign-in re-authentication (still_recent) for sensitive admin/key/passkey/device actions, and constant-time-safe session hashing with cross-tab identity-change synchronization in web/src/lib/session.ts.",
+    "Bounded, content-free SSE live stream (src/server/web/api.rs:1487-1609 and src/server/stream.rs:106-152): per-account connection cap (MAX_STREAMS_PER_ACCOUNT=100), pooled DB reads via runtime.read, periodic session and channel-visibility re-checks (REAUTH_INTERVAL=30s), hidden-channel caching cleared on membership changes or lag, and send/shutdown timeouts so slow browsers cannot stall server shutdown.",
+    "Strong TUI safety and target-pinning architecture (src/tui.rs, src/ui.rs, src/terminal.rs): immutable channel_id pinning across coordination, lifecycle, history, departure, detach, and wake views; snapshot-freshness, terminal-size (64x20), and uncertain-outcome reconciliation gates; explicit typed confirmation phrases; control/bidi character sanitization for all untrusted text; and reverse-order terminal restoration via TerminalGuard, panic hook, and async-signal-safe self-pipe.",
+    "Consistent, accessible React frontend (web/src/): declarative JSX without dangerouslySetInnerHTML, full heading hierarchy across loading/empty/error/mobile states, conditional aria-describedby on dialogs, proper keyboard focus restoration across nested re-auth dialogs, and automatic pause/reconnect of SSE streams on tab visibility changes."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read all 485 lines: CSP nonce injection, ETag static asset serving, security headers, /join/{code} content negotiation, Origin checks, session middleware, cookie attributes, and origin resolution (WT-02 verified at lines 260-265)."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read all 1677 lines: all open/session/live endpoints, Guard rate limiter, admin/ownership checks on people/computers/keys/passkeys/approvals/channels/messages, and live SSE handler. Verified WT-02 at lines 285-305 (runtime.public_origin().await) and WT-06 at lines 1487-1609 (OpenStream cap, runtime.read, hidden cache, REAUTH_INTERVAL, SEND_TIMEOUT)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read production code and test suite (lines 1-1600): session lookup/rotation, still_recent/goes_on checks, WebAuthn registration/assertion challenges, password join/sign-in/change/approve, invite links, and passkey removal invariants."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read all 652 lines: Argon2id concurrency gate, NFKC normalization, password policy checks, and rate-limiting windows."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read all 393 lines: Site origin/RP ID derivation, ES256/RS256 attestation registration, and assertion signature/counter/origin/challenge verification."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "partial",
+      "note": "Read lines 1-250 to verify StreamHub::open per-account cap (MAX_STREAMS_PER_ACCOUNT=100), OpenStream Drop decrement, per-org broadcast channels, and publish_members_changed (WT-06)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read lines 75-450 to verify AuthRuntime::public_origin() falls back to DB people::public_origin when config public_origin is unset (WT-02 at lines 116-123)."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 150-350 and 500-750 to verify attachment download headers: X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment with bidi/control stripping and RFC 5987 filename* (WT-12 at lines 665-700)."
+    },
+    {
+      "module": "web/src/ (all pages, components, lib, config) & web/dist/index.html",
+      "depth": "full",
+      "note": "Read all source files in web/src/ (main.tsx, app.css, lib/*, pages/*, components/*), web/index.html, web/vite.config.ts, web/package.json, web/dist/index.html, and test files (session.test.ts, threads.test.ts, pages.test.tsx). Verified WT-05 (channels.tsx:100-130, threads.ts:24-54), WT-10 (welcome.tsx:94-101, api.ts:138-167, people.tsx:53-56, computers.tsx:72,113,189,224,250), WT-11 (live.ts:10,21, channels.tsx:222,231,245,356, dialog.tsx:54), WT35-01 (people.tsx:76-78,135-143, pages.test.tsx:1076-1122), and WT38-01 (people.tsx workload admin label, pages.test.tsx:1221-1247)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-7800) and Cycle 41-44 regression tests (lines 12400-13178). Verified WT-01 (lines 640-677, 3331-3341), WT-03 (lines 3398-3441, 7126-7135), WT-04 (lines 5015-5025, 5351-5365), WT-07 (lines 6902-6912), WT-13 (lines 6921-6924), WT38-03/WT39-01/WT40-001/WT40-002/WT40-003 (lines 3013-3020, 3331-3341, 4660-4725, 6340-6385), WT41-001 (lines 3723-3740, 4496-4510, 12440-12550), WT42-001 (lines 3651-3665, 3773-3800, 5266-5295, 7337-7348, 12552-12755), WT43-001 (lines 3810-3925, 12757-12960), and WT44-001/WT44-002 (lines 3890-3945, 4532-4545, 5629-5634, 12962-13178)."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read all 3447 lines covering demo draw, live draw_live, help overlay, popup wrapping, roster, forms, all 10 non-channel views, sidebar scrolling, detail/threads/messages panes, and plain/no-color ASCII cell conversion. Verified WT-08 (lines 2644-2710), WT-09 (lines 480-505, 2500), WT-13 (line 674), and confirmed WT35-03 remains properly rejected (comment at lines 2898-2901)."
+    },
+    {
+      "module": "src/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-500 (full production code): TerminalGuard reverse-order restore, atomic panic hook restore, inline/fullscreen viewport fallback, and async-signal-safe Unix self-pipe for SIGINT/SIGTERM/SIGHUP."
+    },
+    {
+      "module": "src/model.rs",
+      "depth": "full",
+      "note": "Read all 600 lines: offline demo state machine, key handling, and confirmation dialogs."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Verified daemon response envelope channel_id/local_channel_id fields in resolve_deferred (lines 19500-20550) against TUI outcome_from_envelope and pinned_channel_mismatch: Coordination inserts local_channel_id (matched by TUI), while TransitionPreview, LifecyclePreview, LifecycleStatus, HistoryPreview, HistoryPolicyStatus, and ReceiptRead overwrite channel_id with the local channel UUID."
+    },
+    {
+      "module": "docs/guide/index.html & docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Checked guide prose, command tables, TUI key tables, error tables, support matrix, and SVG/screenshots against live implementation. Verified CLI45-002 at docs/guide/index.html:1762 (doctor SVG shows journal: ok schema 21; 55 objects; quick_check ok; wal_present=true) matching docs/guide/operator-reference.html:955 (server schema 24 and local journal 21)."
+    },
+    {
+      "module": "docs/hld/17-keys-and-web-app.md & review-context/{findings.md,evidence.md,coverage.md,changes.diff}",
+      "depth": "full",
+      "note": "Read full HLD design limits and Cycle 45 review context to distinguish deliberate documented constraints from defects and verify every fixed-pending-review item in scope."
+    }
+  ],
+  "checks_run": [
+    "Static read-only end-to-end code review of web frontend, server web routes/auth/SSE, TUI state machine/rendering/terminal lifecycle, IPC channel_id envelope parity, and operator/user HTML guides.",
+    "Static verification of all prior fixed-pending-review findings in scope (WT-01 through WT-13, WT35-01, WT38-01/02/03, WT39-01, WT40-001/002/003, WT41-001, WT42-001, WT43-001, WT44-001/002, CLI45-002) directly against source code and regression tests."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per brief: no cargo builds, Rust tests, Vitest runs, web/dist rebuild parity checks, live browser WCAG checks, or interactive PTY/TUI sessions were executed.",
+    "Runtime behavior on macOS and against a live public HTTPS server was not executed in this pass (consistent with review-context/evidence.md, which records post-Cycle 45 Linux x86-64 automated suites passing and macOS/public-server runs remaining external/untested since Cycle 40)."
+  ],
+  "release_blockers": []
+}

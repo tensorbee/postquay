@@ -583,6 +583,15 @@ impl SyncRuntime {
         })
     }
 
+    /// Whether an unpersisted logout or non-lock auth loss permits immediate
+    /// re-login even while SQLite still shows the profile as connected (LC46-001).
+    pub fn allows_relogin(&self, profile_id: &str) -> bool {
+        self.has_pending_logout(profile_id)
+            || self
+                .pending_auth_loss(profile_id)
+                .is_some_and(|error| error != "credential_store_unavailable")
+    }
+
     pub fn has_pending_auth_loss(&self, profile_id: &str) -> bool {
         self.pending_stream_auth.contains_key(profile_id)
             || self.pending_logout.contains_key(profile_id)

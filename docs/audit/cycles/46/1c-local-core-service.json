@@ -1,0 +1,109 @@
+{
+  "summary": "Independent read-only audit of src/service.rs lines 4386..13720 (PendingHydration through history_policy_command) and its outgoing execution paths in /tmp/pq-audit/neon (commit 6ab5852). Verified Cycle 45 fixes LC45-001/LC45B-001/LC45C-002, LC45C-001, LC45D-001, SC45-002, and CLI45-001 (IPC), plus earlier fixed-pending-review items LC-003..LC-006, LC-010, LC-012, LC38C-01, LC38D-01, LC39C-01, LC39D-01, LC40-002, LC40B-001, LC40C-001, LC40C-004, LC40D-001, LC40D-003, SC39-001, SC40-001, and SC40-002. Reopened LC45D-002 with two confirmed defects: (1) LC46C-001 (P2) — immediate reconnect while sync_runtime.pending_logout is active is still rejected with profile_exists by both login_preflight and profiles::upsert_signed_in (causing login_complete to delete the newly stored refresh secret), defeating the LC45D-002 login_complete bypass; (2) LC46C-002 (P3) — five background session/lease/effect/heartbeat schedulers and profile_logout_command omit profiles::LOGGED_OUT / pending_logout checks, respawning 4 worker threads per tick for a logged-out profile whose keychain secret was already deleted.",
+  "findings": [
+    {
+      "id": "LC46C-001",
+      "title": "Incomplete LC45D-002: login_preflight and profiles::upsert_signed_in still block reconnect with profile_exists while pending_logout is active",
+      "category": "reliability-and-recovery",
+      "location": "src/service.rs:9547-9553 (dispatch_async login_preflight), src/service.rs:9658-9664 & 9732-9737 (dispatch_async login_complete), src/profiles.rs:174-186 (profiles::upsert_signed_in)",
+      "evidence": "When DeferredKind::Logout deletes the OS keychain secret (src/service.rs:18147) and profiles::set_observed_and_pause_channels fails transiently (src/service.rs:18160), SQLite retains profiles.desired_state = 'signed_in' and observed_state = 'connected' (so ProfileRow::is_connected() at src/profiles.rs:76-78 stays true) while sync_runtime.pending_logout records the profile. LC45D-002 added `&& !sync_runtime.has_pending_logout(&row.profile_id)` only to login_complete's name loop (src/service.rs:9658-9664). However, two mandatory gates on the same reconnect path still reject with profile_exists: (1) login_preflight (src/service.rs:9547-9553) checks `existing.as_ref().is_some_and(profiles::ProfileRow::is_connected)` without checking `!sync_runtime.has_pending_logout(&row.profile_id)`, returning ClientError::ProfileExists and preventing any CLI reconnect from acquiring the preflight required by login_complete (src/service.rs:9604-9607); (2) even if a preflight entry already exists, login_complete stores the new refresh secret via store.store(&reference, refresh_secret) (src/service.rs:9713) and calls profiles::upsert_signed_in (src/service.rs:9732), which queries `SELECT profile_id, desired_state = ?2 AND observed_state <> ?3 FROM profiles WHERE name = ?1` and returns Err(ProfileError::Conflict) (profile_exists) at src/profiles.rs:174-186, causing login_complete to delete the newly stored secret (src/service.rs:9735) and fail with profile_exists. The LC45D-002 regression test (src/service.rs:44340-44425) never called login_preflight or login_complete while pending_logout was active.",
+      "reproduction": "1. Sign in a profile so SQLite has desired_state='signed_in', observed_state='connected'. 2. Resolve DeferredKind::Logout with WorkerOutcome::LoggedOut while a transient SQLite error aborts UPDATE profiles (after store.delete succeeds); sync_runtime.pending_logout now holds profile_id. 3. Dispatch login_preflight for the same profile name and origin (e.g., in the same daemon_loop tick after resolve_deferred at line 1044 before drain_pending_logout runs on the next tick at line 868, or while SQLite writes fail transiently): login_preflight fails with profile_exists. 4. Even if preflight was recorded prior to logout and SQLite writes recover just before login_complete runs (without an intervening drain_pending_logout), dispatch login_complete: line 9659 allows the profile_id through, store.store writes the new refresh secret, profiles::upsert_signed_in returns ProfileError::Conflict, line 9735 deletes the newly stored secret, and login_complete returns profile_exists.",
+      "root_cause": "LC45D-002 bypassed row.is_connected() only inside login_complete's local profile-name lookup (src/service.rs:9659), overlooking both the prerequisite login_preflight check (src/service.rs:9549) and the authoritative SQLite conflict check inside profiles::upsert_signed_in (src/profiles.rs:174-186).",
+      "impact": "An operator who logs out during a transient SQLite fault and immediately runs `postquay connect` (or retries login_complete before drain_pending_logout commits) is still blocked with `profile_exists`, and if a preflight already existed, login_complete writes and then immediately deletes the freshly exchanged refresh secret while returning `profile_exists`. This leaves the LC45D-002 reconnect-unblocking contract broken.",
+      "recommendation": "1. In login_preflight (src/service.rs:9549), check `existing.as_ref().is_some_and(|row| row.is_connected() && !sync_runtime.has_pending_logout(&row.profile_id))`. 2. In profiles::upsert_signed_in (src/profiles.rs:167-186), accept an explicit flag on NewProfile (e.g., `replace_pending_logout: bool`, set from `sync_runtime.has_pending_logout(&profile_id)` in login_complete) or provide a helper that permits updating the matching profile_id inside the IMMEDIATE transaction when replacing a pending_logout row. 3. Add a unit regression test exercising both login_preflight and login_complete while sync_runtime.pending_logout is populated.",
+      "tradeoffs": "Minimal API change confined to NewProfile/upsert_signed_in and login_preflight; keeping the bypass strictly gated on `sync_runtime.has_pending_logout(&profile_id)` preserves the existing `profile_exists` conflict guard for genuinely connected profiles.",
+      "verification": "Add a unit test in src/service.rs (extending cycle45_stream_auth_reauth_logout_publish_and_wake_status) that populates sync_runtime.pending_logout via a failed Logout DB update, verifies login_preflight returns ok=true with ready=true, clears the simulated DB fault without calling drain_pending_logout, invokes login_complete, and asserts ok=true, new refresh secret persisted in store, desired_state='signed_in', observed_state='connected', and pending_logout cleared.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC46C-002",
+      "title": "Incomplete LC45D-002: five background session/lease/effect/heartbeat helpers and profile_logout_command ignore profiles::LOGGED_OUT / pending_logout and respawn workers",
+      "category": "resource-lifecycle-and-concurrency",
+      "location": "src/service.rs:21779-21790 (session_background_for), 21857-21868 (background_lease_renewals), 21922-21933 (release_leases_for), 22040-22051 (background_effect_reports), 22120-22131 (background_heartbeats), 14925-14952 (profile_logout_command)",
+      "evidence": "When DeferredKind::Logout hits a transient SQLite failure in set_observed_and_pause_channels after store.delete (src/service.rs:18160-18215), it stops the worker (workers.stop), inserts sync_runtime.pending_logout, and sets ProfileRuntime status to profiles::LOGGED_OUT specifically 'so no worker can respawn or stage drafts under the bumped epoch while SQLite recovers (LC45D-002)'. However, SQLite still holds desired_state = 'signed_in', and five background job builders only check `matches!(entry.status.as_str(), profiles::REAUTH_REQUIRED | profiles::LOCKED)` without checking `profiles::LOGGED_OUT` or `sync_runtime.has_pending_auth_loss`: session_background_for (src/service.rs:21783-21789, invoked by channel_start:9047, channel_stop:9128, channel_detach:9238), background_lease_renewals (src/service.rs:21861-21867, invoked in daemon_loop:1127), release_leases_for (src/service.rs:21926-21932, invoked by channel_stop:9124, channel_detach:9234), background_effect_reports (src/service.rs:22044-22050, invoked in daemon_loop:1138), and background_heartbeats (src/service.rs:22124-22130, invoked in daemon_loop:1160). Because daemon_loop calls background_lease_renewals, background_effect_reports, and background_heartbeats in the same loop iteration right after resolve_deferred (line 1044) records pending_logout and before drain_pending_logout runs on the next tick (line 868), they immediately call workers.ensure(...) (spawning 4 OS threads per profile: main worker, downloads, uploads, histories) and submit remote requests against the deleted keychain secret; on persistent transient SQLite faults this repeats every tick (drain_pending_logout stops the worker at line 868, then the background helper respawns 4 threads again). Likewise, profile_logout_command (src/service.rs:14925-14952) only checks SQLite `row.desired_state != profiles::SIGNED_IN` and omits `sync_runtime.has_pending_logout(&row.profile_id)`, so a logout retry respawns a worker and dispatches a redundant WorkerRequest::Logout instead of retrying the local DB commit.",
+      "reproduction": "1. Start with a signed-in profile owning a running remote channel with a due heartbeat, active lease renewal, or uncertain effect (or issue channel_start/channel_stop/channel_detach/profile_logout). 2. Resolve DeferredKind::Logout with WorkerOutcome::LoggedOut while UPDATE profiles fails transiently after store.delete succeeds; workers.is_running(&profile_id) is false, sync_runtime.pending_logout contains profile_id, and profiles.status(&profile_id) is Some(profiles::LOGGED_OUT). 3. Invoke background_heartbeats / background_lease_renewals / background_effect_reports / session_background_for / release_leases_for (or dispatch profile_logout): workers.ensure(...) succeeds and respawns the worker threads (workers.is_running(&profile_id) becomes true) and submits a remote job despite the profile being logged out.",
+      "root_cause": "The five background session/lease/effect/heartbeat helpers predate LC45D-002's profiles::LOGGED_OUT runtime state and check only `REAUTH_REQUIRED | LOCKED` without `LOGGED_OUT` or `sync_runtime.has_pending_auth_loss`; profile_logout_command checks only persisted SQLite `desired_state` without consulting `sync_runtime.pending_logout`.",
+      "impact": "Directly violates LC45D-002's no-respawn invariant: respawns 4 worker threads and submits futile jobs against an already-deleted keychain entry (consuming MAX_PENDING_REMOTE/MAX_BACKGROUND_REMOTE capacity and triggering OS keyring lookups), and can thrash stop/respawn across ticks while SQLite remains transiently unwritable.",
+      "recommendation": "1. Include `profiles::LOGGED_OUT` alongside `profiles::REAUTH_REQUIRED | profiles::LOCKED` (and check `sync_runtime.has_pending_auth_loss` where `sync_runtime` is available or pass `&SyncRuntime`) in session_background_for, background_lease_renewals, release_leases_for, background_effect_reports, and background_heartbeats. 2. In profile_logout_command (src/service.rs:14925), if `sync_runtime.has_pending_logout(&row.profile_id)` is true, attempt to settle the pending logout locally via set_observed_and_pause_channels (matching drain_pending_logout) without spawning a worker.",
+      "tradeoffs": "Adding `profiles::LOGGED_OUT` to the five guards and handling `pending_logout` in `profile_logout_command` is a small, localized change with negligible complexity and eliminates worker respawn on logged-out profiles.",
+      "verification": "Add a unit test in src/service.rs setting up a pending_logout profile (runtime status LOGGED_OUT, SQLite desired_state='signed_in', worker stopped) and asserting that session_background_for, background_lease_renewals, release_leases_for, background_effect_reports, background_heartbeats, and profile_logout_command all leave workers.is_running(&profile_id) == false and submit no remote jobs.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-threaded journal ownership is strictly maintained across PendingHydration, PendingUpload, PendingChecksums, PendingWait, PendingIngest, PendingImport, and PendingCutover; all large file I/O (copying, chunk reading, hashing, share scanning, bundle export) runs off the daemon thread on bounded pools/threads.",
+    "PendingUpload cleanly persists and retries terminal transitions (UploadPhase::MarkAccepted, MarkUncertain, MarkHeld) under being_sent protection and stop_on_shutdown, preventing lost receipts, premature spool deletion, or queue_expired races on transient SQLite failures (LC38C-01, LC39C-02, LC39C-03, LC40C-001, LC42C-001, SC44-002).",
+    "Monotonic auth-state ranking (auth_loss_rank, runtime_auth_rank, note_runtime_error, apply_worker_status_guarded, and authoritative SQLite checks in apply_worker_status and reopen_profile) solidly prevents StreamAuth/Locked/ChannelList races from downgrading revocations or reauth_required states (LC45D-001, SC45-002).",
+    "Bounded admission checks (remote_full, downloads_full, attachments_full, imports_full, MAX_PENDING_WAITS, SHARE_SCANS) and pre-mutation validation in start_hydration and dispatch_async prevent stranding DB rows or leaking worker slots under overload (LC-006, SYNC-010).",
+    "Legacy import/cutover state machines enforce channel isolation (active_imports, import_in_progress), transactional chunk commits, and clean caller-disconnect cancellation (nobody_waits) without mutating source shares."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:4386-13720 (PendingHydration through history_policy_command)",
+      "depth": "full",
+      "note": "Read every line of the assigned range end-to-end: PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, PendingUpload (all phases/transitions), release_settled_uploads, resume_uploads, PendingChecksums, check_resolution_evidence, start_hydration, handle_request, needs_a_remote_slot, keep_for_a_late_result, settle_unanswered, operations_being_sent, refresh_being_sent, auth_loss_rank/runtime_auth_rank/note_runtime_error/queue_pending_auth_loss/drain_pending_logout/drain_pending_stream_auth/settle_pending_auth_loss/drain_pending_revoked_holds, dispatch_async (all commands including wake_status, queue_*, history_*, session_*, snapshot, channel_*, legacy_*, login_preflight, login_complete, send, reply, resolve, attachment, inbox, wait, thread, receipt), legacy runtime helpers, PendingIngest, start_scan, PendingImport, PendingCutover, wake_after_delivery, remote_command, and channel/leave/lifecycle/history command builders. Verified prior fixes: LC-003/SYNC-001 (5115-5128, 5753-5757), LC-004/SYNC-008/CONC-02 (6284-6555, 6727-6848, 9991-10142), LC-005/SYNC-005 (7197-7334), LC-006/SYNC-010 (4499-4505, 4766-4806, 6874-6893, 7722-7728), LC-010 (6136-6225), LC38C-01/LC39C-01/LC40C-001/LC40C-003/LC41-002/LC42C-001/LC42C-004 (PendingUpload 4850-6102), LC40B-001 (channel_detach 9223 & channel_reattach 9277), LC40-002/LC40C-004/LC41C-002 (settle_unanswered 7246-7334 & drain_pending_revoked_holds 7606-7682), CLI45-001 IPC (wake_status 7809-7811), and SC45-002 helpers (7401-7592). Found LC46C-001 at login_preflight (9547-9553) and login_complete (9658-9664, 9732-9737)."
+    },
+    {
+      "module": "src/service.rs:400-4385 & 13721-24900 & 43700-44447 (outgoing paths: daemon_loop, PendingAttach, remote commands, resolve_deferred, auth/sync/background schedulers, Cycle 44-45 tests)",
+      "depth": "partial",
+      "note": "Followed all execution paths out of 4386..13720 into daemon_loop (760-1400), PendingAttach::poll (4001-4385), history_policy/history_retrieve/run_local_policy_due_at/channel_list/profile_logout/queue_resubmit (13720-15320), coordination/transition/agent commands (16400-17250), apply_worker_status/apply_worker_status_guarded/apply_reconcile/resolve_deferred (17320-20900), StoreCheck/reopen_profile/mark_profile_*/profile_access/remote_profile/ready_profile/worker_profile/profile_sendable/deliver_staged (20900-21750), session_background_for/background_lease_renewals/release_leases_for/background_effect_reports/background_heartbeats/apply_*/drain_worker_events/sync & queue schedulers/profile_barrier_reason/hold_*_after_revocation (21750-24500), and Cycle 44-45 unit tests (43700-44447). Verified LC-012 (daemon_loop shutdown 1320-1399), LC38D-01/LC39D-01/LC40D-001/LC40D-003/SC39-001/SC40-001/SC40-002, LC45C-001 (DeferredKind::Publish mark_refused==Ok(true) at 18510-18548), LC45D-001 (drain_worker_events StreamAuth at 22866-22876), SC45-002 (apply_worker_status 17347-17393, reopen_profile 20960-20995, ChannelList 17737, apply_reconcile 17513-17555). Reopened LC45D-002 via LC46C-001 and LC46C-002 (background helpers 21779-22131 and profile_logout_command 14925-14952). Did not read earlier unit tests (24901-43699) or lines 1-399."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "partial",
+      "note": "Read lines 1-635 covering ProfileRow::is_connected (76-78), upsert_signed_in (167-237), set_observed_and_pause_channels/reopen_channels (257-318), ProfileRuntime (360-500), and profile_values (580-635). Confirmed upsert_signed_in (174-186) still returns ProfileError::Conflict for a pending_logout row, proving the second half of LC46C-001. Did not read unit tests (636-1156)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 850-2200, 2201-3100, and 3550-3900 covering pending_upload_operations, upload_progress_*, mark_accepted, mark_state, mark_refused, mark_unanswered, waiting_upload, operation_target, queue_entry, expire_queued_excluding, doubt_operation, barrier_for, hold_draft*, hold_profile_drafts_with_reason, channel_pending_operation_ids, discard, accept_held, and inbox/wait queries. Verified LC45-001/LC45B-001/LC45C-002 at CHANNEL_PENDING_OPERATION_IDS_SQL (2654-2675: uses `+channel_id = ?1 AND state IN ('queued', 'uncertain')`, removing `'uploading'`)."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-700 covering SyncRuntime fields, PendingAccepted, PendingRevokedHold, PendingLogout, has_pending_logout, pending_logout_reason, has_pending_auth_loss, queue_revoked_hold_with_archived, and reset_channel. Did not read sync ingest/tests beyond line 700."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 500-1445 and 1700-2950 covering WorkerOutcome, WorkerFailure, WorkerStatus, SignIn, WorkerHandle, WorkerRegistry (ensure, submit, has_newer, stop, stop_current), and run_job (including WorkerRequest::Logout and transfer threads). Verified workers.stop advances latest_sign_in while stop_current does not."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 100-260, 650-820, 1000-1250, and 1550-1750 covering resolve_channel, resolve_local_channel, resolve_legacy_channel, reattach, bind_resolved, for_folder, and pending/complete_remote_channel."
+    },
+    {
+      "module": "src/legacy/adapter.rs & src/legacy/cutover.rs",
+      "depth": "partial",
+      "note": "Read src/legacy/adapter.rs lines 250-450 and 1400-2150 (StartRequest::if_running, is_attached, share_in_use, set_idle, enqueue_publication) and src/legacy/cutover.rs lines 1-400 (state machine, freeze_attachment, complete_delta) to verify legacy_operator_refusal, channel_stop, and cutover state transitions."
+    },
+    {
+      "module": "src/retention.rs & src/cli.rs",
+      "depth": "skimmed",
+      "note": "Read src/retention.rs lines 1-150 for retention constants/contracts and src/cli.rs lines 1200-1600 to check CLI routing context."
+    },
+    {
+      "module": "review-context/findings.md, evidence.md, changes.diff",
+      "depth": "partial",
+      "note": "Read findings.md (lines 1-800 and 801-1666 including all Cycle 18-45 tables), evidence.md (full), and changes.diff (lines 1-800)."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code review and end-to-end execution path tracing of src/service.rs:4386..13720 and its outgoing callees in src/service.rs, src/profiles.rs, src/messages.rs, src/sync.rs, src/workers.rs, src/bindings.rs, src/legacy/adapter.rs, and src/legacy/cutover.rs.",
+    "Direct code verification of all prior fixed-pending-review findings in scope against /tmp/pq-audit/neon commit 6ab5852."
+  ],
+  "limitations": [
+    "Strictly read-only audit per sandbox rules: no cargo build, cargo test, cargo clippy, or runtime fault-injection tests were executed.",
+    "Runtime behavior on macOS and Windows was not executed; verification relies on static analysis of the Rust source at commit 6ab5852."
+  ],
+  "release_blockers": []
+}

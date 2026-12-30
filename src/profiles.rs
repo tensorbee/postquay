@@ -167,6 +167,24 @@ pub fn upsert_signed_in(
     connection: &mut Connection,
     profile: &NewProfile<'_>,
 ) -> Result<ProfileRow, ProfileError> {
+    upsert_signed_in_inner(connection, profile, false)
+}
+
+/// Like `upsert_signed_in`, but permits replacing a row SQLite still shows as
+/// connected when the daemon holds an unpersisted `pending_logout` or non-lock
+/// `pending_stream_auth` for that exact `profile_id` (LC46-001).
+pub fn upsert_signed_in_replacing(
+    connection: &mut Connection,
+    profile: &NewProfile<'_>,
+) -> Result<ProfileRow, ProfileError> {
+    upsert_signed_in_inner(connection, profile, true)
+}
+
+fn upsert_signed_in_inner(
+    connection: &mut Connection,
+    profile: &NewProfile<'_>,
+    replace_connected: bool,
+) -> Result<ProfileRow, ProfileError> {
     let now = crate::server::events::rfc3339_utc(profile.now);
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -183,7 +201,9 @@ pub fn upsert_signed_in(
         .map_err(ProfileError::from)?;
 
     let profile_id = match existing {
-        Some((_, true)) => return Err(ProfileError::Conflict),
+        Some((existing_id, true)) if !replace_connected || existing_id != profile.profile_id => {
+            return Err(ProfileError::Conflict);
+        }
         Some((profile_id, _)) => {
             transaction
                 .execute(

@@ -723,15 +723,36 @@ fn export_pending(
         );
         let path = directory.join(format!("{operation_id}.json"));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            // Refuse symlinks and never block the single-threaded daemon on a
+            // pre-existing FIFO; verify regular-file type, ownership and mode
+            // before truncating or writing plaintext message data (LC46B-001).
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        {
+            options.truncate(true);
         }
         let mut file = options
             .open(&path)
             .map_err(|_| ErrorBody::export_failed())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = file.metadata().map_err(|_| ErrorBody::export_failed())?;
+            let uid = unsafe { libc::geteuid() };
+            if !metadata.file_type().is_file() || metadata.uid() != uid {
+                return Err(ErrorBody::export_failed());
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| ErrorBody::export_failed())?;
+            file.set_len(0).map_err(|_| ErrorBody::export_failed())?;
+        }
         let text = Value::Object(object).to_string();
         // The originals may be deleted next.
         file.write_all(text.as_bytes())
@@ -3049,5 +3070,90 @@ mod tests {
             .code,
             "invalid_name"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycle46_export_pending_refuses_symlink_fifo_and_tightens_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open_in_memory().unwrap();
+        let conn = journal.connection_mut();
+        let now = "2026-01-01T00:00:00Z";
+        let profile_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let remote_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+
+        conn.execute(
+            "INSERT INTO profiles (profile_id, name, origin, desired_state, observed_state, created_at, updated_at)
+             VALUES (?1, 'eng', 'https://example.test', 'signed_in', 'connected', ?2, ?2)",
+            params![&profile_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channels (channel_id, name, profile_id, remote_channel_id, desired_state, observed_state, generation, created_at, updated_at)
+             VALUES (?1, 'ops', ?2, ?3, 'running', 'running', 1, ?4, ?4)",
+            params![&channel_id, &profile_id, &remote_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (agent_id, display_name, created_at) VALUES (?1, 'worker', ?2)",
+            params![&agent_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memberships (channel_id, agent_id, display_name, joined_at, visible_from_seq, origin)
+             VALUES (?1, ?2, 'worker', ?3, 1, 'remote_self')",
+            params![&channel_id, &agent_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outbox (channel_id, sender_agent_id, operation_id, message_id,
+                generation, digest, staged_files, state, retry_at, expires_at,
+                created_at, updated_at, allow_queue, queued_at, payload)
+             VALUES (?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued', ?5, '2026-01-02T00:00:00Z',
+                ?5, ?5, 1, ?5, '{\"subject\":\"secret subject\",\"body\":\"secret body\"}')",
+            params![&channel_id, &agent_id, &op_id, &msg_id, now],
+        )
+        .unwrap();
+
+        // 1. Symlink at `<operation_id>.json` must be refused without touching target.
+        let sym_dir = dir.path().join("export-sym");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, sym_dir.join(format!("{op_id}.json"))).unwrap();
+        let err = export_pending(conn, &channel_id, &sym_dir).unwrap_err();
+        assert_eq!(err.code, "export_failed");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        // 2. Pre-existing FIFO at `<operation_id>.json` must fail immediately without blocking.
+        let fifo_dir = dir.path().join("export-fifo");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join(format!("{op_id}.json"));
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = export_pending(conn, &channel_id, &fifo_dir).unwrap_err();
+        assert_eq!(err.code, "export_failed");
+
+        // 3. Pre-existing 0o644 regular file must be tightened to 0o600 and overwritten.
+        let mode_dir = dir.path().join("export-mode");
+        std::fs::create_dir_all(&mode_dir).unwrap();
+        let existing = mode_dir.join(format!("{op_id}.json"));
+        std::fs::write(&existing, b"old-content-longer-than-nothing").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(export_pending(conn, &channel_id, &mode_dir).unwrap(), 1);
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "existing export file must be tightened to 0600"
+        );
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(&existing).unwrap()).expect("valid json");
+        assert_eq!(parsed["operation_id"], op_id);
     }
 }

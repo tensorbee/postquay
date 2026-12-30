@@ -164,7 +164,12 @@ fn seed_profile(connection: &rusqlite::Connection) {
         .expect("profile");
 }
 
-fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> String {
+fn seed_channel(
+    connection: &rusqlite::Connection,
+    home: &Path,
+    remote: bool,
+    name: &str,
+) -> String {
     let channel_id = if remote {
         CHANNEL_ID.to_owned()
     } else {
@@ -218,7 +223,7 @@ fn seed_channel(connection: &rusqlite::Connection, remote: bool, name: &str) -> 
         )
         .expect("membership");
     if remote {
-        let root = scratch::dir(format!("pq-detach-workspace-{}", Uuid::new_v4()));
+        let root = home.join(format!("workspace-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).expect("workspace");
         let canonical = fs::canonicalize(&root).expect("canonical");
         connection
@@ -457,7 +462,7 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
     {
         let connection = open(&home_a);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home_a, true, "pilot");
         seed_message(&connection, CHANNEL_ID, MESSAGE_ID);
         seed_cache(&connection, &home_a, CHANNEL_ID, MESSAGE_ID);
     }
@@ -465,7 +470,7 @@ fn a_local_detach_persists_without_changing_remote_identity_or_history() {
     {
         let connection = open(&home_b);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home_b, true, "pilot");
         seed_message(&connection, CHANNEL_ID, MESSAGE_ID);
     }
 
@@ -561,7 +566,7 @@ fn pending_work_refuses_and_keep_held_preserves_rows_and_spool() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let manifest = json!([{
             "spool_id": spool,
             "index": 1,
@@ -689,7 +694,7 @@ fn discard_pending_removes_rows_spool_and_upload_progress() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let manifest = json!([{
             "spool_id": spool,
             "index": 1,
@@ -756,7 +761,7 @@ fn export_writes_owner_only_files_and_alone_still_refuses() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         let payload = json!({
             "kind": "status",
             "subject": "export me",
@@ -842,7 +847,7 @@ fn remove_cache_clears_rows_and_resets_the_cursor_before_reattach() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         // A peer with full history must not pull the reset below this device's
         // own visible_from_seq (3).
         let peer = Uuid::new_v4().to_string();
@@ -1022,7 +1027,7 @@ fn a_revoked_membership_survives_detach_and_blocks_reattach() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         connection
             .execute(
                 "UPDATE channels
@@ -1094,7 +1099,7 @@ fn a_purged_channel_stays_purged_after_a_detach_and_a_stop() {
     {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, true, "pilot");
+        seed_channel(&connection, &home, true, "pilot");
         connection
             .execute(
                 "UPDATE channels SET observed_state = 'purged', last_error = 'channel_purged'
@@ -1135,7 +1140,7 @@ fn local_channels_and_already_detached_channels_fail_closed() {
     let local_id = {
         let connection = open(&home);
         seed_profile(&connection);
-        seed_channel(&connection, false, "local-only")
+        seed_channel(&connection, &home, false, "local-only")
     };
     let local = raw_request(
         &home,
@@ -1148,7 +1153,7 @@ fn local_channels_and_already_detached_channels_fail_closed() {
 
     let remote_id = {
         let connection = open(&home);
-        seed_channel(&connection, true, "pilot")
+        seed_channel(&connection, &home, true, "pilot")
     };
     let detached = raw_request(
         &home,

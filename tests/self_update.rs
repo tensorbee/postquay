@@ -2038,3 +2038,74 @@ fn cycle45_update_refuses_non_symlink_current_without_clobber() {
         b"unmanaged-current-contents"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cycle46_rollback_health_abort_after_snapshot_restore_ends_pending() {
+    let directory = temp_home();
+    let (key, _, mirror, binary) = prepare(&directory);
+    ensure_journal(&directory);
+    let expires = "2099-01-01T00:00:00Z";
+    // Build 0.1.1 declaring local_schema_max=22 so update creates a real
+    // pre-migration snapshot recorded in updates/state.json.
+    build_release_for_schema(
+        &mirror, "0.1.1", 2, &binary, &key, "test-key", expires, "22",
+    );
+    let updated = run_installed(&directory, &["self", "update", "--yes", "--json"]);
+    assert_eq!(updated.status.code(), Some(0), "{updated:?}");
+
+    // Wrap releases/0.1.0/postquay so `--version` passes, but `doctor --json`
+    // fails cleanly (causing rollback's health check to abort AFTER
+    // `restore_snapshot` has already set `snapshot_restored = true`).
+    let root = install_root(&directory);
+    let bin_010 = root.join("releases/0.1.0/postquay");
+    let real_010 = directory.join("real-010-c46");
+    fs::copy(&bin_010, &real_010).expect("copy 0.1.0");
+    set_executable(&real_010);
+    let wrapper = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"doctor\" ]; then\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+        real_010.display()
+    );
+    fs::write(&bin_010, wrapper).expect("write failing-doctor wrapper");
+    set_executable(&bin_010);
+    let new_digest = sha256_file(&bin_010);
+
+    let install_path = root.join("install.json");
+    let mut install = read_json(&install_path);
+    for entry in install["owned_files"].as_array_mut().expect("owned_files") {
+        if entry["path"].as_str() == Some("releases/0.1.0/postquay") {
+            entry["sha256"] = Value::String(new_digest.clone());
+        }
+    }
+    fs::write(&install_path, install.to_string()).expect("update install.json");
+
+    // Set previous_schema_max below the current journal schema (21) so rollback
+    // restores the snapshot (`snapshot_restored = true`) before running health.
+    let state_path = root.join("updates/state.json");
+    let mut state = read_json(&state_path);
+    state["previous_sha256"] = Value::String(new_digest);
+    state["previous_schema_max"] = Value::from(20u64);
+    fs::write(&state_path, state.to_string()).expect("update state.json");
+
+    let rolled = run_installed(&directory, &["self", "rollback", "--yes", "--json"]);
+    assert_ne!(rolled.status.code(), Some(0), "expected rollback_failed");
+    let body = envelope(&rolled);
+    assert_eq!(body["error"]["code"], "rollback_failed", "{body}");
+
+    // Current must be restored to 0.1.1 and pending.json must be terminal
+    // (`failed`, NOT stranded in `rollback_aborting`).
+    let pending = read_json(&root.join("updates/pending.json"));
+    assert_eq!(
+        pending["phase"].as_str(),
+        Some("failed"),
+        "health-abort after snapshot_restored must end pending.json: {pending}"
+    );
+    let doc = run_installed(&directory, &["doctor", "--json"]);
+    assert_eq!(doc.status.code(), Some(0), "{doc:?}");
+    let doc_json = envelope(&doc);
+    let checks = doc_json["data"]["checks"].to_string();
+    assert!(
+        !checks.contains("update_unfinished"),
+        "doctor must not warn update_unfinished after completed rollback abort: {doc_json}"
+    );
+}

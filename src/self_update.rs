@@ -241,7 +241,12 @@ pub fn parse_install_record(bytes: &[u8], root: &Path) -> Result<InstallRecord, 
     };
     let install_root = string("install_root").ok_or_else(invalid_record)?;
     let install_root = PathBuf::from(install_root);
-    if !install_root.is_absolute() || !same_path(&install_root, root) {
+    if !install_root.is_absolute()
+        || install_root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        || !same_path(&install_root, root)
+    {
         return Err(invalid_record());
     }
     let version = string("version")
@@ -335,7 +340,7 @@ pub fn parse_install_record(bytes: &[u8], root: &Path) -> Result<InstallRecord, 
     let releases_dir = path_of("releases_dir");
     let current = path_of("current");
     for path in [&releases_dir, &current].into_iter().flatten() {
-        if !path.starts_with(root) {
+        if !path_under_root(path, root, &install_root) {
             return Err(invalid_record());
         }
     }
@@ -349,13 +354,7 @@ pub fn parse_install_record(bytes: &[u8], root: &Path) -> Result<InstallRecord, 
                 .get("path")
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
-                .filter(|path| {
-                    path.is_absolute()
-                        && path.starts_with(root)
-                        && !path
-                            .components()
-                            .any(|component| matches!(component, Component::ParentDir))
-                })
+                .filter(|path| path_under_root(path, root, &install_root))
                 .ok_or_else(invalid_record)?;
             let expires_at = entry
                 .get("expires_at")
@@ -366,12 +365,7 @@ pub fn parse_install_record(bytes: &[u8], root: &Path) -> Result<InstallRecord, 
         }
         Some(Value::String(path)) => {
             let path = PathBuf::from(path);
-            if !path.is_absolute()
-                || !path.starts_with(root)
-                || path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
+            if !path_under_root(&path, root, &install_root) {
                 return Err(invalid_record());
             }
             (Some(path), None)
@@ -448,6 +442,14 @@ fn invalid_record() -> ErrorBody {
         false,
         "The managed install record is missing or invalid.",
     )
+}
+
+fn path_under_root(path: &Path, root: &Path, recorded_root: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        && (path.starts_with(root) || path.starts_with(recorded_root))
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -771,13 +773,13 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
         .current
         .clone()
         .unwrap_or_else(|| root.join("current"));
-    let current_link = symlink_under(&current, &root)?;
+    let current_link = symlink_under(&current, &root, &record.install_root)?;
     let bin_dir = record
         .bin_dir
         .clone()
         .ok_or_else(ErrorBody::uninstall_conflict)?;
     let bin_link = bin_dir.join(BIN_NAME);
-    let bin_removal = symlink_under(&bin_link, &root)?;
+    let bin_removal = symlink_under(&bin_link, &root, &record.install_root)?;
     let path_edit = record.path_edit.clone().filter(|edit| edit.added);
     if let Some(edit) = &path_edit {
         // It may be a link, for people who keep these files elsewhere. The
@@ -795,7 +797,15 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
 
     let state = if purge_data {
         let state = service::state_dir().map_err(|_| invalid_record())?;
-        if same_path(&state, &root) || state.starts_with(&root) || root.starts_with(&state) {
+        let state_real = fs::canonicalize(&state).unwrap_or_else(|_| state.clone());
+        if same_path(&state, &root)
+            || state.starts_with(&root)
+            || root.starts_with(&state)
+            || state.starts_with(&record.install_root)
+            || record.install_root.starts_with(&state)
+            || state_real.starts_with(&root)
+            || root.starts_with(&state_real)
+        {
             return Err(ErrorBody::uninstall_conflict());
         }
         Some(state)
@@ -892,7 +902,11 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     })
 }
 
-fn symlink_under(path: &Path, root: &Path) -> Result<Option<PathBuf>, ErrorBody> {
+fn symlink_under(
+    path: &Path,
+    root: &Path,
+    recorded_root: &Path,
+) -> Result<Option<PathBuf>, ErrorBody> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.file_type().is_symlink() {
@@ -910,7 +924,7 @@ fn symlink_under(path: &Path, root: &Path) -> Result<Option<PathBuf>, ErrorBody>
             {
                 return Err(ErrorBody::uninstall_conflict());
             }
-            if !target.starts_with(root) {
+            if !target.starts_with(root) && !target.starts_with(recorded_root) {
                 return Err(ErrorBody::uninstall_conflict());
             }
             Ok(Some(path.to_path_buf()))
@@ -3194,6 +3208,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
     };
     write_pending(&root, &pending)?;
     let mut snapshot_restored = false;
+    let mut aborted_and_restarted = false;
     let switched = (|| {
         let lock_held = stop_for_rollback(&state_dir, &prior_state)?;
         if prior_state == "running" {
@@ -3326,6 +3341,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
             }
             drop(held);
             let _ = restart_prior_service(&prior_state, prior_state == "paused", true);
+            aborted_and_restarted = true;
             return Err(ErrorBody::rollback_failed().with_details(json!({
                 "reason": error.description,
                 "previous_release": previous,
@@ -3346,7 +3362,7 @@ pub fn rollback() -> Result<RollbackReport, ErrorBody> {
         Ok(())
     })();
     if let Err(error) = switched {
-        if !snapshot_restored
+        if (!snapshot_restored || aborted_and_restarted)
             && active_release(&root).as_deref() == Some(state.current_version.as_str())
             && records_match_version(&root, &state.current_version)
         {

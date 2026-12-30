@@ -185,6 +185,13 @@ struct Node {
     guard: Option<ServiceGuard>,
 }
 
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.guard.take();
+        agent::cleanup(&self.home);
+    }
+}
+
 impl Node {
     fn new() -> Self {
         let home = agent::home();

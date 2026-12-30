@@ -1146,13 +1146,15 @@ xml_escape() {
 # Remove only an owned login unit or plist that starts this install.
 remove_owned_login_unit() {
   removed=0
+  real_root=$(cd "$INSTALL_ROOT" 2>/dev/null && pwd -P || printf '%s\n' "$INSTALL_ROOT")
   if [ "$OS_KIND" = linux ]; then
     config=${XDG_CONFIG_HOME:-${HOME:-}/.config}
     unit=$config/systemd/user/postquay.service
     wants=$config/systemd/user/default.target.wants/postquay.service
     if [ -f "$unit" ] \
       && head -n 1 "$unit" 2>/dev/null | grep -Fq "# Managed by Postquay" \
-      && grep -Fq "ExecStart=\"$(systemd_escape "$INSTALL_ROOT")/" "$unit" 2>/dev/null; then
+      && grep -Fq -e "ExecStart=\"$(systemd_escape "$INSTALL_ROOT")/" \
+        -e "ExecStart=\"$(systemd_escape "$real_root")/" "$unit" 2>/dev/null; then
       rm -f "$wants" "$unit" && removed=1
     fi
   elif [ "$OS_KIND" = macos ]; then
@@ -1160,7 +1162,9 @@ remove_owned_login_unit() {
     if [ -f "$plist" ] \
       && grep -Fq "Managed by Postquay" "$plist" 2>/dev/null \
       && grep -Fq -e "<string>$(xml_escape "$INSTALL_ROOT")/current/" \
-        -e "<string>$(xml_escape "$INSTALL_ROOT")/releases/" "$plist" 2>/dev/null; then
+        -e "<string>$(xml_escape "$INSTALL_ROOT")/releases/" \
+        -e "<string>$(xml_escape "$real_root")/current/" \
+        -e "<string>$(xml_escape "$real_root")/releases/" "$plist" 2>/dev/null; then
       rm -f "$plist" && removed=1
     fi
   fi

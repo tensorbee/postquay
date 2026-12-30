@@ -98,7 +98,29 @@ fn stop_service(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
     let path = scratch::dir(format!(
         "pq-trim-job-{name}-{}-{}",
@@ -107,7 +129,7 @@ fn home(name: &str) -> PathBuf {
     ));
     fs::create_dir_all(&path).expect("state dir");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
-    path
+    TempHome(path)
 }
 
 #[cfg(target_os = "linux")]

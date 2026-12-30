@@ -1530,3 +1530,159 @@ fn fallback_uninstall_keeps_the_login_item_of_another_install() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(fs::read_to_string(&made.login_unit).expect("kept"), other);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cycle46_symlinked_parent_dir_install_update_and_uninstall() {
+    let directory = temp_home();
+    let real_parent = directory.join("real-parent");
+    let sym_parent = directory.join("sym-parent");
+    fs::create_dir_all(&real_parent).expect("real parent");
+    std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlink parent");
+
+    let (key, public) = keypair(&directory);
+    let mirror = directory.join("mirror");
+    let real_bin = Path::new(env!("CARGO_BIN_EXE_postquay"));
+    build_release(
+        &mirror,
+        target(),
+        "0.1.0",
+        1,
+        real_bin,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+
+    let sym_root = sym_parent.join("postquay");
+    let sym_bin_dir = sym_parent.join("bin");
+    let state = state_dir(&directory);
+    let mut args = mirror_args(&mirror, &public);
+    args.extend([
+        "--dir".to_owned(),
+        sym_root.to_str().expect("sym root").to_owned(),
+        "--bin-dir".to_owned(),
+        sym_bin_dir.to_str().expect("sym bin").to_owned(),
+        "--no-path".to_owned(),
+        "--yes".to_owned(),
+    ]);
+    let installed = run_install_args(&directory, &args);
+    assert_eq!(
+        installed.status.code(),
+        Some(0),
+        "install under symlinked parent failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+
+    let bin_link = sym_bin_dir.join("postquay");
+    let run_bin = |cmd_args: &[&str]| {
+        Command::new(&bin_link)
+            .args(cmd_args)
+            .env("POSTQUAY_HOME", &state)
+            .env("HOME", &*directory)
+            .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run installed postquay")
+    };
+
+    // --version --json and self update --check must accept lexical paths in install.json.
+    let version = run_bin(&["--version", "--json"]);
+    assert_eq!(
+        version.status.code(),
+        Some(0),
+        "--version --json failed under symlinked parent: {}",
+        String::from_utf8_lossy(&version.stdout)
+    );
+    let check = run_bin(&["self", "update", "--check", "--json"]);
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "self update --check failed under symlinked parent: {}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+
+    // Promote 0.1.1, self update, and self rollback.
+    build_release(
+        &mirror,
+        target(),
+        "0.1.1",
+        2,
+        real_bin,
+        &key,
+        "2099-01-01T00:00:00Z",
+    );
+    let updated = run_bin(&["self", "update", "--yes", "--json"]);
+    assert_eq!(
+        updated.status.code(),
+        Some(0),
+        "self update failed under symlinked parent: {}",
+        String::from_utf8_lossy(&updated.stdout)
+    );
+    let rolled = run_bin(&["self", "rollback", "--yes", "--json"]);
+    assert_eq!(
+        rolled.status.code(),
+        Some(0),
+        "self rollback failed under symlinked parent: {}",
+        String::from_utf8_lossy(&rolled.stdout)
+    );
+
+    // Register the real login unit via `service install-at-login` (which writes
+    // the canonical /proc/self/exe path into ExecStart=), then verify binary
+    // uninstall removes both the bin link and the login unit.
+    let unit = directory.join("xdg-config/systemd/user/postquay.service");
+    let reg = run_bin(&["service", "install-at-login"]);
+    assert_eq!(
+        reg.status.code(),
+        Some(0),
+        "service install-at-login failed: {}",
+        String::from_utf8_lossy(&reg.stdout)
+    );
+    assert!(unit.exists(), "login unit must be written");
+    let saved_unit = fs::read_to_string(&unit).expect("read login unit");
+
+    let uninstalled = run_bin(&["uninstall", "--yes", "--json"]);
+    assert_eq!(
+        uninstalled.status.code(),
+        Some(0),
+        "binary uninstall failed under symlinked parent: {}",
+        String::from_utf8_lossy(&uninstalled.stdout)
+    );
+    assert!(!bin_link.exists(), "bin link must be removed");
+    assert!(!unit.exists(), "owned login unit must be removed");
+
+    // Reinstall, restore the canonical-path login unit, delete the binary to
+    // force install.sh fallback uninstall, and verify install.sh removes it.
+    let reinstalled = run_install_args(&directory, &args);
+    assert_eq!(reinstalled.status.code(), Some(0));
+    fs::create_dir_all(unit.parent().unwrap()).expect("unit dir");
+    fs::write(&unit, &saved_unit).expect("rewrite login unit");
+    fs::remove_file(sym_root.join("current/postquay")).expect("remove binary for fallback");
+    let fallback = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/install.sh"))
+        .args([
+            "--dir",
+            sym_root.to_str().expect("sym root"),
+            "--uninstall",
+            "--yes",
+        ])
+        .env("HOME", &*directory)
+        .env("POSTQUAY_HOME", &state)
+        .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run fallback uninstall");
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "fallback uninstall failed: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    assert!(
+        !unit.exists(),
+        "fallback uninstall must remove canonical-path login unit"
+    );
+}

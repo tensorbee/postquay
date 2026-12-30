@@ -139,7 +139,14 @@ fn spool_files(home: &Path) -> usize {
 
 struct Node {
     home: PathBuf,
-    _guard: ServiceGuard,
+    guard: Option<ServiceGuard>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.guard.take();
+        agent::cleanup(&self.home);
+    }
 }
 
 fn node() -> Node {
@@ -154,7 +161,7 @@ fn node() -> Node {
     agent::wait_ready(&home);
     Node {
         home,
-        _guard: guard,
+        guard: Some(guard),
     }
 }
 
@@ -638,7 +645,7 @@ fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
     assert_eq!(code, Some(0), "{stopped}");
     let away = root.join("away");
     fs::rename(&share, &away).expect("unmount");
-    node._guard = agent::start(&node.home);
+    node.guard = Some(agent::start(&node.home));
     agent::wait_ready(&node.home);
     let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
     assert_eq!(shown()["state"], "frozen", "{}", shown());
@@ -652,7 +659,7 @@ fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
     let (stopped, code) = run_json(&node.home, &["service", "stop"]);
     assert_eq!(code, Some(0), "{stopped}");
     fs::rename(&share, &away).expect("unmount");
-    node._guard = agent::start(&node.home);
+    node.guard = Some(agent::start(&node.home));
     agent::wait_ready(&node.home);
     let shown = || status(&node, Some("cleanroom"))["data"]["attachments"][0].clone();
     assert_eq!(shown()["state"], "frozen", "{}", shown());
@@ -682,6 +689,7 @@ fn a_share_that_was_missing_at_the_start_is_opened_when_it_comes() {
     wait_for("the message arrives", || {
         count(&journal(&node.home), "messages", &channel) == 1
     });
+    fs::remove_dir_all(&root).ok();
 }
 
 #[test]

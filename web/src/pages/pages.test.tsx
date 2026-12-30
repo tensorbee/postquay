@@ -1245,3 +1245,59 @@ test('people page shows administrator privilege for workload accounts (WT38-01)'
   expect(screen.getByText('Workload administrator')).toBeTruthy()
   expect(screen.getByText('Workload')).toBeTruthy()
 })
+
+test('Computers and Settings Activity strip Unicode bidi controls from computer labels', async () => {
+  const me: Me = {
+    account_id: 'a',
+    handle: 'alex',
+    name: 'Alex',
+    organisation_id: 'o',
+    organisation: 'Acme',
+    admin: true,
+    can_change: true,
+    has_passkey: true,
+    has_password: true,
+  }
+  const serverState = {
+    needs_setup: false,
+    passkeys_work: true,
+    address: 'https://postquay.example',
+    address_is_set: true,
+    version: '0.1.0',
+    me,
+  }
+  answers['GET /computers'] = () => ({
+    computers: [
+      {
+        device_id: 'd-bidi',
+        name: 'laptop\u202etxt',
+        person: 'Alex',
+        mine: true,
+        platform: 'linux',
+        last_seen_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+  })
+  answers['GET /keys'] = () => ({ keys: [] })
+  answers['GET /people'] = () => ({ people: [] })
+  answers['GET /passkeys'] = () => ({ passkeys: [] })
+  answers['GET /activity'] = () => ({
+    activity: [
+      {
+        action: 'device_grant',
+        actor: 'Alex',
+        person: 'Alex',
+        computer: 'box\u2066spoof',
+        at: '2026-01-01T00:00:00Z',
+      },
+    ],
+  })
+  const first = render(<Computers me={me} />)
+  await screen.findByText('laptoptxt')
+  expect(screen.queryByText(/laptop\u202etxt/)).toBeNull()
+  first.unmount()
+
+  render(<Settings me={me} state={serverState} onChanged={async () => {}} />)
+  await screen.findByText(/connected boxspoof/)
+  expect(screen.queryByText(/box\u2066spoof/)).toBeNull()
+})

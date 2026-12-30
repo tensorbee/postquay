@@ -8,7 +8,7 @@ import { Dialog } from '@/components/ui/dialog'
 import { Field, Problem } from '@/components/ui/field'
 import { api, SIGNED_OUT, useAction, useData, type Me, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, type CreateOptions } from '@/lib/passkeys'
-import { ago, clock, day } from '@/lib/utils'
+import { ago, clock, day, stripBidi } from '@/lib/utils'
 
 interface Passkey {
   passkey_id: string
@@ -184,7 +184,7 @@ export function Settings({
 /** One plain sentence for each recorded action. */
 function sentence({ action, person, computer }: Activity): string {
   const who = person ?? 'someone'
-  const what = computer ?? 'a computer'
+  const what = computer ? stripBidi(computer) : 'a computer'
   const sentences: Record<string, string> = {
     bootstrap_admin: `set up the server for ${who}`,
     member_add: `added ${who}`,

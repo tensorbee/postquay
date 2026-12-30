@@ -729,6 +729,18 @@ pub(crate) fn remove_member(
     )
 }
 
+const REVOKE_ACCOUNT_REFRESH_SQL: &str = "UPDATE refresh_credentials SET revoked_at = ?1
+ WHERE device_id IN (SELECT device_id FROM devices WHERE account_id = ?2)
+   AND account_id = ?2 AND org_id = ?3 AND revoked_at IS NULL";
+
+const REVOKE_ACCOUNT_ACCESS_SQL: &str = "UPDATE access_tokens SET revoked_at = ?1
+ WHERE device_id IN (SELECT device_id FROM devices WHERE account_id = ?2)
+   AND account_id = ?2 AND org_id = ?3 AND revoked_at IS NULL";
+
+const REVOKE_ACCOUNT_SCRIPT_KEYS_SQL: &str = "UPDATE script_keys SET revoked_at = ?1
+ WHERE device_id IN (SELECT device_id FROM devices WHERE account_id = ?2)
+   AND account_id = ?2 AND +org_id = ?3 AND revoked_at IS NULL";
+
 /// Removing a person also ends every computer, key and link they had, so
 /// adding them back later does not silently reconnect an old computer.
 fn revoke_account(
@@ -747,13 +759,19 @@ fn revoke_account(
             params![now_text, actor, account_id, org_id],
         )
         .map_err(|_| AuthError::Internal)?;
-    for table in [
-        "refresh_credentials",
-        "access_tokens",
-        "script_keys",
-        "web_sessions",
-        "invites",
+    // Scope device-indexed tables via `devices_by_account` so SQLite probes
+    // `refresh_by_device`, `access_by_device`, and `script_keys_by_device`
+    // instead of scanning all organisations' credentials (ARCH46-002).
+    for sql in [
+        REVOKE_ACCOUNT_REFRESH_SQL,
+        REVOKE_ACCOUNT_ACCESS_SQL,
+        REVOKE_ACCOUNT_SCRIPT_KEYS_SQL,
     ] {
+        transaction
+            .execute(sql, params![now_text, account_id, org_id])
+            .map_err(|_| AuthError::Internal)?;
+    }
+    for table in ["web_sessions", "invites"] {
         transaction
             .execute(
                 &format!(
@@ -1830,5 +1848,44 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_603),
         );
         assert_eq!(res.err(), Some(AuthError::NotFound));
+    }
+
+    #[test]
+    fn cycle46_revoke_account_uses_device_indexes() {
+        let connection = migrated_connection();
+        let plan = |sql: &str| -> String {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(params!["2026-01-01T00:00:00Z", "acc-1", "org-1"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let p_refresh = plan(REVOKE_ACCOUNT_REFRESH_SQL);
+        assert!(
+            p_refresh.contains("refresh_by_device")
+                && p_refresh.contains("devices_by_account")
+                && !p_refresh.contains("SCAN refresh_credentials"),
+            "REVOKE_ACCOUNT_REFRESH_SQL must use refresh_by_device + devices_by_account, got:\n{p_refresh}"
+        );
+        let p_access = plan(REVOKE_ACCOUNT_ACCESS_SQL);
+        assert!(
+            p_access.contains("access_by_device")
+                && p_access.contains("devices_by_account")
+                && !p_access.contains("SCAN access_tokens"),
+            "REVOKE_ACCOUNT_ACCESS_SQL must use access_by_device + devices_by_account, got:\n{p_access}"
+        );
+        let p_keys = plan(REVOKE_ACCOUNT_SCRIPT_KEYS_SQL);
+        assert!(
+            p_keys.contains("script_keys_by_device")
+                && p_keys.contains("devices_by_account")
+                && !p_keys.contains("SCAN script_keys"),
+            "REVOKE_ACCOUNT_SCRIPT_KEYS_SQL must use script_keys_by_device + devices_by_account, got:\n{p_keys}"
+        );
     }
 }

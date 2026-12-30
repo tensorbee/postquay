@@ -28,6 +28,10 @@ pub const REFRESH_TOKEN_PREFIX: &str = "pqr_";
 pub const TOKEN_RANDOM_BYTES: usize = 32;
 pub const MAX_TOKEN_LENGTH: usize = 128;
 
+const REVOKE_REPEAT_ACCESS_TOKENS_SQL: &str = "UPDATE access_tokens SET revoked_at = ?1
+ WHERE device_id = ?2 AND org_id = ?3 AND revoked_at IS NULL AND grant_id =
+     (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?4)";
+
 pub struct IssuedCredentials {
     pub account_id: String,
     pub username: Option<String>,
@@ -365,18 +369,20 @@ pub fn refresh(
     }
 
     if repeat {
-        for table in ["access_tokens", "refresh_credentials"] {
-            transaction
-                .execute(
-                    &format!(
-                        "UPDATE {table} SET revoked_at = ?1
-                         WHERE revoked_at IS NULL AND grant_id =
-                             (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?2)"
-                    ),
-                    params![now_text, row.grant_id],
-                )
-                .map_err(|_| AuthError::Internal)?;
-        }
+        transaction
+            .execute(
+                REVOKE_REPEAT_ACCESS_TOKENS_SQL,
+                params![now_text, row.device_id, row.org_id, row.grant_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
+        transaction
+            .execute(
+                "UPDATE refresh_credentials SET revoked_at = ?1
+                 WHERE revoked_at IS NULL AND grant_id =
+                     (SELECT replaced_by FROM refresh_credentials WHERE grant_id = ?2)",
+                params![now_text, row.grant_id],
+            )
+            .map_err(|_| AuthError::Internal)?;
     }
     let updated = transaction
         .execute(
@@ -1580,5 +1586,29 @@ mod tests {
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains(&*issued.access_token));
         assert!(!debug.contains(&*issued.refresh_secret));
+    }
+
+    #[test]
+    fn cycle46_repeat_refresh_access_revocation_uses_device_index() {
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {REVOKE_REPEAT_ACCESS_TOKENS_SQL}"
+            ))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(
+                params!["2026-01-01T00:00:00Z", "dev-1", "org-1", "grant-1"],
+                |row| row.get::<_, String>(3),
+            )
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("access_by_device (device_id=? AND org_id=?)")
+                && !plan.contains("SCAN access_tokens"),
+            "REVOKE_REPEAT_ACCESS_TOKENS_SQL must probe access_by_device, got:\n{plan}"
+        );
     }
 }

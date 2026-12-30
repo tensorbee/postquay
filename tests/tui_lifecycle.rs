@@ -90,12 +90,37 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn home() -> PathBuf {
+struct TempHome {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempHome {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn home() -> TempHome {
     let folder = support::agent::scratch::dir(format!("pq-tui-home-{}", Uuid::new_v4()));
     private_dir(&folder);
     let path = folder.join("lifecycle");
     private_dir(&path);
-    path
+    TempHome { root: folder, path }
 }
 
 fn command(home: &Path) -> Command {
