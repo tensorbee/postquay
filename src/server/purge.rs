@@ -623,6 +623,18 @@ pub fn request(
             phase: "purging".to_owned(),
         });
     }
+    // Quiesce any active or resumable trim jobs immediately when the channel
+    // enters `purging` so the trim worker cannot append `history_retired` into
+    // `events` after purge starts deleting tables (3SM50-001).
+    transaction
+        .execute(
+            "UPDATE trim_jobs
+             SET phase = 'cancelled', outcome = 'cancelled', error_class = NULL,
+                 completed_at = COALESCE(completed_at, ?2), updated_at = ?2
+             WHERE channel_id = ?1 AND phase NOT IN ('completed', 'cancelled')",
+            params![&channel.channel_id, &now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
     let generation = channel.generation + 1;
     transaction
         .execute(
@@ -857,6 +869,11 @@ const DELETE_TABLES: &[&str] = &[
     "messages",
     "uploads",
     "blobs",
+    // F-046 content-free trim records are removed before `events` so no active
+    // or resumable trim job can append `history_retired` after `events` has
+    // been cleared (3SM50-001). `trim_items` is scoped through its job.
+    "trim_items",
+    "trim_jobs",
     "events",
     "override_audit",
     "proposal_items",
@@ -873,15 +890,16 @@ const DELETE_TABLES: &[&str] = &[
     "channel_agent_names",
     "mutation_receipts",
     "channel_agents",
-    // F-046 content-free trim records are removed before the channel row so the
-    // verified-zero gate stays honest. `trim_items` is scoped through its job.
-    "trim_items",
-    "trim_jobs",
     RETIREMENTS,
     // A question to an administrator quotes the channel's name.
     "approvals",
-    "channel_lifecycle",
+    // `channel_lifecycle` cascades from `channels` (011_lifecycle.sql:29), so
+    // deleting `channels` first keeps `phase = 'purging'` intact for delete
+    // triggers across any retry until `channels` itself deletes cleanly, while
+    // keeping `channel_lifecycle` in `count_live_rows` and legacy checkpoints
+    // (3SM50-001).
     "channels",
+    "channel_lifecycle",
 ];
 
 fn revoke_all(
@@ -991,6 +1009,13 @@ fn revoke_all(
          WHERE channel_id = ?1 AND consumed_at IS NULL",
         true,
     )?;
+    let trim_jobs = update(
+        "UPDATE trim_jobs
+         SET phase = 'cancelled', outcome = 'cancelled', error_class = NULL,
+             completed_at = COALESCE(completed_at, ?2), updated_at = ?2
+         WHERE channel_id = ?1 AND phase NOT IN ('completed', 'cancelled')",
+        true,
+    )?;
     Ok(json!({
         "memberships": memberships,
         "sessions": sessions,
@@ -1008,6 +1033,7 @@ fn revoke_all(
         "invitations": invitations,
         "uploads": uploads,
         "tickets": tickets,
+        "trim_jobs": trim_jobs,
     }))
 }
 
@@ -6246,5 +6272,236 @@ mod scan_tests {
         let tx = connection.transaction().unwrap();
         let blobs = restored_reclaimable_blobs(&tx, &channel_id, 10).unwrap();
         assert_eq!(blobs, vec![blob_a, blob_b]);
+    }
+
+    #[test]
+    fn cycle50_trim_job_cannot_deadlock_channel_purge() {
+        // 3SM50-001: DELETE_TABLES must delete trim_items/trim_jobs before
+        // events and channels before channel_lifecycle; purge::request and
+        // purge::revoke_all must cancel non-terminal/resumable trim jobs; and
+        // retention trim_step/trim_files_done/trim_scan_done/trim_fail/trim_cancel
+        // must never append history_retired once channel_lifecycle is purging.
+        let trim_items_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "trim_items")
+            .unwrap();
+        let trim_jobs_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "trim_jobs")
+            .unwrap();
+        let events_pos = DELETE_TABLES.iter().position(|t| *t == "events").unwrap();
+        let channels_pos = DELETE_TABLES.iter().position(|t| *t == "channels").unwrap();
+        let lifecycle_pos = DELETE_TABLES
+            .iter()
+            .position(|t| *t == "channel_lifecycle")
+            .unwrap();
+        assert!(
+            trim_items_pos < events_pos && trim_jobs_pos < events_pos,
+            "trim_items and trim_jobs must be deleted before events"
+        );
+        assert!(
+            channels_pos < lifecycle_pos,
+            "channels must be deleted before channel_lifecycle so phase='purging' survives retries"
+        );
+
+        let mut connection = migrated_connection();
+        let org_id = Uuid::new_v4().to_string();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_id = Uuid::new_v4().to_string();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_770_000_000);
+        let now_text = rfc3339_utc(now);
+
+        connection
+            .execute(
+                "INSERT INTO organisations(org_id, name, created_at) VALUES (?1, 'Acme', ?2)",
+                params![&org_id, &now_text],
+            )
+            .unwrap();
+        let admin_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO accounts (account_id, issuer, subject, created_at, updated_at)
+                 VALUES (?1, 'https://id.example.test', ?1, ?2, ?2)",
+                params![&admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO org_memberships
+                 (org_id, account_id, role, kind, state, created_at, updated_at)
+                 VALUES (?1, ?2, 'admin', 'human', 'active', ?3, ?3)",
+                params![&org_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channels(channel_id, org_id, name, state, head_seq, generation, created_at)
+                 VALUES (?1, ?2, 'pilot', 'archived', 1, 1, ?3)",
+                params![&channel_id, &org_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_agents(agent_id, channel_id, account_id, state, created_at)
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+                params![&agent_id, &channel_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        let device_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO devices(device_id, account_id, hostname_label, platform, created_at, updated_at, last_seen_at)
+                 VALUES (?1, ?2, 'host-1', 'linux', ?3, ?3, ?3)",
+                params![&device_id, &admin_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_memberships(channel_id, agent_id, account_id, device_id, role, state, visible_from_seq, joined_at)
+                 VALUES (?1, ?2, ?3, ?4, 'admin', 'active', 1, ?5)",
+                params![&channel_id, &agent_id, &admin_id, &device_id, &now_text],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO channel_lifecycle(channel_id, phase, archived_at, restore_deadline, purge_started_at, updated_at)
+                 VALUES (?1, 'purging', ?2, ?2, ?2, ?2)",
+                params![&channel_id, &now_text],
+            )
+            .unwrap();
+
+        let admin_ctx = AuthContext {
+            org: crate::server::context::OrgContext {
+                org_id: org_id.clone(),
+                name: "Acme".to_owned(),
+                role: crate::server::context::OrgRole::Admin,
+                kind: crate::server::context::OrgKind::Human,
+            },
+            account_id: admin_id.clone(),
+            device_id: Uuid::new_v4().to_string(),
+            credential_id: Uuid::new_v4().to_string(),
+            token_hash: None,
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+
+        // Seed a resumable-failed trim job with an unannounced retirement row
+        // (matching the exact 3SM50-001 reproducer right after `events` is empty).
+        let seed_trim = |conn: &Connection, phase: &str, checkpoint: &str| -> String {
+            let job_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO trim_jobs(
+                    job_id, channel_id, org_id, source, actor_account_id,
+                    generation, retention_revision, cutoff, high_water_seq,
+                    eligible_digest, phase, checkpoint_json, counts_json,
+                    report_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'operator', ?4, 1, 0, ?5, 1, ?6, ?7, ?8, '{}', '{}', ?5, ?5)",
+                params![
+                    &job_id,
+                    &channel_id,
+                    &org_id,
+                    &admin_id,
+                    &now_text,
+                    &"d".repeat(64),
+                    phase,
+                    checkpoint
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_retirements(
+                    channel_id, org_id, message_id, thread_id, job_id,
+                    retention_revision, retired_at
+                 ) VALUES (?1, ?2, ?3, ?3, ?4, 1, ?5)",
+                params![&channel_id, &org_id, &msg_id, &job_id, &now_text],
+            )
+            .unwrap();
+            job_id
+        };
+
+        // 1. trim_step on a failed verifying job while channel is purging must
+        //    cancel it without appending history_retired into events.
+        let verifying_job = seed_trim(
+            &connection,
+            "failed",
+            r#"{"phase":"verifying","observed":{"wal_bytes":0,"held_backups":0,"files_remaining":0,"bytes_remaining":0}}"#,
+        );
+        let action =
+            crate::server::retention::trim_step(&mut connection, &verifying_job, now, false, None)
+                .expect("trim_step while purging");
+        assert!(matches!(
+            action,
+            crate::server::retention::TrimStepAction::Completed
+        ));
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![&verifying_job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "cancelled");
+
+        // 2. trim_fail on an active retiring job while channel is purging must
+        //    cancel without calling announce_early_end or appending events.
+        let retiring_job = seed_trim(&connection, "retiring", r#"{"phase":"retiring"}"#);
+        crate::server::retention::trim_fail(
+            &mut connection,
+            &retiring_job,
+            "step_failed",
+            &json!({"live_rows": null}),
+            now,
+            None,
+        )
+        .expect("trim_fail while purging");
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+        let phase: String = connection
+            .query_row(
+                "SELECT phase FROM trim_jobs WHERE job_id = ?1",
+                params![&retiring_job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "cancelled");
+
+        // 3. trim_cancel while channel is purging must refuse JobNotCancellable
+        //    without appending history_retired into events.
+        let reclaiming_job = seed_trim(&connection, "reclaiming", r#"{"phase":"reclaiming"}"#);
+        let cancel_err = crate::server::retention::trim_cancel(
+            &mut connection,
+            &admin_ctx,
+            &crate::server::retention::TrimCancelInput {
+                job_id: reclaiming_job.clone(),
+                operation_id: Uuid::new_v4().to_string(),
+            },
+            now,
+            None,
+        )
+        .expect_err("trim_cancel while purging must refuse");
+        assert!(
+            matches!(cancel_err, AuthError::JobNotCancellable),
+            "expected JobNotCancellable, got {cancel_err:?}"
+        );
+        assert_eq!(count_rows(&connection, "events", &channel_id), 0);
+
+        // 4. revoke_all cancels remaining non-terminal trim_jobs, and deleting
+        //    every table in DELETE_TABLES order succeeds cleanly with zero
+        //    orphan rows in channels or channel_lifecycle.
+        {
+            let tx = connection.transaction().unwrap();
+            let counts = revoke_all(&tx, &channel_id, &now_text).unwrap();
+            assert_eq!(counts["trim_jobs"].as_u64(), Some(1));
+            for table in DELETE_TABLES {
+                if *table == RETIREMENTS {
+                    continue;
+                }
+                delete_batch(&tx, table, &channel_id).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(count_rows(&connection, "channels", &channel_id), 0);
+        assert_eq!(count_rows(&connection, "channel_lifecycle", &channel_id), 0);
+        assert_eq!(count_rows(&connection, "trim_jobs", &channel_id), 0);
     }
 }

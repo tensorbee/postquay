@@ -2274,6 +2274,54 @@ fn cancel_digest(input: &TrimCancelInput) -> String {
     coordination_digest(&[&input.job_id, &input.operation_id])
 }
 
+/// True when the channel is already purging or deleted. A trim job must never
+/// append `history_retired` into `events` or mutate `channel_retention`,
+/// `uploads`, or `blobs` while a channel purge owns or has removed the channel
+/// (3SM50-001).
+fn channel_is_purging_or_missing(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+) -> Result<bool, AuthError> {
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuthError::Internal)?;
+    if !exists {
+        return Ok(true);
+    }
+    let phase: Option<String> = transaction
+        .query_row(
+            "SELECT phase FROM channel_lifecycle WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AuthError::Internal)?;
+    Ok(phase.as_deref() == Some("purging"))
+}
+
+/// Mark a trim job terminally cancelled without announcing `history_retired`
+/// when a channel purge supersedes it (3SM50-001).
+fn cancel_for_purge(
+    transaction: &Transaction<'_>,
+    job_id: &str,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    transaction
+        .execute(
+            "UPDATE trim_jobs
+             SET phase = 'cancelled', outcome = 'cancelled', error_class = NULL,
+                 completed_at = COALESCE(completed_at, ?2), updated_at = ?2
+             WHERE job_id = ?1 AND phase NOT IN ('completed', 'cancelled')",
+            params![job_id, now_text],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
 /// Make the deletions of a job that is over known: clients read them once the
 /// channel's revision covers them. Returns the new revision.
 fn announce_retirements(
@@ -2282,6 +2330,9 @@ fn announce_retirements(
     retired: &TrimCommitted,
     now_text: &str,
 ) -> Result<i64, AuthError> {
+    if channel_is_purging_or_missing(transaction, &job.channel_id)? {
+        return Err(AuthError::ChannelNotOpen);
+    }
     let revision = job.retention_revision + 1;
     let published = transaction
         .execute(
@@ -2331,6 +2382,9 @@ fn announce_early_end(
     job: &TrimJobRow,
     now_text: &str,
 ) -> Result<bool, AuthError> {
+    if channel_is_purging_or_missing(transaction, &job.channel_id)? {
+        return Ok(false);
+    }
     let unannounced: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM message_retirements r
@@ -2410,6 +2464,9 @@ pub fn trim_cancel(
     require_active_member(&transaction, context)?;
     require_human_member(&transaction, context)?;
     require_channel_admin(&transaction, context, &channel_id)?;
+    if channel_is_purging_or_missing(&transaction, &channel_id)? {
+        return Err(AuthError::JobNotCancellable);
+    }
     if matches!(phase.as_str(), "completed" | "cancelled") {
         return Err(AuthError::JobNotCancellable);
     }
@@ -3213,6 +3270,16 @@ pub fn trim_step(
         .map_err(|_| AuthError::Internal)?;
     let job = load_trim_job(&transaction, job_id)?;
     let channel_id = job.channel_id.clone();
+    if job.phase == "failed" && job.error_class.as_deref() == Some("restore_superseded") {
+        return Ok(TrimStepAction::Failed);
+    }
+    if !matches!(job.phase.as_str(), "completed" | "cancelled")
+        && channel_is_purging_or_missing(&transaction, &channel_id)?
+    {
+        cancel_for_purge(&transaction, job_id, &now_text)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(TrimStepAction::Completed);
+    }
     let action = match job.phase.as_str() {
         "completed" | "cancelled" => TrimStepAction::Completed,
         "failed" => {
@@ -3308,6 +3375,11 @@ pub fn trim_files_done(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_trim_job(&transaction, job_id)?;
+    if channel_is_purging_or_missing(&transaction, &job.channel_id)? {
+        cancel_for_purge(&transaction, job_id, &now_text)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(());
+    }
     if job.phase == "reclaiming" {
         // A file that is gone (removed now or already absent) no longer needs
         // its row. Expire the owning upload before deleting the blob, exactly
@@ -3396,6 +3468,11 @@ pub fn trim_scan_done(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| AuthError::Internal)?;
     let job = load_trim_job(&transaction, job_id)?;
+    if channel_is_purging_or_missing(&transaction, &job.channel_id)? {
+        cancel_for_purge(&transaction, job_id, &now_text)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(());
+    }
     if job.phase == "verifying" {
         update_trim_job(
             &transaction,
@@ -3425,6 +3502,11 @@ pub fn trim_fail(
         .map_err(|_| AuthError::Internal)?;
     let job = load_trim_job(&transaction, job_id)?;
     if matches!(job.phase.as_str(), "completed" | "failed" | "cancelled") {
+        transaction.commit().map_err(|_| AuthError::Internal)?;
+        return Ok(());
+    }
+    if channel_is_purging_or_missing(&transaction, &job.channel_id)? {
+        cancel_for_purge(&transaction, job_id, &now_text)?;
         transaction.commit().map_err(|_| AuthError::Internal)?;
         return Ok(());
     }

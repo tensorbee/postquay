@@ -10,7 +10,6 @@
 #![cfg(unix)]
 
 mod support;
-use support::agent::scratch;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,7 +17,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use support::agent::{self, ServiceGuard};
-use uuid::Uuid;
 
 const CHANNEL: &str = "11111111-1111-4111-8111-111111111111";
 const ROOT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -196,6 +194,13 @@ impl Node {
         let guard = agent::start(&self.home);
         agent::wait_ready(&self.home);
         self.guard = Some(guard);
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.guard.take();
+        agent::cleanup(&self.home);
     }
 }
 
@@ -415,7 +420,8 @@ fn verify_bundle(bundle: &Path, expected_messages: usize, expected_attachments: 
 #[test]
 fn exit_s10_cutover_and_rollback_rehearsal() {
     let started = Instant::now();
-    let root = scratch::dir(format!("pq-exit-s10-{}", Uuid::new_v4()));
+    let root_dir = tempfile::TempDir::new().expect("temp root");
+    let root = root_dir.path();
     let share = root.join("share");
     base_share(&share);
     // The ruling's baseline is the untouched source share, before the first
@@ -568,5 +574,4 @@ fn exit_s10_cutover_and_rollback_rehearsal() {
         "exit_s10 completed in {:?} (never skipped)",
         started.elapsed()
     );
-    let _ = fs::remove_dir_all(&root);
 }

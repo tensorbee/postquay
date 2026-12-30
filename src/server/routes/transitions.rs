@@ -11,6 +11,7 @@ use crate::server::context::AuthContext;
 use crate::server::duties::DutyInput;
 use crate::server::error::AuthError;
 use crate::server::http::writer_error_response;
+use crate::server::transitions;
 use crate::server::transitions::{ApplyInput, OverrideInput, PreviewInput};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -199,6 +200,20 @@ pub async fn preview(
     let Some(runtime) = state.auth() else {
         return AuthError::Internal.into_response();
     };
+    if input.action == transitions::ACTION_LEAVE {
+        let readers = runtime.readers.clone();
+        let now = state.clock().now();
+        let result = tokio::task::spawn_blocking(move || {
+            let connection = readers.get().map_err(|_| AuthError::Internal)?;
+            transitions::leave_preview(&connection, &context, &input, now)
+        })
+        .await;
+        return match result {
+            Ok(Ok(outcome)) => Json(outcome).into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => AuthError::Internal.into_response(),
+        };
+    }
     let receiver = match runtime.writer.try_transition_preview(context, input) {
         Ok(receiver) => receiver,
         Err(error) => return writer_error_response(error),

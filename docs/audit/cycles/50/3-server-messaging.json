@@ -1,0 +1,122 @@
+{
+  "summary": "Completed the Round 50 read-only specialist audit (3-server-messaging) of commit 79ddf93 across the server messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, membership, lifecycle, purge, retention, streaming, HTTP/web live API, and SQLite writer/reader/migration/schema layers. All Cycle 49 fixed-pending-review items in or touching this area (ARCH49-001, ARCH49-002, ARCH49-003) and prior Cycles 39-48 fixes were verified directly in the snapshot code with no regressions. One confirmed P1 defect (3SM50-001) was found in the interaction between concurrent or resumable trim jobs and channel purge: neither archive nor purge cancels/blocks trim_jobs, retention trim completion/failure/cancel paths append history_retired rows into events without checking channel_lifecycle.phase != 'purging', and purge deletes events (DELETE_TABLES index 10) well before trim_jobs (index 27) and deletes channel_lifecycle (index 30) in a separate transaction before channels (index 31). If a trim job appends history_retired after purge passes events, DELETE FROM channels permanently fails with a foreign-key violation on events.channel_id and events_immutable_delete permanently blocks deleting the stray event because channel_lifecycle is already gone, deadlocking the purge forever with no tombstone.",
+  "findings": [
+    {
+      "id": "3SM50-001",
+      "title": "Concurrent or resumable trim job can append history_retired event during channel purge, permanently deadlocking purge",
+      "category": "reliability-and-durability",
+      "location": "src/server/retention.rs:2248-2462,2612-2690,2776-2795,3000-3362 (announce_retirements, announce_early_end, trim_cancel, fail_trim_job, retire_batch, reclaim_batch, verify_trim, trim_step, trim_files_done, trim_scan_done, trim_fail); src/server/purge.rs:430-620,843-999,1645-1700,1954-2050,2158-2201 (request, DELETE_TABLES, revoke_all, advance_deleting, step, fail); src/server/lifecycle.rs:690-869 (archive); src/server/schema/001_init.sql:23; src/server/schema/012_purge.sql:117-125",
+      "evidence": "1) Neither lifecycle::archive (src/server/lifecycle.rs:690-869), purge::request (src/server/purge.rs:430-620), nor purge::revoke_all (src/server/purge.rs:884-999) cancels, fails, or blocks on existing active or resumable-failed rows in trim_jobs for the channel. 2) purge::DELETE_TABLES (src/server/purge.rs:843-882) deletes 'events' at index 10, 17 tables before 'trim_jobs' (index 27), explicitly skips 'message_retirements' (index 28, kept until verify), and deletes 'channel_lifecycle' (index 30) in an earlier transaction before 'channels' (index 31). 3) Four paths in src/server/retention.rs append a HISTORY_RETIRED row into events via announce_retirements -> events::append_in_transaction without checking channel_lifecycle.phase != 'purging': (a) trim_step (lines 3175-3247) resumes 'failed' trim jobs and advances 'reclaiming'/'verifying' without checking channel phase, so verify_trim (lines 3068-3172) sees live_rows == 0 (already deleted by purge) and calls announce_retirements (line 3137); (b) retire_batch's own phase != 'open' branch (lines 2784-2795) calls fail_trim_job -> announce_early_end (lines 2292-2310), which sees unannounced message_retirements (still present because purge keeps RETIREMENTS until verify) and calls announce_retirements; (c) trim_fail (lines 3334-3362) calls fail_trim_job -> announce_early_end without checking channel phase; (d) trim_cancel (lines 2324-2462) authorizes org admins via require_channel_admin even after revoke_all, does not check channel phase, and calls announce_early_end. 4) Because channels.head_seq is intact until index 31, both events_contiguous and channels_head_matches_max triggers succeed when HISTORY_RETIRED is inserted after purge has passed 'events'. 5) purge::advance_deleting then deletes channel_lifecycle at index 30 and commits, and at index 31 executes DELETE FROM channels, which fails with a SQLite FK constraint violation because events.channel_id references channels(channel_id) without ON DELETE CASCADE (001_init.sql:23). 6) purge::run_job catches AuthError::Internal and calls purge::fail, preserving checkpoint {\"phase\":\"deleting\",\"table\":\"channels\"} (purge.rs:2158-2201); every retry re-attempts DELETE FROM channels and fails forever. Even if deleting restarted from events, events_immutable_delete (012_purge.sql:117-125) aborts because channel_lifecycle was already deleted.",
+      "reproduction": "1. Create an open channel C with at least one eligible old thread and start a trim job J on C. Either: (a) let J fail in 'reclaiming' or 'verifying' (e.g., transient file_delete_failed or rescan_failed, leaving trim_jobs.phase='failed' with checkpoint phase 'reclaiming'/'verifying'), archive C, wait past retention, and request purge P on C; OR (b) have J retire batch 1 (inserting message_retirements at revision 1) and archive + purge C while J is still pending/retiring/reclaiming/verifying. 2. Run purge_worker until advance_deleting finishes deleting 'events' (index 10) and before it deletes 'trim_jobs' (index 27). 3. Trigger trim_worker (e.g., via startup or any unrelated trim request on another channel, which invokes settle_jobs with include_failed=true) or have an org admin call POST /v1/jobs/{J}/cancel. 4. retention.rs executes announce_retirements -> events::append_in_transaction, committing a new HISTORY_RETIRED row in events for C. 5. Let purge_worker continue: advance_deleting deletes trim_jobs (27), approvals (29), and channel_lifecycle (30), then fails on DELETE FROM channels (31) with FK violation -> AuthError::Internal -> purge_jobs.phase='failed', error_class='step_failed', checkpoint table='channels'. 6. Restart or re-notify purge_worker: purge::step resumes at deleting/channels and fails identically on every attempt; no tombstone is ever created.",
+      "root_cause": "Purge and retention trim run on independent background workers (purge::worker and retention::worker) without mutual exclusion or lifecycle fencing: purge does not cancel/quiesce trim_jobs during request/revoke_all, retention trim transitions and early-end announcements do not fence against channel_lifecycle.phase = 'purging', DELETE_TABLES deletes events before trim_jobs, and DELETE_TABLES deletes channel_lifecycle in a separate transaction before channels rather than relying on channels' ON DELETE CASCADE (011_lifecycle.sql:29).",
+      "impact": "Permanent, unrecoverable channel purge deadlock once triggered: the purge job loops in failed/step_failed on every restart, channel_tombstones is never written (breaking F-041/F-042 deletion proof and compliance guarantees), channel_lifecycle is deleted while the channels row and a stray history_retired event remain orphaned in SQLite, and manual database intervention (disabling triggers or re-inserting channel_lifecycle) is required to recover.",
+      "recommendation": "1) In purge::revoke_all (src/server/purge.rs), terminate any non-terminal or resumable trim_jobs for the channel before deleting any data (e.g., mark them phase='cancelled', outcome='cancelled', completed_at=now_text without announcing events) and reorder DELETE_TABLES so trim_items and trim_jobs are deleted before events. 2) Remove 'channel_lifecycle' as a separate pre-channels step in DELETE_TABLES (relying on channel_lifecycle.channel_id REFERENCES channels(channel_id) ON DELETE CASCADE from 011_lifecycle.sql:29) so the phase='purging' row survives atomically until channels itself deletes cleanly, preserving trigger permission for retries. 3) In src/server/retention.rs, check channel_lifecycle.phase inside trim_step (including 'failed' resume, 'reclaiming', 'verifying'), trim_files_done, trim_scan_done, trim_fail, trim_cancel, and announce_retirements/announce_early_end: if the channel row is missing or phase == 'purging', refuse to append events or mutate uploads/blobs/channel_retention and mark the trim job terminally cancelled (and in trim_cancel return ChannelNotOpen/JobNotCancellable).",
+      "tradeoffs": "Terminating trim jobs when a channel enters purging discards any unannounced trim progress for that channel, which is strictly desired because the entire channel is being purged and superseded by a channel tombstone. Removing the standalone channel_lifecycle delete batch adds negligible work (one row cascade) to the channels delete transaction while making purge retries strictly safer.",
+      "verification": "Add deterministic unit/integration tests in src/server/purge.rs and src/server/retention.rs covering: (1) a trim job in each of retiring/reclaiming/verifying/failed states when purge::request + purge::step runs through revoke_all and deleting, interleaved with retention::trim_step, retention::trim_fail, and retention::trim_cancel after events are deleted, asserting no event is appended and purge completes with a valid tombstone and live_rows == 0; (2) verifying channel_lifecycle remains phase='purging' until channels is deleted.",
+      "severity": "P1",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer SQLite WAL architecture (src/server/db.rs) with bounded channel backpressure (WRITER_QUEUE_CAPACITY), pooled WAL readers (Readers, IDLE_READERS = 8), write_epoch + PRAGMA data_version validation (WriterEpochGuard), and clean shutdown ordering (HTTP drain -> background tasks -> stream goodbye -> readers.close() -> writer.shutdown()).",
+    "All Cycle 49 fixes (ARCH49-001 reader-offloaded lifecycle previews, ARCH49-002 schema-27 purge_jobs_by_channel index, ARCH49-003 single-transaction web auth challenges and bounded pruning) and Cycles 39-48 query-plan/index/idempotency fixes are cleanly implemented and verified in code.",
+    "Strong messaging and coordination invariants: contiguous event sequencing enforced by SQLite triggers (events_contiguous, channels_head_matches_max), monotonic fencing numbers preserved across message retirement (claim_fencing_counters), shared reply/state derivation rules in src/threads.rs, account-keyed mutation_receipts with write_receipt_if_absent for counterparty transfer receipts (3SM48-001), and uniform 404 cross-org isolation.",
+    "Bounded slow-consumer and attachment handling: StreamHub uses fixed HINT_CAPACITY = 64 broadcast channels with 10s send timeouts, CLOSE_LAGGED (1013) eviction, per-account MAX_STREAMS_PER_ACCOUNT = 100 caps, and empty-org pruning; uploads enforce per-upload UploadLocks, offset/size/SHA-256 verification before atomic rename+fsync, DownloadGuard tracking with mid-stream auth rechecks (S5-R8), and lease-gated off-writer sweep reclamation."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3200 of 3222). Verified WriteRequest dispatch, WAL setup, Readers pool, write_epoch/last_data_version tracking (ARCH40-002, 4SS41-001, 3SM41-001), PreviewLifecycle handler (ARCH49-001: lines 344-349, 1341-1356), and Writer::shutdown."
+    },
+    {
+      "module": "src/server/migrate.rs & src/server/schema/001..027",
+      "depth": "full",
+      "note": "Read migrate.rs production code (lines 1-1000) and all messaging/coordination/lifecycle/purge/retention/index SQL migrations (001-015, 018-027). Verified ARCH49-002 (027_purge_jobs_by_channel.sql:1-7; migrate.rs:14,48,815-817), ARCH48-001/002 (026_query_plan_indexes.sql:1-18), 4SS47-001 (025_auth_and_web_indexes.sql:29-37), 3SM44-002/ARCH44-002 (024_agent_ops_and_previews_index.sql:1-14), ARCH42-002 (023_purge_channel_indexes.sql:1-8), ARCH41-002 (022_uploads_channel_message_index.sql:1-6), ARCH40-001 (021_message_retirements_job_index.sql:1-6), and FK/trigger definitions behind 3SM50-001 (001_init.sql:23, 011_lifecycle.sql:29, 012_purge.sql:117-125, 014_retention_jobs.sql)."
+    },
+    {
+      "module": "src/server/messages.rs, src/server/routes/messages.rs & src/threads.rs",
+      "depth": "full",
+      "note": "Read full production code of messages.rs (lines 1-920), routes/messages.rs (1-220), and threads.rs (1-450). Verified idempotency receipts, generation fencing, visible_from_seq enforcement, claim/lease checks, evidence validation, attachment publication, and post-commit StreamHub hints."
+    },
+    {
+      "module": "src/server/sync.rs & src/server/events.rs",
+      "depth": "full",
+      "note": "Read full production code of sync.rs (lines 1-650) and events.rs (1-531). Verified events_page, snapshot_page, CursorExpired floor checks, visible_from_seq bounds, contiguous append_in_transaction, and atomic head_seq updates."
+    },
+    {
+      "module": "src/server/sessions.rs, src/server/routes/sessions.rs & src/server/agents.rs",
+      "depth": "full",
+      "note": "Read full production code of sessions.rs (lines 1-1150), routes/sessions.rs (1-445), and agents.rs (1-520). Verified session lifecycle, newest_open, attribution snapshots, and 3SM44-002 (agents.rs:497-534 literal IN ('agent_renamed', 'agent_assigned') matching events_agent_ops)."
+    },
+    {
+      "module": "src/server/claims.rs, src/server/routes/claims.rs & src/server/work.rs",
+      "depth": "full",
+      "note": "Read full production code of claims.rs (lines 1-1620), routes/claims.rs (1-343), and work.rs (1-196). Verified exclusive thread claims, lazy expiry and abandoned-effect promotion, monotonic fencing counters, effect state transitions, and work assignment helpers."
+    },
+    {
+      "module": "src/server/coordination.rs & src/server/routes/coordination.rs",
+      "depth": "full",
+      "note": "Read full production code of coordination.rs (lines 1-2400) and routes/coordination.rs (1-434). Verified 3SM48-001 (coordination.rs:423-458 write_receipt_if_absent), ARCH48-002 (coordination.rs:2125-2142 END_LEASES_FOR_DEVICE_SQL/END_LEASES_FOR_ACCOUNT_SQL), bounded coordination_view_with budget and omission counts, and coordinator lease/vacancy rules."
+    },
+    {
+      "module": "src/server/transitions.rs, src/server/routes/transitions.rs, src/server/duties.rs & src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Read full production code of transitions.rs (lines 1-4320), routes/transitions.rs (1-323), duties.rs (1-578), and account_leave.rs (1-468). Verified side-specific consent, revision CAS, operator overrides, reconcile_required_for_work (indexed via events_work_transferred), 3SM48-001 counterparty receipt writes (transitions.rs:1572-1597), duty uniqueness, and atomic account leave."
+    },
+    {
+      "module": "src/server/uploads.rs & src/server/routes/uploads.rs",
+      "depth": "full",
+      "note": "Read full production code of uploads.rs (lines 1-1950) and routes/uploads.rs (1-1380). Verified UploadLocks, chunk cancellation/truncation safety, atomic rename+fsync, mid-stream download auth rechecks, DownloadTracker registration, and 3SM39-01/ARCH39-002 (uploads.rs:1400-1700 uploads_in_flight/uploads_retired_pending and pooled reader reuse)."
+    },
+    {
+      "module": "src/server/roster.rs, src/server/membership.rs, src/server/routes/channels.rs, src/server/invitations.rs & src/server/routes/invitations.rs",
+      "depth": "full",
+      "note": "Read full production code of roster.rs (1-240), membership.rs (1-2050), routes/channels.rs (1-600), invitations.rs (1-171), and routes/invitations.rs (1-295). Verified ARCH48-001 (membership.rs:1166-1174 LIST_CHANNELS_SQL), constant-time invite hashing, agent capacity bounds, and org/channel membership checks (cross-checked tenancy.rs:119-160 ensure_device_grant)."
+    },
+    {
+      "module": "src/server/lifecycle.rs & src/server/routes/lifecycle.rs",
+      "depth": "full",
+      "note": "Read full lifecycle.rs (lines 1-1716) and routes/lifecycle.rs (1-500). Verified ARCH49-001 (lifecycle.rs:236-243,344-490; routes/lifecycle.rs:120-163), ARCH49-002 (lifecycle.rs:1066-1071,1169-1174,1516-1595), and 3SM39-02 (lifecycle.rs:1388-1413 residual_from_report); identified archive's lack of trim_jobs fencing contributing to 3SM50-001."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Read all production code of purge.rs (lines 1-3550). Verified ARCH49-002 (is_purge_operator_for_channel lines 331-351), ARCH43-001/002 and 3SM43-001/002 (bounded keyset inventory, thread-peeled message deletion, chunked retirement cleanup), 4SS43-001 (reconcile_channel_purge retirement draining), and ARCH41-002 (reconcile_message_retired uploads_by_channel_message); identified 3SM50-001."
+    },
+    {
+      "module": "src/server/retention.rs & src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Read all production code of retention.rs (lines 1-5400) and routes/retention.rs (1-516). Verified ARCH40-001/002, 4SS41-001, 3SM41-001/002, ARCH41-001, ARCH43-003, ARCH44-002, 3SM45-001, ARCH45-001/003 (prepared WAL-reader evaluation, WriterEpochGuard, OPEN_OVERRIDES_SQL, keyset RETIREMENTS_FEED_SQL/RETIREMENTS_FEED_AFTER_MESSAGE_SQL, indexed RECLAIMABLE_BLOBS_SQL/HAS_RECLAIMABLE_BLOBS_SQL); identified 3SM50-001."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/web/mod.rs, src/server/web/api.rs & src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read full production code of stream.rs (lines 1-545), web/mod.rs (1-485), web/api.rs (1-1731), and web/sessions.rs auth challenge/session paths (1-800). Verified slow-consumer bounds (HINT_CAPACITY=64, CLOSE_LAGGED=1013, SEND_TIMEOUT=10s, MAX_STREAMS_PER_ACCOUNT=100), ARCH48-001 (stream.rs:274-281 VISIBLE_CHANNELS_SQL), and ARCH49-003 (web/sessions.rs:297-318,358-402,487-524; web/api.rs:169-207)."
+    },
+    {
+      "module": "src/server/mod.rs, src/server/http.rs & src/server/error.rs",
+      "depth": "partial",
+      "note": "Read full mod.rs (lines 1-1046), http.rs router/timeout/health paths (1-800), and error.rs enum/code/status mappings (1-400). Verified startup reconciliation, background worker spawning, maintenance sweep lease checks, route timeouts, and graceful shutdown sequence."
+    },
+    {
+      "module": "src/server/tenancy.rs & review-context/{findings.md,evidence.md,changes.diff}",
+      "depth": "partial",
+      "note": "Read tenancy.rs device grant management (lines 1-450) to verify single-row (device_id, org_id) grant invariant, review-context/findings.md (Cycles 1-6 and 17-49), evidence.md (full), and changes.diff (lines 1-800)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only end-to-end source audit of commit 79ddf93 inside /tmp/pq-audit/neon across server messaging, sync, sessions, agents, claims, coordination, transitions, duties, uploads, roster, membership, lifecycle, purge, retention, live streaming, web live API/sessions, DB writer/reader pool, and SQLite migrations 001-027.",
+    "Direct code verification of Cycle 49 fixed-pending-review findings (ARCH49-001, ARCH49-002, ARCH49-003) and prior Cycles 39-48 server-messaging fixes against the snapshot source."
+  ],
+  "limitations": [
+    "Read-only audit sandbox without shell execution, Cargo build/test execution, SQLite EXPLAIN QUERY PLAN runtime execution, network access, or live load/stress benchmarks; all findings and verifications are established from static source inspection of commit 79ddf93.",
+    "Non-server-messaging passes (CLI/TUI, web frontend JS/CSS, OIDC/passkey cryptography, deployment/packaging, and agent adapters) were not audited in full as they belong to sibling specialist passes."
+  ],
+  "release_blockers": [
+    "3SM50-001: Concurrent or resumable trim jobs (or org-admin trim cancellation) can append a history_retired event to events while a channel purge is past events in DELETE_TABLES, causing DELETE FROM channels to fail permanently with a foreign-key violation after channel_lifecycle is already deleted and deadlocking the purge forever without a tombstone."
+  ]
+}

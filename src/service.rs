@@ -1537,16 +1537,20 @@ fn give_up(journal: &mut Journal, sync_runtime: &mut SyncRuntime, deferred: &Def
             sync_runtime.finish(channel_id);
             sync_runtime.retry_fetch(channel_id);
         }
-        DeferredKind::Tombstone { channel_id, .. } => {
+        DeferredKind::Tombstone {
+            channel_id, epoch, ..
+        } => {
             // Inconclusive; keep it due.
-            sync_runtime.finish_purge_probe(channel_id);
+            sync_runtime.finish_purge_probe(channel_id, *epoch);
             sync_runtime.schedule_purge_retry(channel_id, std::time::Duration::from_secs(30));
             sync_runtime.purge_due.insert(channel_id.clone());
         }
-        DeferredKind::Retirements { channel_id, .. } => {
+        DeferredKind::Retirements {
+            channel_id, epoch, ..
+        } => {
             // Inconclusive; replay and ingest stay gated until it answers
             // (F-047).
-            sync_runtime.finish_retirement_fetch(channel_id);
+            sync_runtime.finish_retirement_fetch(channel_id, *epoch);
             sync_runtime.schedule_retirement_retry(channel_id, std::time::Duration::from_secs(30));
         }
         kind => settle_unanswered(journal, sync_runtime, kind, &deferred.replies),
@@ -6212,7 +6216,7 @@ fn resume_uploads(
                 .contains_key(&operation.operation_id)
             || sync_runtime
                 .pending_uncertain
-                .contains(&operation.operation_id)
+                .contains_key(&operation.operation_id)
         {
             continue;
         }
@@ -7274,7 +7278,12 @@ fn settle_unanswered(
                 if let Some(reason) = barrier {
                     sync_runtime.queue_revoked_hold(operation_id.clone(), reason, true);
                 } else {
-                    sync_runtime.pending_uncertain.insert(operation_id.clone());
+                    sync_runtime.queue_pending_uncertain(
+                        operation_id.clone(),
+                        profile_id.clone(),
+                        *revocation_epoch,
+                        false,
+                    );
                 }
             } else {
                 holdable.push(operation_id.clone());
@@ -7345,7 +7354,16 @@ fn settle_unanswered(
             }
         }
         if !recorded {
-            sync_runtime.pending_uncertain.insert(operation_id.clone());
+            let profile_id = replies
+                .first()
+                .map(|reply| reply.profile_id.clone())
+                .unwrap_or_default();
+            sync_runtime.queue_pending_uncertain(
+                operation_id.clone(),
+                profile_id,
+                *revocation_epoch,
+                true,
+            );
         }
     }
     for reply in replies {
@@ -7390,7 +7408,7 @@ fn refresh_being_sent(
 ) {
     let mut sent = operations_being_sent(pending, uploads);
     sent.extend(sync_runtime.pending_revoked_holds.keys().cloned());
-    sent.extend(sync_runtime.pending_uncertain.iter().cloned());
+    sent.extend(sync_runtime.pending_uncertain.keys().cloned());
     sent.extend(sync_runtime.pending_accepted.keys().cloned());
     sync_runtime.being_sent = sent;
 }
@@ -7731,11 +7749,45 @@ fn drain_pending_revoked_holds(journal: &mut Journal, sync_runtime: &mut SyncRun
         }
     }
     if !sync_runtime.pending_uncertain.is_empty() {
-        let uncertain_ops: Vec<String> = sync_runtime.pending_uncertain.iter().cloned().collect();
-        for operation_id in uncertain_ops {
-            if messages::doubt_operation(journal.connection(), &operation_id).is_ok() {
-                sync_runtime.pending_uncertain.remove(&operation_id);
+        let uncertain_ops: Vec<(String, sync::PendingUncertain)> = sync_runtime
+            .pending_uncertain
+            .iter()
+            .map(|(op, item)| (op.clone(), item.clone()))
+            .collect();
+        for (operation_id, item) in uncertain_ops {
+            let marked = if item.mark_uncertain {
+                messages::mark_unanswered_by_operation(journal.connection(), &operation_id)
+            } else {
+                messages::doubt_operation(journal.connection(), &operation_id)
+            };
+            if marked.is_err() {
+                continue;
             }
+            if !item.profile_id.is_empty()
+                && let Some(reason) = profile_barrier_reason(
+                    journal,
+                    sync_runtime,
+                    &item.profile_id,
+                    item.revocation_epoch,
+                )
+            {
+                match messages::queue_entry(journal.connection(), &operation_id) {
+                    Ok(Some(entry)) => {
+                        let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
+                        if (entry.allow_queue || waits_for_files)
+                            && messages::hold_draft(journal.connection_mut(), &entry, reason)
+                                .is_err()
+                        {
+                            sync_runtime.queue_revoked_hold(operation_id.clone(), reason, true);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        sync_runtime.queue_revoked_hold(operation_id.clone(), reason, true);
+                    }
+                }
+            }
+            sync_runtime.pending_uncertain.remove(&operation_id);
         }
     }
     if sync_runtime.pending_revoked_holds.is_empty() {
@@ -15141,7 +15193,12 @@ fn profile_logout_command(
             ));
         }
         if row.desired_state != profiles::SIGNED_IN {
-            // Idempotently clear any lingering runtime state on retry (LC38D-02).
+            // Idempotently clear any lingering runtime state on retry (LC38D-02, SC50-001).
+            sync_runtime.note_stream(
+                &row.profile_id,
+                crate::client::ws::StreamState::Polling.as_str(),
+                0,
+            );
             sync_runtime.stream_started.remove(&row.profile_id);
             sync_runtime.clear_stream_paused(&row.profile_id);
             profiles.remove_by_name(&row.name);
@@ -18460,6 +18517,11 @@ fn resolve_deferred(
                     if let Some(supervisor) = wake {
                         supervisor.cancel(&bindings);
                     }
+                    sync_runtime.note_stream(
+                        &row.profile_id,
+                        crate::client::ws::StreamState::Polling.as_str(),
+                        0,
+                    );
                     sync_runtime.stream_started.remove(&row.profile_id);
                     sync_runtime.clear_stream_paused(&row.profile_id);
                     sync_runtime.pending_stream_auth.remove(&row.profile_id);
@@ -18575,13 +18637,23 @@ fn resolve_deferred(
                         sync_runtime.reconcile_due.insert(profile_id);
                     } else {
                         if uncertain {
-                            sync_runtime.pending_uncertain.insert(operation_id.clone());
+                            sync_runtime.queue_pending_uncertain(
+                                operation_id.clone(),
+                                profile_id.clone(),
+                                revocation_epoch,
+                                true,
+                            );
                         }
                         sync_runtime.reconcile_due.insert(profile_id);
                     }
                 } else {
                     if uncertain {
-                        sync_runtime.pending_uncertain.insert(operation_id.clone());
+                        sync_runtime.queue_pending_uncertain(
+                            operation_id.clone(),
+                            profile_id.clone(),
+                            revocation_epoch,
+                            true,
+                        );
                     }
                     sync_runtime.reconcile_due.insert(profile_id);
                 }
@@ -18661,7 +18733,12 @@ fn resolve_deferred(
                         {
                             sync_runtime.queue_revoked_hold(operation_id.clone(), reason, true);
                         } else {
-                            sync_runtime.pending_uncertain.insert(operation_id.clone());
+                            sync_runtime.queue_pending_uncertain(
+                                operation_id.clone(),
+                                profile_id.clone(),
+                                revocation_epoch,
+                                true,
+                            );
                             sync_runtime.reconcile_due.insert(profile_id.clone());
                         }
                         return failure(request_id, error);
@@ -18886,10 +18963,15 @@ fn resolve_deferred(
                         sync_runtime.reconcile_due.insert(profile_id.clone());
                     }
                     // Apply channel/membership refusal side effects even on
-                    // default non-consented sends (LC49D-001).
+                    // default non-consented sends (LC49D-001, SC50-002, LC50D-002).
                     if let Some(("membership_revoked", _)) =
                         crate::workers::held_reason(&worker_failure)
                     {
+                        let _ = messages::record_membership_revoked(
+                            journal.connection_mut(),
+                            &channel_id,
+                            &agent_id,
+                        );
                         note_membership_revoked(
                             journal,
                             sync_runtime,
@@ -18928,7 +19010,12 @@ fn resolve_deferred(
                         {
                             sync_runtime.queue_revoked_hold(operation_id.clone(), reason, true);
                         } else {
-                            sync_runtime.pending_uncertain.insert(operation_id.clone());
+                            sync_runtime.queue_pending_uncertain(
+                                operation_id.clone(),
+                                profile_id.clone(),
+                                revocation_epoch,
+                                true,
+                            );
                             sync_runtime.reconcile_due.insert(profile_id.clone());
                         }
                         return failure(request_id, error);
@@ -19188,7 +19275,12 @@ fn resolve_deferred(
                                         true,
                                     );
                                 } else {
-                                    sync_runtime.pending_uncertain.insert(operation_id.clone());
+                                    sync_runtime.queue_pending_uncertain(
+                                        operation_id.clone(),
+                                        profile_id.clone(),
+                                        revocation_epoch,
+                                        false,
+                                    );
                                 }
                             }
                         }
@@ -19359,11 +19451,25 @@ fn resolve_deferred(
                 WorkerOutcome::Failed(worker_failure) => {
                     if let Some((reason, _)) = crate::workers::held_reason(&worker_failure) {
                         let archived = crate::workers::archived_refusal(&worker_failure);
-                        if !source.held
-                            && let Err(error) =
+                        if !source.held {
+                            if let Err(error) =
                                 hold_refused(journal, &source.operation_id, reason, archived)
-                        {
-                            return failure(request_id, error);
+                            {
+                                return failure(request_id, error);
+                            }
+                        } else if reason == "membership_revoked" {
+                            let _ = messages::record_membership_revoked(
+                                journal.connection_mut(),
+                                &source.channel_id,
+                                &source.sender_agent_id,
+                            );
+                        } else if archived {
+                            let _ = bindings::set_observed_lifecycle(
+                                journal.connection_mut(),
+                                &source.channel_id,
+                                "archived",
+                                0,
+                            );
                         }
                         if reason == "membership_revoked" {
                             note_membership_revoked(
@@ -20862,7 +20968,7 @@ fn resolve_deferred(
                     wake,
                 );
             }
-            sync_runtime.finish_purge_probe(&channel_id);
+            sync_runtime.finish_purge_probe(&channel_id, epoch);
             // A detach, reattach, or channel reset arrived while this probe was
             // in flight; discard without mutating or rescheduling (LC41B-001).
             if epoch != sync_runtime.epoch(&channel_id) {
@@ -20921,7 +21027,7 @@ fn resolve_deferred(
                     wake,
                 );
             }
-            sync_runtime.finish_retirement_fetch(&channel_id);
+            sync_runtime.finish_retirement_fetch(&channel_id, epoch);
             // A detach, reattach, or channel reset arrived while this fetch was
             // in flight; discard without mutating or rescheduling (LC41B-001).
             if epoch != sync_runtime.epoch(&channel_id) {
@@ -22565,6 +22671,9 @@ fn apply_regression(
     sync_runtime.clear_refusal(channel_id);
     sync_runtime.continue_with(channel_id);
     // The restored server counts its removals from an older number again.
+    // Bump the channel epoch so any pre-regression retirement or tombstone
+    // fetch already in flight is discarded on completion (LC50D-001).
+    sync_runtime.bump_epoch(channel_id);
     sync_runtime.clear_retirement(channel_id);
     sync_runtime.require_retirement_check(channel_id);
     Ok(())
@@ -23850,15 +23959,16 @@ fn background_purge_checks(
         ) else {
             continue;
         };
+        let epoch = sync_runtime.epoch(&channel_id);
         sync_runtime.take_purge_due(&channel_id);
-        sync_runtime.begin_purge_probe(&channel_id);
+        sync_runtime.begin_purge_probe(&channel_id, epoch);
         room.take(&target.profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
             kind: DeferredKind::Tombstone {
                 channel_id: channel_id.clone(),
                 device_id: target.device_id.clone(),
-                epoch: sync_runtime.epoch(&channel_id),
+                epoch,
             },
             replies: vec![PendingReply {
                 profile_id: target.profile_id.clone(),
@@ -23959,8 +24069,9 @@ fn background_retirement_checks(
         ) else {
             continue;
         };
+        let epoch = sync_runtime.epoch(&channel_id);
         sync_runtime.take_retirement_due(&channel_id);
-        sync_runtime.begin_retirement_fetch(&channel_id);
+        sync_runtime.begin_retirement_fetch(&channel_id, epoch);
         room.take(&target.profile_id);
         jobs.push(DeferredRemote {
             request_id: domain::request_id(),
@@ -23969,7 +24080,7 @@ fn background_retirement_checks(
                 remote_channel_id: target.remote_channel_id.clone(),
                 after_revision,
                 after_message_id,
-                epoch: sync_runtime.epoch(&channel_id),
+                epoch,
             },
             replies: vec![PendingReply {
                 profile_id: target.profile_id.clone(),
@@ -24225,11 +24336,11 @@ fn preserve_failed_queue_outcomes(
     revocation_epoch: u64,
     outcome: &WorkerOutcome,
 ) {
-    let mut uncertain_ops: HashSet<String> = HashSet::new();
+    let mut uncertain_ops: HashMap<String, bool> = HashMap::new();
     match outcome {
         WorkerOutcome::Panicked => {
             for op in operation_ids {
-                uncertain_ops.insert(op.clone());
+                uncertain_ops.entry(op.clone()).or_insert(false);
             }
         }
         WorkerOutcome::QueueReconciled { outcomes, .. } => {
@@ -24258,11 +24369,11 @@ fn preserve_failed_queue_outcomes(
                                 },
                             );
                         } else {
-                            uncertain_ops.insert(operation_id.clone());
+                            uncertain_ops.insert(operation_id.clone(), true);
                         }
                     }
                     QueueOutcome::Uncertain { operation_id } => {
-                        uncertain_ops.insert(operation_id.clone());
+                        uncertain_ops.insert(operation_id.clone(), true);
                     }
                     QueueOutcome::Held {
                         operation_id,
@@ -24296,12 +24407,22 @@ fn preserve_failed_queue_outcomes(
     }
 
     let barrier = profile_barrier_reason(journal, sync_runtime, profile_id, revocation_epoch);
-    for op in &uncertain_ops {
-        if messages::doubt_operation(journal.connection(), op).is_err() {
+    for (op, mark_uncertain) in &uncertain_ops {
+        let marked = if *mark_uncertain {
+            messages::mark_unanswered_by_operation(journal.connection(), op)
+        } else {
+            messages::doubt_operation(journal.connection(), op)
+        };
+        if marked.is_err() {
             if let Some(reason) = barrier {
                 sync_runtime.queue_revoked_hold(op.clone(), reason, true);
             } else {
-                sync_runtime.pending_uncertain.insert(op.clone());
+                sync_runtime.queue_pending_uncertain(
+                    op.clone(),
+                    profile_id.to_owned(),
+                    revocation_epoch,
+                    *mark_uncertain,
+                );
             }
         }
     }
@@ -24325,7 +24446,7 @@ fn preserve_failed_queue_outcomes(
             sync_runtime.queue_revoked_hold(
                 operation_id.clone(),
                 reason,
-                uncertain_ops.contains(operation_id),
+                uncertain_ops.contains_key(operation_id),
             );
         }
     }
@@ -24348,7 +24469,7 @@ fn record_pending_revoked_holds(
             if sync_runtime.pending_accepted.contains_key(operation_id) {
                 continue;
             }
-            let uncertain = sync_runtime.pending_uncertain.contains(operation_id);
+            let uncertain = sync_runtime.pending_uncertain.contains_key(operation_id);
             sync_runtime.queue_revoked_hold(operation_id.clone(), reason, uncertain);
         }
     }
@@ -43189,7 +43310,10 @@ mod tests {
                 "failed QueueReconcile Accepted must queue pending_accepted"
             );
             assert!(
-                harness.sync_runtime.pending_uncertain.contains(&op_q_unc),
+                harness
+                    .sync_runtime
+                    .pending_uncertain
+                    .contains_key(&op_q_unc),
                 "failed QueueReconcile Uncertain must queue pending_uncertain"
             );
             harness
@@ -43218,7 +43342,12 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(q_unc_mha, 1);
-            assert!(!harness.sync_runtime.pending_uncertain.contains(&op_q_unc));
+            assert!(
+                !harness
+                    .sync_runtime
+                    .pending_uncertain
+                    .contains_key(&op_q_unc)
+            );
         }
 
         // 4. LC42-001 / LC42D-001 / SC42-003: QueueReconcile Accepted &
@@ -43797,7 +43926,7 @@ mod tests {
                 "Accepted outcome must be preserved in pending_accepted even when SQLite reads fail"
             );
             assert!(
-                !harness.sync_runtime.pending_uncertain.contains(&op_acc),
+                !harness.sync_runtime.pending_uncertain.contains_key(&op_acc),
                 "Accepted outcome must not be misclassified as uncertain"
             );
             assert_eq!(
@@ -46929,6 +47058,685 @@ mod tests {
                 obs, "archived",
                 "non-consented Publish channel_not_open must record archived observed_state"
             );
+        }
+    }
+
+    #[test]
+    fn cycle50_uncertain_recovery_regression_epoch_logout_stream_and_revoked_agent_demotion() {
+        let setup_remote = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let cred_ref = credential_ref(&profile_id);
+            harness
+                .store
+                .store(&cred_ref, "pqr_synthetic_c50_secret")
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET name = ?1, credential_ref = ?2,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?3",
+                    rusqlite::params![name, &cred_ref, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET name = 'ops', desired_state = 'running', observed_state = 'running'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. LC50C-001 Path A (S4-R3): a consented Publish op queued in
+        //    pending_uncertain on transient SQLite failure must be moved to
+        //    held_drafts with may_have_arrived=1 on recovery even if revocation
+        //    + login_complete happened while it was in being_sent.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                setup_remote(&mut harness, "p-c50-uncertain-revoked");
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 1,
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER fail_c50_outbox BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'transient'); END;",
+                )
+                .unwrap();
+            let (_tx, rx) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c50-unc-a".to_owned(),
+                    kind: DeferredKind::Publish {
+                        channel_id: channel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        operation_id: op_id.clone(),
+                        message_id: msg_id.clone(),
+                        thread_id: msg_id.clone(),
+                        kind: "question".to_owned(),
+                        allow_queue: true,
+                        revocation_epoch: rev_epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::Uncertain),
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(harness.sync_runtime.pending_uncertain.contains_key(&op_id));
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER fail_c50_outbox;")
+                .unwrap();
+
+            // Simulate revocation + immediate re-login while op_id is still in
+            // being_sent (so hold_profile_drafts_with_reason skips op_id).
+            refresh_being_sent(&mut harness.sync_runtime, &[], &[]);
+            assert!(harness.sync_runtime.being_sent.contains(&op_id));
+            harness
+                .sync_runtime
+                .bump_revocation_epoch_with_reason(&profile_id, "grant_revoked");
+
+            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            assert!(!harness.sync_runtime.pending_uncertain.contains_key(&op_id));
+
+            let in_outbox: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                in_outbox, 0,
+                "revoked pending_uncertain draft must not remain in outbox for auto-replay"
+            );
+            let (held_reason, may_have_arrived): (String, i64) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT reason, may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(held_reason, "grant_revoked");
+            assert_eq!(may_have_arrived, 1);
+        }
+
+        // 2. LC50C-001 Path B (lost 'uncertain' state): recovering a Publish op
+        //    from pending_uncertain without revocation must set state='uncertain',
+        //    uncertain_since IS NOT NULL, may_have_arrived=1, and block discard.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                setup_remote(&mut harness, "p-c50-uncertain-state");
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, allow_queue, queued_at, expires_at,
+                      payload, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 1,
+                             '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute_batch(
+                    "CREATE TRIGGER fail_c50_outbox_b BEFORE UPDATE ON outbox
+                     BEGIN SELECT RAISE(ABORT, 'transient'); END;",
+                )
+                .unwrap();
+            let (_tx, rx) = mpsc::channel();
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            settle_unanswered(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &DeferredKind::Publish {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_id.clone(),
+                    operation_id: op_id.clone(),
+                    message_id: msg_id.clone(),
+                    thread_id: msg_id.clone(),
+                    kind: "question".to_owned(),
+                    allow_queue: true,
+                    revocation_epoch: rev_epoch,
+                },
+                &[PendingReply {
+                    profile_id: profile_id.clone(),
+                    receiver: WorkerReply::from_receiver(rx, 1),
+                    report: None,
+                }],
+            );
+            assert!(harness.sync_runtime.pending_uncertain.contains_key(&op_id));
+            harness
+                .journal
+                .connection()
+                .execute_batch("DROP TRIGGER fail_c50_outbox_b;")
+                .unwrap();
+
+            drain_pending_revoked_holds(&mut harness.journal, &mut harness.sync_runtime);
+            let (state, result, uncertain_since, may_have_arrived): (
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+            ) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT state, result, uncertain_since, may_have_arrived
+                     FROM outbox WHERE operation_id = ?1",
+                    rusqlite::params![&op_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "uncertain");
+            assert_eq!(result.as_deref(), Some("uncertain_outcome"));
+            assert!(uncertain_since.is_some());
+            assert_eq!(may_have_arrived, 1);
+            let discard_err = messages::discard(harness.journal.connection_mut(), &op_id)
+                .expect_err("uncertain recovered op must not be discardable");
+            assert_eq!(discard_err.code, "not_discardable");
+        }
+
+        // 3. LC50D-001: apply_regression must bump channel epoch, and stale
+        //    Retirements/Tombstone completions must be discarded without
+        //    advancing retirement_applied_revision or clearing a newer epoch's
+        //    inflight guard.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, _agent_id) =
+                setup_remote(&mut harness, "p-c50-regression-epoch");
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET retention_revision = 5, retirement_applied_revision = 5
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            let old_epoch = harness.sync_runtime.epoch(&channel_id);
+            harness
+                .sync_runtime
+                .begin_retirement_fetch(&channel_id, old_epoch);
+            harness
+                .sync_runtime
+                .begin_purge_probe(&channel_id, old_epoch);
+
+            apply_regression(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &channel_id,
+                "dev-1",
+                20,
+                1,
+                crate::sync_quarantine::SERVER_REGRESSION,
+            )
+            .expect("apply_regression");
+            let new_epoch = harness.sync_runtime.epoch(&channel_id);
+            assert!(
+                new_epoch > old_epoch,
+                "apply_regression must bump channel epoch"
+            );
+            // Simulate a new post-regression fetch/probe starting at new_epoch.
+            harness
+                .sync_runtime
+                .begin_retirement_fetch(&channel_id, new_epoch);
+            harness
+                .sync_runtime
+                .begin_purge_probe(&channel_id, new_epoch);
+
+            let (_tx1, rx1) = mpsc::channel();
+            let stale_ret = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c50-stale-ret".to_owned(),
+                    kind: DeferredKind::Retirements {
+                        channel_id: channel_id.clone(),
+                        remote_channel_id: remote_channel_id.clone(),
+                        after_revision: 5,
+                        after_message_id: None,
+                        epoch: old_epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx1, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Retirements {
+                                channel_id: remote_channel_id.clone(),
+                                page: crate::workers::RemotePage {
+                                    status: 200,
+                                    body: json!({
+                                        "retention_revision": 2,
+                                        "records": [],
+                                        "next_after_revision": 5,
+                                        "complete_through_revision": 2,
+                                        "has_more": false,
+                                    })
+                                    .to_string(),
+                                    retry_after: None,
+                                },
+                            },
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                stale_ret
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["retirements"].as_str()),
+                Some("discarded")
+            );
+            let applied_rev: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT retirement_applied_revision FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(applied_rev, 0);
+            assert!(!harness.sync_runtime.retirement_applied(&channel_id));
+            assert!(
+                harness.sync_runtime.retirement_inflight(&channel_id),
+                "stale-epoch Retirements must not clear newer epoch's retirement_inflight"
+            );
+
+            let (_tx2, rx2) = mpsc::channel();
+            let stale_tomb = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c50-stale-tomb".to_owned(),
+                    kind: DeferredKind::Tombstone {
+                        channel_id: channel_id.clone(),
+                        device_id: "dev-1".to_owned(),
+                        epoch: old_epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx2, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Tombstone {
+                                channel_id: remote_channel_id,
+                                page: crate::workers::RemotePage {
+                                    status: 200,
+                                    body: json!({"present": false}).to_string(),
+                                    retry_after: None,
+                                },
+                            },
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                stale_tomb
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["tombstone"].as_str()),
+                Some("discarded")
+            );
+            assert!(
+                harness.sync_runtime.purge_inflight(&channel_id),
+                "stale-epoch Tombstone must not clear newer epoch's purge_inflight"
+            );
+        }
+
+        // 4. SC50-001: happy-path DeferredKind::Logout and idempotent
+        //    profile_logout_command must reset sync_runtime.streams to polling/0.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, _channel_id, _agent_id) =
+                setup_remote(&mut harness, "p-c50-logout-stream");
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "connected", 2500);
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            let sign_in = harness.sync_runtime.sign_in(&profile_id);
+            let rev_epoch = harness.sync_runtime.revocation_epoch(&profile_id);
+            let (_tx, rx) = mpsc::channel();
+            let reply = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c50-logout".to_owned(),
+                    kind: DeferredKind::Logout {
+                        sign_in,
+                        revocation_epoch: rev_epoch,
+                        row,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::LoggedOut,
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert!(
+                reply.error.is_none(),
+                "happy-path logout failed: {:?}",
+                reply.error
+            );
+            let stream_info = harness.sync_runtime.streams.get(&profile_id).unwrap();
+            assert_eq!(stream_info.state, "polling");
+            assert_eq!(stream_info.backoff_ms, 0);
+
+            // Idempotent retry when profile is already signed_out.
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "reconnecting", 4000);
+            let retry_res = profile_logout_command(
+                &json!({"profile": "p-c50-logout-stream"}),
+                "req-c50-logout-retry",
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                None,
+            );
+            assert!(matches!(
+                retry_res,
+                DispatchResult::Reply(env, false) if env.error.is_none()
+            ));
+            let stream_info = harness.sync_runtime.streams.get(&profile_id).unwrap();
+            assert_eq!(stream_info.state, "polling");
+            assert_eq!(stream_info.backoff_ms, 0);
+        }
+
+        // 5. SC50-002 / LC50D-002: non-consented Publish and held Resubmit
+        //    membership_revoked/not_found refusals must demote memberships.origin
+        //    from remote_self to remote_peer and mark the channel stopped +
+        //    membership_revoked once no other remote_self agent remains.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, alpha_id) = setup_remote(&mut harness, "p-c50-two-agents");
+            let beta_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, 'beta', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&beta_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                     VALUES (?1, ?2, 'beta', 'remote_self', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &beta_id],
+                )
+                .unwrap();
+
+            for (step, agent_id) in [&alpha_id, &beta_id].into_iter().enumerate() {
+                let op_id = Uuid::new_v4().to_string();
+                let msg_id = Uuid::new_v4().to_string();
+                harness
+                    .journal
+                    .connection()
+                    .execute(
+                        "INSERT INTO outbox
+                         (channel_id, sender_agent_id, operation_id, message_id, generation,
+                          digest, staged_files, state, allow_queue, queued_at, expires_at,
+                          payload, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, 1, 'digest', '[]', 'queued', 0,
+                                 NULL, NULL, '{}',
+                                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        rusqlite::params![&channel_id, agent_id, &op_id, &msg_id],
+                    )
+                    .unwrap();
+                let (_tx, rx) = mpsc::channel();
+                let _ = resolve_deferred(
+                    DeferredRemote {
+                        request_id: format!("req-c50-rev-{step}"),
+                        kind: DeferredKind::Publish {
+                            channel_id: channel_id.clone(),
+                            agent_id: agent_id.clone(),
+                            operation_id: op_id,
+                            message_id: msg_id.clone(),
+                            thread_id: msg_id,
+                            kind: "question".to_owned(),
+                            allow_queue: false,
+                            revocation_epoch: harness.sync_runtime.revocation_epoch(&profile_id),
+                        },
+                        replies: vec![PendingReply {
+                            profile_id: profile_id.clone(),
+                            receiver: WorkerReply::from_receiver(rx, 1),
+                            report: Some(WorkerReport {
+                                outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                                    crate::workers::Refusal::from("not_found"),
+                                )),
+                                status: WorkerStatus::Connected,
+                                last_sync: None,
+                            }),
+                        }],
+                    },
+                    &mut harness.journal,
+                    &mut harness.runtime,
+                    &mut harness.workers,
+                    harness.store.as_ref(),
+                    &mut harness.sync_runtime,
+                    &mut harness.coordination,
+                    &harness.files,
+                    false,
+                    None,
+                );
+                let origin: String = harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                        rusqlite::params![&channel_id, agent_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(origin, "remote_peer");
+                let (desired, observed): (String, String) = harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                        rusqlite::params![&channel_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                if step == 0 {
+                    assert_eq!(desired, "running");
+                    assert!(!harness.sync_runtime.purge_due.contains(&channel_id));
+                } else {
+                    assert_eq!(desired, "stopped");
+                    assert_eq!(observed, "membership_revoked");
+                    assert!(harness.sync_runtime.purge_due.contains(&channel_id));
+                    assert_eq!(
+                        messages::barrier_for(
+                            harness.journal.connection(),
+                            &profile_id,
+                            &channel_id,
+                            1
+                        )
+                        .unwrap(),
+                        Some("membership_revoked")
+                    );
+                }
+            }
+
+            // Held Resubmit receiving membership_revoked also demotes and stops.
+            let (p2, ch2, ag2) = setup_remote(&mut harness, "p-c50-held-resubmit");
+            let held_op = Uuid::new_v4().to_string();
+            let held_msg = Uuid::new_v4().to_string();
+            let (_tx, rx) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c50-resubmit".to_owned(),
+                    kind: DeferredKind::Resubmit {
+                        source: Box::new(messages::ResubmitSource {
+                            profile_id: p2.clone(),
+                            channel_id: ch2.clone(),
+                            remote_channel_id: Uuid::new_v4().to_string(),
+                            sender_agent_id: ag2.clone(),
+                            operation_id: held_op,
+                            message_id: held_msg,
+                            generation: 1,
+                            digest: "d".to_owned(),
+                            staged_files: "[]".to_owned(),
+                            payload: "{}".to_owned(),
+                            allow_queue: true,
+                            state: "held".to_owned(),
+                            expires_at: None,
+                            held: true,
+                            reason: Some("grant_revoked".to_owned()),
+                        }),
+                        revocation_epoch: harness.sync_runtime.revocation_epoch(&p2),
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: p2.clone(),
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::Failed(WorkerFailure::Remote(
+                                crate::workers::Refusal::from("membership_revoked"),
+                            )),
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            let origin: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT origin FROM memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                    rusqlite::params![&ch2, &ag2],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(origin, "remote_peer");
+            let (desired, observed): (String, String) = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT desired_state, observed_state FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&ch2],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(desired, "stopped");
+            assert_eq!(observed, "membership_revoked");
         }
     }
 }

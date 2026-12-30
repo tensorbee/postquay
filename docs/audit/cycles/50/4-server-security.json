@@ -1,0 +1,78 @@
+{
+  "summary": "Independent Round 50 read-only security audit of Postquay server identity, authorization, tenancy, web/browser authentication, upload/stream access control, and data deletion (commit 79ddf93, snapshot /tmp/pq-audit/neon). Verified all Cycle 49 fixed-pending-review items touching this area (ARCH49-001, ARCH49-002, ARCH49-003) and PQ-074 directly against source, and audited the full server-security surface and browser sign-in/message-rendering code afresh. Zero actionable defects or release blockers were found.",
+  "findings": [],
+  "strengths": [
+    "Strict tenant isolation and uniform 404 semantics across all 72 routes in src/server/http.rs::ROUTES: every Tenant route enforces Bearer token extraction via AuthContext, never accepts caller-supplied org_id/account_id/device_id/sender fields, and re-checks org_memberships, devices, and device_org_grants inside BEGIN IMMEDIATE writer transactions.",
+    "Robust browser authentication and session security in src/server/web/: __Host- HttpOnly SameSite=Strict Secure cookies on HTTPS, exact Origin enforcement, constant-time X-Postquay-CSRF header checks, strict nonce-based CSP (default-src 'none', script-src 'self', frame-ancestors 'none'), WebAuthn ES256/RS256 user-verification and sign-count rollback checks, Argon2id password hashing bounded to two concurrent checks with OwnedSemaphorePermit held across client disconnects, cross-tab identity-change detection in web/src/lib/session.ts, and atomic single-transaction challenge creation and session replacement (ARCH49-003).",
+    "Complete credential and session revocation: refresh-token reuse, logout, invite reconnect, and device/member revocation all end refresh_credentials, access_tokens, web_sessions, web_links, agent_sessions, coordinator_leases, and claims inside one BEGIN IMMEDIATE transaction (4SS47-001), and active downloads and WebSocket/SSE streams recheck authorization periodically and on hints.",
+    "Safe message and metadata rendering: React renders message text and subjects as plain text with no HTML/Markdown injection surface, attachment downloads enforce application/octet-stream, X-Content-Type-Options: nosniff, and bidi-stripped Content-Disposition: attachment headers, and Unicode bidi controls are rejected at hostname/script-key creation and stripped across all browser display surfaces (4SS46-001, WT47-001, 4SS48-001).",
+    "Defense-in-depth deletion safety: lifecycle and retention operations require actor-bound expiring preview tickets, confirmation phrases, and browser/operator approvals bound to action digests; legal hold halts in-flight purges and protects blobs from hourly sweeps; retention WAL-reader preparations verify zero intervening local or cross-process commits via write_epoch and PRAGMA data_version (4SS42-001); and purge writes channel_tombstones before chunked retirement cleanup with verified-zero live rows/files gating completion."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/lifecycle.rs and src/server/routes/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified ARCH49-001 and ARCH49-002: prepare_preview (src/server/lifecycle.rs:344-387) and preview_with_prepared (src/server/lifecycle.rs:407-524) re-check all membership, channel-admin, phase, human-member, legal-hold, and retention preconditions inside BEGIN IMMEDIATE and reuse informational impact only when (channel_id, generation, phase) match; archive/restore/status/purged_status/computers audited end to end; purge_jobs_by_channel index usage verified in status/purged_status (lines 1031-1036, 1094-1097) and unit test cycle49_lifecycle_preview_uses_wal_prepared_impact_and_purge_jobs_index (lines 1473-1556)."
+    },
+    {
+      "module": "src/server/schema/027_purge_jobs_by_channel.sql and src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Verified ARCH49-002: schema 27 defines purge_jobs_by_channel ON purge_jobs(channel_id, created_at DESC, job_id DESC) (lines 1-7) and src/server/migrate.rs:815-817 validates its presence for version >= 27."
+    },
+    {
+      "module": "src/server/web/sessions.rs and src/server/web/api.rs",
+      "depth": "full",
+      "note": "Verified ARCH49-003: new_challenge (sessions.rs:367-379), start_registration (sessions.rs:462-498), replace_in (sessions.rs:278-299), and begin_session (api.rs:175-219) commit atomically in single BEGIN IMMEDIATE transactions with single-statement replaced_by/revoked_at updates and cross-account non-linking; verified cycle49_challenges_and_session_replacement_commit_atomically_in_one_tx (sessions.rs:2065-2265). Audited all open, session, and SSE live routes, recent-sign-in still_recent/goes_on rechecks, and admin/owner authorization."
+    },
+    {
+      "module": "src/server/web/passwords.rs and src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Verified PQ-074: hanging_up_does_not_start_more_slow_work_than_allowed (passwords.rs:610-638) uses a deterministic mpsc::channel gate rather than timing sleeps. Audited Argon2id parameters, NFKC normalization, bounded concurrency semaphore, per-IP/per-person/per-name rate limiting, dummy hash parity, and WebAuthn registration/assertion verification."
+    },
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Audited router layering, SetupCode constant-time matching and expiry, CSP nonce generation, security headers, /join/{code} shell script interpolation (backed by people::is_code and client::validate_origin), require_origin, require_session, and cookie attributes."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Verified 4SS47-001: revoke_device_credentials calls tenancy::end_device_sessions (tokens.rs:869-872) and has_credentials checks open agent_sessions (tokens.rs:248-267). Audited bearer token extraction, refresh rotation, repeat-window handling, reuse revocation, and lookup_context."
+    },
+    {
+      "module": "src/server/people.rs, src/server/tenancy.rs, and src/server/membership.rs",
+      "depth": "partial",
+      "note": "Audited core production logic (lines 1-1600 of people.rs, 1-1050 of tenancy.rs, 1-1600 of membership.rs). Verified 4SS47-001 in tenancy::revoke_device_transaction (tenancy.rs:616-625), WT47-001 hostname_label validation in people::create_key (people.rs:731-734), last-admin guards, remove_member/revoke_account, require_active_member, and channel/invitation redemption rules. Trailing unit-test sections skimmed/unread."
+    },
+    {
+      "module": "src/server/approvals.rs, src/server/limiter.rs, src/server/invitations.rs, src/server/config.rs, src/server/error.rs, and src/server/fs.rs",
+      "depth": "full",
+      "note": "Audited approval binding/pruning (ARCH48-003), IPv4/IPv6 /64 rate limiting and loopback-only X-Forwarded-For trust, constant-time invitation secret hashing, strict TOML config validation and lifecycle bounds, non-echoing error mapping, and 0700/0600/O_NOFOLLOW/flock filesystem hardening."
+    },
+    {
+      "module": "src/server/http.rs and src/server/routes/{admin,channels,claims,coordination,invitations,messages,org,retention,sessions,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Audited all 72 ROUTES auth classifications, timeouts, body limits, drain_unread_body, log_requests redaction, parse_exchange (4SS46-001, 4SS26-001), identity-field rejection, operator-only session_id rejection, download Content-Disposition/nosniff headers, and periodic recheck_stream."
+    },
+    {
+      "module": "src/server/purge.rs, src/server/retention.rs, src/server/uploads.rs, src/server/stream.rs, src/server/db.rs, src/server/mod.rs, and src/client/mod.rs",
+      "depth": "partial",
+      "note": "Audited purge approve/request/job_status/revoke_all/chunked inventory & deletion/verify/step/legal-hold handling (lines 1-2200 of purge.rs), retention load_input/ChannelStamp/WriterEpochGuard wiring (lines 1-800 of retention.rs and db.rs:1-800, 1100-1500), upload download_record/recheck_stream/sweep_plan/apply_sweep (uploads.rs:801-1600), WebSocket stream auth/recheck/connection caps (stream.rs:1-800), startup deletion reconciliation (mod.rs:1-800), and validate_origin shell-character restriction (client/mod.rs:1-150)."
+    },
+    {
+      "module": "web/index.html, web/src/main.tsx, web/src/lib/{api,session,utils,passkeys,live,approvals,threads}.ts, web/src/components/{layout,recent-sign-in}.tsx, and web/src/pages/{welcome,channels,approve,people,computers,settings}.tsx",
+      "depth": "full",
+      "note": "Verified 4SS48-001 and WT47-001 bidi stripping across all browser render surfaces, cross-tab CSRF/session isolation, plain-text message/subject rendering without XSS sinks, safe next-path redirect validation in welcome.tsx:318-321, and WebAuthn/password confirmation flows."
+    }
+  ],
+  "checks_run": [
+    "Static read-only source audit of /tmp/pq-audit/neon across server auth, web auth, tenancy, membership, invitations, approvals, limiter, config, fs, http, routes, lifecycle, purge, retention, uploads, stream, and web/src browser modules.",
+    "Direct code-level verification of Cycle 49 fixed-pending-review findings ARCH49-001, ARCH49-002, ARCH49-003, and prior finding PQ-074 against /tmp/pq-audit/neon."
+  ],
+  "limitations": [
+    "Strictly read-only audit environment without shell, compiler, test runner, browser, or network access; cargo test, cargo clippy, npm test, and live HTTP/WebSocket/browser tests were not executed directly in this pass.",
+    "Reported verification evidence for Linux x86-64 in review-context/evidence.md was read for context only and not re-run; post-Cycle-40 macOS, Windows, and CI-only workflows remain unverified in this pass.",
+    "Trailing test sections and non-security messaging internals in very large files (src/server/retention.rs, src/server/purge.rs, src/server/uploads.rs, src/server/db.rs) were only partially read where outside the security/authorization/deletion control paths."
+  ],
+  "release_blockers": []
+}

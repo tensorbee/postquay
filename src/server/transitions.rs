@@ -1845,7 +1845,8 @@ fn leave_scope(
         let mut statement = transaction
             .prepare(
                 "SELECT work_id, revision FROM work_assignments
-                 WHERE channel_id = ?1 AND holder_agent_id = ?2 ORDER BY work_id",
+                 WHERE channel_id = ?1 AND holder_agent_id = ?2 AND holder_agent_id IS NOT NULL
+                 ORDER BY work_id",
             )
             .map_err(|_| AuthError::Internal)?;
         let rows = statement
@@ -2234,8 +2235,11 @@ pub(crate) fn whole_result(
     Ok(result)
 }
 
-fn leave_preview(
-    connection: &mut Connection,
+/// Stateless read-only voluntary departure preview (F-037, ARCH50-003).
+/// Runs on a pooled WAL reader inside an `unchecked_transaction()` snapshot so
+/// leave previews never queue behind or contend with the single SQLite writer.
+pub fn leave_preview(
+    connection: &Connection,
     context: &AuthContext,
     input: &PreviewInput,
     now: SystemTime,
@@ -2243,7 +2247,7 @@ fn leave_preview(
     validate_preview_input(input)?;
     let now_text = rfc3339_utc(now);
     let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unchecked_transaction()
         .map_err(|_| AuthError::Internal)?;
     require_active_member(&transaction, context)?;
     let channel = resolve_open_channel(&transaction, context, &input.channel_id)?;
@@ -6995,5 +6999,121 @@ mod tests {
             )
             .expect("member receipt written");
         assert_eq!(member_kind, KIND_TRANSFER);
+    }
+
+    #[test]
+    fn cycle50_agent_names_and_work_holder_indexes_and_wal_leave_preview() {
+        // ARCH50-001, ARCH50-002, ARCH50-003: verify covering index on
+        // channel_agent_names, partial index on work_assignments, and read-only
+        // WAL snapshot execution of stateless leave_preview.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("server.sqlite3");
+        let mut writer = Connection::open(&db_path).expect("open writer");
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+            .unwrap();
+        crate::server::migrate::run(&mut writer).expect("migrate");
+        let fixture = fixture(&mut writer);
+        let work_id = question(&mut writer, &fixture, Some(&fixture.admin_agent));
+
+        let explain = |conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare explain");
+            stmt.query_map(params, |row| row.get::<_, String>(3))
+                .expect("query explain")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect explain")
+                .join(" | ")
+        };
+
+        // 1. ARCH50-001: channel_agent_names lookups use covering index
+        //    channel_agent_names_by_agent.
+        let active_name_plan = explain(
+            &writer,
+            "SELECT name FROM channel_agent_names
+             WHERE channel_id = ?1 AND agent_id = ?2 AND retired_at IS NULL",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            active_name_plan.contains("COVERING INDEX channel_agent_names_by_agent"),
+            "active name lookup must use covering index: {active_name_plan}"
+        );
+        let recipient_name_plan = explain(
+            &writer,
+            "SELECT n.name FROM channel_agent_names n
+             WHERE n.channel_id = ?1 AND n.agent_id = ?2
+             ORDER BY n.retired_at IS NOT NULL, n.retired_at DESC LIMIT 1",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            recipient_name_plan.contains("COVERING INDEX channel_agent_names_by_agent"),
+            "recipient name subquery must use covering index: {recipient_name_plan}"
+        );
+
+        // 2. ARCH50-002: leave_scope and account_leave work_assignments queries
+        //    use partial index work_assignments_by_holder with zero temp sort.
+        let leave_work_plan = explain(
+            &writer,
+            "SELECT work_id, revision FROM work_assignments
+             WHERE channel_id = ?1 AND holder_agent_id = ?2 AND holder_agent_id IS NOT NULL
+             ORDER BY work_id",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            leave_work_plan.contains("work_assignments_by_holder"),
+            "leave_scope must use work_assignments_by_holder: {leave_work_plan}"
+        );
+        assert!(
+            !leave_work_plan.contains("TEMP B-TREE"),
+            "leave_scope must not use TEMP B-TREE: {leave_work_plan}"
+        );
+        let account_leave_update_plan = explain(
+            &writer,
+            "UPDATE work_assignments
+             SET holder_agent_id = NULL, revision = revision + 1, updated_at = '2026-01-01T00:00:00Z'
+             WHERE channel_id = ?1
+               AND holder_agent_id = ?2
+               AND holder_agent_id IS NOT NULL",
+            &[&fixture.channel_id, &fixture.admin_agent],
+        );
+        assert!(
+            account_leave_update_plan.contains("work_assignments_by_holder"),
+            "account_leave update must use work_assignments_by_holder: {account_leave_update_plan}"
+        );
+
+        // 3. ARCH50-003: leave_preview succeeds on a read-only WAL connection
+        //    even while the single writer holds an exclusive BEGIN IMMEDIATE lock.
+        let reader =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open reader");
+        let write_lock = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("hold writer lock");
+        let leave_input = PreviewInput {
+            channel_id: fixture.channel_id.clone(),
+            action: ACTION_LEAVE.to_owned(),
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            target_agent_id: None,
+            work_ids: Vec::new(),
+            duty_ids: Vec::new(),
+            include_coordinator: false,
+            handover_ref: None,
+            proposal_id: None,
+            reconcile_required: false,
+        };
+        let preview_out = leave_preview(
+            &reader,
+            &fixture.admin,
+            &leave_input,
+            FixedClock::at(T0 + 5).now(),
+        )
+        .expect(
+            "stateless leave_preview must run on read-only WAL connection while writer is locked",
+        );
+        assert_eq!(preview_out.action, ACTION_LEAVE);
+        assert_eq!(preview_out.impact.work_count, 1);
+        assert_eq!(preview_out.will_be_unassigned, Some(vec![work_id]));
+        drop(write_lock);
     }
 }

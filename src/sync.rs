@@ -319,6 +319,18 @@ pub struct PendingLogout {
     pub secret_deleted: bool,
 }
 
+/// An unanswered operation whose local SQLite uncertainty/doubt update failed
+/// transiently without an active revocation barrier. Preserves the originating
+/// `profile_id`, `revocation_epoch`, and whether `outbox.state` must transition
+/// to `'uncertain'` so S4-R3 revocation/logout barriers and receipt/discard
+/// semantics are enforced on recovery (LC50C-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUncertain {
+    pub profile_id: String,
+    pub revocation_epoch: u64,
+    pub mark_uncertain: bool,
+}
+
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
 /// and `last_sync` describe the last fetched page and are `null` until the
 /// first fetch after a restart.
@@ -379,8 +391,9 @@ pub struct SyncRuntime {
     /// Unanswered operations whose `doubt_operation`/`mark_unanswered` SQLite
     /// write failed transiently without an active revocation barrier; kept in
     /// `being_sent` so `expire_queued_excluding` cannot expire them before
-    /// `may_have_arrived = 1` is recorded (LC41C-002).
-    pub pending_uncertain: std::collections::HashSet<String>,
+    /// `may_have_arrived = 1` / `state = 'uncertain'` and S4-R3 barriers are
+    /// enforced on recovery (LC41C-002, LC50C-001).
+    pub pending_uncertain: HashMap<String, PendingUncertain>,
     /// Server-committed sends whose local `mark_accepted` failed transiently on
     /// SQLite; kept in `being_sent` and retried before expiry or discard
     /// (LC42-004 / LC42C-002 / LC42D-002 / SC42-002).
@@ -444,9 +457,11 @@ pub struct SyncRuntime {
     pub purge_held: std::collections::HashSet<String>,
     /// The earliest time an inconclusive probe may retry.
     pub purge_retry_at: HashMap<String, std::time::Instant>,
-    /// Channels with a tombstone probe in flight. It is separate from `inflight`
-    /// so a probe never blocks a catch-up sync; only queue replay waits for it.
-    pub purge_inflight: std::collections::HashSet<String>,
+    /// Channels with a tombstone probe in flight, tagged with the channel epoch
+    /// at submission so a stale-epoch completion cannot clear a newer epoch's
+    /// probe (LC50D-001). Separate from `inflight` so a probe never blocks a
+    /// catch-up sync; only queue replay waits for it.
+    pub purge_inflight: HashMap<String, u64>,
     /// Channels that must apply the retirement feed before any replay or ingest
     /// (F-047). Filled at start, reconnect and re-login after the tombstone
     /// probe, and again when a page reports a higher retention revision.
@@ -454,8 +469,10 @@ pub struct SyncRuntime {
     /// Channels whose retirement feed is applied up to the server revision.
     /// Only these may replay queued rows and ingest a page.
     pub retirement_applied: std::collections::HashSet<String>,
-    /// Channels with a retirement feed fetch in flight.
-    pub retirement_inflight: std::collections::HashSet<String>,
+    /// Channels with a retirement feed fetch in flight, tagged with the channel
+    /// epoch at submission so a stale-epoch completion cannot clear a newer
+    /// epoch's fetch (LC50D-001).
+    pub retirement_inflight: HashMap<String, u64>,
     /// The in-run feed cursor for a channel whose last page was partial. It is
     /// process-local: a restart refetches from the persisted applied revision
     /// and re-applies idempotently. The secondary message cursor continues a
@@ -491,7 +508,7 @@ impl Default for SyncRuntime {
             pending_stream_auth: HashMap::new(),
             pending_logout: HashMap::new(),
             pending_revoked_holds: HashMap::new(),
-            pending_uncertain: std::collections::HashSet::new(),
+            pending_uncertain: HashMap::new(),
             pending_accepted: HashMap::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
@@ -518,10 +535,10 @@ impl Default for SyncRuntime {
             purge_checked: std::collections::HashSet::new(),
             purge_held: std::collections::HashSet::new(),
             purge_retry_at: HashMap::new(),
-            purge_inflight: std::collections::HashSet::new(),
+            purge_inflight: HashMap::new(),
             retirement_due: std::collections::HashSet::new(),
             retirement_applied: std::collections::HashSet::new(),
-            retirement_inflight: std::collections::HashSet::new(),
+            retirement_inflight: HashMap::new(),
             retirement_cursor: HashMap::new(),
             retirement_retry_at: HashMap::new(),
             history_previews: crate::retention::HistoryPreviewStore::default(),
@@ -849,16 +866,40 @@ impl SyncRuntime {
         self.purge_due.remove(channel_id)
     }
 
+    pub fn queue_pending_uncertain(
+        &mut self,
+        operation_id: String,
+        profile_id: String,
+        revocation_epoch: u64,
+        mark_uncertain: bool,
+    ) {
+        self.pending_uncertain
+            .entry(operation_id)
+            .and_modify(|existing| {
+                if revocation_epoch < existing.revocation_epoch {
+                    existing.revocation_epoch = revocation_epoch;
+                }
+                existing.mark_uncertain |= mark_uncertain;
+            })
+            .or_insert(PendingUncertain {
+                profile_id,
+                revocation_epoch,
+                mark_uncertain,
+            });
+    }
+
     pub fn purge_inflight(&self, channel_id: &str) -> bool {
-        self.purge_inflight.contains(channel_id)
+        self.purge_inflight.contains_key(channel_id)
     }
 
-    pub fn begin_purge_probe(&mut self, channel_id: &str) {
-        self.purge_inflight.insert(channel_id.to_owned());
+    pub fn begin_purge_probe(&mut self, channel_id: &str, epoch: u64) {
+        self.purge_inflight.insert(channel_id.to_owned(), epoch);
     }
 
-    pub fn finish_purge_probe(&mut self, channel_id: &str) {
-        self.purge_inflight.remove(channel_id);
+    pub fn finish_purge_probe(&mut self, channel_id: &str, epoch: u64) {
+        if self.purge_inflight.get(channel_id).copied() == Some(epoch) {
+            self.purge_inflight.remove(channel_id);
+        }
     }
 
     /// Drop all process-local purge state for one channel. A confirmed purge
@@ -956,15 +997,18 @@ impl SyncRuntime {
     }
 
     pub fn retirement_inflight(&self, channel_id: &str) -> bool {
-        self.retirement_inflight.contains(channel_id)
+        self.retirement_inflight.contains_key(channel_id)
     }
 
-    pub fn begin_retirement_fetch(&mut self, channel_id: &str) {
-        self.retirement_inflight.insert(channel_id.to_owned());
+    pub fn begin_retirement_fetch(&mut self, channel_id: &str, epoch: u64) {
+        self.retirement_inflight
+            .insert(channel_id.to_owned(), epoch);
     }
 
-    pub fn finish_retirement_fetch(&mut self, channel_id: &str) {
-        self.retirement_inflight.remove(channel_id);
+    pub fn finish_retirement_fetch(&mut self, channel_id: &str, epoch: u64) {
+        if self.retirement_inflight.get(channel_id).copied() == Some(epoch) {
+            self.retirement_inflight.remove(channel_id);
+        }
     }
 
     /// Drop all process-local retirement state for one channel. A confirmed

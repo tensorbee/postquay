@@ -1,0 +1,117 @@
+{
+  "summary": "Completed a full read-only Round 50 audit of pass 1b-local-core-files (src/retention.rs, src/journal.rs, src/bindings.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs) and traced callers across src/service.rs, src/attachments.rs, src/sync_quarantine.rs, src/sync.rs, src/messages.rs, src/legacy/{adapter,import}.rs, src/names.rs, and src/server/sessions.rs at snapshot commit 79ddf93. Verified all prior fixed-pending-review and earlier local-core-files fixes directly against the code (LC-002, LC-007/SYNC-012/CLI-002, LC-009/SYNC-011, LC-011, CONC-01, LC42B-001, LC42B-002, LC42B-003, LC43B-001, LC44B-001, LC46B-001, LC48B-001; Cycle 49 had zero findings in this pass). Found zero new actionable defects in the assigned area.",
+  "findings": [],
+  "strengths": [
+    "Atomic SQLite transaction and savepoint discipline across journal migrations (src/journal.rs:943-956), channel stop/detach/reattach/purge state transitions (src/bindings.rs:256-300, 545-611, 825-885, 920-985), spool release (src/spool.rs:268-297), and per-thread savepoint isolation inside grouped local retention trims (src/retention.rs:1615-1657).",
+    "Strict privilege, filesystem, and IPC isolation: owner-only 0700 state/spool/cache directories and 0600 files, kernel peer UID/SID verification on Unix and Windows (src/ipc/unix.rs:568-660, src/ipc/windows.rs:640-795), O_NOFOLLOW | O_NONBLOCK with fstat identity/ownership verification in attachment copy (src/file_io.rs:367-413) and pending-work export (src/bindings.rs:768-799), and non-resetting whole-message IPC read deadlines offloaded to bounded attendant threads (src/ipc/unix.rs:41-68, src/service.rs:1750-1778).",
+    "Clean separation between journal transactions on the service thread and disk I/O on the bounded FilePool (src/file_io.rs:490-810), with bounded import copy concurrency (IMPORT_COPIES = 2) and synchronous fallback unlinking when the pool queue is full so deleted DB rows never strand files.",
+    "Single shared retention eligibility engine (src/retention.rs:355-421) using server-authoritative timestamps, derived thread state, conservative local barriers (including outbox, held_drafts, sync_quarantine, spool_files, and legacy share-in-use provenance), and exact contract/exit-code parity tables (src/contract.rs, src/domain.rs)."
+  ],
+  "coverage": [
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all production code and core tests (lines 1-2100). Verified shared eligibility engine, strict RFC3339 cutoff parsing, local_preview_inner barriers, HistoryPreviewStore bounds, local policy CRUD/audit transactions, abandon_interrupted_trims, and apply_local_rows/trim_thread savepoint batching. Verified LC42B-003 (sync_quarantine reply parent protection at src/retention.rs:791-794)."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code and core tests (lines 1-1200) plus all 21 embedded migrations (src/schema.sql, src/schema_002.sql through src/schema_021.sql). Verified SCHEMA_VERSION = 21, read-only diagnose() with query_only, pre-configure version/nonempty guards, 0600 file permissions before WAL creation, per-migration atomic transactions, and schema object/column/index/trigger validation through v21."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code and core tests (lines 1-2400). Verified LC-002 (cache files deleted only when cache_cleared is true at src/bindings.rs:568-578, 616-627), LC-007/SYNC-012/CLI-002 (roster tuple destructuring and JSON fields origin/binding_count at src/bindings.rs:1932-1968), LC-009/SYNC-011 (pending_counts, detach --remove-cache quarantine gate, discard_pending_rows, and export_pending covering sync_quarantine at src/bindings.rs:479-504, 536-540, 660-668, 730-750), LC42B-001 (adopt_remote_channel valid_name, free_agent_name, and display_name refresh at src/bindings.rs:1805-1834), LC44B-001 (pub resolve_lifecycle_channel error propagation at src/bindings.rs:321-337), LC46B-001 (export_pending O_NOFOLLOW|O_NONBLOCK, fstat regular-file and geteuid check, 0o600 set_permissions, set_len(0), sync_all/sync_dir at src/bindings.rs:768-803), and LC48B-001 (set_resolved_state SAVEPOINT atomic channel+drain_pending update at src/bindings.rs:256-300)."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1184). Verified quota reservation in BEGIN IMMEDIATE, stage_rows guards, unreferenced_staged across message_attachments/outbox/held_drafts/upload_progress/sync_quarantine (SYNC-011 verified at src/spool.rs:248-252), SAVEPOINT-wrapped release() unlinking files only after commit (SC44-002 verified at src/spool.rs:268-297), and startup sweep()."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all production code and unit tests (lines 1-1600). Verified RealFs::inspect symlink/escape checks, RealFs::copy O_NOFOLLOW|O_NONBLOCK + fstat dev/ino/size/mtime re-verification + dual-pass hash + 0600 temp + fsync + rename + dir fsync, read_chunk error classification, append_cache/finalize_cache/hash_file/quarantine, bounded FilePool with ImportPlace RAII accounting, synchronous fallback remove(), and cooperative shutdown."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1998). Verified Envelope shape, SERVER_ERRORS retryability/exit-code mapping, exit_code_for table, remote_pending read vs may_have_happened classification, and AGENT_OPERATIONS parity with src/contract.rs."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-469). Verified PROTOCOL_VERSION/PROTOCOL_MINOR, limits, COMMANDS, remote-only gating, and stdin field allowlists against src/service.rs dispatch tables."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-203). Verified protocol/timeout/size constants and cross-platform timeout classification."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1067). Verified CONC-01 (non-resetting whole-message deadline when whole=true in read_message at src/ipc/unix.rs:41-68 and Connection::recv passing self.accepted at src/ipc/unix.rs:116-118), LC-011 (fallback_dirs trying /tmp then verified private_runtime_dir at src/ipc/unix.rs:423-490), peer UID checks, self-pipe Listener waker, O_NOFOLLOW lock acquisition, and descendant PID verification."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-966). Reviewed named pipe ACLs (protected user SID DACL, PIPE_REJECT_REMOTE_CLIENTS), bidirectional peer SID checks, overlapped I/O cancellation draining, path validation, and lock handling (noting Windows is unsupported in this release)."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Traced all local-core-files caller paths: startup recovery and daemon_loop (lines 1-1900), PendingAttach/PendingHydration/PendingWait/PendingUpload (lines 3500-5299), being_sent/dispatch/channel_detach/channel_reattach/channel_start/channel_stop (lines 7300-10499), PendingImport/PendingCutover (lines 11200-11999), and history_preview/history_apply/history_policy/run_local_policy_due_at/history_retrieve (lines 13350-15100). Verified LC42B-002 (run_local_policy_due_at channel_detached check at src/service.rs:14215-14228), LC43B-001 (history_preview_command older_than_seconds bounds at src/service.rs:13457-13462), LC44B-001 (channel_detach checking resolve_lifecycle_channel and channel_pending_operation_ids against being_sent at src/service.rs:9433-9445), and CONC-01 (off-loop IPC request reading via READING attendants at src/service.rs:1750-1778)."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to verify cache/quarantine/temp path layouts, clear_channel_cache_rows, orphan_cache_files, reconcile_hydrations, reset_hydration, and portable name/manifest validation called by bindings, spool, retention, and service."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-605) to verify SYNC-011/LC-009 staged_files preservation from held_drafts (lines 120-137), regression rewind, purge quarantine, and discard."
+    },
+    {
+      "module": "src/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3200 to verify SyncRuntime::reset_channel, free_agent_name, apply_retirements, ingest_events_notifying, ingest_snapshot, rehydrate_thread, and drain_pending interactions with bindings and retention."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 to verify local/remote send/reply/resolve staging, replay payload keys (reply_to), and spool::stage_rows integration."
+    },
+    {
+      "module": "src/legacy/adapter.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1800-2599 to verify legacy share provenance, spool staging on ingest, and interactions with retention and bindings."
+    },
+    {
+      "module": "src/legacy/import.rs",
+      "depth": "partial",
+      "note": "Read lines 1-600 to verify insert_batch calling retention::abandon_interrupted_trims (LC19B-01), channel_is_importable, and spool::stage_rows in commit_chunk."
+    },
+    {
+      "module": "src/names.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-169) to verify short-name and purged-channel tombstone validation shared by bindings."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "partial",
+      "note": "Read lines 1-450 to verify parse_rfc3339_seconds strict 20-byte UTC and calendar validation used by retention::parse_utc_nanos, normalize_cutoff, and local_cutoff."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code-path audit of all 10 assigned files in pass 1b-local-core-files and all 21 local SQLite schema migrations.",
+    "Direct code verification of all prior findings in this area from review-context/findings.md (LC-002, LC-007/SYNC-012/CLI-002, LC-009/SYNC-011, LC-011, CONC-01, LC42B-001, LC42B-002, LC42B-003, LC43B-001, LC44B-001, LC46B-001, LC48B-001).",
+    "Cross-module caller and invariant tracing into src/service.rs, src/attachments.rs, src/sync_quarantine.rs, src/sync.rs, src/messages.rs, src/legacy/{adapter,import}.rs, src/names.rs, and src/server/sessions.rs."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per Round 50 instructions: no cargo build, cargo test, clippy, SQLite EXPLAIN QUERY PLAN execution, benchmarks, or live IPC/filesystem fault injection were executed.",
+    "Platform-specific runtime behavior on macOS (e.g. confstr _CS_DARWIN_USER_TEMP_DIR, localtime_r, getpeereid, EINVAL on closed sockets) and Windows (unsupported in this release) was audited by code inspection only."
+  ],
+  "release_blockers": []
+}

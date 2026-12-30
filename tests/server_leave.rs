@@ -1591,7 +1591,7 @@ fn no_server_migration_is_added() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 27, "a new server migration must update this check");
+    assert_eq!(version, 28, "a new server migration must update this check");
     let preview_action: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transition_previews'",
@@ -1614,4 +1614,123 @@ fn no_server_migration_is_added() {
         )
         .expect("tables");
     assert_eq!(tables, 0);
+}
+
+#[test]
+fn cycle50_leave_preview_route_uses_wal_reader_while_writer_locked() {
+    // ARCH50-003: POST /v1/channels/{id}/transitions/preview with action=leave
+    // must run on the pooled WAL reader, so it succeeds immediately even while
+    // the single SQLite writer thread is actively blocked on a BEGIN IMMEDIATE
+    // write lock held by another connection.
+    let world = world();
+    let locker = support::server::open_db(world.server.database());
+    locker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("acquire external write lock");
+
+    // Occupy the single SQLite writer thread with a mutating request (duty
+    // creation enters BEGIN IMMEDIATE and blocks on `locker`).
+    let addr = world.server.address;
+    let channel_id = world.channel_id.clone();
+    let admin_token = world.admin_token.clone();
+    let admin_agent = world.admin_agent.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let res = post(
+            addr,
+            &format!("/v1/channels/{channel_id}/duties"),
+            &json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "name": "writer-blocker",
+                "holder_agent_id": admin_agent,
+            }),
+            Some(&admin_token),
+        );
+        let _ = done_tx.send(res);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "mutating duty request must still be blocked on the single writer"
+    );
+
+    // While the single writer is blocked, the stateless `leave` preview must
+    // complete immediately on a pooled WAL reader.
+    let started = std::time::Instant::now();
+    let (status, preview) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions/preview", world.channel_id),
+        &json!({
+            "action": "leave",
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        done_rx.try_recv().is_err(),
+        "single writer must still be blocked while leave preview completed (elapsed={elapsed:?})"
+    );
+    locker
+        .execute_batch("ROLLBACK;")
+        .expect("release write lock");
+    blocker.join().expect("blocker thread");
+    let _ = done_rx.recv();
+
+    assert_eq!(
+        status, 200,
+        "leave preview must succeed on WAL reader while writer is blocked: {preview}"
+    );
+    assert_eq!(preview["action"].as_str(), Some("leave"));
+    let stale_preview_id = preview["preview_id"].as_str().expect("preview id");
+    // Because the blocked duty creation for `admin_agent` committed only after
+    // `leave` preview finished on the WAL reader, applying the stale token must
+    // fail closed with 409 `stale_revision`.
+    let (stale_status, stale_body) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions", world.channel_id),
+        &json!({
+            "action": "leave",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": stale_preview_id,
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(
+        stale_status, 409,
+        "pre-duty reader preview must be rejected as stale after duty commit: {stale_body}"
+    );
+    assert_eq!(
+        stale_body["error"]["code"].as_str(),
+        Some("stale_revision"),
+        "{stale_body}"
+    );
+    // A fresh leave preview via the WAL reader includes the new duty and applies cleanly.
+    let (fresh_status, fresh_preview) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions/preview", world.channel_id),
+        &json!({
+            "action": "leave",
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(fresh_status, 200, "{fresh_preview}");
+    let fresh_id = fresh_preview["preview_id"].as_str().expect("fresh id");
+    let (apply_status, applied) = post(
+        world.server.address,
+        &format!("/v1/channels/{}/transitions", world.channel_id),
+        &json!({
+            "action": "leave",
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "preview_id": fresh_id,
+            "session_id": world.admin_session,
+        }),
+        Some(&world.admin_token),
+    );
+    assert_eq!(
+        apply_status, 200,
+        "apply after fresh reader preview: {applied}"
+    );
 }

@@ -105,7 +105,23 @@ fn stop(home: &Path, mut guard: ServiceGuard) {
     }
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
     let path = scratch::dir(format!(
         "pq-exit-s07-{name}-{}-{}",
@@ -113,7 +129,7 @@ fn home(name: &str) -> PathBuf {
         &id[..8]
     ));
     private_dir(&path);
-    path
+    TempHome(path)
 }
 
 fn private_dir(path: &Path) {

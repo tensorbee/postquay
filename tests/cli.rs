@@ -1246,8 +1246,8 @@ fn help_lists_the_read_only_legacy_inventory_surface() {
 
 #[test]
 fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
-    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
     let share = dir.join("share");
     std::fs::create_dir_all(&share).expect("share");
 
@@ -1304,7 +1304,7 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
         ),
         (&["legacy"][..], "missing_command"),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1313,10 +1313,7 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
         );
     }
 
-    let output = postquay_in(
-        &dir,
-        &["legacy", "inventory", "--share", "absent", "--json"],
-    );
+    let output = postquay_in(dir, &["legacy", "inventory", "--share", "absent", "--json"]);
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1326,8 +1323,8 @@ fn legacy_inventory_requires_json_and_refuses_bad_argument_shapes() {
 
 #[test]
 fn legacy_attach_detach_status_require_json_and_their_fields() {
-    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
 
     for (values, code) in [
         (
@@ -1393,7 +1390,7 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
             "unsupported_command",
         ),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1403,7 +1400,7 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
     }
 
     // A valid status without a running service is the documented exit 4.
-    let output = postquay_in(&dir, &["legacy", "status", "--json"]);
+    let output = postquay_in(dir, &["legacy", "status", "--json"]);
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(
         envelope(&output)["error"]["code"].as_str(),
@@ -1413,8 +1410,8 @@ fn legacy_attach_detach_status_require_json_and_their_fields() {
 
 #[test]
 fn legacy_import_requires_json_and_its_fields() {
-    let dir = scratch::dir(format!("pq-cli-legacy-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let dir = temp.path();
 
     for (values, code) in [
         (
@@ -1514,7 +1511,7 @@ fn legacy_import_requires_json_and_its_fields() {
             "unsupported_command",
         ),
     ] {
-        let output = postquay_in(&dir, values);
+        let output = postquay_in(dir, values);
         assert_eq!(output.status.code(), Some(2), "{values:?}");
         assert_eq!(
             envelope(&output)["error"]["code"].as_str(),
@@ -1526,7 +1523,7 @@ fn legacy_import_requires_json_and_its_fields() {
     // A valid import without a running service is the documented exit 4; the
     // daemon performs the preflight and the role-map check.
     let output = postquay_in(
-        &dir,
+        dir,
         &[
             "legacy",
             "import",

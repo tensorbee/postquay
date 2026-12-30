@@ -222,25 +222,32 @@ pub fn account_leave(
     // Every work item held by one of the account's agents is checked before
     // anything moves. An abandoned effect is promoted first; an unresolved
     // uncertain or in-flight effect refuses the whole departure (S7-R5).
-    let work_ids: Vec<String> = {
+    // Query per active agent_id so SQLite probes `work_assignments_by_holder`
+    // directly without scanning all historical channel work items (ARCH50-002).
+    let mut work_ids: Vec<String> = Vec::new();
+    {
         let mut statement = transaction
             .prepare(
                 "SELECT work_id FROM work_assignments
                  WHERE channel_id = ?1
-                   AND holder_agent_id IN (
-                       SELECT agent_id FROM channel_memberships
-                       WHERE channel_id = ?1 AND account_id = ?2 AND state = 'active')
+                   AND holder_agent_id = ?2
+                   AND holder_agent_id IS NOT NULL
                  ORDER BY work_id",
             )
             .map_err(|_| AuthError::Internal)?;
-        let rows = statement
-            .query_map(params![&channel.channel_id, &context.account_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|_| AuthError::Internal)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| AuthError::Internal)?
-    };
+        for agent_id in &agent_ids {
+            let rows = statement
+                .query_map(params![&channel.channel_id, agent_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|_| AuthError::Internal)?;
+            for row in rows {
+                work_ids.push(row.map_err(|_| AuthError::Internal)?);
+            }
+        }
+    }
+    work_ids.sort();
+    work_ids.dedup();
     for work_id in &work_ids {
         claims::promote_abandoned_effects_for_work(
             &transaction,
@@ -272,17 +279,22 @@ pub fn account_leave(
     // Return held work and duties to unassigned with revision + 1 while the
     // memberships are still active, so a human departure never leaves work on a
     // retired agent.
-    transaction
-        .execute(
-            "UPDATE work_assignments
-             SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
-             WHERE channel_id = ?2
-               AND holder_agent_id IN (
-                   SELECT agent_id FROM channel_memberships
-                   WHERE channel_id = ?2 AND account_id = ?3 AND state = 'active')",
-            params![&now_text, &channel.channel_id, &context.account_id],
-        )
-        .map_err(|_| AuthError::Internal)?;
+    {
+        let mut statement = transaction
+            .prepare(
+                "UPDATE work_assignments
+                 SET holder_agent_id = NULL, revision = revision + 1, updated_at = ?1
+                 WHERE channel_id = ?2
+                   AND holder_agent_id = ?3
+                   AND holder_agent_id IS NOT NULL",
+            )
+            .map_err(|_| AuthError::Internal)?;
+        for agent_id in &agent_ids {
+            statement
+                .execute(params![&now_text, &channel.channel_id, agent_id])
+                .map_err(|_| AuthError::Internal)?;
+        }
+    }
     transaction
         .execute(
             "UPDATE named_duties

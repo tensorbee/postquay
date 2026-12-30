@@ -422,16 +422,53 @@ verify_archive() {
   fi
 }
 
+# Return 0 and set current_release_version when $1 names a single managed
+# release directory under $INSTALL_ROOT/releases (no .. or extra slashes).
+parse_managed_current_target() {
+  current_release_version=
+  case $1 in
+    "$INSTALL_ROOT"/releases/*)
+      current_release_version=${1#"$INSTALL_ROOT"/releases/} ;;
+    releases/*)
+      current_release_version=${1#releases/} ;;
+    *)
+      return 1 ;;
+  esac
+  case $current_release_version in
+    ''|.|..|*/*)
+      current_release_version=
+      return 1 ;;
+  esac
+  return 0
+}
+
+# Return 0 when $1 names a managed bin symlink target under $INSTALL_ROOT
+# (no .. or extra path segments).
+is_managed_bin_target() {
+  case $1 in
+    "$INSTALL_ROOT/current/$PROGRAM")
+      return 0 ;;
+    "$INSTALL_ROOT"/releases/*/"$PROGRAM")
+      bin_release=${1#"$INSTALL_ROOT"/releases/}
+      bin_release=${bin_release%/"$PROGRAM"}
+      case $bin_release in
+        ''|.|..|*/*) return 1 ;;
+        *) return 0 ;;
+      esac ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 # Refuse before anything is written, not after half of the work.
 check_bin_link() {
   bin_link=$BIN_DIR/$PROGRAM
   if [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
-        *) fail install_conflict 6 "an unmanaged file already exists at the bin path" ;;
-      esac
+      if ! is_managed_bin_target "$target"; then
+        fail install_conflict 6 "an unmanaged file already exists at the bin path"
+      fi
     else
       fail install_conflict 6 "an unmanaged file already exists at the bin path"
     fi
@@ -804,10 +841,9 @@ swap_current() {
   if [ -e "$current" ] || [ -L "$current" ]; then
     if [ -L "$current" ]; then
       old_target=$(readlink "$current" 2>/dev/null || true)
-      case $old_target in
-        "$INSTALL_ROOT"/releases/*|releases/*) ;;
-        *) fail install_conflict 6 "the current link is not managed by Postquay" ;;
-      esac
+      if ! parse_managed_current_target "$old_target"; then
+        fail install_conflict 6 "the current link is not managed by Postquay"
+      fi
     else
       fail install_conflict 6 "the current path is not a managed link"
     fi
@@ -1031,12 +1067,17 @@ state_in_use() {
   return 1
 }
 
-# Validate every owned file, the current link, and the bin link before stopping
-# the service, removing login units, or unlinking anything (C49-OPS-002).
+# Validate every owned file, the current link, and the bin link before executing
+# the installed binary, stopping the service, removing login units, or unlinking
+# anything (C49-OPS-002, C50-OPS-001). Populates owned_paths (`|rel|...|`) and
+# current_release_version (when current is a managed symlink).
 check_fallback_uninstall() {
   record=$INSTALL_ROOT/install.json
+  owned_paths="|"
+  current_release_version=
   [ -f "$record" ] || return 0
   entries=$(grep -o '{"path":"[^"]*","sha256":"[^"]*"}' "$record" 2>/dev/null || true)
+  [ -n "$entries" ] || fail uninstall_conflict 6 "the install record has no owned files"
   old_ifs=$IFS
   IFS='
 '
@@ -1063,15 +1104,15 @@ check_fallback_uninstall() {
     elif [ -e "$file" ]; then
       fail uninstall_conflict 6 "an owned path is not a regular file"
     fi
+    owned_paths="${owned_paths}${rel}|"
   done
   IFS=$old_ifs
   current=$INSTALL_ROOT/current
   if [ -L "$current" ]; then
     target=$(readlink "$current" 2>/dev/null || true)
-    case $target in
-      "$INSTALL_ROOT"/releases/*|releases/*) ;;
-      *) fail uninstall_conflict 6 "the current link is not managed by Postquay" ;;
-    esac
+    if ! parse_managed_current_target "$target"; then
+      fail uninstall_conflict 6 "the current link is not managed by Postquay"
+    fi
   elif [ -e "$current" ]; then
     fail uninstall_conflict 6 "the current path is not a managed link"
   fi
@@ -1080,10 +1121,9 @@ check_fallback_uninstall() {
     bin_link=$bin_dir/$PROGRAM
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") ;;
-        *) fail uninstall_conflict 6 "the bin link is not managed by Postquay" ;;
-      esac
+      if ! is_managed_bin_target "$target"; then
+        fail uninstall_conflict 6 "the bin link is not managed by Postquay"
+      fi
     elif [ -e "$bin_link" ]; then
       fail uninstall_conflict 6 "an unmanaged file exists at the bin path"
     fi
@@ -1111,10 +1151,11 @@ fallback_uninstall() {
   current=$INSTALL_ROOT/current
   if [ -L "$current" ]; then
     target=$(readlink "$current" 2>/dev/null || true)
-    case $target in
-      "$INSTALL_ROOT"/releases/*|releases/*) rm -f "$current" ;;
-      *) fail uninstall_conflict 6 "the current link is not managed by Postquay" ;;
-    esac
+    if parse_managed_current_target "$target"; then
+      rm -f "$current"
+    else
+      fail uninstall_conflict 6 "the current link is not managed by Postquay"
+    fi
   elif [ -e "$current" ]; then
     fail uninstall_conflict 6 "the current path is not a managed link"
   fi
@@ -1123,10 +1164,11 @@ fallback_uninstall() {
     bin_link=$bin_dir/$PROGRAM
     if [ -L "$bin_link" ]; then
       target=$(readlink "$bin_link" 2>/dev/null || true)
-      case $target in
-        "$INSTALL_ROOT/current/$PROGRAM"|"$INSTALL_ROOT"/releases/*/"$PROGRAM") rm -f "$bin_link" ;;
-        *) fail uninstall_conflict 6 "the bin link is not managed by Postquay" ;;
-      esac
+      if is_managed_bin_target "$target"; then
+        rm -f "$bin_link"
+      else
+        fail uninstall_conflict 6 "the bin link is not managed by Postquay"
+      fi
     elif [ -e "$bin_link" ]; then
       fail uninstall_conflict 6 "an unmanaged file exists at the bin path"
     fi
@@ -1185,14 +1227,26 @@ stop_owned_service() {
   state=$(state_dir)
   [ -n "$state" ] || return 0
   stop_bin=
-  if [ -f "$INSTALL_ROOT/current/$PROGRAM" ] && [ -x "$INSTALL_ROOT/current/$PROGRAM" ]; then
-    stop_bin=$INSTALL_ROOT/current/$PROGRAM
-  else
-    for candidate in "$INSTALL_ROOT"/releases/*/$PROGRAM; do
-      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-        stop_bin=$candidate
-        break
-      fi
+  if [ -n "${current_release_version:-}" ]; then
+    rel_bin="releases/$current_release_version/$PROGRAM"
+    cand="$INSTALL_ROOT/$rel_bin"
+    case ${owned_paths:-} in
+      *"|$rel_bin|"*)
+        if [ ! -L "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+          stop_bin=$cand
+        fi ;;
+    esac
+  fi
+  if [ -z "$stop_bin" ]; then
+    for candidate in "$INSTALL_ROOT"/releases/*/"$PROGRAM"; do
+      rel_bin=${candidate#"$INSTALL_ROOT"/}
+      case ${owned_paths:-} in
+        *"|$rel_bin|"*)
+          if [ ! -L "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            stop_bin=$candidate
+            break
+          fi ;;
+      esac
     done
   fi
   if [ -z "$stop_bin" ]; then
@@ -1283,8 +1337,27 @@ do_uninstall() {
   if [ -n "$recorded_bin" ]; then
     BIN_DIR=$recorded_bin
   fi
-  candidate=$INSTALL_ROOT/current/$PROGRAM
-  if [ -x "$candidate" ] && [ -f "$candidate" ]; then
+  # Validate owned files, current link, and bin link before executing any
+  # binary or modifying state (C49-OPS-002, C50-OPS-001).
+  check_fallback_uninstall
+  candidate=
+  if [ -n "$current_release_version" ]; then
+    rel_bin="releases/$current_release_version/$PROGRAM"
+    cand="$INSTALL_ROOT/$rel_bin"
+    if [ -L "$cand" ] || [ -e "$cand" ]; then
+      if [ -L "$cand" ] || [ ! -f "$cand" ]; then
+        fail uninstall_conflict 6 "the current executable is not a regular file"
+      fi
+      case $owned_paths in
+        *"|$rel_bin|"*) ;;
+        *) fail uninstall_conflict 6 "the current executable is not recorded in the install record" ;;
+      esac
+      if [ -x "$cand" ]; then
+        candidate=$cand
+      fi
+    fi
+  fi
+  if [ -n "$candidate" ]; then
     set -- uninstall
     if [ "$YES" -eq 1 ]; then set -- "$@" --yes; fi
     if [ "$PURGE_DATA" -eq 1 ]; then set -- "$@" --purge-data; fi
@@ -1306,7 +1379,6 @@ do_uninstall() {
     exit 0
   fi
   require_purge_consent
-  check_fallback_uninstall
   stop_owned_service
   remove_owned_login_unit
   fallback_uninstall

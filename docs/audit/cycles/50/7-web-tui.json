@@ -1,0 +1,104 @@
+{
+  "summary": "Round 50 specialist audit (7-web-tui) against read-only snapshot commit 79ddf93 found zero new defects in the web application, browser API/session/passkey/password/attachment backend, Ratatui terminal interface, and user/operator guides. All Cycle 49 fixes in scope (ARCH49-003 atomic web session/challenge transactions, TESTA49-001 web mock/query-param fidelity, ARCH49-002 guide schema-version parity) and all earlier fixed-pending-review findings in this area (WT-01 through WT-13, WT38-03, and WT39-01 through WT48-001) were directly verified in the snapshot code with no regressions.",
+  "findings": [],
+  "strengths": [
+    "Strict browser security posture in src/server/web/: HttpOnly, SameSite=Lax, Path=/ cookies with Secure on HTTPS origins, strict Origin/Referer validation on all unsafe methods (including Sec-Fetch-Site/Origin enforcement on SSE and JSON routes), CSP with script-src 'self' and frame-ancestors 'none', Referrer-Policy: no-referrer, Permissions-Policy lockdown, constant-time Argon2id password verification with dummy-hash equalization, WebAuthn RP ID / origin / challenge single-use enforcement, and single-transaction atomic challenge/session replacement (ARCH49-003).",
+    "Browser attachment downloads (src/server/routes/uploads.rs) enforce membership/visibility checks, emit X-Content-Type-Options: nosniff, sanitize Content-Disposition filenames (including bidi stripping), and re-verify account/membership/retirement state mid-stream across chunks.",
+    "Frontend (web/src/) uses zero dangerouslySetInnerHTML/innerHTML, strips bidi control characters across all untrusted metadata/filename/dialog surfaces (WT47-001), enforces recent-sign-in confirmation before destructive/security mutations, resets modal error state cleanly across dialogs, keeps WCAG-oriented semantic landmarks, focus management, keyboard navigation, and accessible dialogs (omitting aria-describedby when no description exists).",
+    "Message reading in web/src/pages/channels.tsx and web/src/lib/threads.ts prevents race conditions and retention-trim tearing via a serialized promise queue (inTurn), retention_revision consistency checks across multi-page reads, bounded concurrent thread-root fetches (THREADS_AT_ONCE = 4), coalesced SSE catch-up hints, and exact exclusive-cursor pagination math.",
+    "Terminal interface (src/tui.rs, src/ui.rs) maintains disciplined state pinning by immutable channel_id across async snapshots, follow-up reads, policy forms, and trim-approval modals (WT38-03, WT40-001..003, WT42-001, WT43-001, WT44-001, WT44-002), routes all mutations and updates through single-gate guards (WT-01), preserves explicit profile/--local scoping (WT-03), and handles arbitrary terminal dimensions without panics or broken scrolling (WT-08, WT-09).",
+    "Frontend test suite (web/src/pages/pages.test.tsx) now rejects malformed NaN/undefined query parameters in the shared fetch stub and mirrors real server payload shapes for channels, messages, and disabled-account refusals (TESTA49-001)."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/web/mod.rs",
+      "depth": "full",
+      "note": "Read lines 1-485. Verified static asset serving from embedded web/dist, strict CSP/HSTS/X-Content-Type-Options/X-Frame-Options/Referrer-Policy/Permissions-Policy headers, Cache-Control: no-store on API and HTML responses, SPA fallback routing, and Origin/Referer/Sec-Fetch-Site middleware."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "full",
+      "note": "Read lines 1-2266. Verified ARCH49-003: new_challenge (lines 382-395 via new_challenge_in + PRUNE_EXCESS_CHALLENGES_SQL LIMIT 100 at lines 157-159, 353-378) and start_registration (lines 466-506) execute inside single BEGIN IMMEDIATE transactions; replace_in (lines 308-331) atomically sets replaced_by and revoked_at in one UPDATE; unit test cycle49_challenges_and_session_replacement_commit_atomically_in_one_tx (lines 2123-2265) asserts 1-commit atomicity via SQLite commit_hook. Also verified session TTL, idle/absolute expiry, recent sign-in window, and cookie flags."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Read lines 1-1731. Verified ARCH49-003 in begin_session (lines 195-210: atomic create + replace_in in one BEGIN IMMEDIATE tx); WT-02 in state() (lines 253, 281-282: reads runtime.public_origin().await fallback to DB people::public_origin); WT-05 in messages() (lines 1280-1305: optional ?thread_id= filter); WT-06 in live() (lines 1525-1531 per-account SSE stream cap via state.stream().open, lines 1585-1600 hidden-channel caching, lines 1615-1630 still_visible using pooled runtime.read); WT39-01/WT48-001 approval/key/device/password/passkey flows and 403/401/410 semantics."
+    },
+    {
+      "module": "src/server/web/passwords.rs",
+      "depth": "full",
+      "note": "Read lines 1-652. Verified Argon2id hashing parameters, minimum 12-char password policy, constant-time verification with dummy-hash equalization for unknown accounts, lockout/rate limiting, and password rotation/reset handling."
+    },
+    {
+      "module": "src/server/web/passkeys.rs",
+      "depth": "full",
+      "note": "Read lines 1-393. Verified WebAuthn registration and authentication challenge verification, RP ID/origin validation against public_origin, sign-count handling, and credential revocation."
+    },
+    {
+      "module": "src/server/routes/uploads.rs",
+      "depth": "partial",
+      "note": "Read lines 1-900 (complete upload chunk/complete/cancel and full browser attachment download path). Verified WT-12 in download_attachment (lines 647-652) and disposition() (lines 663-690): emits X-Content-Type-Options: nosniff and sanitized Content-Disposition: attachment; filename=\"...\" stripping control/bidi chars; verified streaming DownloadState::recheck mid-transfer revocation/retirement enforcement."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read lines 1-300. Verified message_json attachment schema (file_id matches attachment.index used by download_attachment and web/src/pages/channels.tsx:552), retired message marker format, and events_page thread_id visibility/floor/retirement enforcement."
+    },
+    {
+      "module": "src/server/mod.rs & src/server/http.rs & src/server/approvals.rs",
+      "depth": "partial",
+      "note": "Read src/server/mod.rs lines 1-800, src/server/http.rs lines 1-350, src/server/approvals.rs lines 1-400. Verified WT-02 AuthRuntime::public_origin() DB fallback (mod.rs:103-108), route mounting and TimeoutLayer scoping (header-time timeout only, does not kill post-header attachment body streams), and browser approval summary/confirmation semantics."
+    },
+    {
+      "module": "web/src/pages/ (channels, people, computers, settings, welcome, approve)",
+      "depth": "full",
+      "note": "Read all six page components in full. Verified WT-05 (channels.tsx:103-178 bounded thread-root fetch and incremental follow), WT-10 (welcome.tsx:24-30, 99-108 invite_not_found step -1 recovery preserving answers; people.tsx:54-57 and computers.tsx:73,114,146,194,222,241,258 clearing dialog error state), WT-11 (channels.tsx:218-237, 297-299 always rendering an h1), WT47-001 (stripBidi across people, devices, org, usernames, hostnames, filenames), WT48-001 (disabled-account/key handling), and zero unsafe HTML sinks."
+    },
+    {
+      "module": "web/src/lib/ (api, session, router, live, threads, approvals, utils, passkeys, clipboard)",
+      "depth": "full",
+      "note": "Read all nine library modules in full. Verified WT-05 (threads.ts:49-54 threadsWithoutStart, inBatches, coalesced, mergeMessages), WT-11 (live.ts:10 starts at 'Connecting' and switches to 'Live' only in onopen), WT47-001 (utils.ts stripBidi and fileName), CSRF/header/error handling in api.ts, and session/passkey/approval formatting."
+    },
+    {
+      "module": "web/src/components/ & web/src/components/ui/",
+      "depth": "full",
+      "note": "Read layout, link, copy, confirm, password, recent-sign-in, logo, button, dialog, field, menu, main.tsx, app.css, web/package.json, web/index.html, web/vite.config.ts, and web/dist/index.html. Verified WT-11 (dialog.tsx:54 omits aria-describedby when description is absent), keyboard accessibility, focus management, confirm-dialog state hygiene, and build/asset configuration."
+    },
+    {
+      "module": "web/src/ tests (pages.test.tsx & 5 lib test files)",
+      "depth": "full",
+      "note": "Read pages.test.tsx (lines 1-1542) and session, threads, utils, clipboard, approvals unit tests in full. Verified TESTA49-001: shared fetch stub rejects NaN/undefined query params (pages.test.tsx:72-74), c-bidi channel/message/key mocks match real server JSON shapes including head_seq: 1 and account_disabled 403 refusal (lines 1397-1458), and assertions check GET /channels/c-bidi/messages?after_seq=0 with no NaN/undefined (lines 1511-1512)."
+    },
+    {
+      "module": "src/tui.rs",
+      "depth": "partial",
+      "note": "Read all production code (lines 1-8000) plus recent Cycle 43-44 regression tests (lines 12800-13178); skipped earlier unit-test body (lines 8001-12799). Verified WT-01 (is_mutation lines 687-711 includes HistoryApply; block_for lines 3366-3374 gates mutations and updates), WT-03 (channel_action lines 3594-3606, open_bind_form 3622-3637, FormState::action 483-508, execute 7140-7150 preserve profile/--local), WT-04 (open_view Departure lines 5055-5064, view_list_len 5363-5366, selected_successor 5425-5430), WT-07 (handle_key lines 6895-6906 intercepts keys while show_roster is true), WT-13 (handle_key lines 6915-6918 Enter focuses Detail), WT38-03 (pinned lifecycle_target/history_target across apply_action 4181-4191, schedule_history_policy_read 4567-4582, R handlers 5177-5215), and WT40-001..003/WT42-001/WT43-001/WT44-001/WT44-002 channel_id pinning, loading-flag clearing, pending_action cleanup, and TrimApproval pinning."
+    },
+    {
+      "module": "src/ui.rs",
+      "depth": "full",
+      "note": "Read lines 1-3447. Verified WT-04 (view_departure lines 1405-1435 renders row 0 as 'No successor' and targets[index] at index + 1), WT-08 (live_sidebar lines 2580-2660 computes visible = area.height.saturating_sub(2).max(1) and keeps both rows of selected channel visible), WT-09 (draw_coord_form -> draw_popup -> draw_scrolled_popup lines 342-370 sizes height dynamically from Paragraph::line_count), WT-13 (view_keys lines 519-520 states 'F removes the previewed text from this computer · T trims the server'), and verified view_history live_rows display (line 1805) against src/server/retention.rs::verify_trim (line 3120)."
+    },
+    {
+      "module": "docs/guide/operator-reference.html & docs/guide/index.html & docs/hld/17-keys-and-web-app.md",
+      "depth": "partial",
+      "note": "Read docs/hld/17-keys-and-web-app.md (full, 121 lines), docs/guide/operator-reference.html (full, lines 1-965), and docs/guide/index.html prose/tables/head/TUI/team/status sections (skipping embedded base64 webp/svg blobs). Verified ARCH49-002 guide parity at operator-reference.html:957 ('server schema 27 and local journal 21') and checked keybindings, web setup/sign-in descriptions, and approval/key workflows against implementation."
+    },
+    {
+      "module": "tests/web.rs & tests/guide.rs",
+      "depth": "partial",
+      "note": "Read lines 1-400 of tests/web.rs and lines 1-400 of tests/guide.rs to verify integration coverage of web API routes, CSRF/origin rules, cookies, headers, and guide consistency assertions."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection of all assigned Rust backend web routes, session/password/passkey/attachment handlers, React/TypeScript frontend pages/libs/components/tests, Ratatui TUI state machine/renderer, and HTML/HLD guides inside read-only snapshot /tmp/pq-audit/neon (commit 79ddf93).",
+    "End-to-end verification of all fixed-pending-review finding IDs in area (ARCH49-003, TESTA49-001, ARCH49-002 guide parity, WT-01 through WT-13, WT38-03, WT39-01, WT40-001..003, WT42-001, WT43-001, WT44-001, WT44-002, WT47-001, WT48-001) directly against source code."
+  ],
+  "limitations": [
+    "Strictly read-only audit environment: no builds, no cargo test, no Vitest/npm test, no live browser/Playwright/axe-core accessibility run, no interactive PTY TUI run, and no network calls were executed; automated test execution results rely on review-context/evidence.md for commit 79ddf93.",
+    "Earlier unit-test section of src/tui.rs (lines 8001-12799), tails of tests/web.rs and tests/guide.rs beyond line 400, and inline base64 WebP/SVG asset payloads in docs/guide/index.html were not read line-by-line.",
+    "Per review-context/evidence.md, live macOS/Windows runs, real WebAuthn hardware authenticators, and live third-party coding-agent hosts remain untested outside Linux automated checks."
+  ],
+  "release_blockers": []
+}

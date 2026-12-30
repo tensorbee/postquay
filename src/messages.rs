@@ -2034,6 +2034,64 @@ pub fn doubt_queued(connection: &Connection) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// Record an unanswered publish by `operation_id` alone (for recovery from
+/// `pending_uncertain`, LC50C-001): transitions `queued` or
+/// `failed/queue_expired` outbox rows to `state = 'uncertain'`,
+/// `result = 'uncertain_outcome'`, `uncertain_since = COALESCE(..., now)`,
+/// `may_have_arrived = 1`, and marks `may_have_arrived = 1` on `outbox`,
+/// `held_drafts`, or `sync_quarantine`. Never overwrites an `accepted` row.
+pub fn mark_unanswered_by_operation(
+    connection: &Connection,
+    operation_id: &str,
+) -> Result<(), ErrorBody> {
+    let updated = connection
+        .execute(
+            "UPDATE outbox
+             SET may_have_arrived = 1,
+                 uncertain_since = CASE
+                     WHEN state = 'queued'
+                       OR (state = 'failed' AND result = 'queue_expired')
+                       OR (state = 'uncertain' AND uncertain_since IS NULL)
+                     THEN COALESCE(uncertain_since, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                     ELSE uncertain_since END,
+                 result = CASE
+                     WHEN state = 'queued'
+                       OR (state = 'failed' AND result = 'queue_expired')
+                     THEN 'uncertain_outcome'
+                     ELSE result END,
+                 state = CASE
+                     WHEN state = 'queued'
+                       OR (state = 'failed' AND result = 'queue_expired')
+                     THEN 'uncertain'
+                     ELSE state END,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE operation_id = ?1",
+            [operation_id],
+        )
+        .map_err(|_| journal_error())?;
+    if updated == 0 {
+        let held_updated = connection
+            .execute(
+                "UPDATE held_drafts
+                 SET may_have_arrived = 1
+                 WHERE operation_id = ?1",
+                [operation_id],
+            )
+            .map_err(|_| journal_error())?;
+        if held_updated == 0 {
+            connection
+                .execute(
+                    "UPDATE sync_quarantine
+                     SET may_have_arrived = 1
+                     WHERE operation_id = ?1",
+                    [operation_id],
+                )
+                .map_err(|_| journal_error())?;
+        }
+    }
+    Ok(())
+}
+
 /// The same for one whose queue pass gave no answer. Its time may have run out
 /// meanwhile, but only its receipt tells whether it arrived before that.
 pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<(), ErrorBody> {
@@ -2218,6 +2276,25 @@ fn hold_answer(
         move_to_held(transaction, entry, reason)?;
         held.insert(entry.message_id.clone());
     }
+    Ok(())
+}
+
+/// Demote a server-refused `remote_self` agent to `remote_peer` and, if no
+/// other local `remote_self` agent remains in the channel, stop the channel and
+/// mark it `membership_revoked`. Mirrors the atomic membership update performed
+/// by `hold_draft` for consented sends (SC50-002 / LC50D-002).
+pub fn record_membership_revoked(
+    connection: &mut Connection,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(), ErrorBody> {
+    let transaction = connection.transaction().map_err(|_| journal_error())?;
+    let has_other = has_another_agent(&transaction, channel_id, agent_id)?;
+    give_up_agent(&transaction, channel_id, agent_id)?;
+    if !has_other {
+        mark_membership_revoked(&transaction, channel_id)?;
+    }
+    transaction.commit().map_err(|_| journal_error())?;
     Ok(())
 }
 

@@ -158,7 +158,23 @@ fn private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
-fn home(name: &str) -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home(name: &str) -> TempHome {
     let id = Uuid::new_v4().to_string();
     let path = scratch::dir(format!(
         "pq-exit-s09-{name}-{}-{}",
@@ -166,7 +182,7 @@ fn home(name: &str) -> PathBuf {
         &id[..8]
     ));
     private_dir(&path);
-    path
+    TempHome(path)
 }
 
 fn open(home: &Path) -> rusqlite::Connection {
@@ -1676,7 +1692,7 @@ mod acceptance {
                 );
             }
         }
-        for directory in [&project, &requester_dir, &requester_home, &launcher_dir] {
+        for directory in [&project, &requester_dir, &requester_home.0, &launcher_dir] {
             for name in ["PWNED", "PWNED2"] {
                 assert!(
                     !directory.join(name).exists(),

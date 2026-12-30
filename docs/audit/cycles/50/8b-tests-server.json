@@ -1,0 +1,78 @@
+{
+  "summary": "Completed a full read-only Round 50 audit (8b-tests-server) across all 39 files in tests/server*.rs (14 files), tests/exit_*.rs (5 files), tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, tests/support/ (9 files), and web/src/**/*.test.* (6 files), plus scripts/verify.py and review-context artifacts at commit 79ddf93. All prior fixed-pending-review findings in this area (TESTA49-001, TESTA38-001, TESTA36-02, TESTA36-03/TESTB37-003, TEST-01) and earlier independently verified fixes were confirmed directly in code. One new P4 resource-cleanup defect (TESTA50-001) was confirmed: five single-test server/exit integration suites (tests/purge_job.rs, tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, and tests/exit_s10.rs) rely on thread_local scratch::dir without an RAII TempHome/Node Drop guard, causing them to unconditionally leak 8 POSTQUAY_HOME scratch directories into TMPDIR on every passing main-thread run (the server/exit counterpart to Cycle 49 TESTB49-001). No P0/P1/P2/P3 defects or release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTA50-001",
+      "title": "Five single-test server/exit integration suites unconditionally leak POSTQUAY_HOME scratch directories in TMPDIR on every passing run",
+      "category": "testing/resource-cleanup",
+      "location": "tests/purge_job.rs:99-109,313,498-500; tests/exit_s07.rs:108-117,460,531,1069-1072; tests/exit_s08.rs:118-127,727,856,1210-1217; tests/exit_s09.rs:161-170,739,774,1869-1872; tests/exit_s10.rs:173-199,418,424,571",
+      "evidence": "tests/support/scratch.rs:18-29 registers temporary paths in thread_local! static MADE and relies on thread-local Drop when worker threads exit. Under libtest, single-test binaries and --exact re-exec children run on the main thread, where Rust does not run thread_local! destructors on process exit (the same mechanism confirmed in Cycle 49 TESTB49-001 and Cycle 46 TESTB46-001). Five suites in this area still allocate POSTQUAY_HOME via scratch::dir without an RAII Drop guard or manual removal: (1) tests/purge_job.rs:99-109,313,498-500 (single #[test] re-exec'd with --exact; leaks pq-purge-job-acceptance-*), (2) tests/exit_s07.rs:108-117,460,531,1069-1072 (single #[test] re-exec'd with --exact; leaks pq-exit-s07-desk-* and pq-exit-s07-laptop-*), (3) tests/exit_s08.rs:118-127,727,856,1210-1217 (single #[test] re-exec'd with --exact; leaks pq-exit-s08-desk-* and pq-exit-s08-laptop-*), (4) tests/exit_s09.rs:161-170,739,774,1869-1872 (single #[test] re-exec'd with --exact; leaks pq-exit-s09-requester-* and pq-exit-s09-handler-*), and (5) tests/exit_s10.rs:173-199,418,424,571 (single #[test]; Node::new() allocates node.home via agent::home() -> scratch::dir(\"pq-agent-...\") with no impl Drop for Node, and line 571 removes only &root, unconditionally leaking node.home on pass and also leaking &root on panic). By contrast, tests/exit_s11.rs:36-65, tests/lifecycle_admin.rs:97-123, and tests/operational_drills.rs:731 already use RAII TempHome or tempfile::TempDir guards. (Note: tests/sync.rs:19-29,285 removes pq-sync-* on pass via fs::remove_dir_all(&home) but would also leak on panic under --exact/--test-threads=1.)",
+      "reproduction": "Run any of `cargo test --locked --test exit_s10`, `cargo test --locked --test purge_job`, `cargo test --locked --test exit_s07`, `cargo test --locked --test exit_s08`, or `cargo test --locked --test exit_s09` with a dedicated `TMPDIR` (on Linux with disposable Secret Service available for the latter four), then inspect `$TMPDIR` after the tests pass. Eight `pq-*` directories (`pq-purge-job-acceptance-*`, `pq-exit-s07-desk-*`, `pq-exit-s07-laptop-*`, `pq-exit-s08-desk-*`, `pq-exit-s08-laptop-*`, `pq-exit-s09-requester-*`, `pq-exit-s09-handler-*`, and `pq-agent-*` from `exit_s10`) remain on disk.",
+      "root_cause": "tests/support/scratch.rs assumes every integration test executes on a non-main libtest worker thread whose thread-local destructors run on thread exit. When a binary contains a single test or re-execs itself with --exact, libtest runs the test on the main thread, bypassing Made::drop entirely unless the test owns an explicit RAII Drop guard (TempHome / tempfile::TempDir / impl Drop for Node).",
+      "impact": "Every passing full test run leaves 8 leftover POSTQUAY_HOME scratch directories (containing SQLite journals, WAL files, sockets, and daemon logs) in TMPDIR, gradually accumulating disk clutter on developer laptops and persistent CI runners.",
+      "recommendation": "Wrap home() in an RAII TempHome drop guard (matching tests/lifecycle_admin.rs:97-123 from TESTB49-001, or replace scratch::dir with support::server::private_tempdir()) declared before ServiceGuard so the daemon stops before the directory is removed in tests/purge_job.rs, tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs (and tests/sync.rs:19-29 for panic safety). In tests/exit_s10.rs, implement Drop for Node (dropping self.guard.take() before agent::cleanup(&self.home), matching TESTB46-001) and back root with tempfile::TempDir or a TempHome guard.",
+      "tradeoffs": "Minimal boilerplate (a ~15-line TempHome/Drop wrapper per file or reusing support::server::private_tempdir()), with zero impact on production binaries and deterministic cleanup on both pass and panic.",
+      "verification": "Run `TMPDIR=$(mktemp -d) cargo test --locked --test exit_s10 --test purge_job --test exit_s07 --test exit_s08 --test exit_s09` and verify the dedicated TMPDIR contains zero remaining `pq-*` directories afterward.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All 14 tests/server*.rs suites and 5 tests/exit_*.rs suites exercise real compiled postquay and postquay-server binaries over real loopback TCP sockets and real SQLite/WAL storage rather than in-process mocks, asserting exact HTTP status codes, refusal codes, headers, and database state.",
+    "Bind-and-drop free_port() races are completely eliminated across the audited suites: tests bind ephemeral 127.0.0.1:0, pin public_origin via TestServer::pin_origin / pin_origin_as (tests/support/server.rs:119-151), and inject network faults deterministically via DroppingProxy::from_listener (tests/support/proxy.rs:78-115).",
+    "Direct SQLite inspection handles in tests/support/server.rs:112-117, tests/exit_s07.rs:448-456, tests/exit_s08.rs:715-723, tests/exit_s09.rs:724-732, and tests/operational_drills.rs:720-728 consistently configure a 5-second busy_timeout and check write results with .expect(...), preventing transient SQLITE_BUSY flakiness.",
+    "Concurrent race tests (server_messages.rs, server_transfers.rs, server_uploads.rs, server_claims.rs, server_coordination.rs, server_purge.rs, server_membership.rs, server_tenancy.rs) synchronize worker threads with std::sync::Barrier and assert exact winner/loser counts and post-race invariants.",
+    "tests/exit_s11.rs implements deterministic, non-racy kill-point interruption tests (SIGSTOP + ResumeOnDrop for Kill Point 1; shell wrapper gate + KillChildOnDrop { release_gate } for Kill Point 2) and verifies exact pending.json phase transitions across service restart.",
+    "Content-free and secret-leak assertions are rigorous across backup, purge, retention, web, and exit suites: tests scan raw SQLite/WAL bytes, backup archives, JSON envelopes, and server logs for plaintext markers and bearer tokens (tests/backup.rs, tests/server_purge.rs, tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s10.rs).",
+    "web/src/pages/pages.test.tsx enforces a shared fetch stub guard rejecting NaN/undefined query parameters (lines 70-72), runs axe-core accessibility audits, verifies every major UI workflow against real server response shapes (including WT47-001 / TESTA49-001), and verifies session/thread/clipboard/approval invariants across all 6 Vitest suites."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/ (mod.rs, server.rs, proxy.rs, agent.rs, host.rs, leak.rs, skip.rs, scratch.rs, terminal.rs)",
+      "depth": "full",
+      "note": "Read all 9 files in full. Verified TESTA38-001 (server.rs:112-151 open_db sets 5s busy_timeout; pin_origin_as asserts config and DB writes), TESTA36-03/TESTB37-003 (no free_port helper; DroppingProxy::from_listener at proxy.rs:78-115), TESTA39-001/TESTA40-001 (server.rs:526-532 stop_gracefully waits and kills on timeout), TESTA41-001 (agent.rs:193-270), TESTA41-002 (server.rs:208-279), TESTA41-003 (host.rs:143-179), and TESTB40-002 (terminal.rs:44-119). Identified scratch.rs:18-29 thread_local Made::drop root cause behind TESTA50-001."
+    },
+    {
+      "module": "web/src/**/*.test.* (pages.test.tsx, threads.test.ts, session.test.ts, clipboard.test.ts, utils.test.ts, approvals.test.ts) & scripts/verify.py",
+      "depth": "full",
+      "note": "Read all 6 Vitest files and scripts/verify.py in full. Verified TESTA49-001 (fixed pending review): pages.test.tsx:70-72 rejects /[?&][^=]+=(?:NaN|undefined)(?:&|$)/ in shared fetch stub; lines 1380-1431 and 1451 align WT47-001 GET /channels/c-bidi, GET /channels/c-bidi/messages, and POST /keys fixtures to the real server API contract; lines 1508-1509 assert after_seq=0 and absence of NaN/undefined. Verified TEST-01 (scripts/verify.py:12-35 runs npm test and npm run build with web/dist diff check when npm and web/node_modules exist), TESTA35-02/TESTA36-04 (pages.test.tsx:83-88), TESTA36-01 (pages.test.tsx:1032-1041), and TESTA48-001 (pages.test.tsx:1453-1479)."
+    },
+    {
+      "module": "tests/server.rs, tests/server_messages.rs, tests/server_transfers.rs, tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read all 4 files in full (7,117 lines total). Verified TESTA36-03/TESTB37-003 (ephemeral port 0 + DroppingProxy::from_listener at server_messages.rs:1463-1486, server_transfers.rs:948, server_uploads.rs:1149), TESTA36-05 (server_messages.rs:930-937), TESTA36-06 (server_uploads.rs:1234-1240), TESTA39-001/TESTA40-001 (server.rs:251-257,722-728), TESTA40-002 (server.rs:661-705), TESTA40-004 (server_transfers.rs:2658-2671), and TESTA41-002 (server.rs:61-125). No new defects found."
+    },
+    {
+      "module": "tests/server_purge.rs, tests/server_trim.rs, tests/server_lifecycle.rs, tests/server_tenancy.rs, tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read all 5 files in full (6,659 lines total). Verified TESTA39-001/TESTA40-001 (server_purge.rs:437-445,592-600), TESTA40-003 (server_purge.rs:1559-1573), and TESTA40-004 (server_tenancy.rs:647-662, server_membership.rs:550-650). All concurrent tests use Barrier and strict post-condition assertions; no new defects found."
+    },
+    {
+      "module": "tests/server_sync.rs, tests/server_retention.rs, tests/server_claims.rs, tests/server_coordination.rs, tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read all 5 files in full (3,799 lines total). Verified TESTA42-002 (server_sync.rs:202-206). Checked SSE streaming, claim leasing, handover races, retention sweeps, and sync cursor pagination oracles; no new defects found."
+    },
+    {
+      "module": "tests/exit_s07.rs, tests/exit_s08.rs, tests/exit_s09.rs, tests/exit_s10.rs, tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read all 5 files in full (5,587 lines total). Verified TESTA38-001 (5s busy_timeout and .expect(...) on public_origin DB writes at exit_s07.rs:448-456, exit_s08.rs:715-723, exit_s09.rs:724-732), TESTA36-02/TESTA37-01/TESTA38-002 (exit_s11.rs:525-605 SIGSTOP + ResumeOnDrop + KillChildOnDrop; lines 629-747 gated wrapper + release_gate + phase=replaced -> committed recovery), TESTA36-03 (no free_port), and TESTA37-02 (exit_s10.rs:321-383). Confirmed TESTA50-001 in exit_s07.rs, exit_s08.rs, exit_s09.rs, and exit_s10.rs (exit_s11.rs already uses TempHome at lines 36-65)."
+    },
+    {
+      "module": "tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read all 6 files in full (7,155 lines total). Verified TESTA35-01 (backup.rs:696-711), TESTA38-001 (operational_drills.rs:720-728 busy_timeout + .expect), TESTA38-003 (web.rs:1251-1641), TESTA39-001/TESTA40-001 (operational_drills.rs:482-571), TESTA42-001 (operational_drills.rs:163-267), and TESTA36-03/TESTB37-003 (sync.rs:1079-1091). Confirmed TESTA50-001 in tests/purge_job.rs:99-109,313,498-500 (and noted panic-only cleanup gap in tests/sync.rs:19-29,285)."
+    }
+  ],
+  "checks_run": [
+    "Static read-only line-by-line audit of all 39 assigned test/support/Vitest files plus scripts/verify.py, Cargo.toml, web/package.json, web/vite.config.ts, and review-context artifacts at commit 79ddf93 (no builds, cargo test, vitest, or git commands executed in read-only sandbox)."
+  ],
+  "limitations": [
+    "Read-only audit environment prevented running cargo test, vitest/npm test, or executing live TMPDIR leak measurements; all findings and prior-fix verifications are proven via static code-path tracing.",
+    "Non-Linux targets (macOS/Windows) and disposable Secret Service runtime behavior were reviewed statically only.",
+    "No directory-listing tool was available; file inventory in tests/ and web/src/ was cross-checked against review-context/evidence.md (confirming 6/6 Vitest files), review-context/coverage.md, tests/support/mod.rs (9/9 support modules), Cargo.toml, and targeted path reads."
+  ],
+  "release_blockers": []
+}

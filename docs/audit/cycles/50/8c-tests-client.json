@@ -1,0 +1,117 @@
+{
+  "summary": "Completed the Round 50 read-only static audit of Postquay client integration tests (48 tests/*.rs suites and 9 tests/support/*.rs modules), Python test suites (6 tests/test_*.py files), repo automation/release scripts and unit tests (8 scripts/*.py files), GitHub Actions workflows (.github/workflows/preview.yml and release.yml), and .gitattributes at commit 79ddf93. All Cycle 49 fixed-pending-review items in this area (TESTB49-001 in tests/lifecycle_admin.rs and tests/session.rs, plus C49-OPS-001/C49-OPS-002 regression coverage in tests/installer.rs and ARCH49-002 schema-27 parity checks in tests/deploy.rs) are verified directly against the code, along with prior cycles' test-harness fixes (TESTB48-001, TESTB48-002, TESTB46-001, TESTB44-001, TESTB44-002, TESTB40-001, TESTB39-003, TESTB37-003..005, TESTB35-001, TESTB33-001, TEST-01, OPS-10, BUILD-01). One remaining P4 test-hygiene defect was confirmed (TESTB50-001): three passing legacy CLI tests in tests/cli.rs create temporary directories via thread-local scratch::dir without a TempDir/Drop guard or explicit remove_dir_all, leaking pq-cli-legacy-* directories in TMPDIR on single-test --exact and --test-threads=1 runs. No release blockers were found.",
+  "findings": [
+    {
+      "id": "TESTB50-001",
+      "title": "Three passing legacy CLI tests in tests/cli.rs leak scratch directories on --exact and --test-threads=1 runs",
+      "category": "test-hygiene-and-cleanup",
+      "location": "tests/cli.rs:1247-1548 (also tests/support/scratch.rs:18-29)",
+      "evidence": "In tests/cli.rs, legacy_inventory_requires_json_and_refuses_bad_argument_shapes (lines 1249-1252), legacy_attach_detach_status_require_json_and_their_fields (lines 1329-1330), and legacy_import_requires_json_and_its_fields (lines 1421-1422) allocate a bare PathBuf via scratch::dir(format!(\"pq-cli-legacy-{}\", Uuid::new_v4())), call std::fs::create_dir_all(&dir) (and dir.join(\"share\") at line 1252), and exit without calling std::fs::remove_dir_all(&dir) or holding a stack-scoped Drop guard. By contrast, neighboring tests in the same file use tempfile::TempDir::new() (lines 1069, 1147) / tempfile::tempdir() (line 1835) or explicit std::fs::remove_dir_all(&home) (lines 780, 875, 980). tests/support/scratch.rs:18-29 relies on a thread_local! static MADE destructor, assuming every test runs on a spawned worker thread.",
+      "reproduction": "Run any of the three tests in an isolated TMPDIR on the libtest main thread: TMPDIR=$(mktemp -d) cargo test --test cli legacy_inventory_requires_json_and_refuses_bad_argument_shapes -- --exact (or -- --test-threads=1) and list $TMPDIR afterward; a pq-cli-legacy-<uuid> directory (with share/ for the inventory test) remains on disk after the passing run.",
+      "root_cause": "tests/support/scratch.rs registers paths in a thread_local! container whose destructor does not execute on the main thread when libtest runs a single --exact test or --test-threads=1, and these three tests omit both a stack-scoped TempDir/Drop guard and explicit fs::remove_dir_all cleanup (the same pattern fixed in TESTB49-001).",
+      "impact": "Passing single-test (--exact) and serialized (--test-threads=1) runs of tests/cli.rs unconditionally leave pq-cli-legacy-* directories behind in TMPDIR. No production code or security boundary is affected.",
+      "recommendation": "Replace bare scratch::dir(...) + std::fs::create_dir_all(&dir) in all three tests at tests/cli.rs:1249, 1329, and 1421 with tempfile::TempDir::new().expect(\"temp dir\") (matching lines 1069 and 1147 in the same file), or wrap scratch::dir in a stack-scoped RAII TempDir guard.",
+      "tradeoffs": "Switching the three tests to tempfile::TempDir::new() adds zero dependencies (tempfile is already imported and used in tests/cli.rs) and guarantees deterministic cleanup on both pass and panic across all thread models.",
+      "verification": "Run TMPDIR=$tmp cargo test --test cli -- --test-threads=1 and TMPDIR=$tmp cargo test --test cli legacy_inventory_requires_json_and_refuses_bad_argument_shapes -- --exact (plus the other two legacy_* tests) and assert $tmp is empty after each passing run.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent use of RAII Child/ServiceGuard and TempHome drop guards across nearly all daemon, PTY, and disposable-Secret-Service suites (including verified Cycle 44/46/48/49 fixes in tests/lifecycle_admin.rs, tests/session.rs, tests/tui_wake.rs, tests/tui_retention.rs, tests/service.rs, tests/self_update.rs, tests/legacy_adapter.rs, tests/legacy_cutover.rs, tests/tui_coordination.rs, tests/tui_lifecycle.rs, tests/cli_lifecycle.rs, and tests/trim_job.rs).",
+    "Live SQLite test connections consistently set busy_timeout(5s) via support::server::open_db or local open_db helpers, and ephemeral 127.0.0.1:0 binding plus TestServer::pin_origin/pin_origin_as eliminates free_port() TOCTOU races across all suites.",
+    "Real-binary behavioral oracles avoid mocking production paths: installer/self-update tests generate disposable ssh-keygen keys and local file:// mirrors, PTY tests exercise real raw-mode/signal/resize/NO_COLOR/plain-mode restoration, and remote suites run against disposable dbus-run-session + gnome-keyring-daemon instances with explicit skip signaling (POSTQUAY_REQUIRE_SECRET_SERVICE=1 in Linux CI).",
+    "CI workflows (.github/workflows/preview.yml and release.yml) pin GitHub Actions by commit SHA, Linux build containers by @sha256 digest, Rust toolchain to 1.98.1, and rustup-init/cargo-deny by SHA-256, gate release builds on preview.yml, and enforce reproducible archives with SOURCE_DATE_EPOCH.",
+    "Static guardrails catch cross-cutting drift early: tests/deploy.rs verifies server/local schema parity across pilot-check.sh and release/operator docs against src/server/migrate.rs and src/journal.rs, tests/guide.rs validates documented CLI verbs against the compiled binary, and tests/test_portable.py AST-checks explicit UTF-8 encoding across tracked Python files."
+  ],
+  "coverage": [
+    {
+      "module": "tests/lifecycle_admin.rs",
+      "depth": "full",
+      "note": "Read all 582 lines. Verified Cycle 49 fixed-pending-review TESTB49-001: TempHome(PathBuf) with impl Drop calling fs::remove_dir_all is defined at lines 99-123 and declared before ServiceGuard at lines 322-323; SQLite opens use support::server::open_db with 5 s busy_timeout."
+    },
+    {
+      "module": "tests/session.rs",
+      "depth": "full",
+      "note": "Read all 1196 lines. Verified Cycle 49 fixed-pending-review TESTB49-001: TempHome(PathBuf) RAII drop guard at lines 19-41 is declared before ServiceGuard (lines 242-243), and a_session_reaches_commands_of_programs_that_close_the_handle explicitly runs service stop, wait_exit(&mut service), and cleanup(&home) at lines 290-294."
+    },
+    {
+      "module": "tests/installer.rs",
+      "depth": "full",
+      "note": "Read all 1889 lines. Verified Cycle 49 fixed-pending-review C49-OPS-001 and C49-OPS-002 regression coverage in cycle49_fallback_uninstall_purge_overlap_and_preflight_conflict (lines 1693-1889): exercises canonical parent/equal/child symlink-aliased purge overlaps, unset HOME+POSTQUAY_HOME, and unmanaged bin_link, tampered trust/keys.json, and symlinked trust/keys.json preflight conflicts asserting exit 6, uninstall_conflict, and untouched files/login unit."
+    },
+    {
+      "module": "tests/deploy.rs",
+      "depth": "full",
+      "note": "Read all 593 lines. Verified Cycle 49 fixed-pending-review ARCH49-002 (and C48-OPS-001/CLI48-002) static schema parity assertions at lines 265-318 checking deploy/pilot-check.sh, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/guide/operator-reference.html, and docs/installation.md against src/server/migrate.rs::SCHEMA_VERSION and src/journal.rs::SCHEMA_VERSION."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "full",
+      "note": "Read all 1901 lines. Confirmed TESTB50-001: lines 1247-1548 create directories on disk via bare scratch::dir without TempDir/Drop or fs::remove_dir_all, leaking pq-cli-legacy-* on --exact and --test-threads=1 runs."
+    },
+    {
+      "module": "tests/support/{mod,agent,host,leak,proxy,scratch,server,skip,terminal}.rs",
+      "depth": "full",
+      "note": "Read all 9 support files in full. Verified TESTB37-003 (TestServer::pin_origin/pin_origin_as and 5 s busy_timeout in support/server.rs:107-147), RAII Child/SessionChild guards, and thread_local! MADE main-thread limitation in support/scratch.rs:18-29."
+    },
+    {
+      "module": "tests/tui_wake.rs & tests/tui_retention.rs",
+      "depth": "full",
+      "note": "Read both files in full (624 and 595 lines). Verified TESTB48-001: both guard ServiceGuard::drop with try_wait().ok().flatten().is_some(), wrap home in RAII TempHome declared before ServiceGuard, and set 5 s busy_timeout on open_db."
+    },
+    {
+      "module": "tests/service.rs",
+      "depth": "full",
+      "note": "Read all 2513 lines. Verified TESTB48-002: CleanupDir RAII guards wrap home and git_worktrees base before start(&home) in resolves_a_local_thread_only_for_the_requester_and_surfaces_the_derived_state (lines 1188-1199) and pending_waits_are_bounded_and_report_service_busy (lines 2170-2181); open_db sets 5 s busy_timeout."
+    },
+    {
+      "module": "tests/self_update.rs & tests/release.rs & tests/release_reproduction.rs",
+      "depth": "full",
+      "note": "Read all three files in full (2111, 1090, and 309 lines). Verified TESTB37-004 (deterministic service.lock contention until pending.json phase==verified at self_update.rs:956-1002) and TESTB44-001 (RAII StubServiceGuard and StopInstalledOnDrop teardown)."
+    },
+    {
+      "module": "tests/wake.rs & tests/native_macos.rs & tests/tui.rs & tests/tui_coordination.rs & tests/tui_lifecycle.rs",
+      "depth": "full",
+      "note": "Read all five files in full (1957, 1145, 2251, 1122, and 958 lines). Verified TESTB40-001 (Harness::drop stops daemon cleanly before kill in wake.rs:253-271), TESTB39-003 (decode_lossy_since raw byte slicing and unit test in native_macos.rs:1126-1145), TESTB37-005 (live stand-down demo-key no-op check in tui_coordination.rs:942-958), and TESTB46-001 (TempHome drop guards in tui_coordination.rs and tui_lifecycle.rs)."
+    },
+    {
+      "module": "tests/agent_contract.rs & tests/agent_wait.rs & tests/legacy_adapter.rs & tests/legacy_cutover.rs & tests/legacy_import.rs & tests/legacy_inventory.rs",
+      "depth": "full",
+      "note": "Read all six files in full (548, 425, 1825, 2008, 1818, and 802 lines). Verified TESTB44-002 and TESTB46-001 (Option<ServiceGuard> dropped before agent::cleanup in Drop, explicit root cleanup, busy_timeout on journal helpers)."
+    },
+    {
+      "module": "tests/attachments.rs & tests/attribution.rs & tests/auth.rs & tests/claims.rs & tests/cli_lifecycle.rs & tests/cli_retention.rs & tests/coordination.rs & tests/credential_store.rs & tests/detach.rs & tests/doctor.rs & tests/guide.rs & tests/journal_schema.rs & tests/leave.rs & tests/lifecycle.rs & tests/local_trim.rs & tests/onboard.rs & tests/profiles.rs & tests/queue.rs & tests/restore_regression.rs & tests/retention_eligibility.rs & tests/retirement_convergence.rs & tests/skills.rs & tests/sync.rs & tests/threads.rs & tests/transitions.rs & tests/trim_job.rs",
+      "depth": "full",
+      "note": "Read all 26 client integration test suites in full. Verified TESTB46-001 RAII TempHome guards in cli_lifecycle.rs, trim_job.rs, doctor.rs, and journal_schema.rs, workspace inside home in detach.rs, busy_timeout across live SQLite opens, and process/daemon drop guards across all suites."
+    },
+    {
+      "module": "tests/test_{deploy,installer,pipe_install,portable,preview,release}.py",
+      "depth": "full",
+      "note": "Read all 6 Python test files in full. Verified TESTB33-001 (AST UTF-8 encoding check in test_portable.py:11-44) and TESTB35-001 (POSIX guards on shell syntax/shellcheck tests and .gitattributes LF assertion in test_deploy.py:70-99)."
+    },
+    {
+      "module": "scripts/{verify,release,host_pilot,sprint_workflow,sync_agent_skills,test_host_pilot,test_sprint_workflow,test_sync_agent_skills}.py",
+      "depth": "full",
+      "note": "Read all 8 scripts and script unit tests in full. Verified TEST-01 (scripts/verify.py:12-34,64 runs npm test and checks web/dist reproducibility) and explicit UTF-8 encoding on all text file I/O."
+    },
+    {
+      "module": ".github/workflows/{preview,release}.yml & .gitattributes",
+      "depth": "full",
+      "note": "Read all three files in full. Verified OPS-10, BUILD-01, and TESTB35-001: SHA-pinned actions, digest-pinned manylinux_2_28 containers, Rust 1.98.1, SHA-256 verified rustup-init and cargo-deny, SOURCE_DATE_EPOCH reproducibility, preview.yml gate on release.yml, and *.sh text eol=lf in .gitattributes:5."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection of 48 client integration tests (tests/*.rs) and 9 shared test helpers (tests/support/*.rs)",
+    "Read-only static inspection of 6 Python test suites (tests/test_*.py), 8 repository scripts and tests (scripts/*.py), 2 CI workflows (.github/workflows/*.yml), and .gitattributes",
+    "Direct line-level verification of Cycle 49 fixed-pending-review items (TESTB49-001, C49-OPS-001, C49-OPS-002, ARCH49-002) and prior test/CI fixes against /tmp/pq-audit/neon"
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no builds, cargo test, unittest, clippy, shellcheck, or git commands were executed.",
+    "Windows and macOS native CI and runtime execution (including tests/native_macos.rs, tests/test_portable.py on Windows, and .github/workflows/release.yml signing/publish jobs) remain unexecuted in this static Linux audit."
+  ],
+  "release_blockers": []
+}

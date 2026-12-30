@@ -1887,3 +1887,150 @@ fn cycle49_fallback_uninstall_purge_overlap_and_preflight_conflict() {
         );
     }
 }
+
+#[test]
+fn cycle50_uninstall_preflight_blocks_repointed_current_and_tampered_binary() {
+    // C50-OPS-001: install.sh --uninstall must validate owned_files, current
+    // (including .. traversal), and bin_link BEFORE delegating execution to
+    // current/postquay, so a repointed current link cannot uninstall another
+    // install and a tampered/symlinked binary is never executed.
+
+    // 1. Repointing install A's current to install B (both absolute and
+    //    relative releases/../../inst-b/releases/0.1.0) must refuse
+    //    uninstall_conflict without executing B's real postquay binary or
+    //    touching B or A.
+    let real_bin = Path::new(env!("CARGO_BIN_EXE_postquay"));
+    let real_sha = sha256_file(real_bin);
+    for (label, relative) in [("absolute", false), ("relative-dotdot", true)] {
+        let directory = temp_home();
+        let root_a = directory.join("inst-a");
+        let root_b = directory.join("inst-b");
+        for (root, bin_sub) in [(&root_a, "bin-a"), (&root_b, "bin-b")] {
+            let release = root.join("releases/0.1.0");
+            let trust_dir = root.join("trust");
+            let bin_dir = directory.join(bin_sub);
+            fs::create_dir_all(&release).expect("release dir");
+            fs::create_dir_all(&trust_dir).expect("trust dir");
+            fs::create_dir_all(&bin_dir).expect("bin dir");
+            let bin_path = release.join("postquay");
+            fs::copy(real_bin, &bin_path).expect("copy postquay");
+            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let trust_path = trust_dir.join("keys.json");
+            fs::write(&trust_path, "{\"keys\":[]}\n").expect("write trust");
+            let trust_sha = sha256_file(&trust_path);
+            std::os::unix::fs::symlink("releases/0.1.0", root.join("current"))
+                .expect("current link");
+            std::os::unix::fs::symlink(root.join("current/postquay"), bin_dir.join("postquay"))
+                .expect("bin link");
+            let record = format!(
+                "{{\"format_version\":1,\"version\":\"0.1.0\",\"release_version\":\"0.1.0\",\"release_seq\":1,\"target\":\"{}\",\"channel\":\"stable\",\"install_id\":\"test\",\"install_root\":\"{}\",\"bin_dir\":\"{}\",\"releases_dir\":\"{}\",\"current\":\"{}\",\"previous_release\":null,\"trust_store\":{{\"path\":\"{}\",\"expires_at\":\"2099-01-01T00:00:00Z\"}},\"path_edit\":null,\"owned_files\":[{{\"path\":\"releases/0.1.0/postquay\",\"sha256\":\"{}\"}},{{\"path\":\"trust/keys.json\",\"sha256\":\"{}\"}}],\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}",
+                target(),
+                root.display(),
+                bin_dir.display(),
+                root.join("releases").display(),
+                root.join("current").display(),
+                trust_path.display(),
+                real_sha,
+                trust_sha
+            );
+            fs::write(root.join("install.json"), record).expect("write install.json");
+        }
+        let current_a = root_a.join("current");
+        fs::remove_file(&current_a).expect("remove current A");
+        let target_b = if relative {
+            PathBuf::from("releases/../../inst-b/releases/0.1.0")
+        } else {
+            root_b.join("releases/0.1.0")
+        };
+        std::os::unix::fs::symlink(&target_b, &current_a).expect("repoint current A");
+        let output = run_install(
+            &directory,
+            &["--dir", root_a.to_str().unwrap(), "--uninstall", "--yes"],
+        );
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(
+            root_b.join("install.json").exists(),
+            "{label}: install B install.json must remain untouched"
+        );
+        assert!(
+            root_b.join("releases/0.1.0/postquay").exists(),
+            "{label}: install B binary must remain untouched"
+        );
+        assert!(
+            directory.join("bin-b/postquay").symlink_metadata().is_ok(),
+            "{label}: install B bin link must remain untouched"
+        );
+        assert!(
+            root_a.join("install.json").exists(),
+            "{label}: install A install.json must remain untouched"
+        );
+    }
+
+    // 2. Replacing releases/0.1.0/postquay with a tampered executable (digest
+    //    mismatch) or a symlink must refuse uninstall_conflict WITHOUT executing it.
+    for symlink_mode in [false, true] {
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        let ran_marker = directory.join("tampered-ran");
+        let evil = directory.join("evil-bin");
+        fs::write(
+            &evil,
+            format!(
+                "#!/bin/sh\necho ran > \"{}\"\nexit 0\n",
+                ran_marker.display()
+            ),
+        )
+        .expect("write evil");
+        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).expect("chmod evil");
+        fs::remove_file(&made.binary).expect("remove original binary");
+        if symlink_mode {
+            std::os::unix::fs::symlink(&evil, &made.binary).expect("symlink evil");
+        } else {
+            fs::copy(&evil, &made.binary).expect("copy evil");
+        }
+        let output = run_install(
+            &directory,
+            &["--dir", made.root.to_str().unwrap(), "--uninstall", "--yes"],
+        );
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(
+            !ran_marker.exists(),
+            "symlink_mode={symlink_mode}: unverified binary must never be executed"
+        );
+        assert!(made.root.join("install.json").exists());
+        assert!(made.login_unit.exists());
+    }
+
+    // 3. A bin_link with `..` traversal ($INSTALL_ROOT/releases/../../other/postquay)
+    //    must refuse uninstall_conflict (6), and empty owned_files must refuse (6).
+    {
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        let bin_link = made.bin.join("postquay");
+        fs::remove_file(&bin_link).expect("remove bin link");
+        std::os::unix::fs::symlink(made.root.join("releases/../../other/postquay"), &bin_link)
+            .expect("symlink dotdot bin");
+        let output = run_install(
+            &directory,
+            &["--dir", made.root.to_str().unwrap(), "--uninstall", "--yes"],
+        );
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(made.root.join("install.json").exists());
+    }
+    {
+        let directory = temp_home();
+        let made = hand_made_install(&directory);
+        fs::remove_file(&made.binary).expect("remove binary");
+        let record_path = made.root.join("install.json");
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+        record["owned_files"] = serde_json::json!([]);
+        fs::write(&record_path, serde_json::to_string(&record).unwrap()).unwrap();
+        let output = run_install(
+            &directory,
+            &["--dir", made.root.to_str().unwrap(), "--uninstall", "--yes"],
+        );
+        assert_error(&output, "uninstall_conflict", 6);
+        assert!(record_path.exists());
+    }
+}

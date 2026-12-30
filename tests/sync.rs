@@ -16,7 +16,23 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
+struct TempHome(PathBuf);
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn home() -> TempHome {
     let id = Uuid::new_v4().to_string();
     let path = scratch::dir(format!("pq-sync-{}-{}", std::process::id(), &id[..8]));
     fs::create_dir_all(&path).expect("state dir");
@@ -25,7 +41,7 @@ fn home() -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
-    path
+    TempHome(path)
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -281,8 +297,6 @@ fn sync_status_and_repair_preserve_receipts_across_a_restart() {
     assert!(channel["snapshot_head"].is_null());
     assert_eq!(outbox(&database), ("accepted".to_owned(), Some(2)));
     stop(&home, guard);
-
-    let _ = fs::remove_dir_all(&home);
 }
 
 /// The real-server acceptance demonstration for F-024. It runs only inside a
