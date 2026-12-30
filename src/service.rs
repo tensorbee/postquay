@@ -987,7 +987,7 @@ fn daemon_loop(
         // writes and verifies the cache. The service only settles the row.
         let mut hydration_index = 0;
         while hydration_index < pending_hydrations.len() {
-            let done = pending_hydrations[hydration_index].poll(journal, files);
+            let done = pending_hydrations[hydration_index].poll(journal, profiles, files);
             if let Some((sign_in, status)) = pending_hydrations[hydration_index].sign_in_lost.take()
                 && !workers.has_newer(&pending_hydrations[hydration_index].profile_id, sign_in)
             {
@@ -1029,7 +1029,7 @@ fn daemon_loop(
         // serving. A stop, revoke or expiry answers its documented error.
         let mut wait_index = 0;
         while wait_index < pending_waits.len() {
-            match pending_waits[wait_index].poll(journal, sessions) {
+            match pending_waits[wait_index].poll(journal, profiles, sessions) {
                 WaitPoll::Done(envelope) => {
                     let entry = pending_waits.remove(wait_index);
                     if let Some(connection) = entry.connection {
@@ -4286,6 +4286,7 @@ impl PendingAttach {
                                                 &self.context,
                                                 &self.grant,
                                                 journal,
+                                                profiles,
                                             ),
                                             receipt,
                                         ));
@@ -4313,7 +4314,7 @@ impl PendingAttach {
                             let data = uploading_json(&staged_remote, &progress);
                             self.outcome = Some(Envelope::success(
                                 self.request_id.clone(),
-                                context_with_session(&self.context, &self.grant, journal),
+                                context_with_session(&self.context, &self.grant, journal, profiles),
                                 data,
                             ));
                             let revocation_epoch = sync_runtime.revocation_epoch(&profile_id);
@@ -4369,7 +4370,7 @@ impl PendingAttach {
                         }
                         self.outcome = Some(Envelope::success(
                             self.request_id.clone(),
-                            context_with_session(&self.context, &self.grant, journal),
+                            context_with_session(&self.context, &self.grant, journal, profiles),
                             data,
                         ));
                         self.phase = AttachPhase::Done;
@@ -4420,7 +4421,7 @@ struct PendingHydration {
 }
 
 impl PendingHydration {
-    fn poll(&mut self, journal: &mut Journal, files: &FilePool) -> bool {
+    fn poll(&mut self, journal: &mut Journal, profiles: &ProfileRuntime, files: &FilePool) -> bool {
         if self.outcome.is_some() {
             return true;
         }
@@ -4430,7 +4431,7 @@ impl PendingHydration {
         let sign_in = receiver.sign_in();
         match receiver.try_recv() {
             Ok(report) => {
-                self.apply(journal, files, sign_in, report);
+                self.apply(journal, profiles, files, sign_in, report);
                 true
             }
             Err(TryRecvError::Empty) => false,
@@ -4455,6 +4456,7 @@ impl PendingHydration {
     fn apply(
         &mut self,
         journal: &mut Journal,
+        profiles: &ProfileRuntime,
         files: &FilePool,
         sign_in: u64,
         report: WorkerReport,
@@ -4500,7 +4502,7 @@ impl PendingHydration {
                             .unwrap_or_default();
                             self.outcome = Some(Envelope::success(
                                 self.request_id.clone(),
-                                context_with_session(&self.context, &self.grant, journal),
+                                context_with_session(&self.context, &self.grant, journal, profiles),
                                 serde_json::json!({
                                     "message_id": self.message_id,
                                     "file_id": self.attachment_index,
@@ -4665,7 +4667,12 @@ enum WaitPoll {
 }
 
 impl PendingWait {
-    fn poll(&mut self, journal: &Journal, sessions: &mut Sessions) -> WaitPoll {
+    fn poll(
+        &mut self,
+        journal: &Journal,
+        profiles: &ProfileRuntime,
+        sessions: &mut Sessions,
+    ) -> WaitPoll {
         // The accept loop can wake every `WORKER_POLL`; a wait checks the journal
         // only on its own 250 ms cadence so a long wait does not scan the
         // addressed inbox thousands of times.
@@ -4697,7 +4704,7 @@ impl PendingWait {
         };
         let waited_seconds = self.started.elapsed().as_secs();
         if head < self.after_seq {
-            let context = context_with_session(&self.context, &self.grant, journal);
+            let context = context_with_session(&self.context, &self.grant, journal, profiles);
             return WaitPoll::Done(Envelope::success(
                 self.request_id.clone(),
                 context,
@@ -4719,7 +4726,7 @@ impl PendingWait {
                 Ok(item) => item.unwrap_or(Value::Null),
                 Err(error) => return WaitPoll::Done(failure(self.request_id.clone(), error)),
             };
-            let context = context_with_session(&self.context, &self.grant, journal);
+            let context = context_with_session(&self.context, &self.grant, journal, profiles);
             return WaitPoll::Done(Envelope::success(
                 self.request_id.clone(),
                 context,
@@ -4732,7 +4739,7 @@ impl PendingWait {
             ));
         }
         if Instant::now() >= self.deadline {
-            let context = context_with_session(&self.context, &self.grant, journal);
+            let context = context_with_session(&self.context, &self.grant, journal, profiles);
             return WaitPoll::Done(Envelope::success(
                 self.request_id.clone(),
                 context,
@@ -6622,6 +6629,7 @@ fn attachment_envelope(
     context: &bindings::Context,
     grant: &Grant,
     journal: &Journal,
+    profiles: &ProfileRuntime,
     message_id: &str,
     file_id: i64,
     row: &attachments::AttachmentRow,
@@ -6646,7 +6654,7 @@ fn attachment_envelope(
     }
     Envelope::success(
         request_id.to_owned(),
-        context_with_session(context, grant, journal),
+        context_with_session(context, grant, journal, profiles),
         data,
     )
 }
@@ -6740,6 +6748,7 @@ fn start_hydration(
                         &context,
                         &grant,
                         journal,
+                        profiles,
                         message_id,
                         file_id,
                         &row,
@@ -6864,6 +6873,7 @@ fn start_hydration(
                     &context,
                     &grant,
                     journal,
+                    profiles,
                     message_id,
                     file_id,
                     &row,
@@ -6879,6 +6889,7 @@ fn start_hydration(
                     &context,
                     &grant,
                     journal,
+                    profiles,
                     message_id,
                     file_id,
                     &row,
@@ -6937,6 +6948,7 @@ fn start_hydration(
                     &context,
                     &grant,
                     journal,
+                    profiles,
                     message_id,
                     file_id,
                     &row,
@@ -9781,7 +9793,7 @@ fn dispatch_async(
                 reject_fields(value, &["version", "request_id", "command", "session"])?;
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "context")?;
-                Ok(context_with_session(&context, &grant, journal))
+                Ok(context_with_session(&context, &grant, journal, profiles))
             })();
             match result {
                 Ok(context) => (Envelope::success(request_id, context, json!({})), false),
@@ -9870,7 +9882,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant, journal),
+                                context_with_session(&context, &grant, journal, profiles),
                                 data,
                             ),
                             false,
@@ -10018,7 +10030,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant, journal),
+                                context_with_session(&context, &grant, journal, profiles),
                                 data,
                             ),
                             false,
@@ -10128,7 +10140,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant, journal),
+                                context_with_session(&context, &grant, journal, profiles),
                                 data,
                             ),
                             false,
@@ -10298,7 +10310,10 @@ fn dispatch_async(
                     limit,
                     cursor.as_deref(),
                 )?;
-                Ok((context_with_session(&context, &grant, journal), data))
+                Ok((
+                    context_with_session(&context, &grant, journal, profiles),
+                    data,
+                ))
             })();
             context_command(request_id, result)
         }
@@ -10307,6 +10322,7 @@ fn dispatch_async(
                 value,
                 &request_id,
                 journal,
+                profiles,
                 sessions,
                 &session_token,
             ));
@@ -10333,7 +10349,10 @@ fn dispatch_async(
                 let (context, grant) =
                     authorize_session(sessions, &session_token, journal, "thread")?;
                 let data = messages::thread(journal.connection(), &context, thread_id, cursor)?;
-                Ok((context_with_session(&context, &grant, journal), data))
+                Ok((
+                    context_with_session(&context, &grant, journal, profiles),
+                    data,
+                ))
             })();
             context_command(request_id, result)
         }
@@ -10392,7 +10411,7 @@ fn dispatch_async(
                         Ok(data) => (
                             Envelope::success(
                                 request_id,
-                                context_with_session(&context, &grant, journal),
+                                context_with_session(&context, &grant, journal, profiles),
                                 data,
                             ),
                             false,
@@ -12692,7 +12711,7 @@ fn dispatch_with(
         }
         DispatchResult::DeferredHydration(mut hydration) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
-            while !hydration.poll(journal, files) && Instant::now() < deadline {
+            while !hydration.poll(journal, profiles, files) && Instant::now() < deadline {
                 thread::sleep(WORKER_POLL);
             }
             if hydration.outcome.is_none() {
@@ -12707,7 +12726,7 @@ fn dispatch_with(
         DispatchResult::DeferredWait(mut wait) => {
             let deadline = Instant::now() + WORKER_RESULT_TIMEOUT;
             loop {
-                match wait.poll(journal, sessions) {
+                match wait.poll(journal, profiles, sessions) {
                     WaitPoll::Done(envelope) => break (envelope, false),
                     WaitPoll::Pending if Instant::now() >= deadline => {
                         break (failure(wait.request_id.clone(), service_busy()), false);
@@ -21039,8 +21058,10 @@ fn resolve_deferred(
                         sync_runtime.continue_with(&channel_id);
                     }
                     // A successful fetch without a socket is the polling
-                    // fallback in action.
-                    sync_runtime.note_polling(&profile_id);
+                    // fallback in action (SC48-001).
+                    if !failed {
+                        sync_runtime.note_polling(&profile_id);
+                    }
                     success(request_id, json!({"sync": "fetched"}))
                 }
                 Err(error) => {
@@ -21825,7 +21846,7 @@ fn deliver_staged(
         // Offline, the row was queued before any network call, with consent.
         Ok(_) => {
             return DispatchResult::Reply(
-                queued_envelope(request_id, journal, context, grant, staged),
+                queued_envelope(request_id, journal, profiles, context, grant, staged),
                 false,
             );
         }
@@ -21855,6 +21876,7 @@ fn receipt_of_send(
 fn queued_envelope(
     request_id: String,
     journal: &Journal,
+    profiles: &ProfileRuntime,
     context: &bindings::Context,
     grant: &session::Grant,
     staged: &messages::RemoteMessage,
@@ -21867,7 +21889,7 @@ fn queued_envelope(
     ) {
         Ok(data) => Envelope::success(
             request_id,
-            context_with_session(context, grant, journal),
+            context_with_session(context, grant, journal, profiles),
             data,
         ),
         Err(error) => failure(request_id, error),
@@ -22819,11 +22841,16 @@ fn apply_events_page(
             "stale_generation",
         ),
         status => {
+            let fallback = if matches!(status, 429 | 503) {
+                "remote_unavailable"
+            } else {
+                "invalid_response"
+            };
             let code = value
                 .get("error")
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str)
-                .unwrap_or("invalid_response");
+                .unwrap_or(fallback);
             if status == 404 && !sync_runtime.purge_inflight(channel_id) {
                 sync_runtime.require_purge_check(channel_id);
             }
@@ -22976,11 +23003,16 @@ fn apply_snapshot_page(
             "stale_generation",
         ),
         status => {
+            let fallback = if matches!(status, 429 | 503) {
+                "remote_unavailable"
+            } else {
+                "invalid_response"
+            };
             let code = value
                 .get("error")
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str)
-                .unwrap_or("invalid_response");
+                .unwrap_or(fallback);
             if status == 404 && !sync_runtime.purge_inflight(channel_id) {
                 sync_runtime.require_purge_check(channel_id);
             }
@@ -24691,9 +24723,18 @@ fn context_with_session(
     context: &bindings::Context,
     grant: &session::Grant,
     journal: &Journal,
+    profiles: &ProfileRuntime,
 ) -> Value {
     let mut value = context.to_json();
     if let Some(object) = value.as_object_mut() {
+        // Overlay live in-memory ProfileRuntime connection state so pending
+        // logout or auth loss never reports stale SQLite `online` to agents
+        // (CLI48-001).
+        if let Some(profile_id) = context.profile_id.as_deref()
+            && let Some(entry) = profiles.by_id(profile_id)
+        {
+            object.insert("connection".into(), json!(entry.connection()));
+        }
         object.insert("session_id".into(), json!(grant.session_id.clone()));
         object.insert("account_id".into(), json!(grant.account_id.clone()));
         object.insert("username".into(), json!(grant.username.clone()));
@@ -24738,6 +24779,7 @@ fn wait_command(
     value: &Value,
     request_id: &str,
     journal: &Journal,
+    profiles: &ProfileRuntime,
     sessions: &mut Sessions,
     session_token: &str,
 ) -> DispatchResult {
@@ -24797,7 +24839,7 @@ fn wait_command(
         next_check: started,
     };
     // An item already above `after_seq` answers without deferring.
-    match pending.poll(journal, sessions) {
+    match pending.poll(journal, profiles, sessions) {
         WaitPoll::Done(envelope) => DispatchResult::Reply(envelope, false),
         WaitPoll::Pending => DispatchResult::DeferredWait(Box::new(pending)),
     }
@@ -36322,6 +36364,7 @@ mod tests {
                 .expect("attachment error")
         };
 
+        let profiles = ProfileRuntime::default();
         let files = test_files();
         let start = |journal: &Journal| {
             attachments::mark_hydrating(journal.connection(), &channel_id, &message_id, 1).unwrap()
@@ -36330,6 +36373,7 @@ mod tests {
         assert!(start(&journal));
         hydration.apply(
             &mut journal,
+            &profiles,
             &files,
             0,
             WorkerReport {
@@ -36350,7 +36394,13 @@ mod tests {
                       BEGIN SELECT RAISE(ABORT, 'disk full'); END";
         journal.connection().execute_batch(refuse).unwrap();
         hydration.outcome = None;
-        hydration.apply(&mut journal, &files, 0, report(DownloadOutcome::Failed));
+        hydration.apply(
+            &mut journal,
+            &profiles,
+            &files,
+            0,
+            report(DownloadOutcome::Failed),
+        );
         let mut unsettled = UnsettledHydrations::default();
         unsettled.add(&journal, &hydration);
         unsettled.settle(&journal);
@@ -36379,6 +36429,7 @@ mod tests {
         let cache_path = PathBuf::from("/synthetic/cache/attachments/1");
         hydration.apply(
             &mut journal,
+            &profiles,
             &files,
             0,
             report(DownloadOutcome::Verified {
@@ -36404,6 +36455,7 @@ mod tests {
         hydration.outcome = None;
         hydration.apply(
             &mut journal,
+            &profiles,
             &files,
             0,
             report(DownloadOutcome::Corrupt {
@@ -36425,7 +36477,13 @@ mod tests {
 
         // A transport failure is retryable and never claims `verified`.
         hydration.outcome = None;
-        hydration.apply(&mut journal, &files, 0, report(DownloadOutcome::Failed));
+        hydration.apply(
+            &mut journal,
+            &profiles,
+            &files,
+            0,
+            report(DownloadOutcome::Failed),
+        );
         assert_eq!(state(&journal), "corrupt");
         assert_eq!(recorded_error(&journal).as_deref(), Some("download_failed"));
         let failed = hydration.outcome.as_ref().expect("failed envelope");
@@ -36487,10 +36545,12 @@ mod tests {
             .join("1");
         std::fs::create_dir_all(cache.parent().expect("parent")).expect("cache dir");
         std::fs::write(&cache, b"bytes").expect("cache file");
+        let profiles = ProfileRuntime::default();
         let files = test_files();
         let mut hydration = pending_hydration(&channel_id, &agent_id, &message_id, 1);
         hydration.apply(
             &mut journal,
+            &profiles,
             &files,
             0,
             WorkerReport {
@@ -36550,6 +36610,7 @@ mod tests {
         hydration.outcome = None;
         hydration.apply(
             &mut journal,
+            &profiles,
             &files,
             0,
             WorkerReport {
@@ -36622,9 +36683,11 @@ mod tests {
             .unwrap();
         let cache = directory.path().join("1");
         std::fs::write(&cache, b"text").expect("cache file");
+        let profiles = ProfileRuntime::default();
         let mut hydration = pending_hydration(&channel_id, &agent_id, &message_id, 1);
         hydration.apply(
             &mut journal,
+            &profiles,
             &test_files(),
             0,
             WorkerReport {
@@ -45797,6 +45860,299 @@ mod tests {
                 Some(profiles::REAUTH_REQUIRED)
             );
             assert!(harness.sync_runtime.revocation_epoch(&profile_id) > rev_before);
+        }
+    }
+
+    #[test]
+    fn cycle48_sync_503_and_context_overlay_regressions() {
+        let setup_remote = |harness: &mut Harness, name: &str| -> (String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let cred_ref = credential_ref(&profile_id);
+            harness
+                .store
+                .store(&cred_ref, "pqr_synthetic_c48_secret")
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET name = ?1, credential_ref = ?2,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?3",
+                    rusqlite::params![name, &cred_ref, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET name = 'ops', desired_state = 'running', observed_state = 'connected'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            (profile_id, channel_id, agent_id)
+        };
+
+        // 1. SC48-001: DeferredKind::Sync with proxy non-JSON 503 EventsPage &
+        //    SnapshotPage must keep OFFLINE profiles offline, record
+        //    `remote_unavailable` (not `invalid_response`), honour Retry-After,
+        //    and NOT flip Reconnecting to Polling.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, _agent_id) = setup_remote(&mut harness, "p-c48-sync-503");
+            let row = profiles::find_by_id(harness.journal.connection(), &profile_id)
+                .unwrap()
+                .unwrap();
+            let device_id = row.device_id.clone().expect("device_id");
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO sync_cursors (channel_id, device_id, last_seq, updated_at)
+                     VALUES (?1, ?2, 0, '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &device_id],
+                )
+                .unwrap();
+            let remote_channel_id: String = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let _ = set_profile_offline(
+                &mut harness.journal,
+                &mut harness.runtime,
+                &profile_id,
+                "remote_unavailable",
+            );
+            assert_eq!(harness.runtime.status(&profile_id), Some(profiles::OFFLINE));
+            harness
+                .sync_runtime
+                .note_stream(&profile_id, "reconnecting", 1);
+            let epoch = harness.sync_runtime.epoch(&channel_id);
+
+            // (a) Proxy non-JSON 503 EventsPage
+            let (_tx1, rx1) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c48-ev-503".to_owned(),
+                    kind: DeferredKind::Sync {
+                        channel_id: channel_id.clone(),
+                        device_id: device_id.clone(),
+                        epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx1, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::EventsPage {
+                                channel_id: remote_channel_id.clone(),
+                                page: crate::workers::RemotePage {
+                                    status: 503,
+                                    body: "null".to_owned(),
+                                    retry_after: Some(15),
+                                },
+                            },
+                            status: WorkerStatus::Offline {
+                                error: "remote_unavailable".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(
+                harness.runtime.status(&profile_id),
+                Some(profiles::OFFLINE),
+                "503 EventsPage must keep OFFLINE profile offline"
+            );
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .streams
+                    .get(&profile_id)
+                    .map(|info| info.state.as_str()),
+                Some("reconnecting"),
+                "failed sync fetch must not flip StreamState::Reconnecting to Polling"
+            );
+            let cursor_err: Option<String> = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT last_error FROM sync_cursors WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                cursor_err.as_deref(),
+                Some("remote_unavailable"),
+                "proxy non-JSON 503 EventsPage must record remote_unavailable, not invalid_response"
+            );
+
+            // (b) Proxy non-JSON 503 SnapshotPage
+            let (_tx2, rx2) = mpsc::channel();
+            let _ = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c48-snap-503".to_owned(),
+                    kind: DeferredKind::Sync {
+                        channel_id: channel_id.clone(),
+                        device_id: device_id.clone(),
+                        epoch,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id: profile_id.clone(),
+                        receiver: WorkerReply::from_receiver(rx2, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::SnapshotPage {
+                                channel_id: remote_channel_id,
+                                page: crate::workers::RemotePage {
+                                    status: 503,
+                                    body: "null".to_owned(),
+                                    retry_after: Some(20),
+                                },
+                            },
+                            status: WorkerStatus::Offline {
+                                error: "remote_unavailable".to_owned(),
+                            },
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(harness.runtime.status(&profile_id), Some(profiles::OFFLINE));
+            assert_eq!(
+                harness
+                    .sync_runtime
+                    .streams
+                    .get(&profile_id)
+                    .map(|info| info.state.as_str()),
+                Some("reconnecting"),
+                "failed snapshot fetch must not flip StreamState::Reconnecting to Polling"
+            );
+            let snap_err: Option<String> = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT last_error FROM sync_cursors WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(snap_err.as_deref(), Some("remote_unavailable"));
+        }
+
+        // 2. CLI48-001: context_with_session overlays ProfileRuntime onto
+        //    context.connection when SQLite observed_state is still `connected`
+        //    during unpersisted pending_logout or pending_stream_auth.
+        {
+            let mut harness = Harness::new();
+            let (profile_id, channel_id, agent_id) =
+                setup_remote(&mut harness, "p-c48-ctx-overlay");
+            let ws_dir = tempfile::tempdir().unwrap();
+            let ws = ws_dir.path();
+            let binding_id = Uuid::new_v4().to_string();
+            let now = "2026-01-01T00:00:00Z";
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO bindings (binding_id, channel_id, agent_id, canonical_root, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    rusqlite::params![
+                        &binding_id,
+                        &channel_id,
+                        &agent_id,
+                        ws.to_string_lossy().as_ref(),
+                        now
+                    ],
+                )
+                .unwrap();
+            let grant = Grant {
+                session_id: Uuid::new_v4().to_string(),
+                instance_id: Uuid::new_v4().to_string(),
+                binding_id,
+                channel_id: channel_id.clone(),
+                channel: "ops".to_owned(),
+                generation: 1,
+                agent_id: agent_id.clone(),
+                agent: "agent".to_owned(),
+                account_id: Uuid::new_v4().to_string(),
+                username: "alex".to_owned(),
+                hostname: "host".to_owned(),
+                device_id: Uuid::new_v4().to_string(),
+                root: ws.to_string_lossy().to_string(),
+                actions: vec!["context".into(), "inbox".into(), "wait".into()],
+                expires_at: Instant::now() + Duration::from_secs(60),
+                issued_at_millis: 0,
+                expires_at_epoch: 0,
+                revoked_at: None,
+            };
+            let context =
+                bindings::validate_session_context(harness.journal.connection(), &grant, "context")
+                    .expect("valid context");
+            // Baseline: connected in both SQLite and runtime -> online.
+            let online = context_with_session(&context, &grant, &harness.journal, &harness.runtime);
+            assert_eq!(online["connection"].as_str(), Some("online"));
+
+            // Pending logout in runtime while SQLite still says connected -> offline.
+            let entry = harness.runtime.by_id_mut(&profile_id).unwrap();
+            entry.status = profiles::LOGGED_OUT.to_owned();
+            entry.last_error = None;
+            let logged_out =
+                context_with_session(&context, &grant, &harness.journal, &harness.runtime);
+            assert_eq!(
+                logged_out["connection"].as_str(),
+                Some("offline"),
+                "pending_logout runtime status must override stale SQLite connected state"
+            );
+
+            // Pending auth loss (REAUTH_REQUIRED) -> reauth_required.
+            let entry = harness.runtime.by_id_mut(&profile_id).unwrap();
+            entry.status = profiles::REAUTH_REQUIRED.to_owned();
+            entry.last_error = Some("grant_revoked".to_owned());
+            let reauth = context_with_session(&context, &grant, &harness.journal, &harness.runtime);
+            assert_eq!(reauth["connection"].as_str(), Some("reauth_required"));
+
+            // Pending locked store (LOCKED) -> reauth_required.
+            let entry = harness.runtime.by_id_mut(&profile_id).unwrap();
+            entry.status = profiles::LOCKED.to_owned();
+            entry.last_error = Some("credential_store_unavailable".to_owned());
+            let locked = context_with_session(&context, &grant, &harness.journal, &harness.runtime);
+            assert_eq!(locked["connection"].as_str(), Some("reauth_required"));
         }
     }
 }

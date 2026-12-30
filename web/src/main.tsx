@@ -18,6 +18,7 @@ import {
 import { describe } from './lib/approvals'
 import { usePath } from './lib/router'
 import { changedElsewhere, identify, IDENTITY_CHANGED } from './lib/session'
+import { stripBidi } from './lib/utils'
 import { Approve } from './pages/approve'
 import { Channels } from './pages/channels'
 import { Computers } from './pages/computers'
@@ -117,7 +118,7 @@ function identityOf(me: Me | null): string {
   return me ? `${me.account_id} ${me.organisation_id}` : ''
 }
 
-function SignedIn({
+export function SignedIn({
   me,
   state,
   path,
@@ -168,7 +169,8 @@ function SignedIn({
               role="status"
               className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-white px-5 py-3"
             >
-              The sign-in changed in another tab. You are now {me.name} at {me.organisation}.
+              The sign-in changed in another tab. You are now {stripBidi(me.name)} at{' '}
+              {stripBidi(me.organisation)}.
               <Button variant="outline" size="small" onClick={() => setTold(true)}>
                 OK
               </Button>

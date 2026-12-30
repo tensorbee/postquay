@@ -7,7 +7,7 @@ import { Field, Problem } from '@/components/ui/field'
 import { api, ApiError, messageOf, useAction, type Invite, type ServerState } from '@/lib/api'
 import { createPasskey, deviceName, signWithPasskey, type CreateOptions } from '@/lib/passkeys'
 import { go } from '@/lib/router'
-import { day } from '@/lib/utils'
+import { day, stripBidi } from '@/lib/utils'
 
 /** The secret after `#` is read once and then removed from the address bar. */
 function takeFragment(): string {
@@ -213,7 +213,7 @@ export function Join({
     go('/', true)
   }
   const titles = {
-    person: `${invite.name}, join ${invite.organisation}`,
+    person: `${stripBidi(invite.name)}, join ${stripBidi(invite.organisation)}`,
     computer: 'Connect another computer',
     passkey: 'Choose a new way to sign in',
   }
@@ -377,7 +377,7 @@ export function SignIn({
                 disabled={busy}
                 onClick={() => enter(entry.organisation_id)}
               >
-                {entry.name}
+                {stripBidi(entry.name)}
               </Button>
             ))}
           </div>

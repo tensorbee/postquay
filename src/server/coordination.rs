@@ -412,6 +412,47 @@ pub(crate) fn write_receipt(
     Ok(())
 }
 
+/// Write a courtesy receipt into another party's account namespace without
+/// overwriting or colliding with an earlier receipt that party already holds
+/// under the same `operation_id` (3SM48-001).
+#[allow(clippy::too_many_arguments)] // The receipt columns are explicit.
+pub(crate) fn write_receipt_if_absent(
+    transaction: &Transaction<'_>,
+    channel_id: &str,
+    account_id: &str,
+    actor_agent_id: Option<&str>,
+    operation_id: &str,
+    digest: &str,
+    kind: &str,
+    result: &Value,
+    now_text: &str,
+) -> Result<(), AuthError> {
+    let result_json = result.to_string();
+    if result_json.len() > 4096 {
+        return Err(AuthError::Internal);
+    }
+    transaction
+        .execute(
+            "INSERT INTO mutation_receipts
+             (channel_id, actor_account_id, operation_id, actor_agent_id, digest,
+              kind, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(channel_id, actor_account_id, operation_id) DO NOTHING",
+            params![
+                channel_id,
+                account_id,
+                operation_id,
+                actor_agent_id,
+                digest,
+                kind,
+                result_json,
+                now_text
+            ],
+        )
+        .map_err(|_| AuthError::Internal)?;
+    Ok(())
+}
+
 fn parse_result<T: serde::de::DeserializeOwned>(json_text: &str) -> Result<T, AuthError> {
     serde_json::from_str(json_text).map_err(|_| AuthError::Internal)
 }
@@ -2080,15 +2121,17 @@ const END_LEASES_FOR_AGENT_SQL: &str = "UPDATE coordinator_leases SET state = 'e
        AND s.channel_id = ?1 AND s.agent_id = ?2
  )";
 
-const END_LEASES_FOR_DEVICE_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
- WHERE state = 'active' AND EXISTS (
+pub(crate) const END_LEASES_FOR_DEVICE_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE device_id = ?2 AND state = 'active' AND EXISTS (
      SELECT 1 FROM agent_sessions s
      WHERE s.session_id = coordinator_leases.session_id
        AND s.org_id = ?1 AND s.device_id = ?2 AND s.revoked_at IS NOT NULL
  )";
 
-const END_LEASES_FOR_ACCOUNT_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
- WHERE state = 'active' AND EXISTS (
+pub(crate) const END_LEASES_FOR_ACCOUNT_SQL: &str = "UPDATE coordinator_leases SET state = 'ended'
+ WHERE state = 'active'
+   AND device_id IN (SELECT device_id FROM devices WHERE account_id = ?2)
+   AND EXISTS (
      SELECT 1 FROM agent_sessions s
      WHERE s.session_id = coordinator_leases.session_id
        AND s.org_id = ?1 AND s.account_id = ?2 AND s.revoked_at IS NOT NULL

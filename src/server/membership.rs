@@ -1215,6 +1215,16 @@ pub fn join_channel(
     })
 }
 
+const LIST_CHANNELS_SQL: &str = "SELECT c.channel_id, c.name, c.display_name, c.generation,
+        MIN(m.role), c.visibility, c.history_policy, MIN(m.visible_from_seq), c.state,
+        COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
+ FROM channel_memberships m
+ CROSS JOIN channels c ON c.channel_id = m.channel_id
+ LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
+ WHERE m.account_id = ?2 AND m.state = 'active' AND c.org_id = ?1
+ GROUP BY m.channel_id
+ ORDER BY c.name, c.channel_id";
+
 /// The channels the caller belongs to in its pinned organisation, once each.
 /// `MIN(role)` is the highest role, because `admin` sorts before `member`.
 pub fn list_channels(
@@ -1222,17 +1232,7 @@ pub fn list_channels(
     context: &AuthContext,
 ) -> Result<Vec<ChannelAccess>, AuthError> {
     let mut statement = connection
-        .prepare(
-            "SELECT c.channel_id, c.name, c.display_name, c.generation,
-                    MIN(m.role), c.visibility, c.history_policy, MIN(m.visible_from_seq), c.state,
-                    COALESCE(l.phase, c.state), l.archived_at, l.restore_deadline
-             FROM channel_memberships m
-             JOIN channels c ON c.channel_id = m.channel_id
-             LEFT JOIN channel_lifecycle l ON l.channel_id = c.channel_id
-             WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
-             GROUP BY c.channel_id
-             ORDER BY c.name, c.channel_id",
-        )
+        .prepare(LIST_CHANNELS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![context.org.org_id, context.account_id], |row| {
@@ -3877,6 +3877,26 @@ mod tests {
             )
             .err(),
             Some(AuthError::AgentNameTaken)
+        );
+    }
+
+    #[test]
+    fn cycle48_list_channels_uses_active_by_account_index() {
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIST_CHANNELS_SQL}"))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(params!["org-1", "acc-1"], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("channel_memberships_active_by_account")
+                && !plan.contains("SCAN c")
+                && !plan.contains("SCAN m"),
+            "LIST_CHANNELS_SQL must drive via channel_memberships_active_by_account:\n{plan}"
         );
     }
 }

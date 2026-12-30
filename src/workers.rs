@@ -2859,11 +2859,26 @@ fn run_job(
             channel_id,
             after_seq,
         } => match fetch_events(cache, identity, store, remote, &channel_id, after_seq) {
-            Ok(page) => WorkerReport {
-                outcome: WorkerOutcome::EventsPage { channel_id, page },
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
-            },
+            Ok(page) => {
+                // HTTP 429 and 503 are carried in `RemotePage` so the service
+                // can honour `Retry-After`, but they indicate an unavailable
+                // server/proxy rather than a live connection (SC48-001).
+                let (status, last_sync) = if matches!(page.status, 429 | 503) {
+                    (
+                        WorkerStatus::Offline {
+                            error: "remote_unavailable".to_owned(),
+                        },
+                        None,
+                    )
+                } else {
+                    (WorkerStatus::Connected, Some(now_text()))
+                };
+                WorkerReport {
+                    outcome: WorkerOutcome::EventsPage { channel_id, page },
+                    status,
+                    last_sync,
+                }
+            }
             Err(failure) => WorkerReport::failed(failure),
         },
         WorkerRequest::FetchSnapshot {
@@ -2881,11 +2896,23 @@ fn run_job(
             after_seq,
             generation,
         ) {
-            Ok(page) => WorkerReport {
-                outcome: WorkerOutcome::SnapshotPage { channel_id, page },
-                status: WorkerStatus::Connected,
-                last_sync: Some(now_text()),
-            },
+            Ok(page) => {
+                let (status, last_sync) = if matches!(page.status, 429 | 503) {
+                    (
+                        WorkerStatus::Offline {
+                            error: "remote_unavailable".to_owned(),
+                        },
+                        None,
+                    )
+                } else {
+                    (WorkerStatus::Connected, Some(now_text()))
+                };
+                WorkerReport {
+                    outcome: WorkerOutcome::SnapshotPage { channel_id, page },
+                    status,
+                    last_sync,
+                }
+            }
             Err(failure) => WorkerReport::failed(failure),
         },
         WorkerRequest::FetchTombstone { channel_id } => {
@@ -10839,6 +10866,173 @@ mod tests {
             )
             .expect_err("HTTP 403 device_revoked from channel_roster must propagate as Err");
             assert_eq!(err, WorkerFailure::GrantRevoked);
+        }
+    }
+
+    #[test]
+    fn cycle48_fetch_events_and_snapshot_report_offline_on_429_and_503() {
+        struct StatusPageRemote {
+            status: u16,
+            body: serde_json::Value,
+            retry_after: Option<u64>,
+        }
+        impl RemoteApi for StatusPageRemote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn fetch_events(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: i64,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: self.status,
+                    body: self.body.clone(),
+                    retry_after: self.retry_after,
+                })
+            }
+            fn fetch_snapshot(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<i64>,
+                _: i64,
+                _: Option<i64>,
+            ) -> Result<HttpResponse, ClientError> {
+                Ok(HttpResponse {
+                    status: self.status,
+                    body: self.body.clone(),
+                    retry_after: self.retry_after,
+                })
+            }
+        }
+
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let files = crate::file_io::FilePool::start(1, 4, Arc::new(crate::file_io::RealFs))
+            .expect("file pool");
+        let (event_tx, _event_rx) = mpsc::channel();
+
+        for (status_code, body, retry_after) in [
+            (
+                429,
+                serde_json::json!({"error": {"code": "rate_limited"}}),
+                Some(12),
+            ),
+            (
+                503,
+                serde_json::json!({"error": {"code": "remote_unavailable"}}),
+                Some(7),
+            ),
+            (503, serde_json::Value::Null, Some(5)),
+        ] {
+            let remote = StatusPageRemote {
+                status: status_code,
+                body,
+                retry_after,
+            };
+            let (mut cache, mut sessions) = cached_state();
+            let ev_report = run_job(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::FetchEvents {
+                    channel_id: "ch-1".to_owned(),
+                    after_seq: 0,
+                },
+            );
+            assert_eq!(
+                ev_report.status,
+                WorkerStatus::Offline {
+                    error: "remote_unavailable".to_owned(),
+                },
+                "FetchEvents HTTP {status_code} must report Offline"
+            );
+            assert_eq!(ev_report.last_sync, None);
+            match ev_report.outcome {
+                WorkerOutcome::EventsPage { page, .. } => {
+                    assert_eq!(page.status, status_code);
+                    assert_eq!(page.retry_after, retry_after);
+                }
+                other => panic!("expected EventsPage, got {other:?}"),
+            }
+
+            let snap_report = run_job(
+                &mut cache,
+                &mut sessions,
+                &identity,
+                &store,
+                &NoAuth,
+                &remote,
+                &files,
+                &event_tx,
+                WorkerRequest::FetchSnapshot {
+                    channel_id: "ch-1".to_owned(),
+                    snapshot_head: None,
+                    after_seq: 0,
+                    generation: Some(1),
+                },
+            );
+            assert_eq!(
+                snap_report.status,
+                WorkerStatus::Offline {
+                    error: "remote_unavailable".to_owned(),
+                },
+                "FetchSnapshot HTTP {status_code} must report Offline"
+            );
+            assert_eq!(snap_report.last_sync, None);
+            match snap_report.outcome {
+                WorkerOutcome::SnapshotPage { page, .. } => {
+                    assert_eq!(page.status, status_code);
+                    assert_eq!(page.retry_after, retry_after);
+                }
+                other => panic!("expected SnapshotPage, got {other:?}"),
+            }
         }
     }
 }

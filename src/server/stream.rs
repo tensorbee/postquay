@@ -289,6 +289,13 @@ pub enum Recheck {
     Lapsed,
 }
 
+const VISIBLE_CHANNELS_SQL: &str = "SELECT c.channel_id, c.head_seq
+ FROM channel_memberships m
+ CROSS JOIN channels c ON c.channel_id = m.channel_id
+ WHERE m.account_id = ?2 AND m.state = 'active' AND c.org_id = ?1
+ GROUP BY m.channel_id
+ ORDER BY m.channel_id";
+
 /// The caller's visible channels and their current heads. Only active channel
 /// memberships in the pinned organisation are returned.
 pub fn visible_channels(
@@ -296,14 +303,7 @@ pub fn visible_channels(
     context: &AuthContext,
 ) -> Result<Vec<ReadyChannel>, AuthError> {
     let mut statement = connection
-        .prepare(
-            "SELECT c.channel_id, c.head_seq
-             FROM channels c
-             JOIN channel_memberships m ON m.channel_id = c.channel_id
-             WHERE c.org_id = ?1 AND m.account_id = ?2 AND m.state = 'active'
-             GROUP BY c.channel_id
-             ORDER BY c.channel_id",
-        )
+        .prepare(VISIBLE_CHANNELS_SQL)
         .map_err(|_| AuthError::Internal)?;
     let rows = statement
         .query_map(params![context.org.org_id, context.account_id], |row| {
@@ -1215,5 +1215,26 @@ mod tests {
         assert!(hub.open("sam").is_some(), "others are not affected");
         open.pop();
         assert!(hub.open("maya").is_some(), "a closed one makes room");
+    }
+
+    #[test]
+    fn cycle48_visible_channels_uses_active_by_account_index() {
+        let mut connection = Connection::open_in_memory().expect("db");
+        crate::server::migrate::run(&mut connection).expect("migrate");
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {VISIBLE_CHANNELS_SQL}"))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(params!["org-1", "acc-1"], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("channel_memberships_active_by_account")
+                && !plan.contains("SCAN c")
+                && !plan.contains("SCAN m"),
+            "VISIBLE_CHANNELS_SQL must drive via channel_memberships_active_by_account:\n{plan}"
+        );
     }
 }

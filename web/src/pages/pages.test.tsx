@@ -4,13 +4,13 @@ import axe from 'axe-core'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { Frame } from '@/components/layout'
 import type { Me, ServerState } from '@/lib/api'
-import { App } from '../main'
+import { App, SignedIn } from '../main'
 import { Approve } from './approve'
 import { Channels } from './channels'
 import { Computers } from './computers'
 import { People } from './people'
 import { Settings } from './settings'
-import { Join, Setup } from './welcome'
+import { Join, Setup, SignIn } from './welcome'
 
 /** What the server answers, by method and path without the query. */
 let answers: Record<string, () => unknown>
@@ -1261,7 +1261,7 @@ test('Computers and Settings Activity strip Unicode bidi controls from computer 
   const serverState = {
     needs_setup: false,
     passkeys_work: true,
-    address: 'https://postquay.example',
+    address: location.origin,
     address_is_set: true,
     version: '0.1.0',
     me,
@@ -1317,7 +1317,7 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
   const serverState = {
     needs_setup: false,
     passkeys_work: true,
-    address: 'https://postquay.example',
+    address: location.origin,
     address_is_set: true,
     version: '0.1.0',
     me,
@@ -1347,6 +1347,16 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
         can_sign_in: false,
         workload: false,
       },
+      {
+        account_id: 'w-bidi',
+        handle: 'bot',
+        name: 'Build\u202eBot',
+        role: 'member',
+        state: 'active',
+        has_computer: false,
+        can_sign_in: false,
+        workload: true,
+      },
     ],
   })
   answers['GET /passkeys'] = () => ({
@@ -1375,19 +1385,28 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
       {
         channel_id: 'c-bidi',
         name: 'ops',
-        state: 'open',
-        head_seq: 1,
-        member_count: 1,
+        display_name: 'ops',
+        phase: 'open',
+        role: 'admin',
+        visibility: 'private',
       },
     ],
   })
   answers['GET /channels/c-bidi'] = () => ({
     channel_id: 'c-bidi',
     name: 'ops',
-    state: 'open',
-    head_seq: 1,
-    members: [],
-    agents: [],
+    display_name: 'ops',
+    phase: 'open',
+    role: 'admin',
+    visibility: 'private',
+    agents: [
+      {
+        agent_id: 'ag-1',
+        name: 'agent-1',
+        person: 'Roster\u202eOwner',
+        state: 'active',
+      },
+    ],
   })
   answers['GET /channels/c-bidi/messages'] = () => ({
     messages: [
@@ -1395,26 +1414,81 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
         message_id: 'm-1',
         seq: 1,
         thread_id: 'm-1',
+        parent_id: null,
         kind: 'question',
         subject: 'Hello',
         body: 'World',
         created_at: '2026-01-01T00:00:00Z',
         retired: false,
         attribution: {
+          agent: 'agent-1',
           username: 'Sender\u202eName',
           hostname: 'host\u2066box',
-          agent_name: 'agent-1',
         },
         attachments: [],
       },
     ],
-    next_before: null,
+    next_after_seq: null,
+    has_more: false,
+    visible_from_seq: 1,
+    head_seq: 1,
+    retention_revision: 0,
   })
+  answers['GET /approvals'] = () => ({ approvals: [] })
+  answers['POST /invite'] = () => ({
+    purpose: 'person',
+    name: 'Invitee\u202eOne',
+    handle: 'invitee',
+    organisation: 'Invite\u2066Org',
+    connects: true,
+    adds_passkey: true,
+    expires_at: '2027-01-01T00:00:00Z',
+  })
+  answers['POST /sign-in/password'] = () => ({
+    organisations: [
+      { organisation_id: 'o-1', name: 'Picker\u202eOrg' },
+      { organisation_id: 'o-2', name: 'Other\u2066Org' },
+    ],
+  })
+  answers['POST /keys'] = () => new Refusal(409, 'account_disabled')
 
+  // TESTA48-001: Frame renders stripped me.organisation and me.name.
+  const v0 = render(
+    <Frame me={me} path="/">
+      <div>Body</div>
+    </Frame>,
+  )
+  expect(screen.getByText('AcmeCorp')).toBeTruthy()
+  expect(screen.getByText('Signed in as AlexAdmin')).toBeTruthy()
+  expect(screen.queryByText(/Acme\u2066Corp/)).toBeNull()
+  expect(screen.queryByText(/Alex\u202eAdmin/)).toBeNull()
+  v0.unmount()
+
+  // WT48-001 / 4SS48-001: SignedIn cross-tab switch banner strips me.name and me.organisation.
+  const vBanner = render(
+    <SignedIn me={me} state={serverState} path="/settings" switched={true} onChanged={async () => {}} />,
+  )
+  await screen.findByText(/You are now AlexAdmin at AcmeCorp\./)
+  expect(screen.queryByText(/Alex\u202eAdmin/)).toBeNull()
+  expect(screen.queryByText(/Acme\u2066Corp/)).toBeNull()
+  vBanner.unmount()
+
+  // Computers: key label, owner, workload Acts-as <option>, and disabled-account error.
   const v1 = render(<Computers me={me} />)
   await screen.findByText('buildtxt')
   await screen.findByText(/BotOwner/)
   expect(screen.queryByText(/build\u202etxt/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Create key' }))
+  const actsAs = await screen.findByLabelText('Acts as')
+  expect(actsAs.textContent).toContain('AlexAdmin')
+  expect(actsAs.textContent).toContain('BuildBot')
+  expect(actsAs.textContent).not.toContain('\u202e')
+  fireEvent.change(screen.getByLabelText('What is it for?'), { target: { value: 'nightly' } })
+  fireEvent.change(actsAs, { target: { value: 'w-bidi' } })
+  const submitButtons = screen.getAllByRole('button', { name: 'Create key' })
+  fireEvent.click(submitButtons[submitButtons.length - 1]!)
+  await screen.findByText(/BuildBot is turned off\./)
+  expect(screen.queryByText(/Build\u202eBot/)).toBeNull()
   v1.unmount()
 
   const v2 = render(<People me={me} onChanged={async () => {}} />)
@@ -1429,11 +1503,32 @@ test('WT47-001: script key, passkey, person, org, and attribution labels strip b
   expect(screen.queryByText(/Key\u202efob/)).toBeNull()
   v3.unmount()
 
+  // Channels: active agents roster and message attribution strip bidi controls.
   window.history.replaceState(null, '', '/channels/c-bidi')
-  const v4 = render(<Channels />)
+  const v4 = render(<Channels channelId="c-bidi" />)
+  await screen.findByText(/agent-1 \(RosterOwner\)/)
+  expect(screen.queryByText(/Roster\u202eOwner/)).toBeNull()
   const threadBtn = await screen.findByRole('button', { name: /Hello/ })
   fireEvent.click(threadBtn)
   await screen.findByText(/SenderName on hostbox/)
   expect(screen.queryByText(/Sender\u202eName/)).toBeNull()
   v4.unmount()
+
+  // Welcome Join: heading strips invite.name and invite.organisation.
+  const v5 = render(<Join code="bidi-code" state={serverState} onSignedIn={async () => {}} />)
+  await screen.findByRole('heading', { name: 'InviteeOne, join InviteOrg' })
+  expect(screen.queryByText(/Invitee\u202eOne/)).toBeNull()
+  expect(screen.queryByText(/Invite\u2066Org/)).toBeNull()
+  v5.unmount()
+
+  // Welcome SignIn: multi-organisation picker strips entry.name.
+  const v6 = render(<SignIn state={serverState} onSignedIn={async () => {}} />)
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'alex' } })
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a synthetic pass phrase' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  await screen.findByRole('button', { name: 'PickerOrg' })
+  await screen.findByRole('button', { name: 'OtherOrg' })
+  expect(screen.queryByText(/Picker\u202eOrg/)).toBeNull()
+  expect(screen.queryByText(/Other\u2066Org/)).toBeNull()
+  v6.unmount()
 })

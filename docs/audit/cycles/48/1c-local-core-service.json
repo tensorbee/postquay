@@ -1,0 +1,62 @@
+{
+  "summary": "Completed a full independent read-only Round 48 specialist audit (pass 1c-local-core-service) of src/service.rs lines 4403..13831 (struct PendingHydration through fn history_policy_command) and traced all outbound execution paths into the rest of src/service.rs, src/sync.rs, src/profiles.rs, src/workers.rs, src/messages.rs, and src/bindings.rs at snapshot /tmp/pq-audit/neon (commit 883e9bf). Verified all Cycle 47 and prior fixed-pending-review findings in this area directly against the source code. No new actionable defects or regressions were found in the audited scope.",
+  "findings": [],
+  "strengths": [
+    "PendingUpload and PendingHydration enforce strict separation of blocking disk/network work onto FilePool and per-profile worker threads while keeping journal writes to short service-thread transactions, with synchronous std::fs::remove_file on deterministic cache paths eliminating async FilePool unlink races.",
+    "S4-R3 post-revocation and post-logout holding invariants are enforced across PendingUpload (revocation_barrier, UploadPhase::MarkHeld, MarkUncertain, MarkAccepted, stop_on_shutdown), DeferredKind::Logout + PendingLogout + drain_pending_logout, login_complete, and profile_logout_command without respawning workers or dropping unpersisted auth-loss state on transient SQLite failures.",
+    "HTTP-observed and StoreCheck auth losses consistently route through apply_worker_status_guarded and stop_auth_lost_worker, while start_streams and background schedulers respect profile_auth_stopped so revoked, logged-out, or locked profiles cannot spin up replacement workers or hint streams.",
+    "Legacy import (PendingImport) and cutover (PendingCutover) state machines bound concurrent share scans (SHARE_SCANS = 8), isolate channels via active_imports, bound FilePool import concurrency, and wait for running copies before releasing reserved spool rows on timeout.",
+    "Command capacity bounds (remote_full, downloads_full, attachments_full, imports_full) are evaluated before mutating SQLite or spawning background work, and local-only channel commands bypass remote-slot caps so a hung remote server cannot stall local channels."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs (lines 4403..13831: PendingHydration through history_policy_command)",
+      "depth": "full",
+      "note": "Read line-by-line in full across PendingHydration, PendingWait, UnsettledHydrations, settle_hydration, UploadEntry/UploadPhase/PendingUpload, release_settled_uploads, resume_uploads, add_upload, PendingChecksums, check_resolution_evidence, start_hydration, handle_request, needs_a_remote_slot, changes_the_server, keep_for_a_late_result, settle_unanswered, operations_being_sent, refresh_being_sent, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, settle_pending_auth_loss, apply_or_queue_sign_in_lost, drain_pending_revoked_holds, dispatch_async, legacy_* handlers, channel_start/stop/detach/reattach, login_preflight/login_complete, send/reply/resolve/attachment/inbox/wait/thread/receipt, PendingIngest, PendingImport, PendingCutover, remote_command, channel_create_remote/join/leave/account_leave/lifecycle_preview, history_preview/apply, and finish_local_trim. Verified fixed-pending-review IDs: LC-003/SYNC-001 (5139-5152, 5192-5196, 5666-5669, 6179-6198), LC-004/SYNC-008/CONC-02 (6279-6394, 6465-6504, 6745-6870, 10110-10122, 10248-10265), LC-005/SYNC-005 (7220-7363), LC-006 (6911-6938, 7777-7783), LC-010 (6136-6160), SYNC-010 (4498-4503, 4707-4773, 6911-6995), LC36-01/LC36D-01 (9573-9641), LC36C-01 (4501, 6830, 6962, 13808), LC36C-02 (5166-5190, 5228-5230), LC37C-002 (6075-6102), LC38C-01 (4820-4822, 5122-5124, 5721-5749, 5768-5773), LC47D-001 (7663-7682), LC47D-002 (7488-7578, 9530-9641)."
+    },
+    {
+      "module": "src/service.rs (lines 1..4402 and 13832..25299: daemon_loop, PendingAttach, resolve_deferred, auth/sync schedulers)",
+      "depth": "partial",
+      "note": "Traced all execution paths called from or driving lines 4403..13831: run_daemon, daemon_loop (including shutdown draining), AcceptLoop/Attendants, client_read_timeout, DeferredKind/PendingAttach, history_policy/status/retrieve, channel_list/profile_logout/queue_resubmit, claims/coordination command dispatch, apply_worker_status, stop_auth_lost_worker, apply_worker_status_guarded, resolve_deferred (including Logout, Publish, QueueReconcile, Resubmit, AccountLeave, TransitionApply, Tombstone, Retirements, Sync), StoreCheck, reopen_profile, profile_access/remote_profile/worker_profile/profile_sendable/profile_auth_stopped, drain_worker_events, start_streams, background_purge_checks/retirement_checks/queue_reconcile, profile_barrier_reason, preserve_failed_queue_outcomes, hold_after_revocation, hold_publish_after_revocation, and stop_departed_channel. Verified fixed-pending-review IDs: LC-008 (3607-3614, 17399-17408, 17965-17972), LC-012 (666-676, 1438-1511), SYNC-009 (23163-23175), LC36-01/LC36D-01 (21398-21427, 21480-21506), LC36D-04 (20023-20028, 20653-20673, 23612-23650), LC36D-05 (17822, 17908, 18015, 18049, 18083, 18760), LC38D-01 (3630-3636, 18455-18830, 24242-24264), LC47D-001 (17530-17632, 21325-21341, 23182-23199), LC47D-002 (15072-15098, 18305-18412). Unit test module lines 25300..45802 were not read."
+    },
+    {
+      "module": "src/sync.rs (lines 1..950)",
+      "depth": "partial",
+      "note": "Verified PendingAccepted, PendingRevokedHold, PendingLogout (LC47D-002: lines 285-296), SyncRuntime auth-loss/revocation/purge/retirement state helpers (allows_relogin, has_pending_auth_loss, pending_logout_reason, revocation_epoch/reason, reset_channel, may_replay, want_replay)."
+    },
+    {
+      "module": "src/profiles.rs (lines 1..800)",
+      "depth": "partial",
+      "note": "Verified upsert_signed_in_replacing, set_observed_and_pause_channels, set_observed_and_reopen_channels, ProfileRuntime::restore, pause_profile_channels/resume_profile_channels/reopen_profile_channels, and CLI47-001 profile_values runtime overlay (lines 480-520)."
+    },
+    {
+      "module": "src/workers.rs (lines 1..1400, 2400..5700)",
+      "depth": "partial",
+      "note": "Verified WorkerRegistry/WorkerReply sign-in generation tracking, WorkerReport/status_for, SC47-001 fetch_tombstone and fetch_retirements status handling (lines 3013-3063), remote_failure, publish_message/reconcile_publish, upload/download_attachment error and cache outcomes, held_reason, queue_pass, and LC47D-002 logout TokenCache/SharedToken clearing (lines 5565-5569)."
+    },
+    {
+      "module": "src/messages.rs (lines 800..3100)",
+      "depth": "partial",
+      "note": "Verified pending_upload_operations, upload_progress helpers, mark_accepted/mark_state/mark_unanswered/doubt_operation reconciliation across outbox/held_drafts/sync_quarantine, waiting_upload, expire_queued_excluding, barrier_for, hold_draft/hold_draft_archived/hold_profile_drafts_with_reason, channel_pending_operation_ids, queue_values, and discard."
+    },
+    {
+      "module": "src/bindings.rs (lines 1..600, 1050..2150)",
+      "depth": "partial",
+      "note": "Verified resolve_channel/resolve_lifecycle_channel, set_resolved_state, detach (sync cache unlink, pending_work and remove_cache guards), bind_resolved, validate_session_context, adopt_remote_channel, channel_list, roster, and channel_detached."
+    },
+    {
+      "module": "review-context/findings.md and review-context/changes.diff",
+      "depth": "partial",
+      "note": "Read findings.md in full across prior cycles through Cycle 47 to enumerate all fixed-pending-review items in scope; skimmed top of changes.diff."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code audit of src/service.rs:4403..13831 and outbound call graphs across src/service.rs, src/sync.rs, src/profiles.rs, src/workers.rs, src/messages.rs, and src/bindings.rs.",
+    "Direct code verification of all Cycle 47 and prior fixed-pending-review findings in scope against /tmp/pq-audit/neon (commit 883e9bf)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per Round 48 rules: no cargo build, cargo test, clippy, runtime execution, fault injection, or live network/IPC drills were executed.",
+    "Unit test code in src/service.rs (lines 25300..45802) and modules outside the traced outbound call paths were not read."
+  ],
+  "release_blockers": []
+}

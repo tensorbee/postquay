@@ -124,6 +124,10 @@ pub(crate) fn require(
     })))
 }
 
+const PRUNE_EXPIRED_APPROVALS_SQL: &str = "DELETE FROM approvals WHERE approval_id IN (
+     SELECT approval_id FROM approvals WHERE expires_at < ?1 ORDER BY expires_at LIMIT 100
+ )";
+
 /// Store the request carried by a refusal. The refused action rolled back, so
 /// this is its own transaction.
 pub fn record<T>(
@@ -133,16 +137,19 @@ pub fn record<T>(
 ) -> Result<T, AuthError> {
     if let Err(AuthError::ApprovalRequired(request)) = &result {
         let now_text = rfc3339_utc(now);
-        connection
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AuthError::Internal)?;
+        transaction
             .execute(
-                "DELETE FROM approvals WHERE expires_at < ?1",
+                PRUNE_EXPIRED_APPROVALS_SQL,
                 params![rfc3339_utc(
                     now.checked_sub(Duration::from_secs(86_400))
                         .unwrap_or(SystemTime::UNIX_EPOCH)
                 )],
             )
             .map_err(|_| AuthError::Internal)?;
-        connection
+        transaction
             .execute(
                 "INSERT INTO approvals
                      (approval_id, org_id, account_id, channel_id, action, ticket_id, digest,
@@ -163,6 +170,7 @@ pub fn record<T>(
                 ],
             )
             .map_err(|_| AuthError::Internal)?;
+        transaction.commit().map_err(|_| AuthError::Internal)?;
     }
     result
 }
@@ -449,5 +457,46 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cycle48_approvals_prune_uses_expiry_index_and_bounds_batch() {
+        let (mut connection, context) = person();
+        let mut stmt = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {PRUNE_EXPIRED_APPROVALS_SQL}"))
+            .expect("prepare");
+        let plan = stmt
+            .query_map(params!["2026-01-01T00:00:00Z"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan")
+            .map(|r| r.expect("row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("approvals_by_expiry") && !plan.contains("SCAN approvals"),
+            "PRUNE_EXPIRED_APPROVALS_SQL must use approvals_by_expiry:\n{plan}"
+        );
+        drop(stmt);
+
+        // Seed 105 expired rows; a single `record` call prunes at most 100 and
+        // inserts 1 fresh row atomically, leaving 6 rows.
+        for i in 0..105 {
+            let id = format!("00000000-0000-4000-8000-{i:012}");
+            connection
+                .execute(
+                    "INSERT INTO approvals
+                         (approval_id, org_id, account_id, channel_id, action, ticket_id, digest,
+                          summary_json, created_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, 'archive', NULL, ?5, '{}', '2020-01-01T00:00:00Z', '2020-01-01T00:15:00Z')",
+                    params![id, context.org.org_id, context.account_id, CHANNEL, format!("d{i}")],
+                )
+                .expect("seed expired approval");
+        }
+        let _ = ask(&mut connection, &context, "fresh", 100_000).expect_err("refusal");
+        let remaining: i64 = connection
+            .query_row("SELECT COUNT(*) FROM approvals", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(remaining, 6, "prune must delete at most 100 expired rows");
     }
 }

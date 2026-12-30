@@ -312,7 +312,7 @@ function Keys({ me }: { me: Me }) {
                         (person) => person.account_id === selectedAccount,
                       )
                       throw new Error(
-                        `${target?.name ?? 'That account'} is turned off. Turn them on before making a key.`,
+                        `${target ? stripBidi(target.name) : 'That account'} is turned off. Turn them on before making a key.`,
                       )
                     }
                     throw cause
@@ -341,10 +341,10 @@ function Keys({ me }: { me: Me }) {
                 value={selectedAccount}
                 onChange={(event) => setAccount(event.target.value)}
               >
-                <option value={me.account_id}>{me.name}</option>
+                <option value={me.account_id}>{stripBidi(me.name)}</option>
                 {workloads.map((person) => (
                   <option key={person.account_id} value={person.account_id}>
-                    {person.name}
+                    {stripBidi(person.name)}
                   </option>
                 ))}
               </SelectField>

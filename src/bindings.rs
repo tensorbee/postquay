@@ -278,8 +278,15 @@ pub fn set_resolved_state(
     // What the server said about the channel stays visible. A start is still
     // allowed on an archived channel, because a stopped one does not sync: it is
     // how this computer learns that somebody restored it.
-    let observed: String = connection
-        .query_row(
+    // Wrap both writes in a savepoint so a transient SQLite failure clearing
+    // `sync_cursors.drain_pending` never leaves `channels.desired_state`
+    // committed as `stopped` while the caller receives `journal_error`
+    // (LC48B-001).
+    connection
+        .execute_batch("SAVEPOINT set_resolved_state")
+        .map_err(|_| journal_error())?;
+    let step = (|| -> rusqlite::Result<String> {
+        let observed: String = connection.query_row(
             "UPDATE channels
              SET desired_state = ?1,
                  observed_state = CASE
@@ -294,16 +301,25 @@ pub fn set_resolved_state(
              RETURNING observed_state",
             params![desired, &resolved.channel_id],
             |row| row.get(0),
-        )
-        .map_err(|_| journal_error())?;
-    if desired == "stopped" {
-        connection
-            .execute(
+        )?;
+        if desired == "stopped" {
+            connection.execute(
                 "UPDATE sync_cursors SET drain_pending = 0 WHERE channel_id = ?1",
                 params![&resolved.channel_id],
-            )
-            .map_err(|_| journal_error())?;
-    }
+            )?;
+        }
+        connection.execute_batch("RELEASE SAVEPOINT set_resolved_state")?;
+        Ok(observed)
+    })();
+    let observed = match step {
+        Ok(observed) => observed,
+        Err(_) => {
+            let _ = connection.execute_batch(
+                "ROLLBACK TO SAVEPOINT set_resolved_state; RELEASE SAVEPOINT set_resolved_state;",
+            );
+            return Err(journal_error());
+        }
+    };
     Ok(json!({
         "channel_id": resolved.channel_id,
         "channel": resolved.name,
@@ -3155,5 +3171,91 @@ mod tests {
         let parsed: Value =
             serde_json::from_slice(&std::fs::read(&existing).unwrap()).expect("valid json");
         assert_eq!(parsed["operation_id"], op_id);
+    }
+
+    #[test]
+    fn cycle48_set_resolved_state_rolls_back_atomically_on_drain_pending_failure() {
+        let mut journal = Journal::open_in_memory().unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let channel_id = Uuid::new_v4().to_string();
+        let remote_id = Uuid::new_v4().to_string();
+        let profile_id = Uuid::new_v4().to_string();
+        let device_id = Uuid::new_v4().to_string();
+        {
+            let conn = journal.connection();
+            conn.execute(
+                "INSERT INTO profiles (profile_id, name, origin, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, 'p', 'https://example.test', 'signed_in', 'connected', ?2, ?2)",
+                params![&profile_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channels (channel_id, name, profile_id, remote_channel_id,
+                    desired_state, observed_state, generation, created_at, updated_at)
+                 VALUES (?1, 'ops', ?2, ?3, 'running', 'running', 1, ?4, ?4)",
+                params![&channel_id, &profile_id, &remote_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_cursors (channel_id, device_id, last_seq, drain_pending, updated_at)
+                 VALUES (?1, ?2, 5, 1, ?3)",
+                params![&channel_id, &device_id, now],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_drain_clear
+                 BEFORE UPDATE ON sync_cursors
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected sync_cursors failure');
+                 END;",
+            )
+            .unwrap();
+
+            let resolved = resolve_channel(conn, "ops", Some("p")).unwrap();
+            let err = set_resolved_state(conn, resolved, "stopped")
+                .expect_err("injected sync_cursors failure must fail set_resolved_state");
+            assert_eq!(err.code, "journal_error");
+
+            let desired: String = conn
+                .query_row(
+                    "SELECT desired_state FROM channels WHERE channel_id = ?1",
+                    params![&channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let drain: i64 = conn
+                .query_row(
+                    "SELECT drain_pending FROM sync_cursors WHERE channel_id = ?1",
+                    params![&channel_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                desired, "running",
+                "channels.desired_state must roll back when sync_cursors update fails"
+            );
+            assert_eq!(drain, 1);
+
+            conn.execute_batch("DROP TRIGGER temp.fail_drain_clear;")
+                .unwrap();
+        }
+
+        // Verify nested SAVEPOINT also succeeds inside an outer Transaction.
+        let tx = journal.connection_mut().transaction().unwrap();
+        let resolved = resolve_channel(&tx, "ops", Some("p")).unwrap();
+        set_resolved_state(&tx, resolved, "stopped").expect("nested savepoint stop succeeds");
+        tx.commit().unwrap();
+        let (desired, drain): (String, i64) = journal
+            .connection()
+            .query_row(
+                "SELECT c.desired_state, s.drain_pending
+                 FROM channels c JOIN sync_cursors s ON s.channel_id = c.channel_id
+                 WHERE c.channel_id = ?1",
+                params![&channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(desired, "stopped");
+        assert_eq!(drain, 0);
     }
 }

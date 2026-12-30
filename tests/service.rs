@@ -1148,8 +1148,16 @@ fn explicit_binding_disambiguates_ties_at_the_same_root() {
 
 #[test]
 fn resolves_a_local_thread_only_for_the_requester_and_surfaces_the_derived_state() {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
     let home = home();
-    let (_base, first, second) = git_worktrees();
+    let _home_guard = CleanupDir(home.clone());
+    let (base, first, second) = git_worktrees();
+    let _base_guard = CleanupDir(base);
     let mut child = start(&home);
     wait_ready(&home);
 
@@ -2140,8 +2148,16 @@ fn history_preview_ipc_validates_before_any_preview() {
 #[cfg(unix)]
 #[test]
 fn pending_waits_are_bounded_and_report_service_busy() {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            cleanup(&self.0);
+        }
+    }
     let home = home();
-    let (_base, first, _second) = git_worktrees();
+    let _home_guard = CleanupDir(home.clone());
+    let (base, first, _second) = git_worktrees();
+    let _base_guard = CleanupDir(base);
     let mut child = start(&home);
     wait_ready(&home);
     assert!(
@@ -2220,7 +2236,6 @@ fn pending_waits_are_bounded_and_report_service_busy() {
     drop(waits);
     child.kill().expect("kill the service");
     wait_exit(&mut child);
-    cleanup(&home);
 }
 
 /// F-051: the delivery stages are committed with the message and the

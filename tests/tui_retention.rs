@@ -18,13 +18,42 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn home() -> PathBuf {
-    let id = Uuid::new_v4().to_string();
-    scratch::dir(format!(
-        "pq-tui-retention-{}-{}",
-        std::process::id(),
-        &id[..8]
-    ))
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> Self {
+        let id = Uuid::new_v4().to_string();
+        let path = scratch::dir(format!(
+            "pq-tui-retention-{}-{}",
+            std::process::id(),
+            &id[..8]
+        ));
+        fs::create_dir_all(&path).expect("state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -67,6 +96,9 @@ impl std::ops::DerefMut for ServiceGuard {
 
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            return;
+        }
         let _ = run(&self.home, &["service", "stop"]);
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -457,27 +489,18 @@ impl Drop for Pty {
     }
 }
 
-fn cleanup(home: &Path) {
-    let _ = fs::remove_dir_all(home);
-}
-
 #[test]
 fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
-    let home = home();
-    fs::create_dir_all(&home).expect("state dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod");
-    }
-    let mut service = start(&home);
+    let home = TempHome::new();
+    let mut service = start(home.path());
     wait_ready(&home);
     // Stop once so the journal is migrated, then seed the synthetic remote
     // channel and restart.
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
+    drop(service);
     seed_remote_journal(&home);
-    let mut service = start(&home);
+    let mut service = start(home.path());
     wait_ready(&home);
 
     let mut tui = Pty::spawn(&home, 120, 40, true);
@@ -560,7 +583,6 @@ fn z_g_c_and_r_are_history_scoped_and_never_render_content() {
     assert!(tui.wait_exit(Duration::from_secs(30)).success());
     assert!(run(&home, &["service", "stop"]).status.success());
     wait_exit(&mut service);
-    cleanup(&home);
 }
 
 #[allow(dead_code)]

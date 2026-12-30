@@ -300,6 +300,45 @@ fn the_pilot_check_script_is_read_only_and_never_provisions() {
         PILOT.contains(&format!("(default {expected})")),
         "deploy/pilot-check.sh help text must match migrate::SCHEMA_VERSION ({expected})"
     );
+    let journal_rs = include_str!("../src/journal.rs");
+    let local_expected = journal_rs
+        .lines()
+        .find(|line| {
+            line.trim_start()
+                .starts_with("pub const SCHEMA_VERSION: i64 = ")
+        })
+        .expect("SCHEMA_VERSION constant in src/journal.rs")
+        .trim_start()
+        .strip_prefix("pub const SCHEMA_VERSION: i64 = ")
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("parse local SCHEMA_VERSION");
+    let release_candidate = include_str!("../docs/release/RELEASE_CANDIDATE.md");
+    let release_decision = include_str!("../docs/release/RELEASE_DECISION.md");
+    let operator_ref = include_str!("../docs/guide/operator-reference.html");
+    let installation = include_str!("../docs/installation.md");
+    let since_phrase = format!(
+        "the server schema is now {expected} and the local journal schema {local_expected}"
+    );
+    assert!(
+        release_candidate.contains(&since_phrase),
+        "docs/release/RELEASE_CANDIDATE.md must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        release_decision.contains(&since_phrase),
+        "docs/release/RELEASE_DECISION.md must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        operator_ref.contains(&format!(
+            "(server schema {expected} and local journal {local_expected})"
+        )),
+        "docs/guide/operator-reference.html must match server schema {expected} / local schema {local_expected}"
+    );
+    assert!(
+        installation.contains(&format!(
+            "`journal.sqlite` presence and 0600 mode, schema {local_expected},"
+        )),
+        "docs/installation.md must match local journal schema {local_expected}"
+    );
     assert!(
         !PILOT.contains("systemctl enable"),
         "the pilot script must not enable a service"

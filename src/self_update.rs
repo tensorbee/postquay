@@ -452,6 +452,27 @@ fn path_under_root(path: &Path, root: &Path, recorded_root: &Path) -> bool {
         && (path.starts_with(root) || path.starts_with(recorded_root))
 }
 
+/// True when `state` overlaps the managed install tree under any lexical or
+/// canonical spelling of `state`, `root`, or `recorded_root` (C48-OPS-002).
+fn purge_paths_overlap(state: &Path, root: &Path, recorded_root: &Path) -> bool {
+    let state_real = fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
+    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let recorded_real =
+        fs::canonicalize(recorded_root).unwrap_or_else(|_| recorded_root.to_path_buf());
+    let state_forms = [state, state_real.as_path()];
+    let root_forms = [
+        root,
+        root_real.as_path(),
+        recorded_root,
+        recorded_real.as_path(),
+    ];
+    state_forms.iter().any(|s| {
+        root_forms
+            .iter()
+            .any(|r| same_path(s, r) || s.starts_with(r) || r.starts_with(s))
+    })
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -795,17 +816,10 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
         }
     }
 
+    let root_real = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let state = if purge_data {
         let state = service::state_dir().map_err(|_| invalid_record())?;
-        let state_real = fs::canonicalize(&state).unwrap_or_else(|_| state.clone());
-        if same_path(&state, &root)
-            || state.starts_with(&root)
-            || root.starts_with(&state)
-            || state.starts_with(&record.install_root)
-            || record.install_root.starts_with(&state)
-            || state_real.starts_with(&root)
-            || root.starts_with(&state_real)
-        {
+        if purge_paths_overlap(&state, &root, &record.install_root) {
             return Err(ErrorBody::uninstall_conflict());
         }
         Some(state)
@@ -840,9 +854,13 @@ pub fn uninstall(yes: bool, purge_data: bool, may_ask: bool) -> Result<Uninstall
     } else {
         None
     };
-    let login_unit_removed = crate::supervisor::uninstall_for_install(&root)
-        .map_err(|_| ErrorBody::uninstall_conflict())?
-        .is_some();
+    let login_unit_removed = crate::supervisor::uninstall_for_install(&[
+        root.as_path(),
+        record.install_root.as_path(),
+        root_real.as_path(),
+    ])
+    .map_err(|_| ErrorBody::uninstall_conflict())?
+    .is_some();
 
     // Remove the reversible pieces first so a failed profile write leaves every
     // owned file and `install.json` intact for a retry.
@@ -5884,6 +5902,37 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "restore_current must not leave temporary symlink files behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cycle48_purge_paths_overlap_catches_lexical_vs_canonical_symlink_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_parent = dir.path().join("real");
+        let link_parent = dir.path().join("link");
+        let real_root = real_parent.join("postquay");
+        let real_child = real_root.join("data");
+        let sibling_state = dir.path().join("state");
+        fs::create_dir_all(&real_child).unwrap();
+        fs::create_dir_all(&sibling_state).unwrap();
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let lexical_root = link_parent.join("postquay");
+
+        // Canonical ancestor of a lexical root (e.g. macOS /private/tmp vs /tmp).
+        assert!(
+            purge_paths_overlap(&real_parent, &lexical_root, &lexical_root),
+            "canonical ancestor of lexical install root must be refused"
+        );
+        // Canonical descendant of a lexical root.
+        assert!(
+            purge_paths_overlap(&real_child, &lexical_root, &lexical_root),
+            "canonical descendant of lexical install root must be refused"
+        );
+        // Separate sibling state directory must still be allowed.
+        assert!(
+            !purge_paths_overlap(&sibling_state, &lexical_root, &lexical_root),
+            "disjoint sibling state dir must be allowed"
         );
     }
 }

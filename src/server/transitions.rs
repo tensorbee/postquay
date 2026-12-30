@@ -27,6 +27,7 @@ use crate::server::claims;
 use crate::server::context::AuthContext;
 use crate::server::coordination::{
     self, caller_is_admin, digest, resolve_open_channel, stored_receipt, write_receipt,
+    write_receipt_if_absent,
 };
 use crate::server::error::AuthError;
 use crate::server::events::{self, AppendedEvent, append_in_transaction, rfc3339_utc};
@@ -1569,17 +1570,31 @@ fn commit_transfer(
     accounts.sort();
     accounts.dedup();
     for account in accounts {
-        write_receipt(
-            transaction,
-            channel_id,
-            &account,
-            Some(&session.agent_id),
-            &input.operation_id,
-            digest,
-            KIND_TRANSFER,
-            &result,
-            now_text,
-        )?;
+        if account == context.account_id {
+            write_receipt(
+                transaction,
+                channel_id,
+                &account,
+                Some(&session.agent_id),
+                &input.operation_id,
+                digest,
+                KIND_TRANSFER,
+                &result,
+                now_text,
+            )?;
+        } else {
+            write_receipt_if_absent(
+                transaction,
+                channel_id,
+                &account,
+                Some(&session.agent_id),
+                &input.operation_id,
+                digest,
+                KIND_TRANSFER,
+                &result,
+                now_text,
+            )?;
+        }
     }
 
     Ok((outcome, seqs))
@@ -6883,5 +6898,102 @@ mod tests {
             let left = apply(&mut connection, &fixture.member, &input, now, None);
             assert!(left.is_ok(), "{descending}: {left:?}");
         }
+    }
+
+    #[test]
+    fn cycle48_commit_transfer_survives_counterparty_operation_id_collision() {
+        let mut connection = migrated_connection();
+        let fixture = fixture(&mut connection);
+        let work_id = question(&mut connection, &fixture, Some(&fixture.admin_agent));
+        let handover = status_message(&mut connection, &fixture);
+        let shared_op = Uuid::new_v4().to_string();
+
+        // Account A (admin) creates an offer proposal using `shared_op`,
+        // recording (channel_id, admin_account, shared_op) in mutation_receipts.
+        let offer_preview = PreviewInput {
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            ..preview_input(
+                &fixture,
+                ACTION_OFFER,
+                Some(&fixture.member_agent),
+                vec![&work_id],
+                vec![],
+                false,
+                Some(&handover),
+            )
+        };
+        let offer_shown = make_preview(
+            &mut connection,
+            &fixture.admin,
+            &offer_preview,
+            FixedClock::at(T0 + 10).now(),
+            None,
+        )
+        .expect("offer preview");
+        let offer_apply = ApplyInput {
+            operation_id: shared_op.clone(),
+            session_id: Some(fixture.admin_session.session_id.clone()),
+            ..apply_input(&fixture, ACTION_OFFER, &offer_shown.preview_id, None)
+        };
+        let offered = apply(
+            &mut connection,
+            &fixture.admin,
+            &offer_apply,
+            FixedClock::at(T0 + 11).now(),
+            None,
+        )
+        .expect("offer apply");
+        let proposal_id = offered.proposal_id.expect("proposal id");
+
+        // Account B (member) accepts using the exact same `shared_op`.
+        // Counterparty receipt collision must not fail commit_transfer with 500
+        // and must preserve Account A's earlier receipt.
+        let accept_preview = respond(&fixture, ACTION_ACCEPT, &proposal_id);
+        let accept_shown = make_preview(
+            &mut connection,
+            &fixture.member,
+            &accept_preview,
+            FixedClock::at(T0 + 12).now(),
+            None,
+        )
+        .expect("accept preview");
+        let accept_apply = ApplyInput {
+            operation_id: shared_op.clone(),
+            ..apply_input(
+                &fixture,
+                ACTION_ACCEPT,
+                &accept_shown.preview_id,
+                Some(&proposal_id),
+            )
+        };
+        let committed = apply(
+            &mut connection,
+            &fixture.member,
+            &accept_apply,
+            FixedClock::at(T0 + 13).now(),
+            None,
+        )
+        .expect("accept with colliding counterparty operation_id must commit");
+        assert_eq!(committed.state, "committed");
+
+        let admin_kind: String = connection
+            .query_row(
+                "SELECT kind FROM mutation_receipts
+                 WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
+                params![fixture.channel_id, fixture.admin.account_id, shared_op],
+                |row| row.get(0),
+            )
+            .expect("admin receipt preserved");
+        assert_ne!(admin_kind, KIND_TRANSFER);
+
+        let member_kind: String = connection
+            .query_row(
+                "SELECT kind FROM mutation_receipts
+                 WHERE channel_id = ?1 AND actor_account_id = ?2 AND operation_id = ?3",
+                params![fixture.channel_id, fixture.member.account_id, shared_op],
+                |row| row.get(0),
+            )
+            .expect("member receipt written");
+        assert_eq!(member_kind, KIND_TRANSFER);
     }
 }

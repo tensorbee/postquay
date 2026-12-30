@@ -321,7 +321,7 @@ function ChannelView({
   }, [thread?.id])
   const agents = (detail.data?.agents ?? [])
     .filter((agent) => agent.state === 'active')
-    .map((agent) => `${agent.name} (${agent.person})`)
+    .map((agent) => `${agent.name} (${stripBidi(agent.person)})`)
   // A long list of channels scrolls by itself. The open one is in view.
   const list = useRef<HTMLElement>(null)
   useEffect(() => {

@@ -1,0 +1,268 @@
+{
+  "summary": "Round 48 specialist audit (3-server-messaging) of /tmp/pq-audit/neon at commit 883e9bf (server schema 25, local journal schema 21). Verified all fixed-pending-review items in scope (4SS47-001, ARCH47-001, ARCH47-002, ARCH47-003, WT47-001 server-side, OPS-11, WT-06, PERF-03, CONC-04) directly against the source. The server messaging, coordination, claims, transitions, uploads, lifecycle, purge, retention, WAL reader/writer architecture, and live-event paths are well structured and hold their core invariants. One proven P3 defect was identified in transitions::commit_transfer, where writing a courtesy counterparty mutation_receipts row with a bare INSERT can hit the primary key and fail a valid transfer commit with HTTP 500 if the counterparty account previously used that operation_id on the channel. Zero P0/P1/P2 release blockers found.",
+  "findings": [
+    {
+      "id": "3SM48-001",
+      "title": "Cross-account operation_id collision in transitions::commit_transfer causes HTTP 500 internal_error",
+      "category": "correctness",
+      "location": "src/server/transitions.rs:1555-1575 (commit_transfer), src/server/transitions.rs:3294-3306 (apply), src/server/coordination.rs:378-405 (write_receipt), src/server/schema/008_claims.sql:109-118 (mutation_receipts)",
+      "evidence": "In src/server/transitions.rs:3294-3306, apply() checks stored_receipt() only for the calling account (channel_id, context.account_id, input.operation_id). When ACTION_ACCEPT completes both sides, commit_transfer() at src/server/transitions.rs:1555-1575 collects accounts for both target and every outgoing proposal holder, deduplicates them, and calls coordination::write_receipt() for each account using the caller's input.operation_id. coordination::write_receipt() (src/server/coordination.rs:386-404) executes a plain INSERT INTO mutation_receipts (...) VALUES (...) and maps any SQLite error to AuthError::Internal (HTTP 500). Because mutation_receipts has PRIMARY KEY (channel_id, actor_account_id, operation_id) (src/server/schema/008_claims.sql:117), an existing receipt for the non-calling party under that operation_id aborts the entire transfer transaction with 500 internal_error.",
+      "reproduction": "1. In open channel C, Account A (agent a1) holds work W and creates an offer proposal P to Account B (agent b1) using operation_id = U (or previously performed any mutation in channel C with operation_id = U, recording (C, account_A, U) in mutation_receipts). 2. Account B creates an accept preview for P and calls POST /v1/channels/{C}/transitions with action='accept', proposal_id=P, and operation_id=U (e.g., an orchestration workflow deriving operation_id deterministically from a shared task/proposal UUID, which is valid under per-account idempotency). 3. apply() checks stored_receipt(C, account_B, U) -> None, records Account B's incoming approval, and calls commit_transfer(). 4. commit_transfer() calls write_receipt() for account_A with operation_id=U, hitting UNIQUE constraint failed on mutation_receipts(channel_id, actor_account_id, operation_id), rolling back the transfer, and returning HTTP 500 internal_error.",
+      "root_cause": "mutation_receipts is keyed per (channel_id, actor_account_id, operation_id), so operation_id namespaces are independent per account. However, commit_transfer() writes an identical courtesy receipt row into the counterparty account's namespace using the accepting caller's operation_id via plain INSERT without guarding against a pre-existing receipt belonging to the counterparty.",
+      "impact": "An unrelated prior receipt in Account A's private mutation_receipts namespace causes Account B's valid transfer acceptance to roll back with a non-retryable HTTP 500 internal_error instead of committing. Additionally, writing into the counterparty's receipt namespace using the caller's operation_id can later trigger 409 operation_conflict if the counterparty reuses that deterministic UUID. Likelihood is low for clients generating random UUIDv4 per request, and medium for automation deriving operation_id from shared workflow/proposal IDs.",
+      "recommendation": "In transitions::commit_transfer(), write the caller's own receipt (account == context.account_id) strictly via write_receipt() (guaranteed absent by the prior stored_receipt() check), and write each non-caller party's courtesy receipt using INSERT OR IGNORE / ON CONFLICT(channel_id, actor_account_id, operation_id) DO NOTHING so a pre-existing receipt in another account's namespace can never fail the caller's commit with HTTP 500.",
+      "tradeoffs": "With ON CONFLICT DO NOTHING on the counterparty's courtesy copy, if the counterparty had previously used that exact operation_id for a different mutation, GET /v1/operations/{operation_id} for the counterparty continues to return its own earlier receipt rather than overwriting it or failing the transfer. Preserving each account's own idempotency record is strictly safer than overwriting or returning 500.",
+      "verification": "Add a unit test in src/server/transitions.rs where Account A creates an offer with operation_id = U, Account B accepts that proposal with the same operation_id = U, and assert that commit_transfer succeeds (HTTP 200), Account B's receipt stores the committed transfer outcome, and Account A's earlier receipt for U remains intact without triggering 500.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Single-writer BEGIN IMMEDIATE serialization paired with bounded WAL reader pool (db.rs::Readers), off-writer WAL precomputation with WriterEpochGuard/ChannelStamp validation (retention.rs::prepare_preview, prepare_trim_request, prepare_policy_run), and spawn_blocking isolation for all filesystem and lease I/O keeps writer hold times short and predictable.",
+    "Schema 25 migrations and migrate.rs::validate_objects thoroughly verify every table, trigger, column, and partial/covering index (v1 through v25), including purge-aware and trim-aware immutability triggers and content-free tombstones/retirements.",
+    "Cycle 47 revocation and indexing fixes (4SS47-001, ARCH47-001, ARCH47-002, ARCH47-003, WT47-001 server-side) are cleanly integrated: ending device credentials via refresh reuse, logout, invite reconnect, device revocation, or key revocation atomically terminates open agent sessions, coordinator leases, and work claims inside the same IMMEDIATE transaction.",
+    "Live event delivery (stream.rs WebSockets and web/api.rs SSE) enforces per-account stream caps (MAX_STREAMS_PER_ACCOUNT = 100), bounded broadcast hints (HINT_CAPACITY = 256), SEND_TIMEOUT slow-consumer eviction, periodic re-authorization, and bounded shutdown draining without leaking message content.",
+    "Strict tenant isolation and uniform 404 semantics are consistently enforced across routes, queries, and idempotency replays, with strict JSON field whitelisting and zero message body or secret logging."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/db.rs",
+      "depth": "full",
+      "note": "Verified Writer single-thread loop, WriteRequest dispatch, write_epoch/last_data_version tracking, WriterClient, bounded Readers WAL pool, and shutdown."
+    },
+    {
+      "module": "src/server/migrate.rs",
+      "depth": "full",
+      "note": "Verified MIGRATIONS 1..=25, SCHEMA_VERSION = 25, apply_one, and validate_objects including OPS-11 (v18 events_work_transferred at line 722) and v25 indexes (lines 766-782)."
+    },
+    {
+      "module": "src/server/schema/005_attribution.sql",
+      "depth": "full",
+      "note": "Verified attribution columns and constraints."
+    },
+    {
+      "module": "src/server/schema/008_claims.sql",
+      "depth": "full",
+      "note": "Verified work_assignments, claims/claims_one_active, claim_fencing_counters, claim_effects CHECK constraints, and mutation_receipts PK/4096-byte check."
+    },
+    {
+      "module": "src/server/schema/009_coordination.sql",
+      "depth": "full",
+      "note": "Verified channel_coordinators, coordinator_leases/coordinator_leases_one_active, and notice_receipts constraints and indexes."
+    },
+    {
+      "module": "src/server/schema/011_lifecycle.sql",
+      "depth": "full",
+      "note": "Verified channel_lifecycle, lifecycle_tickets, and channel_tombstones schema."
+    },
+    {
+      "module": "src/server/schema/024_agent_ops_and_previews_index.sql",
+      "depth": "full",
+      "note": "Verified partial indexes events_agent_ops, transition_previews_open, and claim_effects_uncertain_open."
+    },
+    {
+      "module": "src/server/schema/025_auth_and_web_indexes.sql",
+      "depth": "full",
+      "note": "Verified v25 indexes backing ARCH47-001 (device_org_grants_by_device), ARCH47-002 (script_keys_active_by_org), ARCH47-003 (web_sessions/passkey_challenges/web_links indexes), and 4SS47-001 (agent_sessions_open_by_device, agent_sessions_open_by_account)."
+    },
+    {
+      "module": "src/server/mod.rs",
+      "depth": "full",
+      "note": "Verified server startup, background JoinSet tasks (purge, trim, policy_scheduler, upload sweep), and shutdown sequence (CONC-04: lines 580-838)."
+    },
+    {
+      "module": "src/server/stream.rs",
+      "depth": "full",
+      "note": "Verified StreamHub, HINT_CAPACITY=256, MAX_STREAMS_PER_ACCOUNT=100, SEND_TIMEOUT slow-consumer eviction, recheck, and graceful goodbye (WT-06/PERF-03)."
+    },
+    {
+      "module": "src/server/events.rs",
+      "depth": "full",
+      "note": "Verified append_in_transaction sequence monotonicity, head_seq update, and attribution snapshot recording."
+    },
+    {
+      "module": "src/server/messages.rs",
+      "depth": "full",
+      "note": "Verified publish_with_hints, thread validation, active claim/lease fencing checks, evidence/attachment binding, idempotency via message_receipts, and request_digest."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "full",
+      "note": "Verified events_page, snapshot_page, visible_from_seq enforcement, own_agents, and retired_message handling."
+    },
+    {
+      "module": "src/server/claims.rs",
+      "depth": "full",
+      "note": "Verified claim, renew, release, record_effect, resolve_effect, mutation_receipt, fencing counter increments, promote_effects_on_lease_end, abandoned_effect, supersede_claims_for_work, revoke_claims_for_agent, and end_claims_of_closed_sessions."
+    },
+    {
+      "module": "src/server/work.rs",
+      "depth": "full",
+      "note": "Verified work assignment helpers and INITIAL_REVISION."
+    },
+    {
+      "module": "src/server/sessions.rs",
+      "depth": "full",
+      "note": "Verified validate_hostname_label, create_session, heartbeat, close_session, end_session, attribution_as, is_at_work, and patch_device_label."
+    },
+    {
+      "module": "src/server/agents.rs",
+      "depth": "full",
+      "note": "Verified rename and assign (including session/lease/claim cleanup, history_policy visible_from_seq reset, and legacy replay SQL)."
+    },
+    {
+      "module": "src/server/coordination.rs",
+      "depth": "full",
+      "note": "Verified request, release, grant, policy, lease, acknowledge, notice delivery/ack, coordination_view_with, and end_leases_for_{session,device,account,agent}."
+    },
+    {
+      "module": "src/server/duties.rs",
+      "depth": "full",
+      "note": "Verified duty creation, validation, and idempotency receipts."
+    },
+    {
+      "module": "src/server/transitions.rs",
+      "depth": "full",
+      "note": "Verified preview, apply, commit_transfer (3SM48-001 found at lines 1555-1575), mark_expired, close_open_proposals, leave_preview, commit_leave, override_proposal, whole_result, and reconcile_required_for_work."
+    },
+    {
+      "module": "src/server/account_leave.rs",
+      "depth": "full",
+      "note": "Verified self-service account leave, multi-agent cleanup, admin transfer, claim/lease revocation, and receipt/event recording."
+    },
+    {
+      "module": "src/server/roster.rs",
+      "depth": "full",
+      "note": "Verified roster view queries and session status projection."
+    },
+    {
+      "module": "src/server/uploads.rs",
+      "depth": "full",
+      "note": "Verified reserve, quota accounting, chunk commit, discard, complete, cancel, insert_published_attachments, download_record, recheck_stream, UploadLocks, sweep_plan, apply_sweep, and backup maintenance lease gating."
+    },
+    {
+      "module": "src/server/membership.rs",
+      "depth": "full",
+      "note": "Verified create_channel, create_invitation, preview, redeem, join_channel, list_channels, channel_detail, can_take_work, caller_channel_agents, and sweep_expired."
+    },
+    {
+      "module": "src/server/lifecycle.rs",
+      "depth": "full",
+      "note": "Verified archive/restore/preview lifecycle transitions, legal hold checks, open proposal closure, and 18-table purge inventory estimates."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Verified purge approve/request/step/drain/delete_batch/verify/reconcile_channel_purge/reconcile_message_retired and worker loop (off-writer spawn_blocking file/lease work)."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Verified preview/trim/policy precomputation with WriterEpochGuard/ChannelStamp, retire_batch, reclaimable_blobs, trim_files_done, verify_trim, trim_cancel, retirements_feed pagination, policy_change, policy_run_with_prepared, worker, and policy_scheduler."
+    },
+    {
+      "module": "src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified destructive-action approval require/record/approve_in and ticket/preview expiry extension."
+    },
+    {
+      "module": "src/server/invitations.rs",
+      "depth": "full",
+      "note": "Verified CSPRNG invite secret generation, constant-time hash matching, and zeroizing secret handling."
+    },
+    {
+      "module": "src/server/tenancy.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 (production code): verified end_device_sessions (537-560), end_account_sessions (564-599), revoke_device_transaction (627-699), and REVOKE_ACCOUNT_GRANTS_SQL (738-742) for 4SS47-001 and ARCH47-001."
+    },
+    {
+      "module": "src/server/auth/tokens.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1000 (production code): verified settled_refresh/settled_logout, has_credentials checking open agent_sessions (265-287), revoke_device_credentials calling end_device_sessions (845-875), and revoke_grant for 4SS47-001."
+    },
+    {
+      "module": "src/server/auth/extractor.rs",
+      "depth": "full",
+      "note": "Verified Bearer token extraction, well-formedness check, and require_session middleware."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1200 (production code): verified create_key hostname validation (696-700, WT47-001), open_key/exchange_key (765-860), HAS_JOINED_COMPUTER_SQL (922-927, ARCH47-001), LIST_ACTIVE_KEYS_SQL/list_active_keys (1058-1095, ARCH47-002), and revoke_key (1098-1114, 4SS47-001)."
+    },
+    {
+      "module": "src/server/http.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1600 (all production code): verified ROUTES table, route timeouts, body limits, drain_unread_body, exchange/refresh/logout/web_link, and error_response."
+    },
+    {
+      "module": "src/server/routes/*",
+      "depth": "full",
+      "note": "Read mod.rs, admin.rs, org.rs, channels.rs, messages.rs, claims.rs, coordination.rs, transitions.rs, sessions.rs, uploads.rs, invitations.rs, lifecycle.rs, and retention.rs; verified payload parsing, snapshot transaction wrapping in coordination::view, and writer/reader dispatch."
+    },
+    {
+      "module": "src/server/web/api.rs",
+      "depth": "full",
+      "note": "Verified LIST_PEOPLE_SQL (783-799, ARCH47-001), KEY_OWNER_SQL/remove_key (1066,1135-1143, ARCH47-002), messages read path, and live SSE handler with slow-consumer SEND_TIMEOUT and MAX_STREAMS_PER_ACCOUNT cap (1485-1580, WT-06/PERF-03)."
+    },
+    {
+      "module": "src/server/web/sessions.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1160 (production code): verified expiry pruning and passkey/device/account revocation SQL (146-160, 180, 350, 536, 1003-1007, 1122-1127) backed by v25 indexes (ARCH47-003)."
+    },
+    {
+      "module": "verified-fixed-pending-review:4SS47-001",
+      "depth": "full",
+      "note": "Verified fixed: tokens.rs:265-287 (has_credentials includes open agent_sessions), tokens.rs:845-875 (revoke_device_credentials calls tenancy::end_device_sessions), tenancy.rs:537-560 (end_device_sessions revokes open agent_sessions, ends coordinator leases, ends claims of closed sessions), tenancy.rs:638-647 (revoke_device_transaction calls end_device_sessions even when already revoked), people.rs:1098-1114 (revoke_key delegates to revoke_device_transaction), schema/025_auth_and_web_indexes.sql:30-37 and migrate.rs:774-782."
+    },
+    {
+      "module": "verified-fixed-pending-review:ARCH47-001",
+      "depth": "full",
+      "note": "Verified fixed: schema/025_auth_and_web_indexes.sql:6-7 (device_org_grants_by_device), migrate.rs:766-782, web/api.rs:783-799 (LIST_PEOPLE_SQL), people.rs:922-927 (HAS_JOINED_COMPUTER_SQL), tenancy.rs:738-742 (REVOKE_ACCOUNT_GRANTS_SQL)."
+    },
+    {
+      "module": "verified-fixed-pending-review:ARCH47-002",
+      "depth": "full",
+      "note": "Verified fixed: schema/025_auth_and_web_indexes.sql:9-11 (script_keys_active_by_org), migrate.rs:766-782, people.rs:1058-1095 (LIST_ACTIVE_KEYS_SQL, list_active_keys), web/api.rs:1066,1135-1143 (KEY_OWNER_SQL, remove_key)."
+    },
+    {
+      "module": "verified-fixed-pending-review:ARCH47-003",
+      "depth": "full",
+      "note": "Verified fixed: schema/025_auth_and_web_indexes.sql:13-29 (web_sessions_by_expiry, passkey_challenges_by_expiry/account, web_links_by_expiry/device/account), migrate.rs:766-782, web/sessions.rs:146-160,180,350,536,1003-1007,1122-1127."
+    },
+    {
+      "module": "verified-fixed-pending-review:WT47-001-server",
+      "depth": "partial",
+      "note": "Verified server-side fix: people.rs:696-700 (create_key validates label via sessions::validate_hostname_label) and http.rs:1005-1007 (parse_exchange validates hostname_label via sessions::validate_hostname_label). Client-side src/client/* changes are outside this pass's scope."
+    },
+    {
+      "module": "verified-fixed-pending-review:OPS-11",
+      "depth": "full",
+      "note": "Verified fixed: migrate.rs:722 checks v18 index events_work_transferred (alongside all v18-v25 indexes) inside validate_objects."
+    },
+    {
+      "module": "verified-fixed-pending-review:WT-06-PERF-03",
+      "depth": "full",
+      "note": "Verified fixed: db.rs:582-648 (Readers bounded WAL connection pool), stream.rs:135,193-204,724-755 (MAX_STREAMS_PER_ACCOUNT=100, HINT_CAPACITY=256, SEND_TIMEOUT), web/api.rs:1485-1580 (SSE per-account cap and SEND_TIMEOUT slow-consumer close)."
+    },
+    {
+      "module": "verified-fixed-pending-review:CONC-04",
+      "depth": "full",
+      "note": "Verified fixed: mod.rs:580-750,809-838 (background JoinSet tracks purge, trim, policy_scheduler, and upload sweep; shutdown awaits background.shutdown(), drains streams with 500ms goodbye timeout, closes readers, then runs writer.shutdown on spawn_blocking) and purge.rs:3210-3385 / retention.rs:3565-3665 (all file and lease I/O runs on spawn_blocking)."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection of /tmp/pq-audit/neon at commit 883e9bf across server messaging, coordination, claims, transitions, uploads, lifecycle, purge, retention, DB writer/reader, migration, stream, HTTP, and web live-event modules.",
+    "End-to-end call-path and SQL/schema/index verification for all Cycle 47 and Cycle 1 fixed-pending-review findings overlapping server messaging.",
+    "End-to-end trace of transaction boundaries, idempotency receipt keys, payload/JSON size bounds (4096-byte mutation_receipts limit), CHECK/FK/UNIQUE constraints, and slow-consumer eviction paths."
+  ],
+  "limitations": [
+    "Strictly read-only static audit: no cargo builds, unit/integration tests, EXPLAIN QUERY PLAN executions, or runtime load/concurrency tests were executed.",
+    "Client-side, TUI, local journal, and backup CLI modules (src/client/*, src/tui/*, src/backup/*) were not audited in this pass; WT47-001 was verified on the server side only.",
+    "Unit test tails at the bottom of large server modules were skipped where production code ended earlier in the file."
+  ],
+  "release_blockers": []
+}

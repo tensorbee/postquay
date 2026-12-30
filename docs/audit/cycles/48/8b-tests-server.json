@@ -1,0 +1,209 @@
+{
+  "summary": "Independent read-only Round 48 specialist audit (8b-tests-server) of commit 883e9bf covering all 13 server integration suites (tests/server*.rs), all 5 exit demonstrations (tests/exit_s07..s11.rs), tests/web.rs, tests/sync.rs, tests/operational_drills.rs, tests/backup.rs, tests/purge_job.rs, tests/retention_policy.rs, all 8 tests/support/ modules, and all 6 web Vitest suites (web/src/**/*.test.*). Earlier fixes in this area (TESTB37-003, TESTB37-004 exit_s11 half, TESTA38-001, TESTA38-002, TESTA38-003, TESTA39-001, TESTA40-001..004, TESTA41-001..003, TESTA42-001..002) and schema-25 parity (4SS47-001, ARCH47-001..003) are verified in code with zero regressions. One minor test-oracle defect (TESTA48-001, P4) was found in the Cycle 47 WT47-001 web regression test: web/src/pages/pages.test.tsx seeds bidi controls into me.name and me.organisation and names 'org' in its test title, yet never renders <Frame> or asserts that me.organisation and me.name are stripped. Zero release blockers.",
+  "findings": [
+    {
+      "id": "TESTA48-001",
+      "title": "WT47-001 web regression test never renders Frame, leaving me.organisation and me.name bidi stripping unverified",
+      "category": "testing",
+      "location": "web/src/pages/pages.test.tsx:1305-1439",
+      "evidence": "In web/src/pages/pages.test.tsx:1305-1311, test('WT47-001: script key, passkey, person, org, and attribution labels strip bidi controls') creates me with name: 'Alex\\u202eAdmin' and organisation: 'Acme\\u2066Corp'. However, lines 1413-1438 render only <Computers me={me} />, <People me={me} ... />, <Settings me={me} state={serverState} ... />, and <Channels />. None of these components render <Frame> (web/src/components/layout.tsx:69,91), where stripBidi(me.organisation) and stripBidi(me.name) are applied. The test never asserts 'AcmeCorp', 'AlexAdmin', or the absence of 'Acme\\u2066Corp' / 'Alex\\u202eAdmin'. Additionally, the Channels fixture in lines 1388-1409 uses non-contract mock fields (attribution.agent_name instead of attribution.agent, state instead of phase, next_before instead of next_after_seq/has_more/visible_from_seq/head_seq/retention_revision).",
+      "reproduction": "1. Revert stripBidi(me.organisation) -> me.organisation at web/src/components/layout.tsx:69 and stripBidi(me.name) -> me.name at web/src/components/layout.tsx:91. 2. Run `cd web && npm test`. 3. The WT47-001 test at web/src/pages/pages.test.tsx:1305-1439 still passes because <Frame> is never rendered and neither me.organisation nor me.name is asserted.",
+      "root_cause": "The Cycle 47 WT47-001 regression test populated bidi characters in the me fixture and named 'org' in its title, but omitted a <Frame me={me} path=\"/\"> render and assertions for the sidebar organisation and signed-in name.",
+      "impact": "A regression removing stripBidi from Frame's organisation header or signed-in footer (web/src/components/layout.tsx:69,91) would not be caught by Vitest or scripts/verify.py, despite the test title claiming org/user bidi coverage.",
+      "recommendation": "In web/src/pages/pages.test.tsx:1305-1439, render <Frame me={me} path=\"/\"><div>Body</div></Frame> (Frame is already imported at line 5) and assert screen.getByText('AcmeCorp'), screen.getByText('Signed in as AlexAdmin'), expect(screen.queryByText(/Acme\\u2066Corp/)).toBeNull(), and expect(screen.queryByText(/Alex\\u202eAdmin/)).toBeNull(). Also align the Channels mock in lines 1371-1409 with the real Channel and MessagePage API shapes.",
+      "tradeoffs": "Adds roughly 10 lines to an existing jsdom Vitest test with negligible runtime impact.",
+      "verification": "Temporarily revert stripBidi in web/src/components/layout.tsx:69,91, confirm the updated WT47-001 test in web/src/pages/pages.test.tsx fails, restore stripBidi, and run `cd web && npm test`.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All live-server and live-daemon SQLite opens across the server, exit, drill, backup, purge, retention, sync, and web integration suites consistently configure a 5-second busy_timeout (via support::server::open_db or explicit busy_timeout) and use TransactionBehavior::Immediate where multi-statement writes target a live WAL database.",
+    "RAII Drop guards reliably clean up spawned server, daemon, session, PTY, and updater processes across unwind paths (TestServer, SpawnGuard, StartGuard, ServiceGuard, SessionChild, StepGuard, UploadLauncher with process-group SIGKILL, StopChild, KillChildOnDrop, ResumeOnDrop, UnlockOnDrop, TempHome, and scratch::dir).",
+    "Concurrent race tests across server_tenancy.rs, server_membership.rs, server_claims.rs, server_coordination.rs, server_purge.rs, and server_transfers.rs all synchronize racing threads with std::sync::Barrier and assert both exact winner/loser HTTP statuses and persisted SQLite invariants.",
+    "Zero bind-and-drop free_port() helpers remain; tests bind 127.0.0.1:0 or pass pre-bound TcpListener handles to DroppingProxy and pin the bound origin via TestServer::pin_origin or server_settings.",
+    "Kill-point recovery in tests/exit_s11.rs is fully deterministic (SIGSTOP + ResumeOnDrop for Kill Point 1 at verified; gated wrapper + KillChildOnDrop for Kill Point 2 at replaced) with no timing-sensitive sleep polling races.",
+    "Real-binary end-to-end exit drills (exit_s07..s11, operational_drills, web, backup) verify secret non-leakage across stderr logs, SQLite main DB + WAL, manifests, and deletion logs while asserting non-empty logs before checking absence of markers."
+  ],
+  "coverage": [
+    {
+      "module": "tests/support/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-560. Verified TESTB37-003 and TESTA38-001 (pin_origin/pin_origin_as lines 105-147 use self.open_db() with 5s busy_timeout, assert file/DB writes, replace existing public_origin lines), TESTA39-001 (open_db lines 536-542), TESTA41-002 (SpawnGuard lines 199-278), and schema-25 readiness check (line 248)."
+    },
+    {
+      "module": "tests/support/agent.rs",
+      "depth": "full",
+      "note": "Read lines 1-273. Verified TESTA41-001 (SessionChild Drop guard lines 173-244, wait_exit kills and waits on timeout lines 253-267) and PQ-002 BrokenPipe handling in run_stdin (lines 42-60)."
+    },
+    {
+      "module": "tests/support/host.rs",
+      "depth": "full",
+      "note": "Read lines 1-216. Verified TESTA41-003 (StepGuard Drop guard and BrokenPipe handling in run_step lines 139-174)."
+    },
+    {
+      "module": "tests/support/proxy.rs",
+      "depth": "full",
+      "note": "Read lines 1-443. Verified DroppingProxy::from_listener (no bind-and-drop port race), request logging, response/request/transition/receipt drop modes, and upload byte-cut logic."
+    },
+    {
+      "module": "tests/support/terminal.rs",
+      "depth": "full",
+      "note": "Read lines 1-120. Verified TESTB40-002 (parent slave FD dropped from Command, concurrent stdout/stderr/poll-bounded PTY master drain threads, kill+wait on 20s timeout)."
+    },
+    {
+      "module": "tests/support/leak.rs, skip.rs, scratch.rs, mod.rs",
+      "depth": "full",
+      "note": "Read all lines. Verified WAL-inclusive secret scanning (leak.rs), CI fail-closed Secret Service skip gate (skip.rs), and thread-local RAII scratch dir cleanup (scratch.rs)."
+    },
+    {
+      "module": "tests/server.rs",
+      "depth": "full",
+      "note": "Read lines 1-954. Verified TESTA40-001 (journal_mode lines 237-246 and user_version lines 725-734 set 5s busy_timeout), TESTA40-002 (a_signal_right_after_the_ready_line_still_exits_cleanly lines 661-705 use ChildGuard + wait_timeout), TESTA41-002 (StartGuard lines 55-120), and schema-25 readiness checks (lines 101, 440)."
+    },
+    {
+      "module": "tests/server_tenancy.rs",
+      "depth": "full",
+      "note": "Read lines 1-770. Verified TESTA40-004 (Barrier::new(2) in two_concurrent_demotions_leave_exactly_one_human_administrator lines 586-600), support::server::open_db usage, and secret non-leakage checks across DB, WAL, audit, and stderr."
+    },
+    {
+      "module": "tests/server_membership.rs",
+      "depth": "full",
+      "note": "Read lines 1-986. Verified TESTA40-004 (Barrier::new(2) in all three concurrent race blocks lines 590-715), support::server::open_db usage, and invite secret non-leakage checks."
+    },
+    {
+      "module": "tests/server_messages.rs",
+      "depth": "full",
+      "note": "Read lines 1-1686. Verified publish/replay/conflict/retirement tests, proxy acceptance tests using pre-bound TcpListener + DroppingProxy::from_listener, ServiceGuard, BrokenPipe-tolerant stdin helpers, and open_db usage."
+    },
+    {
+      "module": "tests/server_sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-412. Verified TESTA42-002 (seed_escaped_message lines 211-215 open DB via support::server::open_db with TransactionBehavior::Immediate) and serialized page-bound/no-duplicate assertions."
+    },
+    {
+      "module": "tests/server_uploads.rs",
+      "depth": "full",
+      "note": "Read lines 1-1672. Verified chunk/offset/digest/range/150 MiB resume/revocation/evidence/completion-failure/3SM38-02 EOF-chunk tests, Content-Disposition + nosniff checks, and 5s busy_timeout on all DB opens."
+    },
+    {
+      "module": "tests/server_retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-736. Verified retention preview eligibility, empty-preview no-write, thread filter, browser exclusion from devices list, workload admin refusal, legal hold, and content-free audit checks."
+    },
+    {
+      "module": "tests/server_purge.rs",
+      "depth": "full",
+      "note": "Read lines 1-2108. Verified TESTA40-001 (tombstone lines 455-470 and line 595 open with 5s busy_timeout and .optional().expect), TESTA40-003 (UnlockOnDrop lines 1561-1575 declared before 0o500 chmod and after server), Barrier::new(2) in restore_and_purge_cannot_both_win, and override FK-cycle + backup restore reconciliation."
+    },
+    {
+      "module": "tests/server_transfers.rs",
+      "depth": "full",
+      "note": "Read lines 1-2805. Verified TESTA40-004 (Barrier::new(2) in two_simultaneous_accepts_commit_exactly_once lines 2691-2710), schema-25 user_version assertion (line 2789), DroppingProxy receipt recovery, and table-dump immutability assertions."
+    },
+    {
+      "module": "tests/server_claims.rs",
+      "depth": "full",
+      "note": "Read lines 1-1034. Verified Barrier::new(2) in race_two_devices_reject_superseded_replies_and_hold_uncertain_effects, fencing/effect/authority checks, and open_db usage."
+    },
+    {
+      "module": "tests/server_coordination.rs",
+      "depth": "full",
+      "note": "Read lines 1-1123. Verified Barrier::new(2) in two_simultaneous_requests_make_one_coordinator, WebSocket hint assertions, lease/policy/replay/transfer checks, and open_db usage."
+    },
+    {
+      "module": "tests/server_lifecycle.rs",
+      "depth": "full",
+      "note": "Read lines 1-1807. Verified archive/restore/ticket/approval/demotion/generation-fencing tests, schema-25 user_version assertion (line 1779), and 5s busy_timeout on live DB edits."
+    },
+    {
+      "module": "tests/server_stream.rs",
+      "depth": "full",
+      "note": "Read lines 1-494. Verified WebSocket auth, frame-close, revocation, token expiry, logout, cross-tenant isolation, live join hints, FD-bound check, and graceful 1012 shutdown tests."
+    },
+    {
+      "module": "tests/web.rs",
+      "depth": "full",
+      "note": "Read lines 1-1641. Verified CSP/CSRF/session/password/rate-limit/SSE/writer-lock tests, TESTA38-003 (web_approvals_attachments_and_setup_security_surfaces lines 1277-1641 with StopChild Drop guard), WT47-001 bidi human-name preservation (lines 1250-1251), and TransactionBehavior::Immediate with 5s busy_timeout."
+    },
+    {
+      "module": "tests/sync.rs",
+      "depth": "full",
+      "note": "Read lines 1-1464. Verified local schema-21 check (line 195), ServiceGuard/DaemonGuard teardown order, pre-bound proxy listener, multipage snapshot rebuild, and server-retirement placeholder tests."
+    },
+    {
+      "module": "tests/operational_drills.rs",
+      "depth": "full",
+      "note": "Read lines 1-1355. Verified TESTA38-001 (lines 724-751 busy_timeout + write assertions), TESTA40-001 (local_upload_state, server_upload_state, server_message_count set 5s busy_timeout), TESTA42-001 (UploadLauncher wraps child before stdin, ignores BrokenPipe, unconditionally SIGKILLs process group in Drop), and 25-channel/150 MiB/expiry/backup drill."
+    },
+    {
+      "module": "tests/backup.rs",
+      "depth": "full",
+      "note": "Read lines 1-1388. Verified schema-25 assertions (lines 407, 481, 908, 1139), schema-6 downgrade fixture updated for schema-25 indexes (lines 781-799), encrypted age round-trip, and deletion-log enforcement."
+    },
+    {
+      "module": "tests/purge_job.rs",
+      "depth": "full",
+      "note": "Read lines 1-501. Verified TESTB37-003/TESTA38-001 (server.pin_origin(&config) line 310), ServiceGuard cleanup, and content-free CLI job status assertions."
+    },
+    {
+      "module": "tests/retention_policy.rs",
+      "depth": "full",
+      "note": "Read lines 1-805. Verified policy grant/update/revoke/volume-pause/missed-slot/expiry/grantor-revocation tests and open_db usage."
+    },
+    {
+      "module": "tests/exit_s07.rs",
+      "depth": "full",
+      "note": "Read lines 1-1073. Verified TESTA38-001 (lines 425-445 busy_timeout + write assertions), open_db usage, ServiceGuard cleanup, and archive/restore/purge/backup/returning-laptop quarantine checks."
+    },
+    {
+      "module": "tests/exit_s08.rs",
+      "depth": "full",
+      "note": "Read lines 1-1218. Verified TESTA38-001 (lines 703-723 busy_timeout + write assertions), open_db usage, daemon/server log non-leakage checks, and local/server trim + restore + returning-laptop checks."
+    },
+    {
+      "module": "tests/exit_s09.rs",
+      "depth": "full",
+      "note": "Read lines 1-1873. Verified TESTA38-001 (lines 705-717 busy_timeout + write assertion), five-host skill/driver/handover/refusal/wake-injection/revocation checks, and DB+WAL secret sweeps."
+    },
+    {
+      "module": "tests/exit_s10.rs",
+      "depth": "full",
+      "note": "Read lines 1-572. Verified TESTA37-02 (verify_bundle asserts expected counts, state.json parity, and 24-byte millisecond timestamps), untouched source-share snapshot comparisons, and RAII Node/scratch teardown."
+    },
+    {
+      "module": "tests/exit_s11.rs",
+      "depth": "full",
+      "note": "Read lines 1-851. Verified TESTA37-01/TESTB37-004 (exit_s11 half) and TESTA38-002 (SIGSTOP + ResumeOnDrop for Kill Point 1 at verified lines 494-570; gated wrapper with && [ -e '{hit}' ] + KillChildOnDrop for Kill Point 2 at replaced lines 600-670), schema-21 manifest bounds (line 138), and TempHome/ServiceGuard drop order."
+    },
+    {
+      "module": "web/src/lib/{approvals,clipboard,session,threads,utils}.test.ts",
+      "depth": "full",
+      "note": "Read all 5 lib Vitest suites in full. Verified WT47-001 null/undefined stripBidi coverage in web/src/lib/utils.test.ts:1-15, CSRF/tab-switch tests in session.test.ts, and thread/approval/clipboard unit tests."
+    },
+    {
+      "module": "web/src/pages/pages.test.tsx",
+      "depth": "full",
+      "note": "Read lines 1-1439 (plus cross-checked web/src/components/layout.tsx, web/src/pages/{channels,computers,people,settings}.tsx, web/src/lib/utils.ts). Verified WT47-001 test coverage for Computers, People, Settings, and Channels; identified TESTA48-001 where <Frame> (me.organisation and me.name bidi stripping) is never rendered or asserted."
+    },
+    {
+      "module": "review-context/{findings,evidence,baseline,coverage}.md",
+      "depth": "full",
+      "note": "Reviewed prior findings history through Cycle 47, verification evidence, and coverage context. Note: PQ-074 (fixed pending review) lives in src/server/web/passwords.rs and the tests/self_update.rs half of TESTB37-004 lives in pass 8c-tests-client, outside 8b-tests-server scope."
+    }
+  ],
+  "checks_run": [
+    "Read-only static inspection and end-to-end code tracing of all 24 Rust integration test files, 8 test support files, and 6 web Vitest test files in the 8b-tests-server scope against /tmp/pq-audit/neon (commit 883e9bf)",
+    "Cross-check of web/src/pages/pages.test.tsx WT47-001 assertions against web/src/components/layout.tsx and web/src/pages/{channels,computers,people,settings}.tsx",
+    "Verification of all prior fixed-pending-review and earlier audit items in scope (TESTB37-003, TESTB37-004 exit_s11 half, TESTA38-001, TESTA38-002, TESTA38-003, TESTA39-001, TESTA40-001..004, TESTA41-001..003, TESTA42-001..002, WT47-001 web tests, and server schema-25 / local schema-21 parity)"
+  ],
+  "limitations": [
+    "Strictly read-only audit with no shell, compiler, Cargo, Node, Vitest, or network access; no tests were executed directly.",
+    "Runtime test pass counts, mutation proofs, and browser accessibility checks rely on review-context/evidence.md from commit 883e9bf.",
+    "Tests outside 8b-tests-server scope (such as src/ unit tests for PQ-074 and client integration tests like tests/self_update.rs for the other half of TESTB37-004) were not audited in this pass."
+  ],
+  "release_blockers": []
+}

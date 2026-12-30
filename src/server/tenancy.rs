@@ -531,6 +531,9 @@ pub fn delete_member_if(
     Ok(())
 }
 
+const DEVICE_CLOSED_CLAIMS_FILTER: &str = "c.device_id = ?2 AND s.org_id = ?1 AND s.device_id = ?2";
+const ACCOUNT_CLOSED_CLAIMS_FILTER: &str = "c.device_id IN (SELECT device_id FROM devices WHERE account_id = ?2) AND s.org_id = ?1 AND s.account_id = ?2";
+
 /// End every open agent session of one device in one organisation. The rows stay
 /// as history and are omitted by the roster; a revoked grant or membership never
 /// leaves a live-looking row behind.
@@ -551,7 +554,7 @@ pub(crate) fn end_device_sessions(
     coordination::end_leases_for_device(transaction, org_id, device_id)?;
     crate::server::claims::end_claims_of_closed_sessions(
         transaction,
-        "s.org_id = ?1 AND s.device_id = ?2",
+        DEVICE_CLOSED_CLAIMS_FILTER,
         &[org_id, device_id],
         now_text,
     )?;
@@ -577,7 +580,7 @@ pub(crate) fn end_account_sessions(
     coordination::end_leases_for_account(transaction, org_id, account_id)?;
     crate::server::claims::end_claims_of_closed_sessions(
         transaction,
-        "s.org_id = ?1 AND s.account_id = ?2",
+        ACCOUNT_CLOSED_CLAIMS_FILTER,
         &[org_id, account_id],
         now_text,
     )?;
@@ -1918,6 +1921,63 @@ mod tests {
                 && !plan.contains("device_org_grants_by_org")
                 && !plan.contains("SCAN device_org_grants"),
             "REVOKE_ACCOUNT_GRANTS_SQL must drive via devices_by_account:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn cycle48_session_revocation_claims_and_leases_use_device_indexes() {
+        let connection = migrated_connection();
+        let plan_of = |sql: &str| {
+            let mut stmt = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map(params!["org-1", "id-1"], |row| row.get::<_, String>(3))
+                .expect("plan")
+                .map(|r| r.expect("row"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let leases_dev = plan_of(coordination::END_LEASES_FOR_DEVICE_SQL);
+        assert!(
+            leases_dev.contains("coordinator_leases_active_by_device")
+                && !leases_dev.contains("SCAN coordinator_leases"),
+            "END_LEASES_FOR_DEVICE_SQL must use coordinator_leases_active_by_device:\n{leases_dev}"
+        );
+
+        let leases_acc = plan_of(coordination::END_LEASES_FOR_ACCOUNT_SQL);
+        assert!(
+            leases_acc.contains("coordinator_leases_active_by_device")
+                && leases_acc.contains("devices_by_account")
+                && !leases_acc.contains("SCAN coordinator_leases"),
+            "END_LEASES_FOR_ACCOUNT_SQL must use coordinator_leases_active_by_device + devices_by_account:\n{leases_acc}"
+        );
+
+        let claims_dev = plan_of(&format!(
+            "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active' AND {DEVICE_CLOSED_CLAIMS_FILTER}
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)"
+        ));
+        assert!(
+            claims_dev.contains("claims_active_by_device")
+                && !claims_dev.contains("SCAN c")
+                && !claims_dev.contains("claims_one_active"),
+            "device claim cleanup must use claims_active_by_device:\n{claims_dev}"
+        );
+
+        let claims_acc = plan_of(&format!(
+            "SELECT c.channel_id, c.lease_id FROM claims c
+             JOIN agent_sessions s ON s.session_id = c.session_id
+             WHERE c.state = 'active' AND {ACCOUNT_CLOSED_CLAIMS_FILTER}
+               AND (s.ended_at IS NOT NULL OR s.revoked_at IS NOT NULL)"
+        ));
+        assert!(
+            claims_acc.contains("claims_active_by_device")
+                && claims_acc.contains("devices_by_account")
+                && !claims_acc.contains("SCAN c")
+                && !claims_acc.contains("claims_one_active"),
+            "account claim cleanup must use claims_active_by_device + devices_by_account:\n{claims_acc}"
         );
     }
 }

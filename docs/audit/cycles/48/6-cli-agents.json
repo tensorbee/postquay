@@ -1,0 +1,153 @@
+{
+  "summary": "Round 48 read-only CLI, onboarding, skills, agent contract, and documentation audit against /tmp/pq-audit/neon (commit 883e9bf). All 14 prior CLI findings marked 'fixed pending review' in review-context/findings.md (CLI-001 through CLI-012, CLI38-003, and CLI47-001) were directly verified as fixed in the snapshot code. Two new confirmed defects were found: CLI48-001 (P3), a sibling of CLI47-001 where agent session envelopes (agent context, inbox, thread, wait, and local-settled receipt) derive context.connection solely from SQLite profiles.observed_state without overlaying in-memory ProfileRuntime, causing agent commands to report connection:\"online\" during unpersisted pending_logout or pending_stream_auth transitions while profile list, channel list, snapshot, and write-path guards report offline/reauth_required; and CLI48-002 (P4), stale schema version numbers (server schema 24 instead of 25; local journal schema 20 instead of 21) in operator-reference.html, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, and docs/installation.md. No P0/P1 release blockers were found in the CLI/agent surface.",
+  "findings": [
+    {
+      "id": "CLI48-001",
+      "title": "Agent session envelopes report stale SQLite connection state without overlaying ProfileRuntime during pending logout or auth loss",
+      "category": "cli-agent-contract-state-divergence",
+      "location": "src/service.rs:24663-24702 (context_with_session), src/bindings.rs:1303-1365,1423-1443 (validate_session_context, ContextRow::into_context), src/service.rs:4756-4810 (PendingWait::poll), src/service.rs:9770-9780 (context), src/service.rs:10220-10346 (inbox, thread, receipt)",
+      "evidence": "1. bindings::validate_session_context (src/bindings.rs:1312-1325) reads p.observed_state directly from SQLite and ContextRow::into_context (src/bindings.rs:1423-1443) sets Context.connection = self.observed.as_deref().map(profiles::connection_label). 2. context_with_session(context, grant, journal) (src/service.rs:24663-24702) does not take profiles: &ProfileRuntime and emits context.to_json() unchanged for agent context (src/service.rs:9770-9780), inbox (src/service.rs:10220-10256), thread (src/service.rs:10265-10287), PendingWait::poll (src/service.rs:4761,4784,4799), local-settled receipt (src/service.rs:10339-10346), queued_envelope (src/service.rs:21882), PendingAttach (src/service.rs:4266,4291,4342), and PendingHydration (src/service.rs:4526). 3. When DeferredKind::Logout encounters a transient SQLite or keychain failure after server revocation (src/service.rs:18367-18414), or queue_pending_auth_loss encounters a transient SQLite failure on ReauthRequired/Locked (src/service.rs:7314-7325), SQLite profiles.observed_state remains 'connected' and channels.desired_state remains 'running', while ProfileRuntime is updated immediately to LOGGED_OUT, REAUTH_REQUIRED, or LOCKED. 4. In contrast, profiles::profile_values (src/profiles.rs:584-605, fixed in CLI47-001), bindings::channel_list (src/bindings.rs:1950-1990), snapshot::snapshot (src/snapshot.rs:429-439), and remote_profile (src/service.rs:21637-21667) all overlay ProfileRuntime via profiles.by_id(profile_id).",
+      "reproduction": "1. Start the daemon with a signed-in remote profile ('connected'), a running remote channel, and an approved agent session for a bound folder. 2. Trigger either an explicit profile logout whose server revocation succeeds while SQLite/keychain cleanup transiently fails (recording sync_runtime.pending_logout and setting ProfileRuntime.status = 'logged_out'), or a worker ReauthRequired/Locked status whose SQLite persistence transiently fails (recording sync_runtime.pending_stream_auth and setting ProfileRuntime.status = 'reauth_required' or 'locked'). 3. Run postquay profile list --all --json and postquay channel list --json: both report connection:'offline' or 'reauth_required'. Run postquay agent send: fails closed with reauth_required or credential_store_unavailable via remote_profile(). 4. Run postquay agent context --json, postquay agent inbox --json, postquay agent thread THREAD_ID --json, or postquay agent wait --timeout 1 --json with the active session: validate_session_context succeeds (SQLite still shows channel running and profile connected) and every response envelope reports context.connection:'online'.",
+      "root_cause": "Cycle 47 (CLI47-001) added ProfileRuntime overlay logic to profiles::profile_values, matching bindings::channel_list and snapshot::snapshot, but context_with_session and validate_session_context were missed and continue to project context.connection strictly from the persisted SQLite profiles.observed_state column.",
+      "impact": "Autonomous agents and host integrations inspecting context.connection from agent context --json, inbox, thread, or wait are told the remote profile is 'online' even though the daemon has already logged the profile out or observed grant revocation/auth loss/keychain lock and is rejecting all remote writes (send, reply, resolve, claim, coordination) with reauth_required or credential_store_unavailable. This creates contradictory status across operator and agent CLI surfaces during transient persistence faults.",
+      "recommendation": "Pass profiles: &ProfileRuntime into context_with_session (and thread it into PendingWait::poll and PendingHydration::poll/apply; PendingAttach::poll already receives profiles). Inside context_with_session, when context.profile_id is Some(profile_id) and profiles.by_id(profile_id) returns Some(entry), overwrite object[\"connection\"] with json!(entry.connection()), matching snapshot::snapshot (src/snapshot.rs:429-439) and bindings::channel_list (src/bindings.rs:1950-1990).",
+      "tradeoffs": "Adds a &ProfileRuntime parameter to context_with_session, PendingWait::poll, and PendingHydration::poll/apply (all executed on the service thread where profiles is already in scope). No schema, protocol, or wire-format change is required.",
+      "verification": "Add a unit test in src/service.rs covering both pending_logout (ProfileRuntime status LOGGED_OUT with SQLite observed_state='connected') and pending_stream_auth (ProfileRuntime status REAUTH_REQUIRED and LOCKED with SQLite observed_state='connected'), dispatching 'context', 'inbox', 'thread', and 'wait' and asserting envelope.context.connection is 'offline' (for LOGGED_OUT) and 'reauth_required' (for REAUTH_REQUIRED and LOCKED).",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "CLI48-002",
+      "title": "Stale server and local journal schema version numbers in operator reference, release records, and installation docs",
+      "category": "documentation-code-drift",
+      "location": "docs/guide/operator-reference.html:956, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, docs/installation.md:32 (versus src/server/migrate.rs:14 and src/journal.rs:38)",
+      "evidence": "Compiled schema constants in code are src/server/migrate.rs:14 (pub const SCHEMA_VERSION: i64 = 25;) and src/journal.rs:38 (pub const SCHEMA_VERSION: i64 = 21;). deploy/pilot-check.sh:29,48 and docs/system.md were updated to server schema 25 in Cycle 47, and docs/guide/index.html:1762 was updated to local journal schema 21 in Cycle 45. However, four current-state operator/release documents still state outdated versions: (1) docs/guide/operator-reference.html:956 reads 'migration gate (server schema 24 and local journal 21)'; (2) docs/release/RELEASE_CANDIDATE.md:9 reads '**Since this record:** the server schema is now 24 and the local journal schema 21 (see [system.md](../system.md)).'; (3) docs/release/RELEASE_DECISION.md:12 reads '**Since this record:** the server schema is now 24 and the local journal schema 21 (see [system.md](../system.md)).'; (4) docs/installation.md:32 describes current postquay doctor checks as 'the journal (`journal.sqlite` presence and 0600 mode, schema 20, the schema object list and `quick_check`...)'.",
+      "reproduction": "Inspect src/server/migrate.rs:14 (SCHEMA_VERSION = 25) and src/journal.rs:38 (SCHEMA_VERSION = 21), then compare against docs/guide/operator-reference.html:956, docs/release/RELEASE_CANDIDATE.md:9, docs/release/RELEASE_DECISION.md:12, and docs/installation.md:32.",
+      "root_cause": "When Cycle 47 bumped server schema from 24 to 25 (ARCH47-001) and Cycle 42 bumped local journal schema from 20 to 21 (SC42-001), only deploy/pilot-check.sh, docs/system.md, and docs/guide/index.html were updated. Automated parity tests (tests/deploy.rs:288-308) check deploy/pilot-check.sh against migrate::SCHEMA_VERSION, and tests/guide.rs checks CLI command names/flags, but no parity test asserts that operator-reference.html, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, and docs/installation.md match migrate::SCHEMA_VERSION and journal::SCHEMA_VERSION.",
+      "impact": "Operators verifying deployment readiness, running postquay doctor, or checking the migration gate before an upgrade see conflicting schema versions across docs (24 vs 25 for server, 20 vs 21 for local journal) and may falsely suspect schema mismatch or incomplete migration.",
+      "recommendation": "Update server schema references from 24 to 25 in docs/guide/operator-reference.html:956, docs/release/RELEASE_CANDIDATE.md:9, and docs/release/RELEASE_DECISION.md:12, and update local journal schema from 20 to 21 in docs/installation.md:32. Extend tests/guide.rs or tests/deploy.rs to assert current-state schema notes in those files stay synchronized with server::migrate::SCHEMA_VERSION and journal::SCHEMA_VERSION.",
+      "tradeoffs": "Historical sprint numbers inside RELEASE_CANDIDATE.md's archived S11 body table remain intentionally frozen; only the 'Since this record:' notes, operator-reference.html, and docs/installation.md's live doctor description should track current SCHEMA_VERSION.",
+      "verification": "Re-read the four updated lines against src/server/migrate.rs:14 and src/journal.rs:38 and run cargo test --locked --test guide --test deploy after adding the schema-parity assertion.",
+      "severity": "P4",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Strict session/operator capability boundary: src/cli.rs:765-815 enforces operator_forbidden (exit 5) across all operator commands (including device, agent rename/assign, wake, legacy, queue, skills, uninstall, doctor, self) whenever POSTQUAY_SESSION is present, backed by service-side enforcement and unit tests.",
+    "Disciplined CLI argument parsing and stdout/stderr JSON hygiene: parse_command_args (src/cli.rs:1615-1647) rejects duplicate flags/switches and flag-like values while own_words/wants_json cleanly excludes child arguments after 'run' and '--launcher-arg'; self update/rollback refuse confirmation_required before any preview when --json or non-TTY; interactive previews write to stderr.",
+    "Consistent exit-code mapping across local CLI validation and daemon errors: service_exit_code delegates directly to domain::exit_code_for (src/cli.rs:5490-5492), enforced exhaustively by unit test every_error_exits_the_same_way_wherever_it_was_found.",
+    "Defense-in-depth in project-local skill installation (src/skills.rs): manifest-only ownership tracking (.postquay/skills.json), SHA-256 verification before overwrite or removal, symlink/reparse-point refusal, shared-root reference counting, and managed_roots scoping so unmodified user files are never touched.",
+    "Strong secret hygiene on interactive/CLI boundaries: read_masked_line (src/cli.rs:4634-4684) rejects oversized invitation inputs with input_too_large instead of silently truncating, server_admin strips query/fragment/trailing slashes cleanly on approval links, and invite/key CLI paths avoid exposing secrets in argv or stdout.",
+    "Automated doc-to-CLI drift tests in tests/guide.rs verify that bundled skills (skills/postquay/SKILL.md and skills/postquay-coordinator/SKILL.md) and HTML guides reference only shipped CLI commands and flags."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read lines 1-81 in full. Verified thin entrypoint dispatching to cli::run, exit-code propagation, and clean panic/error handling."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8,491 lines in full. Verified command dispatch, session boundary checks, flag parsing, exit codes, JSON stdout discipline, masked input, help text, and unit tests. Verified fixed pending review findings: CLI-001 (src/cli.rs:765-815,8080-8094 blocks 'device' and 'agent rename|assign' when has_session), CLI-005 (src/cli.rs:4335-4345,4425-4437 refuses self update/rollback with confirmation_required before any preview when json || !may_ask()), CLI-006 (src/cli.rs:5490-5492 delegates service_exit_code to domain::exit_code_for, tested at :8107-8126), CLI-008 (src/cli.rs:2474-2510,2741-2765 parses history status/cancel and job status via parse_command_args, enforces --json, validates UUID), CLI-009 (src/cli.rs:1580-1647,3995-4003 rejects duplicate flags/switches and '--'-prefixed values while excluding run/--launcher-arg values, tested at :6915-7025,8097-8103), CLI-011 (src/cli.rs:4617,4634-4684 read_masked_line rejects >= MAX_INVITATION non-whitespace with InvalidInput -> input_too_large), CLI38-003 (src/cli.rs:1441-1518 route_coordination duty create & override parse permuted flags via parse_command_args, require --json, validate UUIDs, tested at :8157-8364)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1,058 lines in full. Verified guided setup, profile selection, invite join, folder binding, and agent launch flows. Verified fixed pending review findings: CLI-007 (src/cli/onboard.rs:975-994 passes folder.to_str() to session_launch, honoured at src/cli.rs:5328, tested at tests/onboard.rs:248-252), CLI-010 (src/cli/onboard.rs:364-399 checked_profiles only polls STATUS_WAIT on reauth_required|grant_revoked|device_revoked|account_disabled; free_profile at :424-428 matches origin + organisation_id), and integration with CLI47-001 (saved_profiles at :463-482 consumes overlaid profile_list output)."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines in full. Verified server invite/key/admin CLI flows, input validation, and approval-link parsing. Verified fixed pending review finding CLI-012 (src/cli/server_admin.rs:365-378 strips ?/# fragments and trailing / from approval links)."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1,496 lines in full. Verified manifest schema, SHA-256 verification, symlink rejection, shared-root tracking, plan/install/update/uninstall flows. Verified fixed pending review finding CLI-004 (src/skills.rs:463-478 managed_roots limits Selection::Default to manifest-tracked roots, used by update :911, uninstall :1049, preflight :1138; tested at tests/skills.rs:1079-1114)."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all 1,245 lines in full. Verified ProfileRuntime restoration, connection_label, and profile_values overlay. Verified fixed pending review finding CLI47-001 (src/profiles.rs:584-641 profile_values overlays runtime LOGGED_OUT -> (SIGNED_OUT, LOGGED_OUT) excluded when !all and SIGNED_IN runtime REAUTH_REQUIRED/LOCKED status; unit test cycle47_profile_values_overlays_runtime_logout_and_auth_loss at :1174-1244)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2400 of 3,159. Verified channel/binding resolution, roster, channel_list, and validate_session_context. Verified fixed pending review finding CLI-002 (src/bindings.rs:2060-2131 roster SELECTs m.origin and binding_count and emits both fields). Identified CLI48-001 root cause in validate_session_context (src/bindings.rs:1303-1365,1423-1443) reading only SQLite p.observed_state."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read IPC client wrappers, accept loop, PendingAttach/PendingHydration/PendingWait/PendingUpload/PendingCutover, dispatch_async, remote_command, resolve_deferred, profile_access/remote_profile/worker_profile/profile_sendable, authorize_session, and context_with_session (lines 1-6000, 6800-12800, 14400-16000, 17600-26000). Confirmed CLI48-001 end-to-end: context_with_session (src/service.rs:24663-24702) omits ProfileRuntime overlay while profile_values, channel_list, snapshot, and remote_profile all apply it."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "partial",
+      "note": "Read lines 1-550 of 2,576 to cross-check connection_label computation against context_with_session. Confirmed snapshot::snapshot (src/snapshot.rs:429-439) overlays runtime.by_id(profile_id)."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1,301 lines in full. Verified grant creation, TTL bounds, capability authorization, revocation, and action lists."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1,998 lines in full. Verified ErrorBody constructors and exit_code_for parity (CLI-006)."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines in full. Verified capability_block, command discovery lists, limits, and protocol version constants."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines in full. Verified profile/origin/invitation parsing and validation helpers."
+    },
+    {
+      "module": "src/server/people.rs & src/server/db.rs & src/server/migrate.rs & src/journal.rs",
+      "depth": "partial",
+      "note": "Read key paths supporting CLI server_admin commands and schema version constants. Confirmed src/server/migrate.rs:14 (SCHEMA_VERSION = 25), src/journal.rs:38 (SCHEMA_VERSION = 21), and active-membership/lifetime/hostname validation in server/people.rs."
+    },
+    {
+      "module": "skills/ & prompts/",
+      "depth": "full",
+      "note": "Read skills/postquay/SKILL.md, skills/postquay/agents/openai.yaml, skills/postquay-coordinator/SKILL.md, skills/postquay-coordinator/agents/openai.yaml, and prompts/README.md in full. Verified fixed pending review finding CLI-003 (skills/postquay-coordinator/SKILL.md:24,36 uses 'postquay here', omits nonexistent join-preview/action:join and rejected operation_id on transition apply; guarded by tests/guide.rs:703-741)."
+    },
+    {
+      "module": "README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Read in full and cross-checked against CLI/daemon code. Verified CLI-012 command spellings and confirmed docs/coordination.md:71-85 explicitly labels its table 'Proposed agent commands'. Found CLI48-002 stale local schema 20 in docs/installation.md:32."
+    },
+    {
+      "module": "docs/guide/operator-reference.html, docs/guide/index.html, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/system.md, deploy/pilot-check.sh",
+      "depth": "full",
+      "note": "Read operator-reference.html, RELEASE_CANDIDATE.md, RELEASE_DECISION.md, index.html prose sections, and schema references in docs/system.md and deploy/pilot-check.sh. Found CLI48-002 stale server schema 24 in docs/guide/operator-reference.html:956, docs/release/RELEASE_CANDIDATE.md:9, and docs/release/RELEASE_DECISION.md:12."
+    },
+    {
+      "module": "tests/cli.rs, tests/onboard.rs, tests/skills.rs, tests/guide.rs, tests/deploy.rs",
+      "depth": "partial",
+      "note": "Read tests/cli.rs (full), tests/skills.rs (full), tests/guide.rs (full), tests/onboard.rs (lines 1-800 of 811), and tests/deploy.rs (lines 1-400) to confirm regression coverage of fixed CLI findings and identify the missing doc schema-parity test behind CLI48-002."
+    }
+  ],
+  "checks_run": [
+    "Read-only end-to-end static trace of all CLI subcommand parsers, session/operator guards, exit-code mappings, and stdout/stderr JSON discipline in src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, and src/domain.rs.",
+    "Read-only static verification of all 14 'fixed pending review' CLI findings (CLI-001 through CLI-012, CLI38-003, CLI47-001) directly against /tmp/pq-audit/neon source and unit/integration tests.",
+    "Read-only cross-module state-projection audit comparing ProfileRuntime overlay handling across src/profiles.rs (profile_values), src/bindings.rs (channel_list, validate_session_context), src/snapshot.rs (snapshot), and src/service.rs (context_with_session, remote_profile, profile_access, worker_profile, PendingWait, PendingAttach, PendingHydration).",
+    "Read-only parity check of bundled skills (skills/), prompts (prompts/), README.md, docs/agents.md, docs/coordination.md, docs/installation.md, docs/guide/*.html, docs/release/*.md, docs/system.md, and deploy/pilot-check.sh against implemented CLI verbs, flags, and SCHEMA_VERSION constants."
+  ],
+  "limitations": [
+    "Strictly read-only static audit per isolation rules: no cargo build, cargo test, clippy, shell commands, git operations, or live IPC/network execution were performed.",
+    "Runtime-only behaviours (TTY/raw-mode terminal rendering, live OS keychain locking/unlocking, interactive onboarding prompts, and real host wake launches) were audited by code inspection rather than dynamic execution.",
+    "Only assigned CLI/agent/skills/docs modules and directly traced daemon/binding/profile/server dependencies were audited; unrelated TUI rendering, server storage internals, and packaging scripts were outside this pass's primary scope."
+  ],
+  "release_blockers": []
+}
