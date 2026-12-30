@@ -186,7 +186,7 @@ function Keys({ me }: { me: Me }) {
     account === me.account_id || workloads.some((person) => person.account_id === account)
       ? account
       : me.account_id
-  if (!me.admin && !keys.data?.keys.length) return null
+  if (!me.admin && !keys.data?.keys.length && !keys.error) return null
   return (
     <Section
       title="Script keys"

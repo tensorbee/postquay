@@ -1,0 +1,96 @@
+{
+  "summary": "Independent read-only audit of pass 1b-local-core-files at commit c039cc3 covering src/bindings.rs, src/retention.rs, src/journal.rs, src/spool.rs, src/file_io.rs, src/domain.rs, src/contract.rs, and src/ipc/{mod,unix,windows}.rs, with end-to-end path tracing into src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/threads.rs, src/service.rs, src/workers.rs, src/server/{lifecycle,membership,sessions}.rs, and local schema migrations. Verified Cycle 57 fix LC57-001 (bindings::set_observed_lifecycle_checked generation monotonicity and callers) and all prior pending-review fixes in this area against live code with zero regressions. Found one confirmed P3 defect (LC58B-001): detaching an already-synced archived channel without --remove-cache and later reattaching and starting it permanently erases local observed_state='archived', leaving the archived channel reported as running and bypassing local archive barriers in validate_session_context and barrier_for.",
+  "findings": [
+    {
+      "id": "LC58B-001",
+      "title": "bindings::detach and bindings::reattach drop observed_state='archived', leaving reattached archived channels stuck in running and bypassing local archive barriers",
+      "category": "functional_correctness",
+      "location": "src/bindings.rs:451-467 (bindings::detach), src/bindings.rs:856-864 (bindings::reattach), src/bindings.rs:264-275 (bindings::set_resolved_state)",
+      "evidence": "In src/bindings.rs:451-467, bindings::detach overwrites channels.observed_state from 'archived' to 'detached' and clears last_error to NULL unless last_error IN ('membership_revoked', 'channel_purged'). When options.remove_cache is false, sync_cursors is left intact (last_seq remains at or past the server's channel_archived event, state='idle'). In src/bindings.rs:856-864, bindings::reattach unconditionally resets observed_state='stopped' and last_error=NULL. When the operator runs channel start, bindings::set_resolved_state (src/bindings.rs:264-275) sees observed_state='stopped' (not 'archived') and sets both desired_state='running' and observed_state='running'. Subsequent FetchEvents returns 200 with events=[] (EventsPage in src/sync.rs:82-92 has no phase field), which sync::ingest_events_notifying (src/sync.rs:2204-2218) treats as IngestResult::Duplicate without updating observed_state. Background StartSession and 30 s HeartbeatSession calls receive 409 channel_not_open from src/server/sessions.rs:236-238, which DeferredKind::Session (src/service.rs:19852-19874) ignores because it only checks why.is_not_found(). RemoteChannelSummary in src/workers.rs:584-592 also carries no lifecycle phase. Consequently, observed_state remains 'running', bypassing bindings::validate_session_context (src/bindings.rs:1330-1340), messages::barrier_for (src/messages.rs:2249-2258, where channel.0 != 'archived' and channel.2 == generation), and service::channel_running (src/service.rs:22325).",
+      "reproduction": "1. Sync a remote channel whose server state is archived at generation 2 (head_seq 10, where event 10 is channel_archived, or after a phase='archived' snapshot completing at snapshot_head 10), so local channels has observed_state='archived', generation=2 and sync_cursors has last_seq=10, state='idle'. 2. Run `postquay channel detach NAME --profile PROFILE` without `--remove-cache`: channels becomes observed_state='detached', last_error=NULL, while sync_cursors stays last_seq=10, state='idle'. 3. Run `postquay channel reattach --channel NAME --profile PROFILE --root DIR`: channels becomes observed_state='stopped', detached_at=NULL. 4. Run `postquay channel start NAME --profile PROFILE`: channels becomes desired_state='running', observed_state='running'. 5. Observe `channel list` / `folder_binding` report observed='running' and archived=false even after FetchEvents, FetchTombstone, FetchRetirements, and StartSession complete; while offline, launch a session and send with allow_queue=true and observe validate_session_context and barrier_for accept and queue the send into outbox at generation 2 instead of refusing with channel_not_open / holding as stale_generation.",
+      "root_cause": "bindings::detach preserves durable non-discoverable markers ('membership_revoked', 'channel_purged') in channels.last_error when overwriting observed_state to 'detached', but omits the server-observed 'archived' phase. Because detach without --remove-cache retains sync_cursors at the already-ingested archive event sequence (state='idle'), neither reattach nor subsequent incremental FetchEvents can rediscover that the channel is still archived on the server.",
+      "impact": "An archived channel detached without --remove-cache and later reattached and started is permanently misreported as running/open in channel list, TUI, and `postquay here` (`folder_binding`), generates failing POST /v1/sessions heartbeats every 30 seconds, and bypasses local archive barriers in validate_session_context and messages::barrier_for. While offline (or before an online publish triggers 409 channel_not_open), agents can queue consented sends into outbox on an archived channel (where they risk queue_expired payload loss after 24 hours) and same-generation held drafts pass barrier_for on resubmit. Online publishes remain rejected by the server with 409 channel_not_open.",
+      "recommendation": "In bindings::detach (src/bindings.rs:451-467), preserve an observed archive across detach using channels.last_error (e.g., set last_error = 'channel_not_open' when observed_state = 'archived' and COALESCE(last_error, '') NOT IN ('membership_revoked', 'channel_purged', 'server_regression'), and keep 'channel_not_open' in the preserved last_error list for repeat detach --remove-cache calls). In bindings::reattach (src/bindings.rs:856-864), restore observed_state = CASE WHEN last_error = 'channel_not_open' THEN 'archived' ELSE 'stopped' END while clearing last_error = NULL. Skipping preservation when last_error = 'server_regression' ensures post-regression snapshot rebuilds still clear archived per SC57-001, while allowing channel start on the reattached archived channel to discover a server-side restore via channel_restored events or a higher-generation snapshot.",
+      "tradeoffs": "Minimal SQL-only change within existing bindings::detach and bindings::reattach transactions with zero schema migrations. Preserving 'channel_not_open' in channels.last_error while detached does not affect membership_revoked or channel_purged checks, and clearing it on reattach restores exact pre-detach observed_state='archived' semantics. If the channel was restored on the server while detached, starting the reattached channel still runs FetchEvents/FetchSnapshot (as set_resolved_state permits starting archived channels) and transitions observed_state back to 'stopped' on observing the higher generation.",
+      "verification": "Add a unit test in src/bindings.rs (and an integration case in tests/detach.rs) that seeds an archived remote channel (observed_state='archived', generation=2, sync_cursors.last_seq=10, state='idle'), runs detach without --remove-cache, runs reattach, asserts observed_state=='archived' and last_error IS NULL, verifies set_resolved_state(..., 'running') keeps observed_state='archived', verifies validate_session_context returns channel_not_open and messages::barrier_for returns Some('stale_generation'), and also verifies that a channel with observed_state='archived' and last_error='server_regression' does not retain a stale archive marker across detach/reattach.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 57 fix LC57-001 in src/bindings.rs::set_observed_lifecycle_checked is cleanly implemented in a single BEGIN IMMEDIATE transaction with monotonic generation and expected_generation fencing, atomic waiting-row/older-generation draft holding, and thorough unit coverage in cycle57_set_observed_lifecycle_enforces_generation_monotonicity.",
+    "src/file_io.rs enforces strict TOCTOU protection on attachment staging (O_NOFOLLOW | O_NONBLOCK, fstat dev/ino/size/mtime checks before and after dual-pass hash+copy, 0600 temp files, directory fsync, RAII ImportPlace concurrency caps, and graceful pool stop without dropping removals).",
+    "src/ipc/unix.rs cleanly defends against slow-loris single-thread daemon stalls (whole-message timeout for accepted sockets), macOS missed-close wakeups (READ_SLICE polling loop), /tmp fallback directory squatting (private_runtime_dir second choice with Unavailable error precedence), and cross-UID peer access (SO_PEERCRED / getpeereid).",
+    "src/journal.rs validates schema versions and required objects strictly before enabling WAL or running transactional migrations, preventing corruption of unversioned or future-version databases.",
+    "src/retention.rs shares one pure eligibility engine between local and server scopes, fails closed on unparseable timestamps and SQLite errors (LC38B-001), protects local-only history and legacy share provenance, and commits local trims in bounded 500-thread groups with per-thread savepoints."
+  ],
+  "coverage": [
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code and recent regression tests. Verified prior fixes: LC57-001 (set_observed_lifecycle_checked at lines 948-1028 enforces current_generation > generation and expected_generation > 0 && current_generation > expected inside BEGIN IMMEDIATE, and cycle57_set_observed_lifecycle_enforces_generation_monotonicity at lines 3566-3667 covers all three cases; verified callers in src/service.rs:19256-19263, 19829-19836, 20892-20905); LC-002 (cache_files and channel_cache_files deletion strictly gated on options.remove_cache / cache_cleared at lines 439-490); LC-007/SYNC-012/CLI-002 (roster destructures origin at col 9 and binding_count at col 10 accurately at lines 1895-1934); LC-009/SYNC-011 (discard_pending_rows deletes sync_quarantine at lines 525-549 and export_pending exports sync_quarantine with staged_files at lines 628-671); ARCH37-005/ARCH38-002/LC39B-001 (+channel_id planner hints in PENDING_COUNTS_SQL lines 341-348, discard_pending_rows line 539, export_pending line 590); LC39B-002 (validate_session_context preserves journal_error at lines 1317-1324); LC46B-001 (export_pending O_NOFOLLOW|O_NONBLOCK, fstat regular/uid check, fchmod 0600, set_len(0) at lines 673-702); LC48B-001 (SAVEPOINT set_resolved_state at lines 258-291); LC52B-001/LC53-002 (atomic hold_waiting_channel_in_transaction and hold_older_generation_in_transaction in set_observed_lifecycle_checked at lines 1012-1025); LC56-001 (adopt_remote_channel early return on observed_state=='purged' at lines 1766-1770). Found LC58B-001 in detach (lines 451-467) and reattach (lines 856-864)."
+    },
+    {
+      "module": "src/retention.rs",
+      "depth": "full",
+      "note": "Read all production code and core tests. Verified ARCH38-002 (+channel_id planner hints in local_preview_inner lines 688-693), LC30B-01 (standalone_informational requires parent_id.is_none() at line 174), LC38B-001 (local_policy_set and local_policy_status fail closed via .optional().map_err and single transaction at lines 1190-1370), LC42B-003 (sync_quarantine replies collected into held_drafts barrier at lines 697-700), and LC26B-01 (500-thread transactional groups with per-thread savepoints at lines 1612-1657). No defects found."
+    },
+    {
+      "module": "src/journal.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-945) plus schema_008.sql, schema_012.sql, schema_014.sql, schema_020.sql, schema_021.sql, and schema.sql. Verified SCHEMA_VERSION=21, MIGRATIONS 1..=21, validate() coverage of all V1..V21 tables/columns/indexes/triggers, pre-WAL validation on unversioned/future databases, 0600 file permissions, and read-only query_only diagnose(). No defects found."
+    },
+    {
+      "module": "src/spool.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-425) and unit tests. Verified SYNC-011 (unreferenced_staged checks sync_quarantine.staged_files at lines 255-260), SC44-002 (release wraps delete_rows in SAVEPOINT spool_release and only queues FilePool removals after commit at lines 279-302), quota enforcement in BEGIN IMMEDIATE reserve(), and stage_rows size/channel/profile guards. No defects found."
+    },
+    {
+      "module": "src/file_io.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-825) and unit tests. Verified LC38B-002 (open_source_regular uses O_NOFOLLOW|O_NONBLOCK, maps ELOOP to Unsupported, and checks fstat is_file/dev/ino/size/mtime at lines 369-396), LC28C-03/LC31B-01 (read_chunk and hash_file map only NotFound/UnexpectedEof to Changed and other errors to Io at lines 270-285 and 332-340), ARCH25-001/ARCH25-002 (RAII ImportPlace cap and STOPPING early abort without dropping Remove jobs). No defects found."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1998). Verified SERVER_ERRORS, exit_code_for parity table, remote_pending read/write classification, and Envelope/ErrorBody serialization. No defects found."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-469). Verified command specs, capability_block, field allowlists, and unknown_field safe-identifier filtering. No defects found."
+    },
+    {
+      "module": "src/ipc/mod.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-203). Verified timeout constants, size limits, and is_timeout cross-platform mapping. No defects found."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-1067). Verified PQ-016 (READ_SLICE 100ms retry loop in read_message lines 43-69), CONC-01 (whole-request timeout when accepted=true at lines 43-69 and 1010-1022), LC-011 (fallback_dirs falls back from /tmp to private_runtime_dir with Unavailable precedence at lines 410-496 and 981-1007), SO_PEERCRED/getpeereid checks, O_NOFOLLOW lock acquisition, and self-pipe waker. No defects found."
+    },
+    {
+      "module": "src/ipc/windows.rs",
+      "depth": "full",
+      "note": "Read entire file (lines 1-966). Noted Windows is unsupported in this release; verified path/reparse validation, protected user-SID DACL, peer SID checks, and overlapped I/O cancellation via drain_overlapped. No defects found."
+    },
+    {
+      "module": "src/sync.rs, src/messages.rs, src/attachments.rs, src/sync_quarantine.rs, src/threads.rs, src/service.rs, src/workers.rs, src/server/{lifecycle,membership,sessions}.rs, tests/detach.rs",
+      "depth": "partial",
+      "note": "Followed execution paths out of the assigned files to verify LC57-001 callers (src/messages.rs:2434-2459, src/service.rs:19256-19263, 19829-19836, 20892-20905), LC40B-001 (SyncRuntime::reset_channel in src/sync.rs:733-760, src/service.rs:9602-9606, 9669-9671, and ingest_events_notifying snapshot-state guard in src/sync.rs:2204-2226), SC57-001 interaction with channels.last_error='server_regression' (src/sync.rs:2659-2690), and end-to-end detach/reattach/start archive behavior (LC58B-001)."
+    }
+  ],
+  "checks_run": [
+    "Static line-by-line code audit and cross-module control-flow tracing across all assigned files in /tmp/pq-audit/neon (read-only snapshot at commit c039cc3).",
+    "Direct code verification of Cycle 57 LC57-001 and earlier pending-review findings (LC-002, LC-007, LC-009, LC-011, CONC-01, LC28C-03, LC31B-01, ARCH37-005, ARCH38-002, LC40B-001) against /tmp/pq-audit/neon/review-context/findings.md."
+  ],
+  "limitations": [
+    "Read-only audit environment with no shell, build, test execution, or network access; cargo test, cargo clippy, and runtime reproduction of LC58B-001 were not executed.",
+    "Windows IPC code (src/ipc/windows.rs) was audited by static inspection only (Windows is unsupported in this release)."
+  ],
+  "release_blockers": []
+}

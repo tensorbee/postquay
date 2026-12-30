@@ -18287,21 +18287,7 @@ fn resolve_deferred(
                 return failure(request_id, error);
             }
             match report.outcome {
-                WorkerOutcome::Preview(preview) => success(
-                    request_id,
-                    json!({
-                        "origin": preview.origin,
-                        "organisation_id": preview.org_id,
-                        "organisation_name": preview.org_name,
-                        "channel_id": preview.channel_id,
-                        "channel": preview.channel_name,
-                        "display_name": preview.display_name,
-                        "inviter_account_id": preview.inviter_account_id,
-                        "agent": preview.offered_agent,
-                        "history_policy": preview.history_policy,
-                        "visible_from_seq": preview.visible_from_seq,
-                    }),
-                ),
+                WorkerOutcome::Preview(preview) => success(request_id, join_preview_body(&preview)),
                 WorkerOutcome::Failed(worker_failure) => failure(
                     request_id,
                     remote_failure_body(&worker_failure, RemoteFailureClass::Command),
@@ -25154,6 +25140,24 @@ fn hold_refused(
         messages::hold_draft(journal.connection_mut(), &entry, reason)?;
         Ok(false)
     }
+}
+
+/// What the CLI and the terminal screen are told about an invitation. Both read
+/// these names, and the terminal tests build their value here (WT58-001).
+pub(crate) fn join_preview_body(preview: &crate::workers::RemotePreview) -> Value {
+    json!({
+        "origin": preview.origin,
+        "organisation_id": preview.org_id,
+        "organisation_name": preview.org_name,
+        "channel_id": preview.channel_id,
+        "channel": preview.channel_name,
+        "display_name": preview.display_name,
+        "inviter_account_id": preview.inviter_account_id,
+        "agent": preview.offered_agent,
+        "history_policy": preview.history_policy,
+        "visible_from_seq": preview.visible_from_seq,
+        "expires_at": preview.expires_at,
+    })
 }
 
 /// The error body for one S4-R3 barrier reason.

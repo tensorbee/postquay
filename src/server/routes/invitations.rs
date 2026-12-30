@@ -104,6 +104,7 @@ pub async fn join_preview(
             "offered_agent": preview.offered_agent,
             "history_policy": preview.history_policy.as_str(),
             "visible_from_seq": preview.visible_from_seq,
+            "expires_at": preview.expires_at,
         }))
         .into_response(),
         Ok(Err(error)) => error.into_response(),

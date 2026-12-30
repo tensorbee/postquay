@@ -1258,51 +1258,18 @@ pub struct JoinPreviewView {
 }
 
 impl JoinPreviewView {
+    /// Reads the reply of `service::join_preview_body`. Nobody is asked to join
+    /// a channel, or as an agent, that is not named (WT58-001).
     fn from_value(value: &Value) -> Option<Self> {
+        let text = |key: &str| value.get(key).and_then(Value::as_str);
         Some(Self {
-            origin: sanitize(value.get("origin")?.as_str()?, 96),
-            organisation: sanitize(
-                value
-                    .get("organisation_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                48,
-            ),
-            channel: sanitize(
-                value
-                    .get("channel_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                48,
-            ),
-            offered_agent: sanitize(
-                value
-                    .get("offered_agent")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                32,
-            ),
-            inviter: sanitize(
-                value
-                    .get("inviter")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                64,
-            ),
-            history: sanitize(
-                value
-                    .get("history_policy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("since_join"),
-                16,
-            ),
-            expires_at: sanitize(
-                value
-                    .get("expires_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                32,
-            ),
+            origin: sanitize(text("origin")?, 96),
+            organisation: sanitize(text("organisation_name").unwrap_or("unknown"), 48),
+            channel: sanitize(text("channel")?, 48),
+            offered_agent: sanitize(text("agent")?, 32),
+            inviter: sanitize(text("inviter_account_id").unwrap_or("unknown"), 64),
+            history: sanitize(text("history_policy").unwrap_or("unknown"), 16),
+            expires_at: sanitize(text("expires_at").unwrap_or("unknown"), 32),
         })
     }
 }
@@ -8806,14 +8773,18 @@ mod tests {
     }
 
     fn join_preview_value() -> Value {
-        serde_json::json!({
-            "origin": "https://issuer.invalid",
-            "organisation_name": "Synthetic",
-            "channel_name": "second",
-            "offered_agent": "builder",
-            "inviter": "infra",
-            "history_policy": "since_join",
-            "expires_at": "2026-01-01T00:10:00Z",
+        crate::service::join_preview_body(&crate::workers::RemotePreview {
+            origin: "https://issuer.invalid".into(),
+            org_id: "00000000-0000-4000-8000-0000000000e1".into(),
+            org_name: "Synthetic".into(),
+            channel_id: "00000000-0000-4000-8000-0000000000c2".into(),
+            channel_name: "second".into(),
+            display_name: Some("Second".into()),
+            inviter_account_id: Some("00000000-0000-4000-8000-0000000000d1".into()),
+            offered_agent: Some("builder".into()),
+            history_policy: Some("from_join".into()),
+            visible_from_seq: 3,
+            expires_at: Some("2026-01-01T00:10:00Z".into()),
         })
     }
 
@@ -10529,6 +10500,45 @@ mod tests {
                 .as_ref()
                 .is_some_and(|form| form.error.contains("no usable data"))
         );
+    }
+
+    /// WT58-001: the value is the service's own reply, so a renamed field shows
+    /// up here instead of as "unknown" on the screen.
+    #[test]
+    fn the_join_confirmation_names_what_is_joined() {
+        let ready = |value: Value| {
+            let mut state = LiveState::default();
+            state.apply(snapshot(vec![remote_channel(false)]));
+            let action = join_preview_action(&mut state, "postquay://invite#secret");
+            state.apply_action(&action, join_outcome(true, "Preview ready", Some(value)));
+            state
+        };
+        let state = ready(join_preview_value());
+        let preview = state.join_preview.as_ref().expect("a preview");
+        assert_eq!(preview.channel, "second");
+        assert_eq!(preview.offered_agent, "builder");
+        assert_eq!(preview.inviter, "00000000-0000-4000-8000-0000000000d1");
+        assert_eq!(preview.history, "from_join");
+        assert_eq!(preview.expires_at, "2026-01-01T00:10:00Z");
+        let screen = text(&render(&state, 140, 40, true));
+        assert!(screen.contains("second"), "{screen}");
+        assert!(screen.contains("@builder"), "{screen}");
+        assert!(!screen.contains("unknown"), "{screen}");
+
+        // An older server sends no expiry; that is said and does not stop it.
+        let mut older = join_preview_value();
+        older["expires_at"] = Value::Null;
+        let state = ready(older);
+        assert_eq!(state.join_preview.expect("a preview").expires_at, "unknown");
+
+        // Nobody confirms a channel or agent that is not named.
+        for field in ["channel", "agent"] {
+            let mut nameless = join_preview_value();
+            nameless[field] = Value::Null;
+            let state = ready(nameless);
+            assert!(state.join_preview.is_none(), "{field}");
+            assert!(state.pending_join.is_none(), "{field}");
+        }
     }
 
     #[test]

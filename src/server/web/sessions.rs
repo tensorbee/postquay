@@ -586,7 +586,8 @@ pub(crate) fn end_computer_links(
     Ok(())
 }
 
-/// End every browser this person signed in to, except `keep`.
+/// End every browser that is open as this person, except `keep`. That includes
+/// the ones `postquay web` opened, which may only look (WT58-002).
 fn end_browsers(
     transaction: &Transaction<'_>,
     org_id: &str,
@@ -596,7 +597,7 @@ fn end_browsers(
 ) -> Result<(), AuthError> {
     internal(transaction.execute(
         "UPDATE web_sessions SET revoked_at = ?1
-         WHERE account_id = ?2 AND org_id = ?3 AND strong = 1 AND revoked_at IS NULL
+         WHERE account_id = ?2 AND org_id = ?3 AND revoked_at IS NULL
            AND session_hash IS NOT ?4",
         params![now_text, account_id, org_id, keep.map(<[u8; 32]>::as_slice)],
     ))?;
@@ -1653,6 +1654,71 @@ mod tests {
             change_password(&mut connection, &session, Some(&second), "third", at(7)),
             Err(AuthError::SignInRequired)
         );
+    }
+
+    /// WT58-002: Settings says that every other browser was signed out.
+    #[test]
+    fn a_new_password_also_ends_browsers_opened_from_a_computer() {
+        for reset in [false, true] {
+            let (mut connection, outcome) = set_up();
+            let transaction = begin(&mut connection).expect("transaction");
+            let computer = people::create_invite(
+                &transaction,
+                &outcome.org_id,
+                &outcome.account_id,
+                InvitePurpose::Computer,
+                None,
+                at(0),
+            )
+            .expect("link");
+            transaction.commit().expect("commit");
+            let here = joined(&mut connection, &outcome);
+            let device = people::DeviceInput {
+                requested_device_id: None,
+                hostname_label: "laptop".to_owned(),
+                platform: None,
+            };
+            let lifetimes = Lifetimes {
+                access: Duration::from_secs(900),
+                refresh: Duration::from_secs(900),
+            };
+            let issued =
+                people::redeem_invite(&mut connection, &computer, &device, lifetimes, at(2))
+                    .expect("connect");
+            let context = AuthContext {
+                org: people::org_context(&connection, &outcome.org_id, &outcome.account_id)
+                    .expect("org"),
+                account_id: outcome.account_id.clone(),
+                device_id: issued.device_id,
+                credential_id: "credential".to_owned(),
+                token_hash: Some(hash_secret(&issued.access_token)),
+                expires_at: String::new(),
+            };
+            let look = |connection: &mut Connection, second| {
+                let link = create_link(connection, &context, at(second)).expect("link");
+                redeem_link(connection, &link, None, at(second))
+                    .expect("open")
+                    .expect("a new session")
+            };
+            let looking = look(&mut connection, 3);
+            assert!(!lookup(&connection, &looking.session, at(4)).unwrap().strong);
+            if reset {
+                let code = reset_code(&mut connection, &outcome);
+                join_with_password(&mut connection, code, "second", at(32)).expect("replace");
+            } else {
+                let session = lookup(&connection, &here.session, at(4)).expect("session");
+                let first = saved(&connection, &outcome);
+                change_password(&mut connection, &session, Some(&first), "second", at(32))
+                    .expect("change");
+                assert!(lookup(&connection, &here.session, at(33)).is_ok());
+            }
+            assert!(
+                lookup(&connection, &looking.session, at(33)).is_err(),
+                "reset: {reset}"
+            );
+            // The computer itself stays connected.
+            look(&mut connection, 34);
+        }
     }
 
     /// The operator can make a join link for somebody who has a password.

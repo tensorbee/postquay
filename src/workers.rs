@@ -585,6 +585,8 @@ pub struct RemotePreview {
     pub offered_agent: Option<String>,
     pub history_policy: Option<String>,
     pub visible_from_seq: i64,
+    /// Servers before this field was added do not send it.
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3389,6 +3391,7 @@ fn join_preview(
         offered_agent: optional_string(&response.body, "offered_agent"),
         history_policy: optional_string(&response.body, "history_policy"),
         visible_from_seq: body_i64(&response.body, "visible_from_seq").unwrap_or(1),
+        expires_at: optional_string(&response.body, "expires_at"),
     })
 }
 

@@ -533,6 +533,24 @@ test('a refusal that comes late does not appear in the next dialog', async () =>
   expect(screen.getByRole('dialog').contains(told)).toBe(false)
 })
 
+test('script keys that could not be read are not taken for none (WT58-003)', async () => {
+  answers['GET /computers'] = () => ({ computers: [] })
+  answers['GET /people'] = () => ({ people: [] })
+  answers['GET /keys'] = () => new Refusal(500, 'internal_error')
+  const failed = render(<Computers me={me} />)
+  expect((await screen.findByRole('alert')).textContent).not.toBe('')
+  expect(screen.getByRole('heading', { name: 'Script keys' })).toBeTruthy()
+  await isAccessible()
+  failed.unmount()
+
+  // Someone who has none still sees nothing about them.
+  answers['GET /keys'] = () => ({ keys: [] })
+  render(<Computers me={me} />)
+  await waitFor(() => expect(asked.filter((path) => path === 'GET /keys')).toHaveLength(2))
+  await act(async () => {})
+  expect(screen.queryByText('Script keys')).toBeNull()
+})
+
 test('a form is not kept for another person, whoever finds out first', async () => {
   history.replaceState(null, '', '/settings')
   const admin = { ...me, admin: true }

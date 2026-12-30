@@ -280,6 +280,14 @@ fn private_channel_invitation_preview_redeem_and_reads() {
     assert_eq!(preview_body["channel_name"].as_str(), Some("pilot"));
     assert_eq!(preview_body["offered_agent"].as_str(), Some("builder"));
     assert_eq!(preview_body["history_policy"].as_str(), Some("from_join"));
+    let stored: String = support::server::open_db(server.database())
+        .query_row(
+            "SELECT expires_at FROM invitations WHERE invite_id = ?1",
+            [&setup.invite_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preview_body["expires_at"].as_str(), Some(stored.as_str()));
     // channel_created seq 1, invitation_created seq 2, so the join is seq 3.
     assert_eq!(preview_body["visible_from_seq"].as_u64(), Some(3));
     assert_eq!(head(&server.database(), &setup.channel_id), 2);

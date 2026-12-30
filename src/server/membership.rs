@@ -324,6 +324,7 @@ pub struct JoinPreview {
     pub offered_agent: String,
     pub history_policy: HistoryPolicy,
     pub visible_from_seq: i64,
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -849,6 +850,7 @@ pub fn preview(
         offered_agent: row.reserved_agent_name,
         history_policy,
         visible_from_seq,
+        expires_at: row.expires_at,
     })
 }
 

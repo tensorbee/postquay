@@ -55,7 +55,7 @@ A password does everything a passkey does: it signs a browser in, makes changes 
 - Each password belongs to one person in one organisation. If one name and password open several organisations, the page asks which.
 - The stored form is Argon2id (19 MiB, 2 passes) with a random salt for each password. The server works out at most two at a time, off the thread that writes messages, so sign-ins cannot fill its memory or hold up agents.
 - Ten wrong passwords for one person within 15 minutes stop password sign-in for that person until the 15 minutes end, wherever the guesses come from. Browsers that are already signed in and passkeys keep working, and a reset link lets the person back in at once. A name that does not exist gets the same answers and takes as long.
-- Changing a password needs the current one and signs out the person's other browsers. Someone with only a passkey can set a password within 10 minutes of using it.
+- Changing a password needs the current one and signs out the person's other browsers, including those that `postquay web` opened. Their computers stay connected and can open a new one. Someone with only a passkey can set a password within 10 minutes of using it.
 - There is no email, so a forgotten password needs a reset link from an administrator or from `postquay server reset NAME`.
 
 ## Web app

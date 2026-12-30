@@ -1,0 +1,87 @@
+{
+  "summary": "Round 58 independent read-only audit of pass 8c-tests-client at commit c039cc3 (PQ-110, server schema 31, local journal schema 21). Read all 48 client Rust integration test suites, all 9 tests/support/*.rs modules, all 6 tests/test_*.py suites, all 8 scripts/*.py files, both .github/workflows/*.yml files, and .gitattributes. Verified all prior fixed-pending-review and TESTB* remediations in this area directly against source with zero regressions and zero newly proven actionable defects.",
+  "findings": [],
+  "strengths": [
+    "Every live SQLite access across client integration tests routes through open_db / support::server::open_db with an explicit 5s (or 2s write-lock probe) busy_timeout, preventing transient SQLITE_BUSY flakiness against running daemons and servers.",
+    "Zero TOCTOU free_port() port reservations remain: all server and proxy tests bind ephemeral 127.0.0.1:0 listeners and pin origins via TestServer::pin_origin / pin_origin_as and DroppingProxy::from_listener.",
+    "Process and directory lifecycles are cleanly guarded with RAII Drop guards across daemon, PTY, wait, lock, and installer tests (ServiceGuard, DaemonGuard, ChildGuard, Pty, WaitsGuard, GroupGuard, StubServiceGuard, StopInstalledOnDrop, RestoreModes, TempHome, CleanupDir, SentinelFile, TempDir), preventing orphaned processes and temp-dir leaks on both passing and panicking single-threaded runs.",
+    "CI and release workflows (.github/workflows/preview.yml and release.yml) pin every GitHub Action to a 40-char commit SHA, pin RUST_VERSION to 1.98.1, digest-pin container images, SHA-256 verify rustup-init, enforce SOURCE_DATE_EPOCH determinism, gate release builds on preview.yml, and guard tag publishing on github.event_name == 'push'.",
+    "Secret and content redaction invariants are verified end-to-end across CLI, TUI PTY raw streams, doctor bundles, legacy reports, and SQLite/WAL storage using dedicated markers and support::leak::stored."
+  ],
+  "coverage": [
+    {
+      "module": "scripts/verify.py",
+      "depth": "full",
+      "note": "Verified TEST-01 at lines 42-48: runs sprint/skill checks, 25 scripts unittests, 44 tests unittests, cargo fmt/clippy/build/test, npm --prefix web test, npm --prefix web run build, and git diff --exit-code -- web/dist, plus honest Secret Service skip reporting."
+    },
+    {
+      "module": ".github/workflows/preview.yml & .github/workflows/release.yml",
+      "depth": "full",
+      "note": "Verified BUILD-01 and OPS-10: 40-char SHA-pinned actions, RUST_VERSION 1.98.1, POSTQUAY_REQUIRE_SECRET_SERVICE=1, cargo-deny, web audit/test/build/dist diff, python-reference matrix, release check gate calling preview.yml, digest-pinned debian:bookworm images, SHA-256 verified rustup-init, SOURCE_DATE_EPOCH, push-only publish guard, and rotation.json* preservation."
+    },
+    {
+      "module": ".gitattributes & tests/test_deploy.py",
+      "depth": "full",
+      "note": "Verified TESTB35-001: .gitattributes line 9 pins '*.sh text eol=lf'; tests/test_deploy.py lines 66-92 guard test_shell_syntax and test_shellcheck_when_available with @unittest.skipIf(os.name != 'posix', ...) and assert '*.sh text eol=lf' in test_gitattributes_pins_shell_scripts_to_lf."
+    },
+    {
+      "module": "tests/test_portable.py",
+      "depth": "full",
+      "note": "Verified TESTB33-001 at lines 11-43: AST check unnamed_encodings enforces explicit encoding='utf-8' on read_text, write_text, and text-mode open() across all tracked scripts/*.py, tests/*.py, and top-level *.py files."
+    },
+    {
+      "module": "tests/test_pipe_install.py",
+      "depth": "full",
+      "note": "Verified TESTB43-003: run_on_terminal wraps PTY child management in try/finally with os.killpg, os.waitpid, os._exit(127) in child exec failure path, and errors='replace' decoding."
+    },
+    {
+      "module": "tests/test_installer.py, tests/test_release.py, tests/test_preview.py",
+      "depth": "full",
+      "note": "Audited all installer, reproducible-archive, and Textual reference UI tests; all use temporary directories, UTF-8 text I/O, and clean teardown."
+    },
+    {
+      "module": "scripts/host_pilot.py, scripts/test_host_pilot.py, scripts/release.py, scripts/sprint_workflow.py, scripts/test_sprint_workflow.py, scripts/sync_agent_skills.py, scripts/test_sync_agent_skills.py",
+      "depth": "full",
+      "note": "Verified TESTB37-002 in scripts/host_pilot.py (require_service runs before prepare_project, covered by scripts/test_host_pilot.py) and audited deterministic archive/manifest signing in scripts/release.py and workflow/skill checks."
+    },
+    {
+      "module": "tests/support/*.rs (mod, agent, host, leak, proxy, scratch, server, skip, terminal)",
+      "depth": "full",
+      "note": "Verified TESTB37-003 (zero free_port(), ephemeral 127.0.0.1:0 with TestServer::pin_origin/pin_origin_as and DroppingProxy::from_listener), open_db 5s busy_timeout, POSTQUAY_REQUIRE_SECRET_SERVICE enforcement in skip.rs, and Child/SessionChild/TestServer Drop cleanup."
+    },
+    {
+      "module": "tests/wake.rs, tests/tui_wake.rs, tests/tui_retention.rs, tests/tui.rs, tests/tui_coordination.rs, tests/tui_lifecycle.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-005 (tests/tui_coordination.rs:943-959 tests demo keys AKg after unacknowledged stand_down receipt exists), TESTB38-001 (tests/tui_retention.rs:531-543 and tests/tui.rs:2123-2135 wait for settled 'local retention policy read.' notice and persistent Cutoff/Candidates fields), TESTB40-001 (tests/wake.rs:344-366 Harness::drop stops service gracefully before SIGKILL so in-flight launcher groups terminate), and TESTB46-001 (TempHome Drop guards in all TUI suites)."
+    },
+    {
+      "module": "tests/service.rs, tests/release.rs, tests/lifecycle.rs, tests/lifecycle_admin.rs, tests/cli.rs, tests/cli_lifecycle.rs, tests/cli_retention.rs",
+      "depth": "full",
+      "note": "Verified TESTB36-001 (tests/lifecycle_admin.rs appoints coordinator before archive), TESTB40-003 (WaitsGuard in tests/service.rs:2236-2258 and ChildGuard in tests/release.rs:1012-1035), TESTB42-001 (ChildGuard in tests/cli.rs), TESTB46-001/TESTB48-002/TESTB49-001/TESTB50-001 (TempHome in cli_lifecycle/lifecycle_admin/release, CleanupDir in service.rs:1244-1255 & 2206-2217, TempDir in cli.rs legacy tests), and PQ-091 (GroupGuard waitid WNOWAIT + kill(-pgid, SIGKILL) in tests/lifecycle.rs:998-1070)."
+    },
+    {
+      "module": "tests/self_update.rs, tests/installer.rs, tests/release_reproduction.rs, tests/guide.rs, tests/deploy.rs, tests/doctor.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-004 & TESTB39-002 (service.lock determinism, ChildGuard, SentinelFile in tests/self_update.rs), TESTB41-002 (ChildGuard in tests/release_reproduction.rs), TESTB44-001 (StubServiceGuard & StopInstalledOnDrop in tests/self_update.rs), and TempHome Drop guards in doctor/installer/self_update."
+    },
+    {
+      "module": "tests/agent_contract.rs, tests/agent_wait.rs, tests/attachments.rs, tests/attribution.rs, tests/auth.rs, tests/claims.rs, tests/coordination.rs, tests/credential_store.rs, tests/detach.rs, tests/journal_schema.rs, tests/leave.rs, tests/local_trim.rs, tests/native_macos.rs, tests/onboard.rs, tests/profiles.rs, tests/queue.rs, tests/restore_regression.rs, tests/retention_eligibility.rs, tests/retirement_convergence.rs, tests/session.rs, tests/skills.rs, tests/sync.rs, tests/threads.rs, tests/transitions.rs, tests/trim_job.rs",
+      "depth": "full",
+      "note": "Verified TESTB37-001 (journal_schema.rs v11 detached_at drop & upgrade through v21), TESTB39-003 (native_macos.rs:1039-1041,1127-1145 byte-offset raw_len/decode_lossy_since + split UTF-8 unit test), TESTB44-002 (agent_contract.rs & agent_wait.rs drop guard before cleanup), and TESTB46-001 (TempHome in trim_job.rs, seed_channel workspace inside home in detach.rs). Audited all remaining suites for busy_timeout, process/tempdir cleanup, and oracle strength."
+    },
+    {
+      "module": "tests/legacy_inventory.rs, tests/legacy_adapter.rs, tests/legacy_import.rs, tests/legacy_cutover.rs",
+      "depth": "full",
+      "note": "Verified TESTB41-001 (RestoreModes Drop guard in tests/legacy_inventory.rs:621-634 restores permissions before TempDir drops) and audited read-only share snapshots, Node Drop cleanup, and open_db busy_timeout across all four legacy suites."
+    }
+  ],
+  "checks_run": [
+    "Read-only static audit of /tmp/pq-audit/neon at commit c039cc3 (no commands, builds, tests, git, or network executed per strict read-only isolation rules).",
+    "End-to-end static trace of test harnesses, RAII Drop guards, PTY emulation, SQLite busy_timeout configuration, ephemeral port binding, secret redaction checks, Python UTF-8 text I/O enforcement, and CI/release workflow pinning."
+  ],
+  "limitations": [
+    "Read-only static audit only: no cargo test, python unittest, shellcheck, or CI workflow execution was performed in this pass.",
+    "Platform-specific runtime behavior for Windows, Intel macOS, macOS arm64 (tests/native_macos.rs), and live GitHub Actions workflows (TESTB33-001, TESTB35-001, BUILD-01, OPS-10) could only be audited statically and remains unexecuted on those platforms in this audit."
+  ],
+  "release_blockers": []
+}

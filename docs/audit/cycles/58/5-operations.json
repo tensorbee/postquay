@@ -1,0 +1,110 @@
+{
+  "summary": "Round 58 independent read-only audit of Postquay operations and supply chain (domains 5, 12, 15) at commit c039cc3. All prior operations, build, and test findings in scope (OPS-01 through OPS-12, BUILD-01, TEST-01, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001, C46-OPS-002, C48-OPS-001, C48-OPS-002, C49-OPS-001, C49-OPS-002, C50-OPS-001, C56-OPS-001) were verified directly against the code and confirmed fixed (with OPS-12 remaining partially resolved for upstream transitive duplicates as documented in deny.toml). One new confirmed P2 concurrency defect (C58-OPS-001) was found: self_update::uninstall() and packaging/install.sh (both --uninstall and rerun install paths) never check or acquire <root>/updates/update.lock, allowing concurrent uninstall or installer rerun to race an active self update or self rollback, delete live staging/lock/metadata mid-operation, and let the in-flight updater recreate install or state directories after uninstall --purge-data reports success. No P0 or P1 release blockers were found in the audited snapshot beyond the external/CI verification gaps already documented in docs/release/RELEASE_DECISION.md.",
+  "findings": [
+    {
+      "id": "C58-OPS-001",
+      "title": "Uninstall and installer reruns ignore updates/update.lock and race concurrent self update / self rollback",
+      "category": "reliability/concurrency",
+      "location": "src/self_update.rs:768-895 (uninstall), packaging/install.sh:1126-1228 (fallback_uninstall), packaging/install.sh:1320-1391 (do_uninstall), packaging/install.sh:1487-1565 (main)",
+      "evidence": "Every Rust updater entry point serializes install-root mutations on <root>/updates/update.lock via acquire_update_lock(&root) (src/self_update.rs:1977 recover_pending, 1997 update, 2104 recover_pending_before_start_at, 3097 rollback_preview, 3158 rollback, defined at 3489-3513 using fs::File::try_lock() -> ErrorBody::update_in_progress()). By contrast, src/self_update.rs:768-895 (uninstall, invoked directly from src/cli.rs:4562 uninstall_command) never checks or acquires updates/update.lock. It only acquires state_dir/service.lock via wait_until_stopped(&running, STOP_TIMEOUT) at lines 842-846 when ran_here(&running) is true. Neither self update nor self rollback holds service.lock during download/verify/extract/staging (src/self_update.rs:1997-2603), during rollback pre-stop checks (3158-3248), or during finish_replacement/rollback health checks after drop(held)/drop(lock_held) (2682, 3314). During those windows, install.json still lists the old intact owned_files and <root>/current (even when switched to releases/<new>) still passes symlink_under at line 792, so uninstall() passes all preflight checks, stops the daemon, removes the login unit and PATH block, calls cleanup_staging(&root) (876, deleting the live updater's updates/staging-<uuid>), unlinks updates/update.lock, updates/state.json, updates/pending.json (877-879), remove_unfinished_writes(&root) (880), remove_empty_directories(&root) (881, deleting unrecorded releases/<new>/postquay), install.json (882), and state_dir under --purge-data (887-894). Likewise, packaging/install.sh already implements non-blocking flock/lockf probing in state_in_use() (1058-1071) for service.lock, yet do_uninstall() (1320-1391), fallback_uninstall() (1126-1228), and main() rerun installs (1487-1565) never check or hold updates/update.lock before deleting or overwriting releases/, trust/keys.json, current, install.json, and updates/*.",
+      "reproduction": "1. Create a managed install of release 0.1.0 at $ROOT with state at $STATE_DIR. 2. Start Process A: `postquay self update --yes --json` to 0.1.1 (which acquires $ROOT/updates/update.lock at src/self_update.rs:1997 and enters download/extract or finish_replacement after drop(held) at line 2682 while install.json still records 0.1.0). 3. While Process A holds updates/update.lock, run Process B: `postquay uninstall --yes --purge-data --json` (or `sh packaging/install.sh --dir $ROOT --uninstall --yes --purge-data`). 4. Process B passes all preflight checks, deletes $ROOT/updates/staging-*, $ROOT/updates/update.lock, $ROOT/install.json, $ROOT, and $STATE_DIR, and exits 0. 5. Process A continues on its open lock FD: activate_release (src/self_update.rs:3705) calls prepare_directory (fs::create_dir_all) recreating $ROOT/releases/0.1.1/postquay and $ROOT/current, and write_health (src/self_update.rs:4290) calls prepare_directory(state_dir) recreating $STATE_DIR/updates/health.json after --purge-data already reported success. Similarly, running `sh packaging/install.sh --dir $ROOT --yes` concurrently with Process A overwrites releases/, trust/keys.json, current, and install.json without checking updates/update.lock.",
+      "root_cause": "Mutual exclusion over the managed install root (<root>/updates/update.lock) is enforced only among updater/recovery entry points in src/self_update.rs, omitting the sibling install-root mutators: self_update::uninstall(), packaging/install.sh --uninstall, and packaging/install.sh rerun installs.",
+      "impact": "Concurrent uninstall or installer rerun during an active self update or self rollback causes torn install state, spurious updater failures from deleted staging/temp files, orphaned binaries/symlinks recreated in <root> after uninstall exits 0, and recreation of state_dir/updates/health.json after `uninstall --purge-data` reported local data erased. A concurrent installer rerun can also corrupt trust/keys.json, current, or install.json while an updater is mid-replacement or applying a key rotation.",
+      "recommendation": "1. In src/self_update.rs::uninstall(), check whether an existing <root>/updates/update.lock is locked non-destructively (open without creating if present and try_lock()) before confirmation so failed preflight/unconfirmed runs never create updates/update.lock, returning ErrorBody::update_in_progress() on WouldBlock. 2. After confirmation and before stopping the service or mutating any files, acquire updates/update.lock (via acquire_update_lock(&root)) and re-verify install.json, owned_files, current, and bin_link under the lock so a concurrently completing update cannot slip between preflight and deletion. Hold the update lock until after install files and install.json are removed (releasing before removing updates/update.lock only on Windows, matching the existing held service.lock pattern at lines 887-894). 3. In packaging/install.sh, add an update_in_progress helper using flock/lockf (mirroring state_in_use at 1058-1071) to refuse (or serialize via lock fd) in do_uninstall(), fallback_uninstall(), and main() when $INSTALL_ROOT/updates/update.lock exists and is held by another process.",
+      "tradeoffs": "Minimal complexity; adds a non-creating preflight lock check plus locked re-verification in uninstall() and a small flock/lockf check in packaging/install.sh. On platforms lacking both flock and lockf in POSIX sh, the shell helper degrades to the delegated binary's Rust lock when the installed binary is intact.",
+      "verification": "Add integration tests in tests/self_update.rs and tests/installer.rs that hold an exclusive lock on <root>/updates/update.lock and assert: (a) `postquay uninstall --yes --json` fails with `update_in_progress` without stopping the service, removing the login unit, or deleting any file; (b) unconfirmed `postquay uninstall --purge-data` fails preflight without creating `updates/update.lock`; (c) `packaging/install.sh --uninstall --yes` (both delegated and fallback paths) and `packaging/install.sh --yes` rerun against an existing managed install refuse while `updates/update.lock` is held and leave all files intact.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "All prior operations, build, and verification fixes reviewed in depth (OPS-01 through OPS-11, BUILD-01, TEST-01, C43-OPS-001 through C56-OPS-001) are cleanly implemented in code with matching regression tests in tests/self_update.rs, tests/installer.rs, and tests/deploy.rs.",
+    "Update and rollback crash-recovery state machine in src/self_update.rs is thorough: staged archives are re-verified from disk before extraction, lifecycle paused=true is durably enforced under service.lock before spawning unverified targets (C43-OPS-001, C44-OPS-001), unmanaged non-symlink current paths are never clobbered (C45-OPS-001), rollback health-abort marks pending.json terminal even after snapshot restore (C46-OPS-002), and non---yes self update settles interrupted rollback/late-stage journals before checking remote metadata (C56-OPS-001).",
+    "packaging/install.sh enforces full preflight validation of install.json, owned_files SHA-256 digests (rejecting symlinks and traversal), current, and bin_link before executing the installed binary or mutating state (C49-OPS-002, C50-OPS-001), and checks canonicalized symlink-aliased purge path overlaps without false-matching empty HOME/POSTQUAY_HOME (C49-OPS-001).",
+    "Server backup/restore in src/backup.rs uses SQLite online backup with bounded Busy/Locked retry (30s) and throttled lease renewal (60s), verifies SHA-256 digests across database, audit, revocations, deletions, and blobs, enforces independent deletion/tombstone reconciliation, restricts umask to 0077, and uses 0600 file permissions.",
+    "CI supply chain hardening in .github/workflows/preview.yml and release.yml pins every GitHub Action by full commit SHA, container images by digest, Rust toolchain (1.98.1), rustup-init 1.28.2 by SHA-256, cargo-deny 0.19.6 by SHA-256, and SOURCE_DATE_EPOCH, with release.yml gating publish on preview.yml.",
+    "Deployment package in deploy/ maintains strict schema parity (server schema 31, local schema 21 enforced by tests/deploy.rs), preserves existing /etc/postquay/server.toml and previous binary on re-provisioning, keeps --check-config strictly read-only, and documents external pilot/TLS/firewall gaps honestly in docs/release/RELEASE_DECISION.md."
+  ],
+  "coverage": [
+    {
+      "module": "src/self_update.rs",
+      "depth": "full",
+      "note": "Read full production implementation (lines 1-4520) and verified prior fixes OPS-02 (doctor_check_bounds at L4024-4069 parses data envelope and checks ok/protocol_major/schema_version/checks), OPS-03 (verify_metadata_bytes_with_rotation before version/seq check at L2017-2044), OPS-04 (login_executable at L144-150), OPS-07 (re-read install.json after recover_pending_locked at L3162), C43-OPS-001 (L3256-3268, L3326-3330), C44-OPS-001 (L2617-2633), C45-OPS-001 (L2648-2664, L3295-3313, L3727-3732, L3767-3772), C46-OPS-001 (L365-372, L469-475, L903-926), C46-OPS-002 (L3247, L3375, L3391-3397), C48-OPS-002 (L479-496, L810, L842-857), and C56-OPS-001 (L1968-1982). Found C58-OPS-001 in uninstall() (L768-895)."
+    },
+    {
+      "module": "src/release.rs",
+      "depth": "full",
+      "note": "Read all 1038 lines: manifest parsing, Ed25519 signature verification via ssh-keygen, trust store merge/rotation/revocation, replay and downgrade checks, archive size/SHA-256 verification."
+    },
+    {
+      "module": "src/backup.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2645): create, verify, restore, run_deletions, Lease, AgeTool, and verified OPS-08 (BUSY_LIMIT=30s at L64, L950-965; LEASE_RENEW_SECONDS=60s at L66, L638-652)."
+    },
+    {
+      "module": "src/doctor.rs",
+      "depth": "full",
+      "note": "Read all 1542 lines: strictly read-only diagnostics, journal schema/mode checks, bundle writing, and verified OPS-01 (L301-306 uses self_update::managed_install_root())."
+    },
+    {
+      "module": "src/supervisor.rs & src/lifecycle.rs",
+      "depth": "full",
+      "note": "Read all 1160 lines of src/supervisor.rs and all 273 lines of src/lifecycle.rs; verified OPS-04 (L77, L178 use self_update::login_executable) and C48-OPS-002 (L101-157, L267-293, L718-756 canonical/non-canonical uninstall matching)."
+    },
+    {
+      "module": "src/server/check.rs & src/server/migrate.rs & src/server/mod.rs",
+      "depth": "partial",
+      "note": "Read all 575 lines of src/server/check.rs, lines 1-950 of src/server/migrate.rs (all 31 migrations + validate_objects), and lines 1-800 of src/server/mod.rs (serve lifecycle/reconciliation/shutdown). Verified OPS-09 (check.rs L124, L167-237 uses migrate::SCHEMA_VERSION=31) and OPS-11 (migrate.rs L768 validates events_work_transferred and all objects through schema 31)."
+    },
+    {
+      "module": "src/legacy/*",
+      "depth": "full",
+      "note": "Read mod.rs, protocol.rs, share.rs, writer.rs, inventory.rs (all prod code L1-800), adapter.rs (all prod code L1-2950), import.rs (all prod code L1-1600), and cutover.rs (all prod code L1-2460). Verified OPS-05 (adapter.rs L1954 uses peer_role(sender_role))."
+    },
+    {
+      "module": "src/cli.rs & src/service.rs & src/main.rs",
+      "depth": "partial",
+      "note": "Read src/main.rs in full, src/cli.rs lines 1-3200 and 4150-6000 (verified C56-OPS-001 at L4377-4409 and traced uninstall_command at L4560-4575), and src/service.rs lines 1-400 (traced lock_after_a_stop and run_foreground startup recovery via recover_pending_before_start / continue_as_current)."
+    },
+    {
+      "module": "packaging/install.sh",
+      "depth": "full",
+      "note": "Read all 1567 lines. Verified OPS-06 (preserve_path_edit L896-905, check_release_order L608-639, --base-url validation L1469-1479), C46-OPS-001 (L1322-1347), C49-OPS-001 (L1005-1056), C49-OPS-002 & C50-OPS-001 (L1077-1124, L1340-1391). Found C58-OPS-001 (do_uninstall, fallback_uninstall, and main reruns never check or lock updates/update.lock)."
+    },
+    {
+      "module": "deploy/* & docs/release/* & docs/publishing.md & docs/installation.md & docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read deploy/provision.sh, deploy/pilot-check.sh, deploy/Caddyfile.template, deploy/postquay.service, deploy/server.toml.template, deploy/firewall.nft, deploy/README.md, deploy/rollback.md, docs/publishing.md, docs/release/RELEASE_CANDIDATE.md, docs/release/RELEASE_DECISION.md, docs/installation.md, docs/hld/17-keys-and-web-app.md, and skimmed docs/system.md and docs/guide/operator-reference.html. Verified OPS-09 (pilot-check.sh L31, L52 default to schema 31) and C48-OPS-001 (schema 31 / local 21 parity across release docs, installation.md, operator-reference.html, and tests/deploy.rs L301-355)."
+    },
+    {
+      "module": ".github/workflows/* & scripts/* & build.rs & Cargo.toml & Cargo.lock & deny.toml & web/package*.json & web/vite.config.ts",
+      "depth": "partial",
+      "note": "Read .github/workflows/preview.yml, .github/workflows/release.yml, scripts/release.py, scripts/verify.py, scripts/sync_agent_skills.py (L1-160), build.rs, Cargo.toml, deny.toml, web/package.json, web/vite.config.ts in full; sampled Cargo.lock (L1-200, L1950-2500, L2950-3150) and web/package-lock.json (L1-200). Verified OPS-10 & BUILD-01 (pinned action SHAs, image digests, Rust 1.98.1, rustup-init 1.28.2 SHA, cargo-deny 0.19.6 SHA, SOURCE_DATE_EPOCH, DEFAULT_BASE_URL=https://tensorbee.github.io/postquay, release.yml check gate), TEST-01 (scripts/verify.py L13-37 runs npm test and web_changed_the_build), and OPS-12 (tungstenite unified to 0.29.0 in Cargo.lock L3002-3018; transitive duplicates like aes/sha2/rand/windows-sys remain upstream; deny.toml documents RUSTSEC-2026-0370..0372 and RUSTSEC-2026-0724)."
+    },
+    {
+      "module": "tests/self_update.rs & tests/installer.rs & tests/deploy.rs",
+      "depth": "full",
+      "note": "Read all of tests/self_update.rs (2215 lines), tests/installer.rs (2036 lines), and tests/deploy.rs (593 lines) to verify regression test coverage for prior fixes and confirm no existing test exercises concurrent uninstall/install vs updates/update.lock."
+    },
+    {
+      "module": "review-context/*",
+      "depth": "partial",
+      "note": "Read review-context/evidence.md, review-context/baseline.md, review-context/coverage.md, review-context/changes.diff (L1-800), and review-context/findings.md (Cycles 1-6, 17-26, 43-57) to enumerate and independently cross-check all prior operations findings."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source inspection and end-to-end control-flow / lock-ordering tracing across src/self_update.rs, src/release.rs, src/backup.rs, src/doctor.rs, src/supervisor.rs, src/lifecycle.rs, src/server/check.rs, src/server/migrate.rs, src/legacy/, src/cli.rs, src/service.rs, packaging/install.sh, deploy/, scripts/, .github/workflows/, Cargo.toml, Cargo.lock, deny.toml, build.rs, web/vite.config.ts, and docs/.",
+    "Direct code-level verification of prior findings OPS-01 through OPS-12, BUILD-01, TEST-01, C43-OPS-001, C44-OPS-001, C45-OPS-001, C46-OPS-001, C46-OPS-002, C48-OPS-001, C48-OPS-002, C49-OPS-001, C49-OPS-002, C50-OPS-001, and C56-OPS-001 against /tmp/pq-audit/neon.",
+    "No builds, cargo test, cargo deny, npm audit, shellcheck, or live network/host checks were executed (strictly read-only sandbox)."
+  ],
+  "limitations": [
+    "Strictly read-only static audit inside /tmp/pq-audit/neon: no compilation, unit/integration test execution, cargo-deny advisory lookup, npm audit, or shellcheck execution was performed.",
+    "Live vulnerability databases (RustSec / npm advisory feeds) could not be queried offline; dependency security assessment is limited to inspecting Cargo.toml, Cargo.lock, deny.toml, and web/package-lock.json.",
+    "Only sampled sections of the 3,723-line Cargo.lock and web/package-lock.json were read directly; full transitive audit requires running cargo deny and npm audit in a networked environment.",
+    "Runtime behavior on macOS (launchd, BSD lockf/readlink/mktemp) and live DigitalOcean Droplet / Caddy TLS / nftables / GitHub Actions release workflows could not be executed and remain unverified externally as documented in docs/release/RELEASE_DECISION.md."
+  ],
+  "release_blockers": []
+}
