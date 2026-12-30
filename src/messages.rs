@@ -1109,7 +1109,11 @@ pub fn clear_progress(
 
 /// Record the server sequence after an accepted remote send. The stored replay
 /// payload is cleared: delivery has settled the row, so a second plaintext copy
-/// of the subject and body is no longer needed.
+/// of the subject and body is no longer needed. If a concurrent channel-scoped
+/// hold (`detach --keep-held`, `account-leave`, `leave`, `restore`, tombstone)
+/// moved this in-flight operation into `held_drafts` while it was publishing,
+/// atomically reconcile it back into `outbox` as `accepted` so receipts stay
+/// accurate and plaintext/spool copies are not stranded (LC41D-004).
 pub fn mark_accepted(
     connection: &Connection,
     channel_id: &str,
@@ -1117,7 +1121,7 @@ pub fn mark_accepted(
     operation_id: &str,
     remote_seq: i64,
 ) -> Result<(), ErrorBody> {
-    connection
+    let updated = connection
         .execute(
             "UPDATE outbox
              SET state = 'accepted', remote_seq = ?4, result = NULL,
@@ -1127,7 +1131,68 @@ pub fn mark_accepted(
             params![channel_id, agent_id, operation_id, remote_seq],
         )
         .map_err(|_| journal_error())?;
-    Ok(())
+    if updated > 0 {
+        return Ok(());
+    }
+    connection
+        .execute_batch("SAVEPOINT mark_accepted_held")
+        .map_err(|_| journal_error())?;
+    let reconcile = (|| -> Result<(), ErrorBody> {
+        let held: Option<(i64, String, i64, String)> = connection
+            .query_row(
+                "DELETE FROM held_drafts
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3
+                 RETURNING rowid, message_id, generation, digest",
+                params![channel_id, agent_id, operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| journal_error())?;
+        if let Some((place, message_id, generation, digest)) = held {
+            let insert_sql = format!(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, allow_queue, remote_seq, result,
+                  created_at, updated_at)
+                 VALUES (COALESCE(?8, {NEXT_PLACE}), ?1, ?2, ?3, ?4, ?5, ?6, '[]', 'accepted', 1, ?7, NULL,
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT (channel_id, sender_agent_id, operation_id) DO UPDATE
+                 SET state = 'accepted', remote_seq = excluded.remote_seq, result = NULL,
+                     uncertain_since = NULL, payload = NULL, updated_at = excluded.updated_at"
+            );
+            connection
+                .execute(
+                    &insert_sql,
+                    params![
+                        channel_id,
+                        agent_id,
+                        operation_id,
+                        message_id,
+                        generation,
+                        digest,
+                        remote_seq,
+                        place,
+                    ],
+                )
+                .map_err(|_| journal_error())?;
+        }
+        Ok(())
+    })();
+    match reconcile {
+        Ok(()) => {
+            connection
+                .execute_batch("RELEASE SAVEPOINT mark_accepted_held")
+                .map_err(|_| journal_error())?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.execute_batch(
+                "ROLLBACK TO SAVEPOINT mark_accepted_held; RELEASE SAVEPOINT mark_accepted_held",
+            );
+            Err(error)
+        }
+    }
 }
 
 /// Record a non-accepted outbox state. `uncertain` records when the outcome
@@ -1143,7 +1208,7 @@ pub fn mark_state(
     state: &str,
     detail: Option<&str>,
 ) -> Result<(), ErrorBody> {
-    connection
+    let updated = connection
         .execute(
             "UPDATE outbox
              SET state = ?4, result = ?5,
@@ -1158,6 +1223,18 @@ pub fn mark_state(
             params![channel_id, agent_id, operation_id, state, detail],
         )
         .map_err(|_| journal_error())?;
+    if updated == 0 && state == "uncertain" {
+        // Reconcile delivery doubt when a concurrent channel-scoped hold
+        // already moved the in-flight row to `held_drafts` (LC41D-004).
+        connection
+            .execute(
+                "UPDATE held_drafts
+                 SET may_have_arrived = 1
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![channel_id, agent_id, operation_id],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(())
 }
 
@@ -1199,7 +1276,7 @@ pub fn mark_unanswered(
     agent_id: &str,
     operation_id: &str,
 ) -> Result<(), ErrorBody> {
-    connection
+    let updated = connection
         .execute(
             "UPDATE outbox
              SET state = 'uncertain', result = 'uncertain_outcome',
@@ -1210,6 +1287,16 @@ pub fn mark_unanswered(
             params![channel_id, agent_id, operation_id],
         )
         .map_err(|_| journal_error())?;
+    if updated == 0 {
+        connection
+            .execute(
+                "UPDATE held_drafts
+                 SET may_have_arrived = 1
+                 WHERE channel_id = ?1 AND sender_agent_id = ?2 AND operation_id = ?3",
+                params![channel_id, agent_id, operation_id],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(())
 }
 
@@ -1885,7 +1972,7 @@ pub fn doubt_queued(connection: &Connection) -> Result<(), ErrorBody> {
 /// The same for one whose queue pass gave no answer. Its time may have run out
 /// meanwhile, but only its receipt tells whether it arrived before that.
 pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<(), ErrorBody> {
-    connection
+    let updated = connection
         .execute(
             "UPDATE outbox
              SET may_have_arrived = 1,
@@ -1899,6 +1986,16 @@ pub fn doubt_operation(connection: &Connection, operation_id: &str) -> Result<()
             [operation_id],
         )
         .map_err(|_| journal_error())?;
+    if updated == 0 {
+        connection
+            .execute(
+                "UPDATE held_drafts
+                 SET may_have_arrived = 1
+                 WHERE operation_id = ?1",
+                [operation_id],
+            )
+            .map_err(|_| journal_error())?;
+    }
     Ok(())
 }
 
@@ -7871,5 +7968,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state_doubt, "queued");
+    }
+
+    #[test]
+    fn cycle41_mark_accepted_and_uncertain_reconcile_held_drafts() {
+        // LC41D-004: if a concurrent channel-scoped hold (detach --keep-held,
+        // AccountLeave, etc.) moves an in-flight outbox row into `held_drafts`
+        // with `may_have_arrived = 0`, `mark_accepted` reconciles it back into
+        // `outbox` as `accepted` with `remote_seq` and removes it from
+        // `held_drafts`, while `mark_state("uncertain")` / `mark_unanswered` /
+        // `doubt_operation` set `held_drafts.may_have_arrived = 1`.
+        let mut journal = crate::journal::Journal::open_in_memory().unwrap();
+        let (context, _) = remote_fixture(&mut journal);
+        let insert_held = |journal: &mut crate::journal::Journal, op: &str, msg: &str| {
+            let sql = format!(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, payload, staged_files, state, allow_queue, may_have_arrived,
+                  expires_at, queued_at, created_at, updated_at)
+                 VALUES ({NEXT_PLACE}, ?1, ?2, ?3, ?4, 1, 'd', '{{\"kind\":\"question\",\"body\":\"hi\"}}',
+                         '[]', 'queued', 1, 0, '2026-06-01T00:00:00Z',
+                         '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z', '2026-05-31T00:00:00Z')"
+            );
+            journal
+                .connection()
+                .execute(
+                    &sql,
+                    params![&context.channel_id, &context.agent_id, op, msg],
+                )
+                .unwrap();
+            hold_channel_drafts(
+                journal.connection_mut(),
+                &context.channel_id,
+                "channel_detached",
+            )
+            .unwrap();
+        };
+
+        let op_acc = Uuid::new_v4().to_string();
+        let msg_acc = Uuid::new_v4().to_string();
+        insert_held(&mut journal, &op_acc, &msg_acc);
+        mark_accepted(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_acc,
+            42,
+        )
+        .unwrap();
+        let receipt = receipt_for_owner(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_acc,
+        )
+        .expect("reconciled receipt must succeed");
+        assert_eq!(receipt["state"].as_str(), Some("accepted"));
+        assert_eq!(receipt["remote_seq"].as_i64(), Some(42));
+        let held_left: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM held_drafts WHERE operation_id = ?1",
+                params![&op_acc],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_left, 0);
+
+        let op_unc = Uuid::new_v4().to_string();
+        let msg_unc = Uuid::new_v4().to_string();
+        insert_held(&mut journal, &op_unc, &msg_unc);
+        mark_state(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_unc,
+            "uncertain",
+            Some("uncertain_outcome"),
+        )
+        .unwrap();
+        let mha1: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                params![&op_unc],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha1, 1);
+
+        let op_unans = Uuid::new_v4().to_string();
+        let msg_unans = Uuid::new_v4().to_string();
+        insert_held(&mut journal, &op_unans, &msg_unans);
+        mark_unanswered(
+            journal.connection(),
+            &context.channel_id,
+            &context.agent_id,
+            &op_unans,
+        )
+        .unwrap();
+        let mha2: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                params![&op_unans],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha2, 1);
+
+        let op_doubt = Uuid::new_v4().to_string();
+        let msg_doubt = Uuid::new_v4().to_string();
+        insert_held(&mut journal, &op_doubt, &msg_doubt);
+        doubt_operation(journal.connection(), &op_doubt).unwrap();
+        let mha3: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT may_have_arrived FROM held_drafts WHERE operation_id = ?1",
+                params![&op_doubt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mha3, 1);
     }
 }

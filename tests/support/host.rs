@@ -133,19 +133,44 @@ pub fn run_step(
         .args(args);
     let output = match input {
         Some(input) => {
-            let mut child = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn the host driver");
-            child
+            struct StepGuard(Option<std::process::Child>);
+            impl Drop for StepGuard {
+                fn drop(&mut self) {
+                    if let Some(mut child) = self.0.take()
+                        && child.try_wait().ok().flatten().is_none()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+            let mut guard = StepGuard(Some(
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn the host driver"),
+            ));
+            let mut stdin = guard
+                .0
+                .as_mut()
+                .expect("guarded driver")
                 .stdin
                 .take()
-                .expect("driver stdin")
-                .write_all(input)
-                .expect("write driver stdin");
-            child.wait_with_output().expect("wait for the host driver")
+                .expect("driver stdin");
+            if let Err(error) = stdin.write_all(input)
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                panic!("write driver stdin: {error}");
+            }
+            drop(stdin);
+            guard
+                .0
+                .take()
+                .expect("guarded driver")
+                .wait_with_output()
+                .expect("wait for the host driver")
         }
         None => command
             .stdin(Stdio::null())

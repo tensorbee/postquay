@@ -2083,6 +2083,9 @@ fn reconcile_message_retired(
     }
     // Also stamp any completed upload keyed directly by message_id in case its
     // message_attachments row was already removed before this restore replay.
+    // The partial index `uploads_by_channel_message` (schema 22) keeps each
+    // lookup bounded to O(log U) instead of scanning all channel uploads
+    // (ARCH41-002).
     {
         let mut mark_by_message = transaction
             .prepare_cached(
@@ -2091,7 +2094,8 @@ fn reconcile_message_retired(
                      name = 'deleted',
                      sha256 = printf('%064d', 0)
                  WHERE channel_id = ?1 AND message_id = ?2
-                   AND state = 'complete' AND retired_at IS NULL",
+                   AND state = 'complete' AND retired_at IS NULL
+                   AND message_id IS NOT NULL",
             )
             .map_err(|_| AuthError::Internal)?;
         for local_message_id in &message_ids {
@@ -4970,5 +4974,39 @@ mod scan_tests {
             .query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(blobs_left, 0);
+    }
+
+    #[test]
+    fn cycle41_reconcile_message_retired_uses_channel_message_index() {
+        // ARCH41-002: mark_by_message in reconcile_message_retired must use
+        // partial index `uploads_by_channel_message` instead of scanning all
+        // completed uploads in the channel via `uploads_by_channel`.
+        let connection = migrated_connection();
+        let mut stmt = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 UPDATE uploads
+                 SET retired_at = COALESCE(retired_at, '2026-01-01T00:00:00Z'),
+                     name = 'deleted',
+                     sha256 = printf('%064d', 0)
+                 WHERE channel_id = 'c1' AND message_id = 'm1'
+                   AND state = 'complete' AND retired_at IS NULL
+                   AND message_id IS NOT NULL",
+            )
+            .unwrap();
+        let plan: String = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("uploads_by_channel_message"),
+            "expected uploads_by_channel_message partial index, got: {plan}"
+        );
+        assert!(
+            !plan.contains("uploads_by_channel "),
+            "must not scan uploads_by_channel: {plan}"
+        );
     }
 }

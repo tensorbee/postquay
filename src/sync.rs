@@ -277,6 +277,17 @@ impl StreamInfo {
     }
 }
 
+/// One operation whose post-revocation/logout S4-R3 hold failed transiently on
+/// SQLite and must be retried while kept in `being_sent` (LC40C-001, SC40-002,
+/// LC41C-002, LC41-003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRevokedHold {
+    pub reason: &'static str,
+    /// True when the operation timed out, panicked, or was unanswered and must
+    /// persist `may_have_arrived = 1` before moving into `held_drafts`.
+    pub uncertain: bool,
+}
+
 /// The daemon's in-memory sync state. It is never persisted: `head_seq`, `lag`
 /// and `last_sync` describe the last fetched page and are `null` until the
 /// first fetch after a restart.
@@ -325,8 +336,13 @@ pub struct SyncRuntime {
     pub revocation_reasons: HashMap<String, &'static str>,
     /// Operations whose S4-R3 post-revocation/logout hold failed transiently on
     /// SQLite and must remain excluded from replay until durably moved to
-    /// `held_drafts` (LC40C-001, SC40-002, LC40D-001).
-    pub pending_revoked_holds: HashMap<String, &'static str>,
+    /// `held_drafts` (LC40C-001, SC40-002, LC40D-001, LC41C-002, LC41-003).
+    pub pending_revoked_holds: HashMap<String, PendingRevokedHold>,
+    /// Unanswered operations whose `doubt_operation`/`mark_unanswered` SQLite
+    /// write failed transiently without an active revocation barrier; kept in
+    /// `being_sent` so `expire_queued_excluding` cannot expire them before
+    /// `may_have_arrived = 1` is recorded (LC41C-002).
+    pub pending_uncertain: std::collections::HashSet<String>,
     /// The highest hinted head per channel, coalescing repeated hints.
     pub hint_heads: HashMap<String, i64>,
     pub hint_generations: HashMap<String, i64>,
@@ -432,6 +448,7 @@ impl Default for SyncRuntime {
             revocation_reasons: HashMap::new(),
             pending_stream_auth: HashMap::new(),
             pending_revoked_holds: HashMap::new(),
+            pending_uncertain: std::collections::HashSet::new(),
             hint_heads: HashMap::new(),
             hint_generations: HashMap::new(),
             poll_due: HashMap::new(),
@@ -477,6 +494,26 @@ pub const MAX_CONSECUTIVE_REFUSALS: u32 = 3;
 pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl SyncRuntime {
+    /// Queue one operation for durable post-revocation/logout holding,
+    /// preserving `grant_revoked` precedence and `uncertain` delivery doubt
+    /// across retries (LC41C-002, LC41-003).
+    pub fn queue_revoked_hold(
+        &mut self,
+        operation_id: String,
+        reason: &'static str,
+        uncertain: bool,
+    ) {
+        self.pending_revoked_holds
+            .entry(operation_id)
+            .and_modify(|existing| {
+                if reason == "grant_revoked" {
+                    existing.reason = "grant_revoked";
+                }
+                existing.uncertain |= uncertain;
+            })
+            .or_insert(PendingRevokedHold { reason, uncertain });
+    }
+
     /// Nothing else brings back a pass that failed on this side.
     pub fn reconcile_soon(&mut self, profile_id: &str) {
         self.reconcile_later.insert(
@@ -1205,15 +1242,20 @@ pub fn apply_retirements(
         .collect();
     let now = now_text();
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let exists: bool = transaction
+    let detached: Option<bool> = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)",
+            "SELECT detached_at IS NOT NULL FROM channels WHERE channel_id = ?1",
             params![channel_id],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|_| journal_error())?;
-    if !exists {
-        return Err(journal_error());
+    match detached {
+        None => return Err(journal_error()),
+        // A detach may have committed while the retirement feed was in flight
+        // (LC41B-001). Apply nothing to the detached channel.
+        Some(true) => return Ok(RetirementResult::default()),
+        Some(false) => {}
     }
     let mut result = RetirementResult::default();
     let mut cache_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1806,6 +1848,7 @@ fn snapshot_regression(
 
 /// One page in one transaction. The cursor moves only after every event and
 /// message row is inserted, and never past a gap.
+#[cfg(test)]
 pub fn ingest_events(
     connection: &mut Connection,
     channel_id: &str,
@@ -2994,7 +3037,9 @@ pub fn target(connection: &Connection, channel_id: &str) -> Result<Option<SyncTa
 
 /// One remote channel that may continue draining an active multi-page sync or
 /// snapshot rebuild even after page 1 raised the generation and stopped it.
-/// Manually stopped idle channels outside an active drain are excluded.
+/// Manually stopped idle channels and unstarted `state = 'snapshot'` channels
+/// (`snapshot_head IS NULL`, e.g. after `detach --remove-cache` + `reattach` or
+/// `sync repair` on a stopped channel) are excluded (LC41B-002 / SC41-004).
 pub fn follow_up_target(
     connection: &Connection,
     channel_id: &str,
@@ -3006,7 +3051,8 @@ pub fn follow_up_target(
              SELECT 1 FROM sync_cursors sc
              WHERE sc.channel_id = c.channel_id
                AND sc.device_id = p.device_id
-               AND sc.state IN ('snapshot', 'catching_up')
+               AND ((sc.state = 'snapshot' AND sc.snapshot_head IS NOT NULL)
+                    OR (sc.state = 'catching_up' AND sc.last_seq > 0))
          ))
          AND c.detached_at IS NULL
          AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')",
@@ -3015,6 +3061,9 @@ pub fn follow_up_target(
 
 /// Remote channels whose cursor is mid-snapshot or mid-catch-up so a restart
 /// resumes draining even if page 1 already set `desired_state = 'stopped'`.
+/// Excludes unstarted `state = 'snapshot'` cursors (`snapshot_head IS NULL`)
+/// created by `detach --remove-cache` + `reattach` or `sync repair` on a
+/// stopped channel (LC41B-002 / SC41-004).
 pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<String>, ErrorBody> {
     let mut statement = connection
         .prepare(
@@ -3022,7 +3071,8 @@ pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<Strin
              FROM channels c
              JOIN profiles p ON p.profile_id = c.profile_id
              JOIN sync_cursors sc ON sc.channel_id = c.channel_id AND sc.device_id = p.device_id
-             WHERE sc.state IN ('snapshot', 'catching_up')
+             WHERE ((sc.state = 'snapshot' AND sc.snapshot_head IS NOT NULL)
+                    OR (sc.state = 'catching_up' AND sc.last_seq > 0))
                AND c.detached_at IS NULL
                AND c.observed_state NOT IN ('purged', 'membership_revoked', 'detached')
                AND c.remote_channel_id IS NOT NULL
@@ -3038,12 +3088,17 @@ pub fn snapshot_targets_in_progress(connection: &Connection) -> Result<Vec<Strin
 }
 
 /// The same for the question whether a channel was deleted, which is also asked
-/// about one that does not run.
+/// about one that does not run (excluding detached and already-purged channels,
+/// LC41B-001).
 pub fn purge_target(
     connection: &Connection,
     channel_id: &str,
 ) -> Result<Option<SyncTarget>, ErrorBody> {
-    target_where(connection, channel_id, "TRUE")
+    target_where(
+        connection,
+        channel_id,
+        "c.detached_at IS NULL AND c.observed_state <> 'purged'",
+    )
 }
 
 fn target_where(
@@ -6637,5 +6692,122 @@ mod tests {
         assert!(!rt.hint_heads.contains_key(&channel_id));
         assert!(!rt.purge_due.contains(&channel_id));
         assert_eq!(rt.gap_attempts.get(&channel_id), None);
+    }
+
+    #[test]
+    fn cycle41_stopped_snapshot_and_purge_target_regressions() {
+        // LC41B-002 / SC41-004: an unstarted stopped channel in state='snapshot'
+        // with snapshot_head IS NULL (e.g. after detach --remove-cache + reattach
+        // or sync::repair on a stopped channel) must be excluded from
+        // snapshot_targets_in_progress and follow_up_target, while a mid-snapshot
+        // stopped channel with snapshot_head IS NOT NULL remains included.
+        let mut journal = Journal::open_in_memory().unwrap();
+        let channel_id = remote_channel(journal.connection_mut(), 1);
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped'
+                 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO sync_cursors
+                 (channel_id, device_id, last_seq, state, snapshot_head, updated_at)
+                 VALUES (?1, ?2, 0, 'snapshot', NULL, '2026-01-01T00:00:00Z')",
+                params![&channel_id, DEVICE],
+            )
+            .unwrap();
+        assert!(
+            snapshot_targets_in_progress(journal.connection())
+                .unwrap()
+                .is_empty(),
+            "unstarted stopped snapshot channel (snapshot_head IS NULL) must not auto-sync"
+        );
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none(),
+            "follow_up_target must exclude unstarted stopped snapshot channel"
+        );
+
+        // Once page 1 pins snapshot_head, a generation-stopped channel IS resumed.
+        journal
+            .connection()
+            .execute(
+                "UPDATE sync_cursors SET snapshot_head = 5 WHERE channel_id = ?1 AND device_id = ?2",
+                params![&channel_id, DEVICE],
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot_targets_in_progress(journal.connection()).unwrap(),
+            vec![channel_id.clone()]
+        );
+        assert!(
+            follow_up_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some()
+        );
+
+        // LC41B-001: purge_target excludes detached and purged channels, and
+        // apply_retirements is a no-op on a detached channel.
+        assert!(
+            purge_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_some()
+        );
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = '2026-01-02T00:00:00Z', observed_state = 'detached'
+                 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        assert!(
+            purge_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none(),
+            "purge_target must exclude detached channels"
+        );
+        let feed = RetirementFeed {
+            channel_id: Uuid::new_v4().to_string(),
+            retention_revision: 3,
+            complete_through_revision: 3,
+            has_more: false,
+            next_after_revision: 3,
+            next_after_message_id: None,
+            records: Vec::new(),
+        };
+        apply_retirements(journal.connection_mut(), &channel_id, &feed).unwrap();
+        let applied_rev: i64 = journal
+            .connection()
+            .query_row(
+                "SELECT retirement_applied_revision FROM channels WHERE channel_id = ?1",
+                params![&channel_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            applied_rev, 0,
+            "apply_retirements must not advance revision on a detached channel"
+        );
+
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET detached_at = NULL, observed_state = 'purged'
+                 WHERE channel_id = ?1",
+                params![&channel_id],
+            )
+            .unwrap();
+        assert!(
+            purge_target(journal.connection(), &channel_id)
+                .unwrap()
+                .is_none(),
+            "purge_target must exclude already-purged channels"
+        );
     }
 }

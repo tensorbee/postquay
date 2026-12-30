@@ -1,0 +1,100 @@
+{
+  "summary": "Independent read-only Round 41 audit of Postquay server identity, authorization, web authentication/session handling, HTTP routes, browser sign-in/message rendering, and data deletion/retention. Verified all prior fixed-pending-review items in scope directly against /tmp/pq-audit/neon, including Cycle 40 fixes ARCH40-001 (schema 21 index and purge::reconcile_message_retired upload retirement stamping) and ARCH40-002 (WAL-reader retention preparation and auth checks). Auth and tenant isolation across routes, web sessions, passkeys, passwords, approvals, and browser XSS/CSRF defenses are sound, with one confirmed P3 defect (4SS41-001) reopening ARCH40-002's ChannelStamp CAS in src/server/retention.rs, where lossy per-table aggregates and 1-second timestamp granularity allow concurrent mutations to collide with the cached WAL-reader evaluation.",
+  "findings": [
+    {
+      "id": "4SS41-001",
+      "title": "ARCH40-002 ChannelStamp CAS collides on concurrent trim batches, claim/preview swaps, and device changes",
+      "category": "server-retention-integrity",
+      "location": "src/server/retention.rs:647-770 (ChannelStamp::load), src/server/retention.rs:906-925 (preview_with_prepared), src/server/retention.rs:1742-1772 (trim_request_with_prepared), src/server/retention.rs:4739-4755 (policy_run_with_prepared)",
+      "evidence": "ChannelStamp::load (src/server/retention.rs:664-770) approximates channel state with lossy aggregate queries instead of an exact write version: (1) trim_jobs is stamped only as (COUNT(*), COALESCE(MAX(updated_at), '')) at lines 749-754, omitting phase and checkpoint_json while updated_at has 1-second RFC3339 precision; retire_batch (lines 2519-2590) deletes up to 50 threads from messages per writer step without bumping channels.head_seq or channel_retention.revision; (2) active_claims is stamped as (COUNT(*), SUM(fencing), MIN(lease_id), MAX(lease_id)) at lines 697-704; (3) open_previews is stamped as (COUNT(*), MAX(preview_id), MIN(expires_at)) at lines 726-733 with no creation timestamp or set hash; (4) open_effects (lines 705-715) and open_proposals (lines 716-725) use COUNT + MAX(id) + 1-second timestamp aggregates; (5) PreparedPreview caches devices: Vec<Value> (line 779) and preview_with_prepared returns prepared.devices on stamp match (line 914), but ChannelStamp::load never queries devices or device_org_grants. Neither preview_with_prepared, trim_request_with_prepared, nor policy_run_with_prepared performs any additional freshness check when current.as_ref() == Some(&prepared.stamp).",
+      "reproduction": "Two deterministic triggers: (A) Active trim same-second collision: On a channel with 100 eligible threads and a running trim job in phase='retiring' at UTC second T, batch 1 retires 50 threads and sets trim_jobs.updated_at = T. Call prepare_preview on a WAL reader (observes 50 remaining threads and trim_jobs = (1, T)). Before preview_with_prepared runs on the writer, batch 2 retires the other 50 threads in the same second T (trim_jobs.updated_at remains T; head_seq and retention_revision are unchanged). preview_with_prepared sees an identical ChannelStamp and mints a retention_previews ticket whose counts and eligible_digest include 50 threads already deleted from messages. (B) Zero-clock-dependence claim/preview swap: On a channel with threads T1..T4, hold active claims on T1 (lease_id='0000...'), T2 (lease_id='5555...'), T3 (lease_id='ffff...'), all fencing=1, and mint a preview covering eligible T4. Call prepare_trim_request on a WAL reader (evaluates T4 eligible, stamp.active_claims = (3, 3, '0000...', 'ffff...')). At any later time before trim_request_with_prepared runs on the writer, release T2's claim and claim T4 (lease_id='7777...', fencing=1). trim_request_with_prepared loads active_claims = (3, 3, '0000...', 'ffff...'), matches prepared.stamp, bypasses stale_preview(\"candidate_changed\"), consumes the preview ticket, and enqueues T4 in trim_items (the exact same collision holds for open_previews when a bracketing preview holds MAX(preview_id) and MIN(expires_at)).",
+      "root_cause": "ARCH40-002 attempted to detect concurrent channel mutations between the WAL reader and the single SQLite writer using lossy COUNT/SUM/MIN/MAX summaries and 1-second updated_at timestamps rather than an exact monotonic write version or complete row-identity digest.",
+      "impact": "Violates F-044/F-046 preview-to-apply and ticket accuracy invariants: preview_with_prepared can mint tickets referencing already-deleted threads or stale device lists; trim_request_with_prepared can bypass stale_preview(\"candidate_changed\"), consume a one-use preview ticket, and create a trim_jobs record with stale eligible_digest, counts_json, and trim_items for a thread that gained an active claim or transition preview; policy_run_with_prepared can check max_batch_threads/max_batch_bytes and schedule trim_items from stale eligibility. Existing defense-in-depth in retire_batch (src/server/retention.rs:2519-2568) re-evaluates each batch inside the writer before deleting rows, preventing immediate deletion of a thread whose protection still holds when retire_batch executes, so no data loss occurs while the protection remains active.",
+      "recommendation": "Replace or augment the lossy ChannelStamp aggregates with an exact monotonic per-channel (or global) write counter maintained by db::Writer (incremented on every committed write transaction, or read via SQLite PRAGMA data_version / a channel_write_seq counter) so any intervening write to the database/channel deterministically invalidates PreparedPreview, PreparedTrim, and PreparedPolicyRun. For direct Connection callers in unit tests without db::Writer, also include trim_jobs phase/checkpoint_json (or a deterministic SHA-256 over the sorted active IDs/states of claims, claim_effects, transfer_proposals, transition_previews, override_audit, named_duties, channel_memberships, trim_jobs, and devices) inside ChannelStamp.",
+      "tradeoffs": "A global AtomicU64 write counter on db::Writer may trigger occasional unnecessary fallback recomputations under heavy cross-channel write traffic, whereas a per-channel RwLock<HashMap<String, u64>> (plus a global bump for device/org-wide mutations) or exact SHA-256 digest of the small active control-plane rows avoids false invalidations at negligible CPU cost.",
+      "verification": "Add regression tests in src/server/retention.rs covering: (1) prepare_preview followed by a same-second retire_batch before preview_with_prepared forces recomputation instead of minting a ticket for deleted threads; (2) prepare_trim_request followed by releasing one middle-UUID active claim and claiming an eligible thread (or swapping a middle-UUID transition_previews row) causes trim_request_with_prepared to recompute and return StalePreview { reason: \"candidate_changed\" }; (3) prepare_preview followed by a device grant/revocation does not return stale devices.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Consistent single-writer BEGIN IMMEDIATE transaction boundaries across all security-sensitive mutations, re-verifying active org membership, device revocation, grant state, admin role, and browser session liveness inside the commit transaction.",
+    "Strong tenant isolation: AuthContext pins a single mandatory OrgContext derived exclusively from hashed bearer tokens or browser sessions; cross-org resource lookups return uniform 404 across channels, invitations, jobs, approvals, and retention endpoints.",
+    "Defense-in-depth web authentication and CSRF controls: strict Origin validation (against public_origin when configured), constant-time X-Postquay-Csrf header verification, __Host- Secure HttpOnly SameSite=Strict cookies on HTTPS, cross-tab identity tracking in web/src/lib/session.ts, and strict nonce-based CSP with zero dangerouslySetInnerHTML usage.",
+    "Hardened password and passkey handling: Argon2id verification bounded to 2 concurrent tasks via OwnedSemaphorePermit (surviving client disconnects), separate IP/person/unknown-name rate limiters preventing enumeration and lockout bypass, exact DER SPKI and WebAuthn authenticatorData/clientDataJSON validation, and one-use challenges bound to purpose/account/subject.",
+    "Cycle 40 ARCH40-001 and ARCH40-002 WAL-reader auth checks (require_active_member, require_human_member, resolve_channel_any org scoping, require_channel_admin, phase, and legal_hold) match the authoritative writer checks and never leak cross-org data."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/routes/retention.rs",
+      "depth": "full",
+      "note": "Read lines 1-512. Verified ARCH40-002 preview/trim two-phase WAL-reader wiring, strict payload parsing (4SS38-001/3SM38-03), operator_forbidden session_id refusal, and backup lease merge."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "full",
+      "note": "Read production implementation (lines 1-5000) and Cycle 40 tests (lines 7450-7688). Verified ARCH40-001 (reclaimable_blobs, trim_live_rows, trim_files_done limit=1 using uploads_retired_pending and message_retirements_by_job) and ARCH40-002 WAL-reader auth checks (prepare_preview lines 810-873, prepare_trim_request lines 1577-1660, prepare_policy_run lines 4567-4633) and load_input by_receipt optimization (lines 125-185). Reopened ARCH40-002 ChannelStamp CAS soundness as 4SS41-001."
+    },
+    {
+      "module": "src/server/purge.rs",
+      "depth": "full",
+      "note": "Read lines 1-2400. Verified ARCH40-001 (restored_reclaimable_blobs lines 1895-1925 and reconcile_message_retired uploads.retired_at stamping and metadata redaction lines 2047-2110), purge approval/request auth, legal hold handling, and residual file verification."
+    },
+    {
+      "module": "src/server/schema/020_upload_retired.sql & 021_message_retirements_job_index.sql & src/server/migrate.rs",
+      "depth": "partial",
+      "note": "Read 020_upload_retired.sql (lines 1-26), 021_message_retirements_job_index.sql (lines 1-6), and migrate.rs (lines 1-300, 400-770). Verified ARCH40-001 SCHEMA_VERSION=21 and validate_objects checks for uploads_retired_pending and message_retirements_by_job."
+    },
+    {
+      "module": "src/server/auth/{mod,config,extractor,tokens}.rs",
+      "depth": "full",
+      "note": "Read all four files in full (mod.rs 1-105, config.rs 1-76, extractor.rs 1-78, tokens.rs 1-950 production code). Verified opaque token hashing, refresh rotation/reuse revocation, repeat-window handling, and per-request DB lookup."
+    },
+    {
+      "module": "src/server/http.rs & src/server/error.rs & src/server/config.rs & src/server/limiter.rs & src/server/context.rs",
+      "depth": "full",
+      "note": "Read production code of all five files in full. Verified route table auth classification (Public/PreAuth/Tenant), per-route body limits and timeouts, X-Forwarded-For loopback-only last-entry parsing (4SS28-002), rate limiter eviction protecting blocked keys, and non-leaking error/request logs."
+    },
+    {
+      "module": "src/server/people.rs & src/server/tenancy.rs & src/server/invitations.rs & src/server/approvals.rs",
+      "depth": "full",
+      "note": "Read production code of all four files in full. Verified invite/key hashing, last-admin guard, removed-member immutability (4SS36-002), end_account_sessions web_sessions/web_links revocation (4SS35-001/4SS36-001), and one-use approval digests."
+    },
+    {
+      "module": "src/server/membership.rs & src/server/lifecycle.rs & src/server/agents.rs & src/server/account_leave.rs & src/server/stream.rs",
+      "depth": "full",
+      "note": "Read production code of all five modules. Verified require_active_member/require_human_member/require_channel_admin, channel visibility and archive/restore/purge phase CAS, org-admin-only rename/assign, account_leave last-channel-admin guard, and WebSocket per-hint/periodic reauth and MAX_STREAMS_PER_ACCOUNT cap."
+    },
+    {
+      "module": "src/server/web/{mod,api,sessions,passkeys,passwords}.rs",
+      "depth": "full",
+      "note": "Read all five files in full. Verified prior fixed-pending-review items: PQ-074 (passwords.rs:607-637 deterministic mpsc gate), WT-02 (api.rs:254-262 DB-backed public_origin in /web/api/state), WT-06/PERF-03 (api.rs:1525-1615 & db.rs:413-485 pooled readers and per-account SSE stream cap), plus CSRF/Origin middleware, WebAuthn verification, session re-checks (4SS21-001/4SS22-001/4SS29-001), and 4SS35-001 redeem_link checks."
+    },
+    {
+      "module": "src/server/routes/{mod,admin,org,channels,invitations,lifecycle,sessions,messages,claims,coordination,transitions,uploads}.rs",
+      "depth": "full",
+      "note": "Read all route handlers in full. Verified strict field allowlists rejecting forged identity fields, WT-12 attachment download Content-Disposition/nosniff/bidi-stripping (routes/uploads.rs:583-624), 3SM38-01 download guard ordering, and S5-R8 stream recheck."
+    },
+    {
+      "module": "src/server/db.rs & src/server/mod.rs & src/server/uploads.rs & src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read server startup/sweep/writer dispatch (mod.rs 1-800, db.rs 1-1600), upload auth/download/recheck (uploads.rs 600-1200), and sync events_page auth/visibility (sync.rs 1-300). Verified CONC-04 and ARCH38-003 off-async-thread reads and sweep wiring."
+    },
+    {
+      "module": "web/src/{main.tsx,index.html} & web/src/lib/{api,session,passkeys,live,utils,router,approvals}.ts & web/src/pages/{welcome,channels,approve,people}.tsx",
+      "depth": "full",
+      "note": "Read all browser auth, session, approval, people, and message rendering modules. Verified WT-10 (welcome.tsx:96-103, api.ts:138-167), WT35-01 (people.tsx:73-84,142-151), React text-only message rendering (no HTML/Markdown XSS), open-redirect guard on SignIn next, fragment stripping, and cross-tab CSRF isolation."
+    }
+  ],
+  "checks_run": [
+    "Static code inspection and end-to-end execution path tracing across /tmp/pq-audit/neon (read-only audit; no builds, tests, git, or network commands executed)."
+  ],
+  "limitations": [
+    "Read-only static audit per Round 41 rules: cargo test, clippy, web vitest, Chromium/axe-core checks, and live concurrency reproductions were not executed.",
+    "Dependency vulnerability databases (cargo audit / npm audit) could not be queried offline in the read-only sandbox."
+  ],
+  "release_blockers": []
+}

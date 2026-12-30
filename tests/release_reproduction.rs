@@ -91,15 +91,19 @@ impl Drop for ChildGuard {
 }
 
 fn start_server(config: &Path) -> (ChildGuard, u16) {
-    let mut child = Command::new(binary())
-        .args(["serve", "--config"])
-        .arg(config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn postquay serve");
-    let stderr = child.stderr.take().expect("server stderr");
+    let mut guard = ChildGuard {
+        child: Command::new(binary())
+            .args(["serve", "--config"])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn postquay serve"),
+        home: PathBuf::new(),
+        stop_command: false,
+    };
+    let stderr = guard.child.stderr.take().expect("server stderr");
     let (tx, rx) = std::sync::mpsc::channel::<u16>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
@@ -122,14 +126,7 @@ fn start_server(config: &Path) -> (ChildGuard, u16) {
     let port = rx
         .recv_timeout(Duration::from_secs(60))
         .expect("server did not report bound port");
-    (
-        ChildGuard {
-            child,
-            home: PathBuf::new(),
-            stop_command: false,
-        },
-        port,
-    )
+    (guard, port)
 }
 
 fn wait_ready(port: u16) {

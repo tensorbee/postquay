@@ -1,0 +1,111 @@
+{
+  "summary": "Round 41 pass 8 (architecture, performance, resource bounds, and verification wiring) verified the Cycle 40 architecture/performance fixes and audited the server, daemon, storage, worker, IPC, and CI surfaces afresh. Almost all prior fixes (CONC-01, CONC-04, PERF-02, PERF-03, PERF-04, TEST-01, BUILD-01, ARCH37-005, ARCH38-002, ARCH38-003, ARCH39-001, ARCH39-002, LC39B-001) hold cleanly in the codebase, and the schema-21 migration and two-phase retention offload largely deliver their goals. However, direct verification uncovered two confirmed incomplete-fix defects from Cycle 40: ARCH41-001 (P2), an unsound ChannelStamp compare-and-swap in ARCH40-002 that deterministically misses same-second retire_batch deletions and lossy non-head_seq mutations in claims, claim_effects, and transition_previews while adding 11 writer-transaction queries per retention call; and ARCH41-002 (P3), an unindexed mark_by_message scan over uploads_by_channel inside ARCH40-001's reconcile_message_retired loop causing O(R*U) startup restore work. No P0 or P1 release blockers were found.",
+  "findings": [
+    {
+      "id": "ARCH41-001",
+      "title": "Unsound ChannelStamp CAS in two-phase retention prepare misses same-second retire_batch deletions and non-head_seq barrier mutations",
+      "category": "architecture-concurrency",
+      "location": "src/server/retention.rs:574-706 (ChannelStamp::load), src/server/retention.rs:937-945 (preview_with_prepared), src/server/retention.rs:1752-1763 (trim_request_with_prepared), src/server/retention.rs:2497-2575 (retire_batch), src/server/retention.rs:4710-4716 (policy_run_with_prepared)",
+      "evidence": "ARCH40-002 offloaded retention load_input/evaluate to a WAL reader and re-validated staleness inside the writer's BEGIN IMMEDIATE transaction by comparing ChannelStamp::load before reusing the prepared result. However, ChannelStamp does not capture exact channel state for mutations that do not advance channels.head_seq or channel_retention.revision: (1) Deterministic same-second retire_batch race: ChannelStamp.trim_jobs (lines 686-692) reads only SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM trim_jobs WHERE channel_id = ?1, where updated_at is whole-second RFC 3339 (YYYY-MM-DDTHH:MM:SSZ). During an active trim job (phase = 'retiring'), retire_batch (lines 2497-2575) deletes up to 50 threads from messages, message_attachments, claims, and claim_effects, inserts message_retirements, marks trim_items.state = 'retired', and updates trim_jobs.updated_at = now_text without changing channels.head_seq or channel_retention.revision (revision bumps only in verify_trim or announce_early_end). preview_with_prepared does not reject active trim jobs, so if prepare_preview runs on a reader before retire_batch commits and preview_with_prepared commits within the same UTC second, ChannelStamp matches identically and reuses pre-deletion counts/digest. (2) Lossy aggregates on non-head_seq barrier tables: claims::claim/release, claims::record_effect/resolve_effect, and transitions::preview do not emit channel events or bump head_seq/revision. ChannelStamp summarizes claim_effects (lines 636-647) with (COUNT(*), SUM(resolution IS NULL), MAX(updated_at), MAX(effect_id)), omitting phase ('intent'/'started' vs 'uncertain') and non-max rows; transitioning an effect from 'intent'/'started' to 'uncertain' within the same UTC second leaves ChannelStamp identical while changing preview reasons, and completing an older effect E1 < E2 while starting E3 < E2 on another thread in the same second also collides. Similarly, active_claims (lines 626-635) uses (COUNT(*), SUM(fencing), MIN(lease_id), MAX(lease_id)), omitting message_id and interior rows (releasing L_mid with fencing=1 and claiming another thread with L_min < L_new < L_max and fencing=1 collides), and open_previews (lines 659-666) uses (COUNT(*), MAX(preview_id), MIN(expires_at)) (consuming P1 < P2 and creating P3 < P2 in the same second collides). Additionally, preview_with_prepared reuses prepared.devices even though ChannelStamp does not inspect device presence/sync_cursors, and every writer commit pays 11 extra SQL queries inside BEGIN IMMEDIATE for ChannelStamp::load.",
+      "reproduction": "1. Start an active server trim job with >50 eligible threads so trim_jobs has 1 row in phase = 'retiring' updated at whole-second timestamp T. 2. In the same UTC second T, call prepare_preview on a WAL reader before retire_batch commits a batch of 50 retired threads (updated_at = T), then commit preview_with_prepared on the writer at timestamp T. ChannelStamp::load returns identical trim_jobs = (1, T) and identical head_seq/retention_revision/other aggregates, so preview_with_prepared skips load_input and mints a retention_previews row and retention_audit entry whose counts and eligible_digest include up to 50 already-deleted threads. 3. Independently, for trim_request_with_prepared or policy_run_with_prepared, with active claims L1 < L2 < L3 (fencing=1) on threads A, B, C, run prepare_trim_request on a reader, release L2 (unblocking thread B) and claim thread D with L_new where L1 < L_new < L3 (blocking thread D), then commit trim_request_with_prepared: ChannelStamp matches and skips re-evaluation, bypassing stale_preview('candidate_changed') despite the eligible set changing.",
+      "root_cause": "ChannelStamp attempts to approximate MVCC change detection across 11 SQLite tables using lossy summary aggregates and 1-second timestamp granularity rather than a monotonic write epoch or exact state hash.",
+      "impact": "preview_with_prepared can mint retention_previews tickets and retention_audit records referencing already-deleted threads or stale barrier reasons; trim_request_with_prepared can bypass stale_preview('candidate_changed') and enqueue stale thread lists into trim_items (though retire_batch re-checks load_input per batch before actual deletion, preventing silent deletion of newly protected threads); policy_run_with_prepared can mis-evaluate volume_exceeded or empty-result decisions from stale eligibility. Meanwhile, the writer pays 11 SQL queries per retention commit inside BEGIN IMMEDIATE.",
+      "recommendation": "Expose a monotonic write_epoch (AtomicU64 incremented on every committed WriteRequest in db::Writer, or per-channel write epoch map updated on commit) and check reader_epoch == writer_epoch in O(1) inside the writer transaction with zero extra SQL queries. For direct rusqlite::Connection callers without a db::Writer (e.g., tests or standalone helpers), either default prepared to None or harden ChannelStamp to include exact message/retired counts (COUNT(*) FROM messages, COUNT(*) FROM trim_items WHERE state = 'retired') and a SHA-256 digest of exact ordered barrier tuples ((lease_id, message_id), (effect_id, message_id, phase, resolution), (proposal_id, state), (preview_id), (job_id, phase, updated_at, checkpoint_json)).",
+      "tradeoffs": "A writer-global AtomicU64 epoch may occasionally trigger a fallback load_input recomputation if an unrelated channel writes during the brief reader window, which is strictly safe and preserves exactness; a per-channel epoch map eliminates cross-channel false invalidations at negligible memory cost (one u64 per active channel).",
+      "verification": "Add regression tests in src/server/retention.rs verifying: (1) preview_with_prepared recomputes and excludes threads retired by retire_batch within the same UTC second; (2) trim_request_with_prepared returns stale_preview('candidate_changed') when a middle active claim is released and another thread is claimed with an interior lease_id, or when an effect transitions from started to uncertain in the same second; (3) the writer epoch fast-path reuses PreparedPreview/PreparedTrim/PreparedPolicyRun when no write occurred between reader snapshot and writer transaction.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "ARCH41-002",
+      "title": "Unindexed uploads lookup by (channel_id, message_id) in reconcile_message_retired causes O(R*U) restore startup scans",
+      "category": "performance-sqlite-indexing",
+      "location": "src/server/purge.rs:2079-2099 (reconcile_message_retired), src/server/schema/007_uploads.sql, src/server/schema/020_upload_retired.sql, src/server/schema/021_message_retirements_job_index.sql",
+      "evidence": "As part of ARCH40-001, reconcile_message_retired added mark_by_message (src/server/purge.rs:2079-2099): UPDATE uploads SET retired_at = COALESCE(retired_at, ?3), name = 'deleted', sha256 = printf('%064d', 0) WHERE channel_id = ?1 AND message_id = ?2 AND state = 'complete' AND retired_at IS NULL, executed in a loop for every local_message_id in &message_ids plus the record's message_id. Inspecting all server schema migrations (007_uploads.sql through 021_message_retirements_job_index.sql) confirms that uploads has no index covering (channel_id, message_id): its only indexes are PRIMARY KEY(upload_id), UNIQUE(channel_id, sender_agent_id, operation_id, manifest_index), uploads_by_channel(channel_id, state), uploads_expiry(state, expires_at), uploads_by_blob(blob_id, channel_id), uploads_in_flight(channel_id, state, expires_at) WHERE state = 'uploading', and uploads_retired_pending(channel_id, blob_id) WHERE state = 'complete' AND retired_at IS NOT NULL AND blob_id IS NOT NULL. Because uploads_retired_pending only indexes retired_at IS NOT NULL, SQLite's best index for mark_by_message is uploads_by_channel(channel_id, state = 'complete'), scanning every completed upload row in the channel on every retired message — including attachment-free messages and messages already marked by blob_id immediately above (lines 2060-2075).",
+      "reproduction": "1. Restore a server database with a channel containing U completed uploads (e.g., 50,000) and a pending-deletions.jsonl log containing R MessageRetired records (e.g., 5,000). 2. Run EXPLAIN QUERY PLAN on the mark_by_message UPDATE in src/server/purge.rs:2081-2088: SQLite selects SEARCH uploads USING INDEX uploads_by_channel (channel_id=? AND state=?) and scans all U completed uploads for every message_id in reconcile_message_retired, performing O(R * U) row evaluations during startup reconciliation before the server binds/serves.",
+      "root_cause": "The ARCH40-001 fix added a defensive UPDATE uploads ... WHERE channel_id = ?1 AND message_id = ?2 AND state = 'complete' AND retired_at IS NULL fallback in reconcile_message_retired without an accompanying partial index on uploads(channel_id, message_id) WHERE state = 'complete' AND retired_at IS NULL.",
+      "impact": "On channels with large attachment histories and sizable post-backup retirement logs, restore startup reconciliation degrades quadratically (O(R * U) row scans) inside write transactions, delaying server startup and recovery time objectives.",
+      "recommendation": "Add a partial index CREATE INDEX IF NOT EXISTS uploads_by_channel_message ON uploads (channel_id, message_id) WHERE state = 'complete' AND retired_at IS NULL AND message_id IS NOT NULL in the next schema migration (or replace per-message fallback updates with a single set-based join against message_retirements once per channel after message rows are reconciled, backed by the index). Assert EXPLAIN QUERY PLAN uses the index in tests.",
+      "tradeoffs": "Adding a partial index on completed unretired uploads adds minor write overhead on upload completion/retirement and modest storage, but turns O(U) per-message scans during restore reconciliation into O(log U) point lookups.",
+      "verification": "Add an EXPLAIN QUERY PLAN test in src/server/purge.rs verifying mark_by_message seeks uploads_by_channel_message (or that the batched equivalent avoids scanning uploads_by_channel) and verify zero regression in cycle40_reconcile_message_retired_stamps_uploads_retired_at.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Clean separation of single-writer SQLite serialization (db::Writer bounded queue WRITER_QUEUE_CAPACITY = 64) from concurrent WAL readers (db::Readers pool IDLE_READERS = 8) across API routes, web SSE (/web/api/live), upload sweeps, purge worker, and retention preparation.",
+    "Strong backpressure and resource bounding across server and daemon: per-account SSE stream cap (StreamHub::MAX_STREAMS_PER_ACCOUNT = 100), bounded Argon2 concurrency semaphore (passwords::AT_ONCE = 2), per-upload async LockReservation preventing concurrent chunk/complete races, bounded download stream channel with PATIENCE stall eviction, and daemon Seat concurrency cap (MAX_CALLS = 128) with whole-message IPC read deadlines.",
+    "Disciplined SQLite query-plan hardening in Cycle 38-40: +channel_id = ?1 unary hints on local outbox queries (bindings, snapshot, retention, sync_quarantine), pre-aggregated daemon snapshot queries eliminating N+1 channel scans, partial indexes uploads_in_flight (schema 19), uploads_retired_pending (schema 20), and message_retirements_by_job (schema 21) with explicit INDEXED BY assertions and validate_objects migration checks.",
+    "Offline-first daemon architecture cleanly isolates journal ownership on the single service loop while offloading HTTP, WebSocket, upload, download, history, and file-I/O work to dedicated worker pools sharing SignIn/SessionCache and waking via self-pipe Waker; LegacyRuntime sleeps IDLE (3600s) when no adapters are active.",
+    "Reproducible and verifiable CI/release supply chain: pinned GitHub Action SHAs and container digests, explicit Rust toolchain pin (1.98.1), SOURCE_DATE_EPOCH, checksum-verified cargo-deny, release.yml gating on preview.yml, and verify.py checking frontend tests and web/dist parity."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/retention.rs (ARCH40-001, ARCH40-002)",
+      "depth": "full",
+      "note": "Verified load_input by_receipt fix, prepare_preview/preview_with_prepared, prepare_trim_request/trim_request_with_prepared, prepare_policy_run/policy_run_with_prepared, reclaimable_blobs (uses uploads_retired_pending + message_retirements_by_job), trim_live_rows (EXISTS probes with LIMIT 1), trim_files_done (limit=1), and retire_batch. Identified unsound ChannelStamp CAS (ARCH41-001)."
+    },
+    {
+      "module": "src/server/purge.rs (ARCH40-001)",
+      "depth": "full",
+      "note": "Verified restored_reclaimable_blobs (INDEXED BY uploads_retired_pending), reconcile_message_retired, DrainCache, settle_jobs, and worker polling. Verified ARCH40-001 blob-reclaim fix, and identified unindexed mark_by_message scan over uploads_by_channel (ARCH41-002)."
+    },
+    {
+      "module": "src/server/schema/* & src/server/migrate.rs & src/server/check.rs (ARCH40-001)",
+      "depth": "full",
+      "note": "Verified SCHEMA_VERSION = 21, 021_message_retirements_job_index.sql, 020_upload_retired.sql, 019_upload_published.sql, 018_transfer_index.sql, 014_retention_jobs.sql, 007_uploads.sql, validate_objects checks, and dynamic SCHEMA_VERSION reporting in check.rs."
+    },
+    {
+      "module": "src/server/db.rs, src/server/mod.rs, src/server/routes/retention.rs, src/server/routes/uploads.rs, src/server/uploads.rs (ARCH38-003, ARCH39-002, CONC-04, PERF-03)",
+      "depth": "full",
+      "note": "Verified db::Writer queue capacity (64), db::Readers pool (IDLE_READERS = 8), readers.close() before writer.shutdown, JoinSet background task tracking, two-phase retention route wiring, uploads::sweep_plan partial-index usage, apply_sweep single pooled reader reuse (mod.rs:733,771), reclaim_disk_blobs message_attachments-first check, and download_stream PATIENCE/recheck bounds."
+    },
+    {
+      "module": "src/server/web/mod.rs, src/server/web/api.rs, src/server/web/passwords.rs, src/server/limiter.rs, src/server/stream.rs (CONC-04, PERF-03)",
+      "depth": "full",
+      "note": "Verified pooled runtime.read usage in SSE /web/api/live, StreamHub::MAX_STREAMS_PER_ACCOUNT = 100, Argon2 semaphore AT_ONCE = 2, and bounded rate-limiter buckets."
+    },
+    {
+      "module": "src/server/sync.rs, coordination.rs, messages.rs, claims.rs, transitions.rs, membership.rs, http.rs",
+      "depth": "partial",
+      "note": "Verified query patterns, claim/effect/transition write paths (confirming none bump channels.head_seq or channel_retention.revision), and HTTP body/request bounds."
+    },
+    {
+      "module": "src/service.rs, src/workers.rs, src/ipc/unix.rs, src/legacy/adapter.rs (CONC-01, PERF-04, ARCH-01)",
+      "depth": "partial",
+      "note": "Verified AcceptLoop + Attendants + Seat MAX_CALLS = 128, whole-message IPC read_message timeout when accepted == true (src/ipc/unix.rs:36-62), single sync::running_targets read per daemon_loop tick (src/service.rs:1244), LegacyRuntime IDLE sleep when no adapters exist (src/legacy/adapter.rs:725-734), and worker pool separation. Noted ARCH-01 deferral remains appropriate (src/service.rs is 40,738 lines)."
+    },
+    {
+      "module": "src/bindings.rs, src/snapshot.rs, src/retention.rs, src/sync_quarantine.rs, src/spool.rs, src/sync.rs, src/backup.rs, src/schema_020.sql (ARCH37-005, ARCH38-002, ARCH39-001, LC39B-001)",
+      "depth": "full",
+      "note": "Verified +channel_id = ?1 hints on all outbox queries (bindings.rs:367-372,580,623; snapshot.rs:584-592,664-667; retention.rs:708-715; sync_quarantine.rs:163,175,181), pre-aggregated snapshot helpers, HashSet usage in spool::sweep, and online SQLite backup/restore flow in backup.rs."
+    },
+    {
+      "module": "src/client/http.rs, src/client/ws.rs, src/file_io.rs, src/journal.rs, src/messages.rs (PERF-02)",
+      "depth": "partial",
+      "note": "Verified kept_agent (10s reuse), streaming_agent, and completion_agent (605s) in client/http.rs:59-115, WebSocket polling and error-code propagation in client/ws.rs, and journal/file_io helpers."
+    },
+    {
+      "module": "docs/audit/bench.py, scripts/verify.py, deploy/pilot-check.sh, .github/workflows/*, docs/system.md, docs/release/* (TEST-01, BUILD-01, ARCH40-001)",
+      "depth": "full",
+      "note": "Verified bench.py methodology, verify.py npm test and web/dist checks, pinned workflow actions/digests and release.yml preview gate, and schema-21 parity across pilot-check.sh, docs/system.md, RELEASE_CANDIDATE.md, and RELEASE_DECISION.md."
+    }
+  ],
+  "checks_run": [
+    "Read-only static source audit of /tmp/pq-audit/neon and /tmp/pq-audit/neon/review-context/* against Round 41 brief c41-8-architecture-performance-tests.md",
+    "Direct code-path verification of Cycle 40 fixes ARCH40-001 and ARCH40-002 plus prior fixed-pending-review items (ARCH37-005, ARCH38-002, ARCH38-003, ARCH39-001, ARCH39-002, LC39B-001, CONC-01, CONC-04, PERF-02, PERF-03, PERF-04, TEST-01, BUILD-01)",
+    "Manual SQLite index coverage and query-plan analysis across server migrations 001-021 and local schema_020.sql"
+  ],
+  "limitations": [
+    "Strictly read-only static audit per Round 41 isolation rules: no cargo test, clippy, verify.py, EXPLAIN QUERY PLAN runtime execution, or docs/audit/bench.py benchmarks were executed.",
+    "Large files such as src/service.rs (40,738 lines) and test modules were audited in targeted production sections rather than line-by-line across unit tests (test suites are separately audited by passes 8b/8c).",
+    "ARCH-01 (monolithic src/service.rs, now 40,738 lines) remains deferred as a separate refactoring story rather than re-reported as a new defect."
+  ],
+  "release_blockers": []
+}

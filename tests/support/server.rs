@@ -80,9 +80,9 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start(config: &Path, directory: tempfile::TempDir) -> Self {
-        let (mut child, address, readiness) = spawn_server(config);
+        let (child, stderr, address, readiness) = spawn_server(config);
         Self {
-            stderr: read_log(&mut child),
+            stderr,
             child,
             address,
             directory: Some(directory),
@@ -193,11 +193,11 @@ impl TestServer {
         self.stderr = None;
         let directory = self.directory.as_ref().expect("server directory");
         let config = directory.path().join("server.toml");
-        let (child, address, readiness) = spawn_server(&config);
+        let (child, stderr, address, readiness) = spawn_server(&config);
         self.child = child;
         self.address = address;
         self.readiness = readiness;
-        self.stderr = read_log(&mut self.child);
+        self.stderr = stderr;
         wait_until_ready(address);
         self
     }
@@ -212,25 +212,42 @@ impl Drop for TestServer {
     }
 }
 
-fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["serve", "--config"])
-        .arg(config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the server");
+struct SpawnGuard(Option<Child>);
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_server(config: &Path) -> (Child, Option<JoinHandle<String>>, SocketAddr, Value) {
+    let mut guard = SpawnGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the server"),
+    ));
+    let child = guard.0.as_mut().expect("guarded child");
     let stdout = child.stdout.take().expect("server stdout");
+    let stderr_handle = read_log(child);
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = reader.read_line(&mut line).expect("read readiness line");
     if read == 0 {
+        let mut child = guard.0.take().expect("guarded child");
         let status = child.wait().expect("wait for the server");
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
+        let stderr = stderr_handle
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
         panic!("server exited before printing readiness ({status:?}): {stderr}");
     }
     let readiness: Value = serde_json::from_str(line.trim())
@@ -240,7 +257,7 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         Some(true),
         "unexpected readiness line: {line:?}"
     );
-    assert_eq!(readiness["schema_version"].as_u64(), Some(21));
+    assert_eq!(readiness["schema_version"].as_u64(), Some(22));
     assert!(
         readiness
             .get("deletions_applied")
@@ -259,7 +276,12 @@ fn spawn_server(config: &Path) -> (Child, SocketAddr, Value) {
         .parse()
         .expect("socket address");
     remember(address, config);
-    (child, address, readiness)
+    (
+        guard.0.take().expect("guarded child"),
+        stderr_handle,
+        address,
+        readiness,
+    )
 }
 
 /// The configuration of every server this test process started, by address.

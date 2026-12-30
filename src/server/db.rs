@@ -593,6 +593,10 @@ pub struct Writer {
     done: std::sync::Mutex<Receiver<()>>,
     #[allow(dead_code)] // Read by `is_up`; append routes arrive in F-019 onward.
     up: Arc<AtomicBool>,
+    /// Monotonic counter incremented after every committed write request so
+    /// WAL-reader retention preparations can verify zero intervening writes
+    /// in O(1) without lossy aggregate stamps (4SS41-001 / 3SM41-001 / ARCH41-001).
+    write_epoch: Arc<std::sync::atomic::AtomicU64>,
     gone: Arc<tokio::sync::Notify>,
     join: Option<JoinHandle<()>>,
 }
@@ -613,6 +617,8 @@ impl Writer {
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let thread_up = Arc::clone(&up);
+        let write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let thread_write_epoch = Arc::clone(&write_epoch);
         let gone = Arc::new(tokio::sync::Notify::new());
         let thread_gone = Arc::clone(&gone);
 
@@ -1208,6 +1214,7 @@ impl Writer {
                                 clock.now(),
                                 &lifecycle,
                                 prepared,
+                                Some(thread_write_epoch.load(Ordering::Acquire)),
                             );
                             let _ = reply.send(result);
                         }
@@ -1238,6 +1245,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                                 prepared,
+                                Some(thread_write_epoch.load(Ordering::Acquire)),
                             );
                             let _ = reply.send(result);
                         }
@@ -1392,6 +1400,7 @@ impl Writer {
                                 &lifecycle,
                                 hints.as_deref(),
                                 prepared,
+                                Some(thread_write_epoch.load(Ordering::Acquire)),
                             );
                             let result = approvals::record(&mut connection, result, clock.now());
                             let _ = reply.send(result);
@@ -1502,6 +1511,7 @@ impl Writer {
                         }
                         WriteRequest::Shutdown => break,
                     }
+                    thread_write_epoch.fetch_add(1, Ordering::Release);
                 }
                 // Bound the shutdown: checkpoint the WAL and truncate it.
                 if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
@@ -1519,6 +1529,7 @@ impl Writer {
             sender,
             done: std::sync::Mutex::new(done),
             up,
+            write_epoch,
             gone,
             join: Some(join),
         })
@@ -1540,6 +1551,7 @@ impl Writer {
         WriterClient {
             sender: self.sender.clone(),
             up: Arc::clone(&self.up),
+            write_epoch: Arc::clone(&self.write_epoch),
         }
     }
 
@@ -1603,6 +1615,7 @@ impl Drop for WriterGuard {
 pub struct WriterClient {
     sender: SyncSender<WriteRequest>,
     up: Arc<AtomicBool>,
+    write_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WriterClient {
@@ -1614,7 +1627,14 @@ impl WriterClient {
         Self {
             sender,
             up: Arc::new(AtomicBool::new(true)),
+            write_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Monotonic write generation observed before opening a WAL reader
+    /// snapshot (4SS41-001 / 3SM41-001 / ARCH41-001).
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
     }
 
     pub fn is_up(&self) -> bool {

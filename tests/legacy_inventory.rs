@@ -622,10 +622,17 @@ fn reports_the_synthetic_share_without_writing_anything() {
 #[cfg(unix)]
 #[test]
 fn reads_a_read_only_share_without_changing_modes_or_mtimes() {
+    struct RestoreModes(PathBuf);
+    impl Drop for RestoreModes {
+        fn drop(&mut self) {
+            set_modes(&self.0, 0o644, 0o755);
+        }
+    }
     let temp = tempfile::TempDir::new().expect("temp");
     let share = temp.path().join("share");
     fs::create_dir_all(&share).expect("share");
     build_share(&share);
+    let _restore = RestoreModes(share.clone());
     set_modes(&share, 0o444, 0o555);
 
     let before = snapshot(&share);

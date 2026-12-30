@@ -56,20 +56,39 @@ struct Server {
 }
 
 fn start_server(config: PathBuf) -> Server {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_postquay"))
-        .args(["serve", "--config"])
-        .arg(&config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the server");
-
-    let stdout = child.stdout.take().expect("server stdout");
+    struct StartGuard(Option<Child>);
+    impl Drop for StartGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut guard = StartGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_postquay"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the server"),
+    ));
+    let stdout = guard
+        .0
+        .as_mut()
+        .expect("guarded child")
+        .stdout
+        .take()
+        .expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = reader.read_line(&mut line).expect("read readiness line");
     if read == 0 {
+        let mut child = guard.0.take().expect("guarded child");
         let status = child.wait().expect("wait for the server");
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
@@ -87,7 +106,7 @@ fn start_server(config: PathBuf) -> Server {
     );
     assert_eq!(
         readiness["schema_version"].as_u64(),
-        Some(21),
+        Some(22),
         "readiness line: {readiness}"
     );
     let address: SocketAddr = readiness["listen"]
@@ -96,6 +115,7 @@ fn start_server(config: PathBuf) -> Server {
         .parse()
         .expect("socket address");
 
+    let mut child = guard.0.take().expect("guarded child");
     Server {
         stderr: child.stderr.take(),
         child,
@@ -468,7 +488,7 @@ fn serve_recovers_after_abrupt_termination() {
 
     let restarted = start_server(config.clone());
     wait_until_ready(restarted.address);
-    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(21));
+    assert_eq!(restarted.readiness["schema_version"].as_u64(), Some(22));
     let (status, body) = get(restarted.address, "/readyz").expect("readyz after restart");
     assert_eq!(status, 200);
     assert!(body.contains("\"ready\""));

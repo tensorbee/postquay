@@ -983,10 +983,14 @@ struct SignIn {
 type SharedToken = Arc<SignIn>;
 
 impl SignIn {
-    fn new(token: Option<Zeroizing<String>>) -> SharedToken {
+    fn next_number() -> u64 {
         static LAST: AtomicU64 = AtomicU64::new(0);
+        LAST.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn new(token: Option<Zeroizing<String>>) -> SharedToken {
         Arc::new(Self {
-            number: LAST.fetch_add(1, Ordering::Relaxed) + 1,
+            number: Self::next_number(),
             token: Mutex::new(token),
             ended: Mutex::new(false),
         })
@@ -1134,6 +1138,31 @@ impl WorkerJob {
 /// A profile, and whether its secret could be read.
 pub type StoredSecret = (String, Result<(), CredentialError>);
 
+/// A submitted worker request's reply handle tagged with the submitting
+/// worker's sign-in generation so stale reports from a stopped or superseded
+/// sign-in can never corrupt a newer sign-in or unlocked profile (LC41D-001 /
+/// LC41-001 / SC41-002).
+#[derive(Debug)]
+pub struct WorkerReply {
+    receiver: Receiver<WorkerReport>,
+    sign_in: u64,
+}
+
+impl WorkerReply {
+    pub fn try_recv(&self) -> Result<WorkerReport, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub fn sign_in(&self) -> u64 {
+        self.sign_in
+    }
+
+    #[cfg(test)]
+    pub fn from_receiver(receiver: Receiver<WorkerReport>, sign_in: u64) -> Self {
+        Self { receiver, sign_in }
+    }
+}
+
 pub struct WorkerRegistry {
     store: Arc<dyn CredentialStore>,
     auth_http: Arc<dyn AuthHttp>,
@@ -1144,6 +1173,10 @@ pub struct WorkerRegistry {
     /// the service thread and never on the profile worker (S5-R3).
     files: Arc<crate::file_io::FilePool>,
     workers: HashMap<String, WorkerHandle>,
+    /// Monotonic latest sign-in generation per profile, advanced on `ensure`
+    /// and on `stop`/`stop_all` so `has_newer` stays true even before a
+    /// replacement worker is spawned (LC41D-001 / LC41-001 / SC41-002).
+    latest_sign_in: HashMap<String, u64>,
 }
 
 impl WorkerRegistry {
@@ -1163,6 +1196,7 @@ impl WorkerRegistry {
             events,
             files,
             workers: HashMap::new(),
+            latest_sign_in: HashMap::new(),
         }
     }
 
@@ -1240,6 +1274,9 @@ impl WorkerRegistry {
         if spawned.is_err() {
             return false;
         }
+        let sign_in_number = sign_in.number;
+        self.latest_sign_in
+            .insert(identity.profile_id.clone(), sign_in_number);
         self.workers.insert(
             identity.profile_id.clone(),
             WorkerHandle {
@@ -1296,19 +1333,19 @@ impl WorkerRegistry {
         Some(sender)
     }
 
-    /// Hand one request to the profile's worker and return the reply receiver.
-    /// A worker that died outside the per-job panic guard is replaced once.
-    pub fn submit(
-        &mut self,
-        profile_id: &str,
-        request: WorkerRequest,
-    ) -> Option<Receiver<WorkerReport>> {
+    /// Hand one request to the profile's worker and return the tagged reply
+    /// handle. A worker that died outside the per-job panic guard is replaced
+    /// once.
+    pub fn submit(&mut self, profile_id: &str, request: WorkerRequest) -> Option<WorkerReply> {
         let (reply, receiver) = mpsc::channel();
         let job = WorkerJob::new(request, reply);
-        let identity = self.workers.get(profile_id)?.identity.clone();
+        let (identity, sign_in) = {
+            let handle = self.workers.get(profile_id)?;
+            (handle.identity.clone(), handle.sign_in.number)
+        };
         let handle = self.workers.get(profile_id)?;
         match handle.queue(&job.request).send(job) {
-            Ok(()) => Some(receiver),
+            Ok(()) => Some(WorkerReply { receiver, sign_in }),
             Err(mpsc::SendError(job)) => {
                 // The thread exited outside the panic guard. Replace it and
                 // retry once; the job keeps its persisted operation ID.
@@ -1317,8 +1354,9 @@ impl WorkerRegistry {
                     return None;
                 }
                 let handle = self.workers.get(profile_id)?;
+                let sign_in = handle.sign_in.number;
                 handle.queue(&job.request).send(job).ok()?;
-                Some(receiver)
+                Some(WorkerReply { receiver, sign_in })
             }
         }
     }
@@ -1337,11 +1375,19 @@ impl WorkerRegistry {
             .is_ok()
     }
 
-    /// Whether the profile has signed in again since that sign-in.
+    /// Current worker sign-in generation for a profile, if any worker has been
+    /// started or stopped for it.
+    #[cfg(test)]
+    pub fn current_sign_in(&self, profile_id: &str) -> Option<u64> {
+        self.latest_sign_in.get(profile_id).copied()
+    }
+
+    /// Whether the profile has signed in again or stopped its worker since
+    /// `sign_in` (LC41D-001 / LC41-001 / SC41-002).
     pub fn has_newer(&self, profile_id: &str, sign_in: u64) -> bool {
-        self.workers
+        self.latest_sign_in
             .get(profile_id)
-            .is_some_and(|worker| worker.sign_in.number > sign_in)
+            .is_some_and(|latest| *latest > sign_in)
     }
 
     /// Stop one profile's worker. The current network call, if any, finishes
@@ -1350,10 +1396,22 @@ impl WorkerRegistry {
     /// storing or deleting one.
     pub fn stop(&mut self, profile_id: &str) {
         self.workers.remove(profile_id);
+        self.latest_sign_in
+            .insert(profile_id.to_owned(), SignIn::next_number());
     }
 
     pub fn stop_all(&mut self) {
+        let keys: Vec<String> = self
+            .workers
+            .keys()
+            .chain(self.latest_sign_in.keys())
+            .cloned()
+            .collect();
         self.workers.clear();
+        for profile_id in keys {
+            self.latest_sign_in
+                .insert(profile_id, SignIn::next_number());
+        }
     }
 
     #[cfg(test)]
@@ -3089,7 +3147,10 @@ where
         // Without clearing it, `acquire_token` would return the same token.
         cache.forget();
         if renewed {
-            return Err(refused_twice(&response));
+            return Err(cache
+                .shared
+                .while_current(|| ())
+                .map_or_else(|stopped| stopped, |()| refused_twice(&response)));
         }
         token = acquire_token(cache, identity, store, remote)?;
         renewed = cache.renewed;
@@ -4563,6 +4624,7 @@ fn download_attachment(
     let mut token = acquire_token(cache, identity, store, remote)?;
     let mut token_renewed = false;
     let mut written = offset;
+    let mut high_water = offset;
     let mut attempts = 0;
     let mut progress = OncePerSecond::default();
     loop {
@@ -4631,9 +4693,12 @@ fn download_attachment(
             }
             result => result,
         };
-        if next > written || reset_done {
-            // It got further. A large file may outlive several tokens and
-            // several breaks of a slow link.
+        if next > high_water {
+            // It got strictly past the furthest byte written so far. A large
+            // file may outlive several tokens and several breaks of a slow
+            // link, while a Range-ignoring 200 OK that drops mid-body never
+            // resets attempts forever (SC41-001).
+            high_water = next;
             token_renewed = false;
             attempts = 0;
         }
@@ -4686,11 +4751,16 @@ fn download_attachment(
                     401 => {
                         cache.forget();
                         files.remove(temp);
-                        return Err(refused_twice(&HttpResponse {
-                            status: 401,
-                            retry_after: None,
-                            body: meta.error,
-                        }));
+                        return Err(cache.shared.while_current(|| ()).map_or_else(
+                            |stopped| stopped,
+                            |()| {
+                                refused_twice(&HttpResponse {
+                                    status: 401,
+                                    retry_after: None,
+                                    body: meta.error,
+                                })
+                            },
+                        ));
                     }
                     404 => {
                         files.remove(temp);
@@ -4706,11 +4776,16 @@ fn download_attachment(
                         if let Some(object) = body.as_object_mut() {
                             object.remove("approval_url");
                         }
-                        return Err(remote_failure(&HttpResponse {
-                            status,
-                            retry_after: None,
-                            body,
-                        }));
+                        return Err(cache.shared.while_current(|| ()).map_or_else(
+                            |stopped| stopped,
+                            |()| {
+                                remote_failure(&HttpResponse {
+                                    status,
+                                    retry_after: None,
+                                    body,
+                                })
+                            },
+                        ));
                     }
                 }
             }
@@ -10073,5 +10148,122 @@ mod tests {
         )
         .expect_err("truncation IO error must fail as Unavailable");
         assert!(matches!(err, WorkerFailure::Unavailable), "{err:?}");
+    }
+
+    #[test]
+    fn cycle41_download_range_ignoring_200_mid_body_drop_is_bounded() {
+        // SC41-001: a server/proxy that ignores Range, returns 200 OK, streams
+        // partial bytes, and drops mid-body must hit MAX_DOWNLOAD_ATTEMPTS and
+        // fail cleanly rather than looping forever (including oscillating drop sizes).
+        struct Dropping200Remote {
+            sizes: Vec<usize>,
+            calls: AtomicUsize,
+        }
+        impl RemoteApi for Dropping200Remote {
+            fn refresh(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn create_channel(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Value,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn list_channels(&self, _: &str, _: &str) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn channel_roster(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn join_preview(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn redeem(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<HttpResponse, ClientError> {
+                unimplemented!()
+            }
+            fn download_attachment(
+                &self,
+                _origin: &str,
+                _token: &str,
+                _channel_id: &str,
+                _message_id: &str,
+                _attachment_index: i64,
+                _range: Option<&str>,
+                on_chunk: crate::client::http::DownloadSink<'_>,
+            ) -> Result<crate::client::http::DownloadMeta, ClientError> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(idx < 10, "download_attachment looped past bounded attempts");
+                let size = self.sizes[idx % self.sizes.len()];
+                let chunk = vec![0x42u8; size];
+                on_chunk(200, &chunk)?;
+                Err(ClientError::ServiceUnavailable)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::client::credential::MemoryStore::new();
+        let identity = identity();
+        let (mut cache, _sessions) = cached_state();
+        let files = crate::file_io::FilePool::start(1, 4, Arc::new(crate::file_io::RealFs))
+            .expect("file pool");
+        let (tx, _rx) = mpsc::channel();
+        let sha = "0".repeat(64);
+
+        for (label, sizes) in [
+            ("constant_16k", vec![16 * 1024]),
+            ("oscillating_16k_8k", vec![16 * 1024, 8 * 1024]),
+        ] {
+            let temp = dir.path().join(format!("part-{label}"));
+            let final_path = dir.path().join(format!("final-{label}"));
+            let quarantine = dir.path().join(format!("quarantine-{label}"));
+            let remote = Dropping200Remote {
+                sizes,
+                calls: AtomicUsize::new(0),
+            };
+            let outcome = download_attachment(
+                &mut cache,
+                &identity,
+                &store,
+                &remote,
+                &files,
+                &tx,
+                "ch-1",
+                "ch-1",
+                "msg-1",
+                1,
+                &temp,
+                &final_path,
+                &quarantine,
+                128 * 1024,
+                &sha,
+                0,
+            )
+            .expect("bounded failure");
+            assert_eq!(outcome, DownloadOutcome::Failed, "{label}");
+            assert!(
+                remote.calls.load(Ordering::SeqCst) <= (MAX_DOWNLOAD_ATTEMPTS as usize) + 1,
+                "{label}: calls={}",
+                remote.calls.load(Ordering::SeqCst)
+            );
+        }
     }
 }

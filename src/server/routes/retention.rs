@@ -78,6 +78,7 @@ pub async fn preview(
     let readers = runtime.readers.clone();
     let lifecycle = runtime.lifecycle.clone();
     let now = state.clock().now();
+    let writer_epoch = runtime.writer.write_epoch();
     let read_context = context.clone();
     let read_input = input.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -88,6 +89,7 @@ pub async fn preview(
             &read_input,
             now,
             &lifecycle,
+            Some(writer_epoch),
         )
     })
     .await;
@@ -425,6 +427,7 @@ pub async fn trim(
     let readers = runtime.readers.clone();
     let lifecycle = runtime.lifecycle.clone();
     let now = state.clock().now();
+    let writer_epoch = runtime.writer.write_epoch();
     let read_context = context.clone();
     let read_input = input.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -435,6 +438,7 @@ pub async fn trim(
             &read_input,
             now,
             &lifecycle,
+            Some(writer_epoch),
         )
     })
     .await

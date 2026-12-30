@@ -3693,7 +3693,9 @@ impl LiveState {
                         .and_then(|status| status.purge_job.as_ref())
                         .is_some_and(|job| job.job_id == *job_id)
             }
-            // A local policy is read by the ID of its channel.
+            // A local policy is read by the ID of its channel. A server read
+            // is also rejected if the pinned channel was renamed or disappeared
+            // before the response arrived (WT41-001).
             OperatorAction::HistoryPolicyStatus {
                 channel,
                 profile,
@@ -3705,7 +3707,11 @@ impl LiveState {
                         .history_target
                         .as_ref()
                         .is_some_and(|(id, name, owner)| match profile {
-                            Some(profile) => name == channel && owner == profile,
+                            Some(profile) => {
+                                name == channel
+                                    && owner == profile
+                                    && self.pinned_channel_error(id, name).is_none()
+                            }
                             None => id == channel,
                         })
             }
@@ -4091,13 +4097,8 @@ impl LiveState {
                             if local {
                                 self.history_error = None;
                             }
-                            if local && let Some((channel_id, _, _)) = self.history_target.clone() {
-                                self.history_policy_loading = true;
-                                self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                                    channel: channel_id,
-                                    profile: None,
-                                    scope: "local".to_owned(),
-                                });
+                            if local {
+                                self.schedule_history_policy_read("local");
                             }
                         }
                         None => {
@@ -4116,19 +4117,9 @@ impl LiveState {
                         preview.preview_id = None;
                         preview.expires_at = None;
                     }
-                    if self.history_policy.is_some()
-                        && let Some((channel_id, channel, profile)) = self.history_target.clone()
-                    {
+                    if self.history_policy.is_some() {
                         let scope = self.history_scope.clone();
-                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                            channel: if scope == "server" {
-                                channel
-                            } else {
-                                channel_id
-                            },
-                            profile: (scope == "server").then_some(profile),
-                            scope,
-                        });
+                        self.schedule_history_policy_read(&scope);
                     }
                 } else {
                     self.history_error = Some(outcome.message.clone());
@@ -4146,19 +4137,7 @@ impl LiveState {
                             policy.scope = scope.clone();
                             self.history_policy = Some(policy);
                             self.history_policy_error = None;
-                            if let Some((channel_id, channel, profile)) =
-                                self.history_target.clone()
-                            {
-                                self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                                    channel: if scope == "server" {
-                                        channel
-                                    } else {
-                                        channel_id
-                                    },
-                                    profile: (scope == "server").then_some(profile),
-                                    scope: scope.clone(),
-                                });
-                            }
+                            self.schedule_history_policy_read(scope);
                         }
                         None => {
                             self.history_policy_error =
@@ -4197,19 +4176,9 @@ impl LiveState {
             }
             OperatorAction::HistoryCancel { .. } => {
                 if outcome.ok {
-                    if self.history_policy.is_some()
-                        && let Some((channel_id, channel, profile)) = self.history_target.clone()
-                    {
+                    if self.history_policy.is_some() {
                         let scope = self.history_scope.clone();
-                        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
-                            channel: if scope == "server" {
-                                channel
-                            } else {
-                                channel_id
-                            },
-                            profile: (scope == "server").then_some(profile),
-                            scope,
-                        });
+                        self.schedule_history_policy_read(&scope);
                     }
                 } else {
                     self.history_policy_error = Some(outcome.message.clone());
@@ -4402,6 +4371,25 @@ impl LiveState {
             channel,
             profile,
             operation_id,
+        });
+    }
+
+    fn schedule_history_policy_read(&mut self, scope: &str) {
+        let Some((channel_id, channel, profile)) = self.history_target.clone() else {
+            return;
+        };
+        if self.pinned_channel_error(&channel_id, &channel).is_some() {
+            return;
+        }
+        self.history_policy_loading = true;
+        self.pending_action = Some(OperatorAction::HistoryPolicyStatus {
+            channel: if scope == "server" {
+                channel
+            } else {
+                channel_id
+            },
+            profile: (scope == "server").then_some(profile),
+            scope: scope.to_owned(),
         });
     }
 
@@ -12215,5 +12203,145 @@ mod tests {
             !screen.contains("op-beta"),
             "view_handover must not display sibling channel's last_transition: {screen}"
         );
+    }
+
+    #[test]
+    fn cycle41_history_follow_up_reads_respect_pinned_channel() {
+        // WT41-001: after HistoryTrim, HistoryPolicy, or HistoryCancel completes
+        // on a server-scope History view whose pinned channel was renamed while
+        // the mutation was in flight (and a sibling reused the old name),
+        // apply_action must NOT schedule a follow-up HistoryPolicyStatus RPC
+        // against the stale name, and awaits() must reject late server responses.
+        let ch_json = |id: &str, name: &str| {
+            serde_json::json!({
+                "channel_id": id,
+                "name": name,
+                "profile": "p",
+                "profile_id": "p1",
+                "remote_channel_id": format!("rem-{id}"),
+                "connection": "online",
+                "generation": 1,
+                "desired": "running",
+                "observed": "running",
+                "binding_count": 0,
+                "bindings": [],
+                "thread_count": 0,
+                "message_count": 0,
+                "threads": [],
+                "roster_count": 0,
+                "roster": [],
+                "queue": {"queued": 0, "uncertain": 0, "held": 0, "spool_bytes": 0, "quarantined": 0},
+                "held_drafts": [],
+                "detached": false,
+            })
+        };
+        let snap_initial = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 1,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops")],
+                "bindings": [],
+            }
+        }));
+        let snap_renamed = Snapshot::from_value(&serde_json::json!({
+            "ok": true,
+            "data": {
+                "channel_count": 2,
+                "service": {"paused": false},
+                "profiles": [{"profile_id": "p1", "name": "p", "connection": "online", "origin": "http://127.0.0.1:8080"}],
+                "channels": [ch_json("c1", "ops-old"), ch_json("c2", "ops")],
+                "bindings": [],
+            }
+        }));
+        let policy_data = serde_json::json!({
+            "scope": "server",
+            "policy": {
+                "enabled": true,
+                "min_age_seconds": 86400,
+                "max_batch_threads": 100,
+                "max_batch_bytes": 1048576,
+                "interval_seconds": 3600,
+            }
+        });
+
+        for action in [
+            OperatorAction::HistoryTrim {
+                channel: "ops".to_owned(),
+                profile: "p".to_owned(),
+                preview_id: "prev-1".to_owned(),
+                confirm: "TRIM ops c1 1".to_owned(),
+            },
+            OperatorAction::HistoryPolicy {
+                channel: "ops".to_owned(),
+                profile: Some("p".to_owned()),
+                scope: "server".to_owned(),
+                action: HistoryPolicyAction::Grant,
+                enabled: true,
+                older_than_seconds: Some(86400),
+                interval_seconds: Some(3600),
+                max_batch_threads: Some(100),
+                max_batch_bytes: Some(1048576),
+                expires_in_seconds: Some(86400),
+                confirm: Some("POLICY ops c1".to_owned()),
+            },
+            OperatorAction::HistoryCancel {
+                profile: "p".to_owned(),
+                job_id: "job-1".to_owned(),
+            },
+        ] {
+            let outcome = ActionOutcome {
+                ok: true,
+                message: "done".to_owned(),
+                uncertain: false,
+                channel_id: Some("c1".to_owned()),
+                data: Some(policy_data.clone()),
+            };
+            // Control case: while c1 is still named "ops", follow-up read IS scheduled.
+            let mut control = LiveState::default();
+            control.apply(snap_initial.clone().expect("initial snapshot"));
+            control.view = LiveView::History;
+            control.history_scope = "server".to_owned();
+            control.history_target = Some(("c1".to_owned(), "ops".to_owned(), "p".to_owned()));
+            control.history_policy = HistoryPolicyView::from_value(&policy_data);
+            control.action_started(&action);
+            control.apply_action(&action, outcome.clone());
+            assert!(
+                matches!(
+                    control.pending_action,
+                    Some(OperatorAction::HistoryPolicyStatus { ref channel, .. }) if channel == "ops"
+                ),
+                "control case must schedule HistoryPolicyStatus on {action:?}"
+            );
+
+            // Renamed case: concurrent snapshot renames c1 -> "ops-old" and adds sibling c2 -> "ops".
+            let mut state = LiveState::default();
+            state.apply(snap_initial.clone().expect("initial snapshot"));
+            state.view = LiveView::History;
+            state.history_scope = "server".to_owned();
+            state.history_target = Some(("c1".to_owned(), "ops".to_owned(), "p".to_owned()));
+            state.history_policy = HistoryPolicyView::from_value(&policy_data);
+            state.action_started(&action);
+            state.apply(snap_renamed.clone().expect("renamed snapshot"));
+            state.apply_action(&action, outcome);
+            assert!(
+                state.pending_action.is_none(),
+                "must not schedule HistoryPolicyStatus for renamed channel on {action:?}"
+            );
+            assert!(
+                !state.history_policy_loading,
+                "history_policy_loading must stay false for renamed channel on {action:?}"
+            );
+            // A late HistoryPolicyStatus response for the stale name is also rejected.
+            assert!(
+                !state.awaits(&OperatorAction::HistoryPolicyStatus {
+                    channel: "ops".to_owned(),
+                    profile: Some("p".to_owned()),
+                    scope: "server".to_owned(),
+                }),
+                "awaits(HistoryPolicyStatus) must reject renamed server target"
+            );
+        }
     }
 }
