@@ -1,0 +1,152 @@
+{
+  "summary": "Round 53 read-only specialist audit of Postquay CLI and agent integration (commit c45349a). Traced command routing, argument parsing, session-boundary enforcement, onboarding/connect/run/web flows, local server administration, bundled skill lifecycle management, IPC/worker execution paths, bundled SKILL.md/prompts assets, and user/operator/agent documentation end-to-end. All 13 prior fixed-pending-review CLI findings (CLI-001 through CLI-012 and CLI38-003) were directly verified as fixed in /tmp/pq-audit/neon with exact code/line evidence. Zero new genuine defects survived end-to-end verification.",
+  "findings": [],
+  "strengths": [
+    "Defense-in-depth agent/operator session boundary: CLI enforces an explicit operator-command blocklist and rejects agent rename/assign when POSTQUAY_SESSION is set (src/cli.rs:766-813), and the local daemon independently rejects non-agent IPC commands carrying a session token with operator_forbidden (src/service.rs:7974-8000).",
+    "Consistent hand-written argument parsing via parse_command_args (src/cli.rs:1616-1648): rejects duplicate flags/switches and --prefixed flag values across coordination, history, job, queue, profile, and wake commands, while for_a_person (src/cli.rs:3982-4003) parses own_words before deciding whether to render human-readable vs JSON output.",
+    "Unified exit-code mapping: both ErrorBody::exit_code (src/domain.rs:1463-1465) and service_exit_code (src/cli.rs:5493-5495) delegate to domain::exit_code_for, preventing drift between client-local and daemon-returned error codes.",
+    "Strict stdout JSON purity for scripted/agent flows: confirmation gates (e.g., self update --json at src/cli.rs:4441-4469, wake_command at src/cli.rs:3862-3915) fail closed with confirmation_required when --json or non-interactive, and interactive prompts write only to stderr.",
+    "Hardened client-side URL trust boundaries: web_link validates returned URLs with client::is_web_page (src/service.rs:18253) before returning to cli::onboard::web, and call_with_token discards server-supplied approval_url and constructs it locally from identity.origin plus validated UUID approval_id (src/workers.rs:3219-3231).",
+    "Safe skill installer lifecycle: skills install/update/uninstall use a manifest-tracked managed_roots set (src/skills.rs:584-599, 1013-1029) so unmanaged host directories do not break updates or removals, and atomic staging prevents partial overwrites.",
+    "Accurate alignment between bundled skills (skills/postquay/SKILL.md, skills/postquay-coordinator/SKILL.md), contract field allowlists (src/contract.rs), CLI help text, README.md, docs/agents.md, and docs/guide/*.html."
+  ],
+  "coverage": [
+    {
+      "module": "src/main.rs",
+      "depth": "full",
+      "note": "Read lines 1-81. Verified entry point, tracing setup, and delegation to cli::run with ExitCode."
+    },
+    {
+      "module": "src/cli.rs",
+      "depth": "full",
+      "note": "Read all 8491 lines (production code 1-6620 and unit tests 6621-8491). Verified fixes: CLI-001 (lines 766-813 block device and agent rename/assign inside POSTQUAY_SESSION), CLI-005 (lines 4441-4469 self update --json fails closed with confirmation_required without writing plain text to stdout), CLI-006 (lines 5493-5495 service_exit_code delegates to domain::exit_code_for), CLI-007 (line 5363 session_launch uses folder.unwrap_or(root)), CLI-008 (lines 2441-2478 and 2690-2707 job/history status/cancel parse flags before checking json_required and UUID validity; tested at lines 8394-8465), CLI-009 (lines 1616-1648 parse_command_args rejects --prefixed values and duplicate flags/switches; lines 3982-4003 for_a_person uses wants_json on own_words excluding run), CLI-011 (lines 4674-4720 read_masked_line rejects >512 bytes with InvalidInput -> input_too_large), CLI-012 (help() text matches implemented flags/commands), CLI38-003 (lines 1388-1456 coordination duty create and coordination override use parse_command_args + json_required; sibling route_override_preview verified at lines 1322-1386)."
+    },
+    {
+      "module": "src/cli/onboard.rs",
+      "depth": "full",
+      "note": "Read all 1058 lines. Verified fixes: CLI-007 (lines 975-994 postquay run passes current folder to session_launch so subdirectory cwd is preserved), CLI-010 (lines 280-296 and 326-341 connect --key-stdin exchanges key first and calls free_profile with credentials.organisation_id; lines 384-404 checked_profiles polls only on refused codes reauth_required|grant_revoked|device_revoked|account_disabled). Traced connect, here, run, web, and interactive flows end-to-end."
+    },
+    {
+      "module": "src/cli/server_admin.rs",
+      "depth": "full",
+      "note": "Read all 674 lines. Verified fix: CLI-012 (lines 406-414 approve link parsing strips query/fragment and trailing slashes before extracting approval code). Traced server init/people/invite/approve/password/role/remove/restore/rejoin flows and verified DB open path uses server::db::open_plain."
+    },
+    {
+      "module": "src/skills.rs",
+      "depth": "full",
+      "note": "Read all 1496 lines. Verified fix: CLI-004 (lines 584-599 managed_roots selects roots tracked in manifest; lines 1013-1029 preflight checks only target/managed roots so unrelated host directories do not cause skill_unmanaged on update/uninstall). Traced install, update, uninstall, status, manifest integrity, and embedded asset checksums."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "partial",
+      "note": "Read production code lines 1-2400 of 3380. Verified fix: CLI-002 (lines 2051-2120 roster reads origin from column 9 as String and binding_count from column 10 as i64 and populates roster --json accurately). Traced for_folder, bind_resolved, detach, reattach, and validate_session_context."
+    },
+    {
+      "module": "src/domain.rs",
+      "depth": "full",
+      "note": "Read all 1998 lines. Verified fix: CLI-006 (lines 1463-1465 ErrorBody::exit_code delegates to shared exit_code_for). Verified error codes, payload bounds, and exit code table."
+    },
+    {
+      "module": "src/contract.rs",
+      "depth": "full",
+      "note": "Read all 469 lines. Verified agent/coordinator stdin JSON schemas, reserved fields, and reply field allowlist (lines 210-222 REPLY_FIELDS allows optional requires_response) against SKILL.md and docs/agents.md."
+    },
+    {
+      "module": "src/session.rs",
+      "depth": "full",
+      "note": "Read all 1301 lines. Traced POSTQUAY_SESSION launch, token minting/verification, cwd handling, child environment sanitization, and session revocation."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "partial",
+      "note": "Read lines 1-4000, 7001-10800, 12200-14600, and 15800-19800. Verified fix: CLI-001 daemon enforcement (lines 7974-8000 non-agent IPC commands with session token return operator_forbidden). Verified wake launcher/arg control-character rejection (line 8101), web_link URL validation via client::is_web_page (line 18253), client_read_timeout, request_at_with, dispatch_async, remote_command, resolve_deferred, history/wake/legacy/coordination/agent handlers."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800 and 1800-3800. Verified WebLink dispatch and call_with_token (lines 3219-3231) stripping server-supplied approval_url and constructing it locally from identity.origin and validated UUID approval_id."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "partial",
+      "note": "Read lines 1-2100 of 2924 (all production code lines 1-1690 plus key tests). Traced wake registration, coalescing, rate limits, launcher execution, and session binding."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read all 489 lines. Verified origin normalization, is_web_page validation, and HTTP client helpers used by onboarding and web flows."
+    },
+    {
+      "module": "src/ipc/unix.rs",
+      "depth": "full",
+      "note": "Read all 1067 lines. Traced local Unix socket framing, peer credentials, permissions, and timeouts."
+    },
+    {
+      "module": "src/server/db.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800. Verified open_plain (lines 351-357) sets BUSY_TIMEOUT=5000ms, foreign_keys=ON, and synchronous=FULL for local server_admin access."
+    },
+    {
+      "module": "src/server/people.rs",
+      "depth": "partial",
+      "note": "Read lines 1-1200 of 1632. Verified find_people/find_person (lines 865-895) handle-first resolution and NotFound ambiguity behavior matching server_admin.rs messaging."
+    },
+    {
+      "module": "src/server/retention.rs",
+      "depth": "partial",
+      "note": "Read lines 1-800, 2300-3800, and 4100-4700. Verified policy_change validation, phrase format, and trim_job_status matching CLI retention commands."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "partial",
+      "note": "Read lines 1-600 of 1339. Traced attachment path/size validation referenced by agent attachment commands."
+    },
+    {
+      "module": "tests/cli.rs",
+      "depth": "full",
+      "note": "Read all 1898 lines. Verified end-to-end CLI behavioral expectations including agent_message stdin validation precedence (lines 251-277, 437-460) and session boundary tests."
+    },
+    {
+      "module": "skills/postquay/SKILL.md and skills/postquay/agents/openai.yaml",
+      "depth": "full",
+      "note": "Read completely. Verified every documented command, flag, and stdin JSON field against src/cli.rs and src/contract.rs."
+    },
+    {
+      "module": "skills/postquay-coordinator/SKILL.md and skills/postquay-coordinator/agents/openai.yaml",
+      "depth": "full",
+      "note": "Read completely. Verified fix: CLI-003 (lines 20-38 use postquay here, transition-preview, and transition without non-existent agent join-preview/action:join/operation_id)."
+    },
+    {
+      "module": "prompts/README.md",
+      "depth": "full",
+      "note": "Read completely. Verified prompt guidance aligns with current CLI and skill workflows."
+    },
+    {
+      "module": "README.md",
+      "depth": "full",
+      "note": "Read completely. Verified fix: CLI-012 (commands, flags, and setup instructions align with implemented CLI)."
+    },
+    {
+      "module": "docs/agents.md",
+      "depth": "full",
+      "note": "Read completely. Verified fix: CLI-012 (agent and coordinator command contracts, error codes, and flags align with src/cli.rs and src/contract.rs)."
+    },
+    {
+      "module": "docs/guide/index.html and docs/guide/operator-reference.html",
+      "depth": "full",
+      "note": "Read both files completely. Verified command syntax, error code table (#problems), platform status (#status), and operator command reference match src/cli.rs, src/cli/onboard.rs, and src/cli/server_admin.rs."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end trace of CLI dispatch, argument parsing, session-boundary enforcement, exit-code mapping, and stdout/stderr separation across src/main.rs, src/cli.rs, src/cli/onboard.rs, src/cli/server_admin.rs, src/domain.rs, and src/service.rs",
+    "Direct code-level verification of all 13 prior fixed-pending-review CLI findings (CLI-001 through CLI-012 and CLI38-003) against /tmp/pq-audit/neon",
+    "Static cross-check of bundled skills (skills/postquay, skills/postquay-coordinator), prompts/README.md, README.md, docs/agents.md, and docs/guide/*.html against src/cli.rs and src/contract.rs",
+    "Static trace of onboarding, web link, approval URL construction, wake execution, skill manifest preflight, and local server_admin DB/people/retention paths across src/cli/onboard.rs, src/cli/server_admin.rs, src/skills.rs, src/session.rs, src/wake.rs, src/bindings.rs, src/client/mod.rs, src/ipc/unix.rs, src/workers.rs, src/server/db.rs, src/server/people.rs, and src/server/retention.rs"
+  ],
+  "limitations": [
+    "Strictly read-only static audit per Round 53 rules: no cargo build, cargo test, clippy, or runtime binary invocations were executed.",
+    "No interactive TTY/PTY testing (masked password prompts, terminal resize, live confirmation prompts), live agent host integration, keychain/credential-store testing, network calls, or macOS/Windows platform verification were performed.",
+    "Modules outside the primary CLI surface (src/service.rs, src/workers.rs, src/bindings.rs, src/wake.rs, src/server/*.rs, src/attachments.rs) were audited along CLI execution paths rather than line-by-line across unrelated server/TUI/sync internals."
+  ],
+  "release_blockers": []
+}

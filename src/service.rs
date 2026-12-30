@@ -1539,18 +1539,53 @@ fn rearm_stale_sync(journal: &Journal, sync_runtime: &mut SyncRuntime, channel_i
     }
 }
 
+/// Whether a non-detached, non-purged channel still owes a purge tombstone
+/// probe (running/draining, holding pending outbox/held/quarantined rows, or
+/// marked `membership_revoked`). Freshly reattached stopped channels with no
+/// pending rows return `Ok(false)` so stale pre-detach probes never trigger
+/// unsolicited server requests (LC53D-003).
+fn channel_owes_purge_probe(
+    connection: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<bool, ErrorBody> {
+    if sync::follow_up_target(connection, channel_id)?.is_some() {
+        return Ok(true);
+    }
+    if !messages::channel_pending_operation_ids(connection, channel_id)?.is_empty() {
+        return Ok(true);
+    }
+    let revoked: bool = connection
+        .query_row(
+            "SELECT observed_state = 'membership_revoked'
+                    OR COALESCE(last_error, '') = 'membership_revoked'
+             FROM channels WHERE channel_id = ?1",
+            rusqlite::params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| bindings::journal_error())?
+        .unwrap_or(false);
+    Ok(revoked)
+}
+
 /// Re-arm `purge_due` when a stale-epoch `Tombstone` probe ends or times out on
-/// a channel still eligible under `sync::purge_target` (SC52-001).
+/// a channel still eligible under `sync::purge_target` that actually owes a
+/// purge check (SC52-001, LC53D-003).
 fn rearm_stale_tombstone(journal: &Journal, sync_runtime: &mut SyncRuntime, channel_id: &str) {
     if !sync_runtime.purge_held(channel_id)
         && !sync_runtime.purge_checked(channel_id)
         && !sync_runtime.purge_inflight(channel_id)
     {
-        match sync::purge_target(journal.connection(), channel_id) {
-            Ok(Some(_)) => {
+        let owes =
+            sync::purge_target(journal.connection(), channel_id).and_then(|target| match target {
+                Some(_) => channel_owes_purge_probe(journal.connection(), channel_id),
+                None => Ok(false),
+            });
+        match owes {
+            Ok(true) => {
                 sync_runtime.purge_due.insert(channel_id.to_owned());
             }
-            Ok(None) => {}
+            Ok(false) => {}
             Err(_) => {
                 sync_runtime.schedule_purge_retry(channel_id, std::time::Duration::from_secs(30));
                 sync_runtime.purge_due.insert(channel_id.to_owned());
@@ -23813,6 +23848,7 @@ fn prepare_queue_entries(
             |item: &messages::UploadProgress| item.state == "complete" && item.upload_id.is_some();
         let has_pending_upload =
             !progress.is_empty() && (entry.state == "queued" || !progress.iter().all(is_ready));
+        let waits_for_files = entry.state == "queued" && entry.staged_files != "[]";
         if entry.is_expired() {
             if has_pending_upload {
                 waiting.insert(entry.thread_id);
@@ -23831,11 +23867,12 @@ fn prepare_queue_entries(
             entry.generation,
         ) {
             Ok(Some(reason)) => {
-                if entry.allow_queue {
-                    // Hold before submission: a barred consented row—including
-                    // one with staged attachments—must move to `held_drafts`
-                    // rather than wait in the outbox to expire (LC52B-001).
-                    // When that fails it stays queued for the next pass.
+                if entry.allow_queue || waits_for_files {
+                    // Hold before submission: a barred consented or queued
+                    // attachment row must move to `held_drafts` rather than
+                    // wait in the outbox or block its thread (LC52B-001,
+                    // LC53-001). When that fails it stays queued for the next
+                    // pass.
                     if messages::hold_draft(journal.connection_mut(), &entry, reason).is_err() {
                         again = true;
                         waiting.insert(entry.thread_id);
@@ -26354,14 +26391,38 @@ mod tests {
 
     #[test]
     fn reconciliation_outcomes_settle_rows_and_a_second_pass_changes_nothing() {
-        let (mut journal, _profile_id, channel_id, agent_id) = queue_environment();
+        let (mut journal, profile_id, channel_id, agent_id) = queue_environment();
+        // Put the `Retry` row on a sibling channel of the same profile so
+        // revoking the sole local agent on `channel_id` marks `channel_id`
+        // `membership_revoked` and atomically holds waiting rows on
+        // `channel_id` without holding unrelated channels (LC53-002).
+        let retry_channel_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO channels
+                 (channel_id, profile_id, remote_channel_id, name, generation,
+                  desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'retry-ch', 1, 'running', 'running',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&retry_channel_id, &profile_id, Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'agent-retry', 'remote_self', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&retry_channel_id, &agent_id],
+            )
+            .unwrap();
 
         let accepted = queue_row(&journal, &channel_id, &agent_id, true, "queued");
         let not_committed = queue_row(&journal, &channel_id, &agent_id, false, "queued");
         let held = queue_row(&journal, &channel_id, &agent_id, true, "queued");
         let failed = queue_row(&journal, &channel_id, &agent_id, false, "queued");
         let uncertain = queue_row(&journal, &channel_id, &agent_id, false, "uncertain");
-        let retry = queue_row(&journal, &channel_id, &agent_id, true, "queued");
+        let retry = queue_row(&journal, &retry_channel_id, &agent_id, true, "queued");
 
         let outcomes = vec![
             QueueOutcome::Accepted {
@@ -49140,9 +49201,10 @@ mod tests {
             assert!(harness.sync_runtime.purge_due.contains(&ch2));
             assert!(harness.sync_runtime.retirement_due.contains(&ch2));
 
-            // Manually stopped (drain_pending=0) non-detached channel re-arms
-            // Tombstone via purge_target while leaving Sync and Retirements unarmed.
-            let (_p3, dev3, ch3, rch3, _ag3) = setup_remote(&mut harness, "c52-sc52-001-stopped");
+            // Manually stopped (drain_pending=0) non-detached channel with
+            // pending work re-arms Tombstone via purge_target while leaving
+            // Sync and Retirements unarmed.
+            let (_p3, dev3, ch3, rch3, ag3) = setup_remote(&mut harness, "c52-sc52-001-stopped");
             sync::ensure_cursor(harness.journal.connection(), &ch3, &dev3, 1).unwrap();
             harness
                 .journal
@@ -49151,6 +49213,25 @@ mod tests {
                     "UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped'
                      WHERE channel_id = ?1",
                     rusqlite::params![&ch3],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at, allow_queue,
+                      queued_at, payload, may_have_arrived)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                             '2026-01-01T00:00:00Z', '{}', 0)",
+                    rusqlite::params![
+                        &ch3,
+                        &ag3,
+                        Uuid::new_v4().to_string(),
+                        Uuid::new_v4().to_string()
+                    ],
                 )
                 .unwrap();
             let ep3 = harness.sync_runtime.epoch(&ch3);
@@ -49449,6 +49530,351 @@ mod tests {
             assert!(
                 harness.sync_runtime.retry_at.contains_key(&channel_id),
                 "SC52-003 must schedule retry_fetch backoff"
+            );
+        }
+    }
+
+    #[test]
+    fn cycle53_prepare_queue_waits_for_files_events_bounds_and_reattached_tombstone() {
+        let mut harness = Harness::new();
+        let setup_remote = |harness: &mut Harness,
+                            name: &str|
+         -> (String, String, String, String, String) {
+            let (journal, profile_id, channel_id, agent_id) = queue_environment();
+            let cred_ref = credential_ref(&profile_id);
+            harness
+                .store
+                .store(&cred_ref, "pqr_synthetic_c53_secret")
+                .unwrap();
+            let device_id: String = journal
+                .connection()
+                .query_row(
+                    "SELECT device_id FROM profiles WHERE profile_id = ?1",
+                    rusqlite::params![&profile_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let remote_channel_id: String = journal
+                .connection()
+                .query_row(
+                    "SELECT remote_channel_id FROM channels WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE profiles
+                     SET name = ?1, credential_ref = ?2,
+                         desired_state = 'signed_in', observed_state = 'connected', last_error = NULL
+                     WHERE profile_id = ?3",
+                    rusqlite::params![name, &cred_ref, &profile_id],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "UPDATE channels
+                     SET name = ?1, desired_state = 'running', observed_state = 'running'
+                     WHERE channel_id = ?2",
+                    rusqlite::params![name, &channel_id],
+                )
+                .unwrap();
+            harness.journal = journal;
+            harness.runtime = ProfileRuntime::restore(
+                harness.journal.connection_mut(),
+                harness.store.as_ref(),
+                SystemTime::now(),
+            )
+            .unwrap();
+            if let Some(entry) = harness.runtime.by_id_mut(&profile_id) {
+                entry.status = profiles::CONNECTED.to_owned();
+                entry.last_error = None;
+            }
+            (
+                profile_id,
+                device_id,
+                channel_id,
+                remote_channel_id,
+                agent_id,
+            )
+        };
+
+        // 1. LC53-001 / LC53B-002 / LC53C-001 / LC53D-001: prepare_queue_entries
+        //    holds default (allow_queue = false) queued attachment sends on a
+        //    barred channel and does not block subsequent same-thread rows.
+        {
+            let (profile_id, _dev, channel_id, _rch, agent_id) =
+                setup_remote(&mut harness, "c53-lc53-001");
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET desired_state = 'stopped', observed_state = 'archived'
+                     WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                )
+                .unwrap();
+            let op_att = Uuid::new_v4().to_string();
+            let msg_att = Uuid::new_v4().to_string();
+            let op_reply = Uuid::new_v4().to_string();
+            let msg_reply = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at, allow_queue,
+                      queued_at, expires_at, payload, may_have_arrived)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd1', '[{\"name\":\"a.txt\"}]', 'queued',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0,
+                             '2026-01-01T00:00:00Z', NULL, '{\"body\":\"att\"}', 0)",
+                    rusqlite::params![&channel_id, &agent_id, &op_att, &msg_att],
+                )
+                .unwrap();
+            let spool_id = Uuid::new_v4().to_string();
+            let sha = "c".repeat(64);
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO spool_files
+                     (spool_id, channel_id, profile_id, name, size_bytes, sha256, state, created_at)
+                     VALUES (?1, ?2, ?3, 'a.txt', 4, ?4, 'staged', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&spool_id, &channel_id, &profile_id, &sha],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO upload_progress
+                     (channel_id, sender_agent_id, operation_id, manifest_index, spool_id,
+                      name, size_bytes, sha256, offset, state, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, 'a.txt', 4, ?5, 0, 'reserved', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![&channel_id, &agent_id, &op_att, &spool_id, &sha],
+                )
+                .unwrap();
+            let reply_payload = json!({"body": "follow-up", "reply_to": msg_att}).to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at, allow_queue,
+                      queued_at, expires_at, payload, may_have_arrived)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd2', '[]', 'queued',
+                             '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z', 1,
+                             '2026-01-01T00:00:01Z', '2099-01-01T00:00:00Z', ?5, 0)",
+                    rusqlite::params![
+                        &channel_id,
+                        &agent_id,
+                        &op_reply,
+                        &msg_reply,
+                        &reply_payload
+                    ],
+                )
+                .unwrap();
+
+            let entries =
+                messages::reconciliation_entries(harness.journal.connection(), &profile_id)
+                    .unwrap();
+            let (prepared, again) =
+                prepare_queue_entries(&mut harness.journal, entries, HashSet::new());
+            assert!(prepared.is_empty());
+            assert!(
+                !again,
+                "barred default attachment send must not block same-thread reply"
+            );
+            for op in [&op_att, &op_reply] {
+                let reason: String = harness
+                    .journal
+                    .connection()
+                    .query_row(
+                        "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                        rusqlite::params![op],
+                        |r| r.get(0),
+                    )
+                    .expect("both barred attachment row and reply must move to held_drafts");
+                assert_eq!(reason, "stale_generation");
+            }
+        }
+
+        // 2. LC53D-002 / LC53C-002 / SC53-001: malformed EventsPage (head_seq = -1
+        //    or generation = 0) fails with invalid_response + retry_fetch backoff
+        //    without triggering quarantine_regression or deleting local events.
+        {
+            let (profile_id, device_id, channel_id, remote_channel_id, agent_id) =
+                setup_remote(&mut harness, "c53-events-bounds");
+            sync::ensure_cursor(harness.journal.connection(), &channel_id, &device_id, 1).unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE sync_cursors SET last_seq = 5 WHERE channel_id = ?1 AND device_id = ?2",
+                    rusqlite::params![&channel_id, &device_id],
+                )
+                .unwrap();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO events (channel_id, sequence, event_id, kind, generation, created_at, payload)
+                     VALUES (?1, 1, ?2, 'channel_archived', 1, '2026-01-01T00:00:00Z', '{}')",
+                    rusqlite::params![&channel_id, Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+            let op_id = Uuid::new_v4().to_string();
+            let msg_id = Uuid::new_v4().to_string();
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "INSERT INTO outbox
+                     (channel_id, sender_agent_id, operation_id, message_id, generation,
+                      digest, staged_files, state, created_at, updated_at, allow_queue,
+                      queued_at, payload, may_have_arrived)
+                     VALUES (?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                             '2026-01-01T00:00:00Z', '{}', 0)",
+                    rusqlite::params![&channel_id, &agent_id, &op_id, &msg_id],
+                )
+                .unwrap();
+            let epoch0 = harness.sync_runtime.epoch(&channel_id);
+            let (_tx, rx) = mpsc::channel();
+            let out = resolve_deferred(
+                DeferredRemote {
+                    request_id: "req-c53-neg-head".to_owned(),
+                    kind: DeferredKind::Sync {
+                        channel_id: channel_id.clone(),
+                        device_id: device_id.clone(),
+                        epoch: epoch0,
+                    },
+                    replies: vec![PendingReply {
+                        profile_id,
+                        receiver: WorkerReply::from_receiver(rx, 1),
+                        report: Some(WorkerReport {
+                            outcome: WorkerOutcome::EventsPage {
+                                channel_id: remote_channel_id,
+                                page: crate::workers::RemotePage {
+                                    status: 200,
+                                    body: json!({
+                                        "events": [],
+                                        "next_after_seq": 0,
+                                        "head_seq": -1,
+                                        "generation": 1,
+                                        "visible_from_seq": 1,
+                                        "has_more": false,
+                                        "retention_revision": 0,
+                                    })
+                                    .to_string(),
+                                    retry_after: None,
+                                },
+                            },
+                            status: WorkerStatus::Connected,
+                            last_sync: None,
+                        }),
+                    }],
+                },
+                &mut harness.journal,
+                &mut harness.runtime,
+                &mut harness.workers,
+                harness.store.as_ref(),
+                &mut harness.sync_runtime,
+                &mut harness.coordination,
+                &harness.files,
+                false,
+                None,
+            );
+            assert_eq!(out.error.as_ref().map(|e| e.code), Some("invalid_response"));
+            let ev_count: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ev_count, 1, "negative head_seq must not wipe local events");
+            let q_count: i64 = harness
+                .journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_quarantine WHERE channel_id = ?1",
+                    rusqlite::params![&channel_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(q_count, 0, "negative head_seq must not quarantine drafts");
+            assert!(harness.sync_runtime.retry_at.contains_key(&channel_id));
+        }
+
+        // 3. LC53D-003: freshly reattached stopped channel with zero pending rows
+        //    must NOT re-arm purge_due when a pre-detach Tombstone finishes or
+        //    times out, while a stopped membership_revoked channel (with
+        //    !purge_held) still re-arms purge_due.
+        {
+            let (_p, dev, ch, _rch, _ag) = setup_remote(&mut harness, "c53-reattach-tomb");
+            let ep0 = harness.sync_runtime.epoch(&ch);
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET desired_state = 'stopped', observed_state = 'stopped',
+                     detached_at = NULL, last_error = NULL WHERE channel_id = ?1",
+                    rusqlite::params![&ch],
+                )
+                .unwrap();
+            harness.sync_runtime.reset_channel(&ch);
+            give_up(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &DeferredRemote {
+                    request_id: "req-c53-reattach-giveup".to_owned(),
+                    kind: DeferredKind::Tombstone {
+                        channel_id: ch.clone(),
+                        device_id: dev.clone(),
+                        epoch: ep0,
+                    },
+                    replies: Vec::new(),
+                },
+            );
+            assert!(
+                !harness.sync_runtime.purge_due.contains(&ch),
+                "LC53D-003: stopped freshly reattached channel with no pending work must not re-arm purge_due"
+            );
+
+            // A stopped channel marked membership_revoked (after reconnect cleared
+            // purge_held) still owes a purge check and re-arms purge_due.
+            harness
+                .journal
+                .connection()
+                .execute(
+                    "UPDATE channels SET observed_state = 'membership_revoked',
+                     last_error = 'membership_revoked' WHERE channel_id = ?1",
+                    rusqlite::params![&ch],
+                )
+                .unwrap();
+            give_up(
+                &mut harness.journal,
+                &mut harness.sync_runtime,
+                &DeferredRemote {
+                    request_id: "req-c53-rev-giveup".to_owned(),
+                    kind: DeferredKind::Tombstone {
+                        channel_id: ch.clone(),
+                        device_id: dev,
+                        epoch: ep0,
+                    },
+                    replies: Vec::new(),
+                },
+            );
+            assert!(
+                harness.sync_runtime.purge_due.contains(&ch),
+                "membership_revoked channel with !purge_held must re-arm purge_due"
             );
         }
     }

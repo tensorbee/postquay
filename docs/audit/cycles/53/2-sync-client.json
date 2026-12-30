@@ -1,0 +1,123 @@
+{
+  "summary": "Round 53 read-only sync-client audit of commit c45349a across src/sync.rs, src/workers.rs, src/client/{mod,credential,http,ws}.rs, src/profiles.rs, src/snapshot.rs, src/attachments.rs, src/wake.rs, src/service.rs, src/bindings.rs, src/messages.rs, and src/sync_quarantine.rs. All five Cycle 52 fixed-pending-review items in this area (LC52B-001, SC52-001 with duplicates LC52-001/LC52C-001/LC52D-001, SC52-002, SC52-003, SC52-004) are verified in the code with exact line evidence. One confirmed P3 defect (SC53-001) was found: sync::parse_events_page still lacks the non-negative sequence/head bounds, positive generation (>= 1), empty-page has_more, and next_after_seq <= head_seq validation that SC52-003 added to parse_snapshot_page (and parse_snapshot_page itself still omits generation >= 1), allowing a single malformed events page with head_seq < 0 (or non-empty next_after_seq > head_seq) to trigger a false SERVER_REGRESSION quarantine that moves all queued/uncertain/held work into sync_quarantine and deletes every local event row in the channel. No release blockers were found.",
+  "findings": [
+    {
+      "id": "SC53-001",
+      "title": "parse_events_page lacks sequence, head, generation, and has_more bounds validation (and parse_snapshot_page omits generation >= 1), allowing malformed pages to trigger destructive SERVER_REGRESSION quarantine",
+      "category": "sync-catchup-validation",
+      "location": "src/sync.rs:1209-1284 (parse_events_page, parse_snapshot_page); src/sync.rs:1951-1975 (regression); src/sync.rs:2063-2085 (ingest_events_notifying); src/service.rs:22993-23088 (apply_events_page); src/sync_quarantine.rs:62-119 (quarantine_regression)",
+      "evidence": "In src/sync.rs:1209-1230, parse_events_page reads next_after_seq, head_seq, generation, and visible_from_seq via integer() with zero bounds checks, unlike parse_snapshot_page (src/sync.rs:1249-1255, hardened in SC52-003) which rejects snapshot_head < 0, visible_from_seq < 0, next_after_seq < 0, and has_more && next_after_seq > snapshot_head. Both parse_events_page (line 1225) and parse_snapshot_page (line 1259) also accept generation < 1 even though channels.generation enforces CHECK (generation >= 1) (src/schema.sql:13) and ws::parse_frame rejects generation < 1. When parse_events_page accepts a malformed page with head_seq = -1 and generation = 1, apply_events_page (src/service.rs:23015-23020) records head_seq = -1 and calls sync::ingest_events_notifying, whose regression() check (src/sync.rs:1959) evaluates server_head < local_cursor (-1 < last_seq, always true for last_seq >= 0) and returns IngestResult::Regression { server_head: -1, server_generation: 1, reason: SERVER_REGRESSION }. apply_regression then invokes sync_quarantine::quarantine_regression (src/sync_quarantine.rs:62-119), which moves every queued, uncertain, and held row into sync_quarantine, executes DELETE FROM events WHERE channel_id = ?1 AND sequence > -1 (deleting all local events), resets sync_cursors to last_seq = 0 / state = 'snapshot', and commits because server_generation = 1 satisfies CHECK (generation >= 1). Similarly, if a malformed non-empty events page returns next_after_seq > head_seq (e.g., last_seq = 0, events = [seq 1, seq 2], next_after_seq = 2, head_seq = 1), regression() sees 1 < 0 (false), ingest_events_notifying advances sync_cursors.last_seq to 2, and the next honest poll returning head_seq = 1 triggers a false SERVER_REGRESSION quarantine (1 < 2). In addition, parse_events_page accepts events: [] with has_more: true, which ingest_events_notifying (src/sync.rs:2073-2085) silently treats as IngestResult::Duplicate and clears sync_cursors.state = 'idle' / drain_pending = 0 instead of rejecting invalid_response; and generation <= 0 in either parse_events_page or parse_snapshot_page bypasses parsing and hits SQLite's CHECK (generation >= 1) constraint inside quarantine_regression, misreporting invalid_response as local_record_failed.",
+      "reproduction": "1. Seed a synced remote channel at generation = 1, last_seq = 5 with local events 1..=5 and at least one queued outbox row or held draft.\n2. Feed apply_events_page an HTTP 200 RemotePage body {\"events\":[],\"next_after_seq\":0,\"head_seq\":-1,\"generation\":1,\"visible_from_seq\":1,\"has_more\":false}.\n3. Observe parse_events_page returns Ok, ingest_events_notifying returns IngestResult::Regression (SERVER_REGRESSION), and apply_regression commits quarantine_regression: all outbox/held rows are moved into sync_quarantine, SELECT COUNT(*) FROM events WHERE channel_id = ? drops from 5 to 0, and sync_cursors rewinds to last_seq = 0, state = 'snapshot'.\n4. Alternatively, from last_seq = 0, feed an HTTP 200 page with events [{seq: 1}, {seq: 2}], next_after_seq = 2, head_seq = 1, generation = 1, visible_from_seq = 1, has_more = false; cursor advances to 2 and a subsequent valid page with head_seq = 1 triggers false SERVER_REGRESSION quarantine.\n5. Feed parse_events_page or parse_snapshot_page generation = 0 (or -1) against local generation = 1; parsing succeeds and quarantine_regression fails with local_record_failed instead of invalid_response.",
+      "root_cause": "SC52-003 added non-negative and head-bound validation only to sync::parse_snapshot_page (and omitted generation >= 1 there), leaving its sibling sync::parse_events_page completely unvalidated before regression detection and cursor advancement.",
+      "impact": "A single corrupted, buggy, or intermediary-tampered HTTP 200 events page with a negative head_seq or non-empty next_after_seq > head_seq falsely triggers permanent SERVER_REGRESSION quarantine (moving all queued, uncertain, and held messages out of automatic delivery into manual-only sync_quarantine) and deletes every local event row in the channel; an empty events page with has_more = true silently drops catch-up/auto-drain; and generation <= 0 is misclassified as local_record_failed instead of invalid_response.",
+      "recommendation": "In sync::parse_events_page (src/sync.rs:1209-1230), reject head_seq < 0, visible_from_seq < 0, next_after_seq < 0, generation < 1, (has_more && events.is_empty()), and (!events.is_empty() && next_after_seq > head_seq) with invalid_remote_response() — preserving the legitimate regression case where events.is_empty() && !has_more && next_after_seq > head_seq (src/server/sync.rs:319-322). In sync::parse_snapshot_page (src/sync.rs:1249-1284), also reject generation < 1 and any own_agents entry with visible_from_seq < 0 with invalid_remote_response().",
+      "tradeoffs": "Strictly rejects malformed remote payloads as invalid_response (entering bounded retry backoff) instead of trusting impossible negative/zero values. Valid server responses (src/server/sync.rs:288-336, 480-520) always produce head_seq >= 0, visible_from_seq >= 1, next_after_seq >= 0, generation >= 1, has_more = false when events is empty, and next_after_seq <= head_seq whenever events is non-empty, so compliant servers are completely unaffected.",
+      "verification": "Add unit tests in src/sync.rs::tests and src/service.rs::tests covering parse_events_page rejecting head_seq < 0, visible_from_seq < 0, next_after_seq < 0, generation < 1, has_more && events.is_empty(), and !events.is_empty() && next_after_seq > head_seq while still accepting legitimate regression pages (events: [], has_more: false, head_seq: 2, next_after_seq: 5); verify apply_events_page returns invalid_response without quarantining outbox/held rows or deleting events on head_seq = -1; and verify parse_snapshot_page rejects generation < 1.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "Cycle 52 fixes in this area are cleanly implemented and internally consistent: bindings::set_observed_lifecycle atomically holds older-generation outbox rows inside its BEGIN IMMEDIATE transaction (LC52B-001), prepare_queue_entries checks messages::barrier_for before skipping pending attachment uploads for consented rows (LC52B-001), stale-epoch re-arming is unified across give_up and resolve_deferred using follow_up_target/purge_target (SC52-001), apply_retirements_page enforces strict composite forward cursor progression (SC52-002), parse_snapshot_page/apply_snapshot_page validate non-negative bounds and channel_id match (SC52-003), and workers::read_thread rejects missing or non-advancing next_after_seq when has_more is true (SC52-004).",
+    "Strict monotonic auth-loss ranking (logged_out > revoked > reauth_required > locked) is consistently enforced across apply_worker_status, apply_worker_status_guarded, queue_pending_auth_loss, settle_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, and workers::reconcile, with sign-in generation fencing preventing late events from stopped workers from clobbering newer sign-ins.",
+    "HTTP client hardening in src/client/http.rs disables redirects (redirects(0)), enforces per-route byte caps (64 KiB default, 1 MiB catch-up pages, 257 MiB streamed downloads), distinguishes proxy errors (from_a_proxy / decided_elsewhere) from authoritative server error codes so proxies cannot force false sign-outs or stops, and keeps refresh secrets zeroized and isolated in the injected CredentialStore.",
+    "WebSocket hint stream (src/client/ws.rs and src/workers.rs) enforces strict wss:// (or loopback ws://) origin checks, bounded 64 KiB frames, exact frame field whitelisting, generation >= 1 validation, capped jittered backoff with Retry-After support, and non-blocking coalescing so bursts never starve profile commands.",
+    "Attachment upload and hydration pipelines keep all disk/network I/O off the single-threaded service loop via the worker and FilePool, persist per-chunk offsets, verify full-file size and SHA-256 before promoting cache files, and preserve S4-R3 revocation barriers across transient SQLite failures via UploadPhase::MarkAccepted/MarkUncertain/MarkHeld and sync_runtime.being_sent."
+  ],
+  "coverage": [
+    {
+      "module": "src/sync.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-3800): SyncRuntime, epoch/revocation/logout/pending-hold state, cursor planning, parse_events_page, parse_snapshot_page, parse_retirement_feed, ingest_events_notifying, ingest_snapshot, apply_retirements, snapshot_non_advancing. Verified SC52-003 (src/sync.rs:1249-1256). Found SC53-001 in parse_events_page (lines 1209-1230) and parse_snapshot_page (line 1259)."
+    },
+    {
+      "module": "src/workers.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-5690): WorkerRegistry, WorkerHandle, SignIn generation fencing, stream loop, run_job, token refresh, session cache/renewal, publish/reconcile_publish/settle_mutation (SC51-001), queue_pass, upload/download state machines, fetch_events/fetch_snapshot (SC48-001), fetch_tombstone/fetch_retirements (SC47-001), logout. Verified SC52-004 at src/workers.rs:5318-5327 (read_thread)."
+    },
+    {
+      "module": "src/client/mod.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-489): origin normalization/HTTPS enforcement, profile name validation, invitation parsing, and ClientError definitions."
+    },
+    {
+      "module": "src/client/credential.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-274): CredentialStore trait, MemoryStore, OS keychain backends, Zeroizing secret handling."
+    },
+    {
+      "module": "src/client/http.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1780): redirect-disabled ureq agents, streaming/completion timeouts, MAX_RESPONSE_BYTES/MAX_PAGE_RESPONSE_BYTES/MAX_ATTACHMENT_BYTES caps, from_a_proxy/decided_elsewhere/refusal, bearer_download_with, UreqRemoteApi."
+    },
+    {
+      "module": "src/client/ws.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800): ws origin conversion, frame parsing and generation >= 1 check, close code mapping, StreamBackoff, retry_after_delay, poll_interval."
+    },
+    {
+      "module": "src/profiles.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800): ProfileRuntime overlay, profile_values, set_observed_and_pause_channels/reopen_channels, upsert_signed_in_replacing, revocation predicates."
+    },
+    {
+      "module": "src/snapshot.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-1400): CoordinationCache, generation invalidation, operator snapshot projection."
+    },
+    {
+      "module": "src/attachments.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-800): manifest/evidence parsing, digest calculation, cache path verification, clear_channel_cache_rows."
+    },
+    {
+      "module": "src/wake.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2400): delivery/handled tracking, WakeSupervisor cancellation on logout/revocation/purge/demotion, status_value."
+    },
+    {
+      "module": "src/service.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-25365): daemon_loop, PendingUpload, PendingHydration, StoreCheck, reopen_profile, drain_pending_logout/stream_auth/revoked_holds, settle_unanswered, keep_for_a_late_result, refresh_being_sent, resolve_deferred, apply_events_page, apply_snapshot_page, apply_retirements_page, apply_tombstone, prepare_queue_entries, background schedulers. Verified LC52B-001 (prepare_queue_entries at lines 23834-23865; LifecycleAction at lines 20624-20660), SC52-001 + duplicates LC52-001/LC52C-001/LC52D-001 (rearm_stale_* and give_up at lines 1532-1635, resolve_deferred at lines 21040-21044/21107-21111/21172-21188, channel_start at lines 9286-9294, sync_repair at lines 9612-9620), SC52-002 (apply_retirements_page at lines 22806-22813), and SC52-003 (apply_snapshot_page channel_id check at lines 23180-23184)."
+    },
+    {
+      "module": "src/bindings.rs",
+      "depth": "full",
+      "note": "Read all production code (lines 1-2400): channel lifecycle, detach/reattach, apply_purged, adopt_remote_channel, remote_session_target, running_remote_targets. Verified LC52B-001 at src/bindings.rs:1012-1055 (set_observed_lifecycle atomically invoking messages::hold_older_generation_in_transaction inside BEGIN IMMEDIATE when generation > 0)."
+    },
+    {
+      "module": "src/messages.rs",
+      "depth": "partial",
+      "note": "Read lines 1-3800 covering remote staging, upload_progress, mark_accepted, mark_state, mark_unanswered_by_operation, doubt_operation, expire_queued_excluding, barrier_for, hold_draft, hold_draft_archived, hold_older_generation_in_transaction, record_membership_revoked, queue_values, discard, resubmit_source/resubmit_commit/accept_held; verified LC52B-001 helpers."
+    },
+    {
+      "module": "src/sync_quarantine.rs",
+      "depth": "full",
+      "note": "Read full file (lines 1-605): verified quarantine_regression (lines 62-119) and quarantine_purged behavior in tracing SC53-001."
+    },
+    {
+      "module": "src/server/sync.rs",
+      "depth": "partial",
+      "note": "Read production code (lines 1-620) to verify server wire invariants for events_page and snapshot_page against client parsers."
+    },
+    {
+      "module": "src/schema.sql & src/schema_012.sql & src/journal.rs",
+      "depth": "partial",
+      "note": "Read schema_001/schema_012 and journal.rs migration/validation logic to verify channels.generation CHECK (generation >= 1) and channels_generation_monotonic trigger."
+    }
+  ],
+  "checks_run": [
+    "Static adversarial code audit of commit c45349a in read-only snapshot /tmp/pq-audit/neon",
+    "End-to-end call-path tracing across HTTP/WS client, profile workers, sync parsers/ingest, quarantine, upload/hydration state machines, and daemon service loop",
+    "Direct code verification of all Cycle 52 fixed-pending-review findings in this pass's scope (LC52B-001, SC52-001/LC52-001/LC52C-001/LC52D-001, SC52-002, SC52-003, SC52-004)"
+  ],
+  "limitations": [
+    "Strictly read-only audit: no cargo build, cargo test, live daemon/server execution, or network calls were performed.",
+    "macOS Keychain and Windows Credential Manager runtime behavior could not be exercised; audited statically only.",
+    "src/messages.rs inbox/thread read pagination (lines >3800) and unit test sections of audited modules were not read in full."
+  ],
+  "release_blockers": []
+}

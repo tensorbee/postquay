@@ -1,0 +1,73 @@
+{
+  "summary": "Round 53 read-only adversarial audit of server identity, authorization, trust boundaries, web sign-in/message handling, and data deletion (snapshot /tmp/pq-audit/neon at commit c45349a). Traced authentication, session/token lifecycle, RBAC/tenancy, channel/agent membership, approvals, rate limiting, HTTP/WebSocket/SSE/upload/download boundaries, purge/retention/backup deletion paths, browser sign-in and message rendering, and dependency policy end-to-end. No new proven defects or release blockers were found. All prior fixed-pending-review items in scope (PQ-074, WT-02, WT-06, WT-12, CONC-04) as well as recent server-security fixes (4SS41-001, 4SS42-001, 4SS43-001, 4SS46-001, 4SS47-001, 4SS48-001, WT47-001, 3SM51-001) are verified in the snapshot.",
+  "findings": [],
+  "strengths": [
+    "Strict server-derived identity and uniform cross-tenant 404 isolation: AuthContext is populated solely from verified bearer tokens or __Host- session cookies, request payloads explicitly reject spoofed identity fields (src/server/routes/messages.rs:19-32,127-155), and cross-organisation channel/agent/message/receipt lookups consistently return 404.",
+    "Defense-in-depth browser security: per-request cryptographic CSP nonces with default-src 'self', object-src 'none', frame-ancestors 'none', X-Frame-Options: DENY, X-Content-Type-Options: nosniff, Referrer-Policy: no-referrer, __Host- HttpOnly SameSite=Lax cookies with CSRF token checks and Origin/Sec-Fetch-Site validation, and pure React text rendering with zero dangerouslySetInnerHTML or innerHTML usage.",
+    "Robust authentication cryptography and credential lifecycle: 256-bit CSPRNG tokens/invitations stored as SHA-256 hashes with constant-time comparisons, Argon2id password hashing gated by a bounded concurrency semaphore (AT_ONCE=2) and split per-person/per-name rate limiters, WebAuthn ES256/RS256 verification requiring UP+UV flags and monotonic sign_count, and single-transaction session rotation with recent-sign-in enforcement.",
+    "Fail-closed destructive lifecycle and deletion pipelines: archive, purge approval/request, retention trim, and policy changes enforce recent human confirmation and approval recording inside the single SQLite writer; WriterEpochGuard + PRAGMA data_version prevents stale prepared plans; DownloadTracker blocks purge draining while attachment streams are open; download streams recheck token/web-session/device/org/channel authorization every 16 MiB or 30 s; restore revokes sessions/links/invitations/tickets and reconciles independent deletion logs before serving.",
+    "Hardened filesystem and script generation boundaries: process umask(0o077), O_NOFOLLOW+flock data directory lock, symlink rejection on data/backup directories, UUID-constrained attachment/blob paths preventing traversal, and strict ASCII domain/IP origin validation (src/client/mod.rs:116-148) preventing shell injection in /join scripts."
+  ],
+  "coverage": [
+    {
+      "module": "src/server/auth/ (mod.rs, config.rs, extractor.rs, tokens.rs)",
+      "depth": "full",
+      "note": "Verified bearer token generation, SHA-256 hashing, refresh rotation/reuse detection, logout idempotency, context lookup, device/grant revocation, and 4SS47-001 (has_credentials checks agent_sessions; revoke_device_credentials calls tenancy::end_device_sessions)."
+    },
+    {
+      "module": "src/server/http.rs, src/server/error.rs, src/server/limiter.rs, src/server/config.rs, src/server/context.rs, src/server/fs.rs",
+      "depth": "full",
+      "note": "Verified per-route require_session middleware, body/timeout limits, content-free request logging, loopback-only X-Forwarded-For extraction with IPv6 /64 masking and 4096-key cap, config deny_unknown_fields and loopback rules, umask(0o077) and O_NOFOLLOW+flock locking, and 4SS46-001 (parse_exchange validates hostname labels via sessions::validate_hostname_label)."
+    },
+    {
+      "module": "src/server/people.rs, src/server/tenancy.rs, src/server/membership.rs, src/server/invitations.rs, src/server/approvals.rs",
+      "depth": "full",
+      "note": "Verified org bootstrap, last-admin protection, admin transaction rechecks, invitation constant-time secret verification, script-device restrictions, approval recording and bounded expiry pruning, WT47-001 (create_key label validation), and 4SS47-001 (revoke_device_transaction ends sessions even when already revoked)."
+    },
+    {
+      "module": "src/server/web/ (mod.rs, api.rs, sessions.rs, passwords.rs, passkeys.rs)",
+      "depth": "full",
+      "note": "Verified CSP nonce, Origin/CSRF/cookie guards, /join shell escaping paired with src/client/mod.rs:116-148 validate_origin, Argon2id gate and rate limiters, WebAuthn verification, 4SS48-001 (single-tx session replace_in and recent-sign-in enforcement), PQ-074 (src/server/web/passwords.rs:610-639 deterministic mpsc cancellation test), WT-02 (src/server/mod.rs:102-107 public_origin fallback and src/server/web/api.rs:236-267 state address fields), and WT-06 (src/server/web/api.rs:1525-1627 SSE StreamHub per-account cap and pooled readers)."
+    },
+    {
+      "module": "src/server/routes/ (mod.rs, admin.rs, org.rs, invitations.rs, lifecycle.rs, channels.rs, retention.rs, sessions.rs, messages.rs, claims.rs, coordination.rs, transitions.rs, uploads.rs)",
+      "depth": "full",
+      "note": "Verified route auth boundaries, rejected spoofed identity fields, approval/recent checks, DownloadTracker registration before SQLite read in download_attachment, and WT-12 (src/server/routes/uploads.rs:640-705 Content-Disposition attachment with bidi/quote/backslash/percent sanitization, RFC 5987 encoding, X-Content-Type-Options: nosniff, Cache-Control: no-store, application/octet-stream)."
+    },
+    {
+      "module": "src/server/lifecycle.rs, src/server/purge.rs, src/server/retention.rs, src/server/mod.rs, src/server/db.rs",
+      "depth": "full",
+      "note": "Verified archive/restore/purge/trim state machines, approvals::record wrapping all approval-gated writer arms (src/server/db.rs:1200-1390), unconditional write_epoch increment on every write (src/server/db.rs:1455), 4SS41-001/4SS42-001 (WriterEpochGuard + PRAGMA data_version), 4SS43-001/3SM51-001 (reconcile_channel_purge and reconcile_message_retired complete deletion), and CONC-04 (src/server/purge.rs:3219-3449, src/server/retention.rs:3780-3980 spawn_blocking/runtime.read offload and src/server/mod.rs:480-615 JoinSet background tracking)."
+    },
+    {
+      "module": "src/server/stream.rs, src/server/sessions.rs, src/server/uploads.rs, src/server/agents.rs, src/server/account_leave.rs, src/server/coordination.rs, src/server/messages.rs, src/server/events.rs, src/server/sync.rs",
+      "depth": "partial",
+      "note": "Verified security-critical paths: StreamHub per-account cap (MAX_STREAMS_PER_ACCOUNT=100) and periodic recheck, hostname/tool/bidi label validation, upload reservation/chunk/download_record/recheck_stream and blob_path UUID scoping, org-admin-only agent rename/assign, account_leave last-channel-admin guard and coordinator lease termination, message visibility_from_seq clamping, and retired thread 410 handling."
+    },
+    {
+      "module": "src/backup.rs, src/client/mod.rs",
+      "depth": "partial",
+      "note": "Verified backup manifest/checksum/digest validation, UUID-validated blob paths, independent deletion log enforcement and merge checks, restore-time revocation of memberships/device grants/web sessions/links/invitations/tickets/agent sessions/leases/uploads, and validate_origin host allowlisting."
+    },
+    {
+      "module": "web/ (index.html, src/main.tsx, src/lib/*, src/components/*, src/pages/*, package.json)",
+      "depth": "full",
+      "note": "Verified all browser auth, CSRF header injection, redirect validation (welcome.tsx next() regex /^\\/[a-z0-9]/), passkey ceremony, approval display, live SSE client, and message/attachment rendering. Confirmed zero unsafe HTML sinks or script injection paths."
+    },
+    {
+      "module": "Cargo.toml, deny.toml, docs/hld/17-keys-and-web-app.md",
+      "depth": "full",
+      "note": "Verified license allowlist, documented RUSTSEC ignores (unmaintained keyring 3 transitive crates and RUSTSEC-2026-0724 D-Bus single-attempt disruption), zeroize on argon2/secrets, and alignment with documented limits."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end code path review of server authentication, token/session lifecycle, tenancy/RBAC, channel/agent authorization, rate limiting, HTTP/WebSocket/SSE/upload/download middleware, lifecycle/purge/retention/backup deletion paths, and browser sign-in/message UI inside /tmp/pq-audit/neon.",
+    "Direct code verification of all fixed-pending-review items in scope from /tmp/pq-audit/neon/review-context/findings.md (PQ-074, WT-02, WT-06, WT-12, CONC-04) and recent server-security fixes (4SS41-001, 4SS42-001, 4SS43-001, 4SS46-001, 4SS47-001, 4SS48-001, WT47-001, 3SM51-001)."
+  ],
+  "limitations": [
+    "Strictly read-only static code inspection; no builds, cargo test, vitest, cargo-deny, npm audit, or live server/browser dynamic tests were executed in this pass.",
+    "Transitive lockfile versions (Cargo.lock, web/package-lock.json) were not queried against live vulnerability databases due to offline read-only constraints.",
+    "Windows platform code paths were not audited because Windows is documented as unsupported in this release."
+  ],
+  "release_blockers": []
+}

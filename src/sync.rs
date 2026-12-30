@@ -1219,13 +1219,32 @@ pub fn parse_events_page(value: &Value) -> Result<EventsPage, ErrorBody> {
     for event in events {
         parsed.push(parse_event(event)?);
     }
+    let next_after_seq = integer(value, "next_after_seq")?;
+    let head_seq = integer(value, "head_seq")?;
+    let generation = integer(value, "generation")?;
+    let visible_from_seq = integer(value, "visible_from_seq")?;
+    let has_more = boolean(value, "has_more")?;
+    // Reject impossible negative/zero bounds and inconsistent non-empty/has_more
+    // cursors ahead of head_seq (LC53D-002 / LC53C-002 / SC53-001), while still
+    // accepting empty `!has_more` pages where `next_after_seq > head_seq >= 0`
+    // so genuine server-restore regressions reach `SERVER_REGRESSION`.
+    if head_seq < 0
+        || visible_from_seq < 0
+        || next_after_seq < 0
+        || generation < 1
+        || (has_more && parsed.is_empty())
+        || (!parsed.is_empty() && next_after_seq > head_seq)
+        || (has_more && next_after_seq > head_seq)
+    {
+        return Err(invalid_remote_response());
+    }
     Ok(EventsPage {
         events: parsed,
-        next_after_seq: integer(value, "next_after_seq")?,
-        head_seq: integer(value, "head_seq")?,
-        generation: integer(value, "generation")?,
-        visible_from_seq: integer(value, "visible_from_seq")?,
-        has_more: boolean(value, "has_more")?,
+        next_after_seq,
+        head_seq,
+        generation,
+        visible_from_seq,
+        has_more,
         retention_revision: retention_revision(value)?,
     })
 }
@@ -1242,11 +1261,13 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
     for message in messages {
         parsed.push(parse_message(message)?);
     }
+    let generation = integer(value, "generation")?;
     let snapshot_head = integer(value, "snapshot_head")?;
     let visible_from_seq = integer(value, "visible_from_seq")?;
     let next_after_seq = integer(value, "next_after_seq")?;
     let has_more = boolean(value, "has_more")?;
-    if snapshot_head < 0
+    if generation < 1
+        || snapshot_head < 0
         || visible_from_seq < 0
         || next_after_seq < 0
         || (has_more && next_after_seq > snapshot_head)
@@ -1256,7 +1277,7 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
     Ok(SnapshotPage {
         channel_id: string(value, "channel_id")?,
         phase: lifecycle_phase(value)?,
-        generation: integer(value, "generation")?,
+        generation,
         snapshot_head,
         visible_from_seq,
         messages: parsed,
@@ -1270,10 +1291,14 @@ pub fn parse_snapshot_page(value: &Value) -> Result<SnapshotPage, ErrorBody> {
                 agents
                     .iter()
                     .map(|agent| {
+                        let visible_from_seq = integer(agent, "visible_from_seq")?;
+                        if visible_from_seq < 0 {
+                            return Err(invalid_remote_response());
+                        }
                         Ok(OwnAgent {
                             agent_id: string(agent, "agent_id")?,
                             name: string(agent, "name")?,
-                            visible_from_seq: integer(agent, "visible_from_seq")?,
+                            visible_from_seq,
                         })
                     })
                     .collect::<Result<_, ErrorBody>>()
@@ -7350,6 +7375,90 @@ mod tests {
             parse_snapshot_page(&base(10, 0, -1, false))
                 .unwrap_err()
                 .code,
+            "invalid_response"
+        );
+    }
+
+    #[test]
+    fn cycle53_parse_events_and_snapshot_page_validate_bounds_and_generation() {
+        let ev_page =
+            |events: Value, next: i64, head: i64, generation: i64, visible: i64, has_more: bool| {
+                serde_json::json!({
+                    "events": events,
+                    "next_after_seq": next,
+                    "head_seq": head,
+                    "generation": generation,
+                    "visible_from_seq": visible,
+                    "has_more": has_more,
+                    "retention_revision": 0,
+                })
+            };
+        let one_event = serde_json::json!([{
+            "seq": 2,
+            "event_id": "00000000-0000-4000-8000-0000000000e1",
+            "kind": "channel_archived",
+            "payload": {},
+            "created_at": "2026-01-01T00:00:00Z",
+            "attribution": {},
+        }]);
+
+        // Valid cases: normal page and legitimate server-restore regression
+        // (empty events, !has_more, next_after_seq > head_seq >= 0).
+        assert!(parse_events_page(&ev_page(serde_json::json!([]), 0, 0, 1, 1, false)).is_ok());
+        assert!(parse_events_page(&ev_page(serde_json::json!([]), 5, 2, 1, 1, false)).is_ok());
+        assert!(parse_events_page(&ev_page(one_event.clone(), 2, 5, 1, 1, true)).is_ok());
+
+        // Invalid events pages rejected as invalid_response.
+        for bad in [
+            ev_page(serde_json::json!([]), 0, -1, 1, 1, false),
+            ev_page(serde_json::json!([]), -1, 0, 1, 1, false),
+            ev_page(serde_json::json!([]), 0, 0, 1, -1, false),
+            ev_page(serde_json::json!([]), 0, 0, 0, 1, false),
+            ev_page(serde_json::json!([]), 0, 5, 1, 1, true),
+            ev_page(one_event.clone(), 2, 1, 1, 1, false),
+            ev_page(one_event, 6, 5, 1, 1, true),
+        ] {
+            assert_eq!(
+                parse_events_page(&bad).unwrap_err().code,
+                "invalid_response",
+                "bad events page must fail: {bad}"
+            );
+        }
+
+        // Snapshot page rejects generation < 1 and negative own_agents.visible_from_seq.
+        let bad_gen = serde_json::json!({
+            "channel_id": "00000000-0000-4000-8000-0000000000c1",
+            "phase": "open",
+            "generation": 0,
+            "snapshot_head": 10,
+            "visible_from_seq": 1,
+            "messages": [],
+            "next_after_seq": 10,
+            "has_more": false,
+            "retention_revision": 0,
+        });
+        assert_eq!(
+            parse_snapshot_page(&bad_gen).unwrap_err().code,
+            "invalid_response"
+        );
+        let bad_own_agent = serde_json::json!({
+            "channel_id": "00000000-0000-4000-8000-0000000000c1",
+            "phase": "open",
+            "generation": 1,
+            "snapshot_head": 10,
+            "visible_from_seq": 1,
+            "messages": [],
+            "next_after_seq": 10,
+            "has_more": false,
+            "retention_revision": 0,
+            "own_agents": [{
+                "agent_id": "00000000-0000-4000-8000-0000000000a1",
+                "name": "agent-a",
+                "visible_from_seq": -1,
+            }],
+        });
+        assert_eq!(
+            parse_snapshot_page(&bad_own_agent).unwrap_err().code,
             "invalid_response"
         );
     }

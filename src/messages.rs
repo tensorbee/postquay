@@ -2248,17 +2248,42 @@ pub fn hold_draft(
         }
     }
     // Only this agent was refused. Demote it unconditionally so a later rejoin
-    // never inherits a stale `remote_self` row (LC40D-002), and if no other
-    // agent of this account remains, mark the channel `membership_revoked` and
-    // stopped.
+    // never inherits a stale `remote_self` row (LC40D-002), and atomically hold
+    // either the rest of this agent's queued work (with dependent replies) or
+    // the whole channel's outbox when no other local agent remains (LC53-002).
     if reason == "membership_revoked" {
-        let has_other = has_another_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
-        give_up_agent(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
-        if !has_other {
-            mark_membership_revoked(&transaction, &entry.channel_id)?;
-        }
+        revoke_agent_in_transaction(&transaction, &entry.channel_id, &entry.sender_agent_id)?;
     }
     transaction.commit().map_err(|_| journal_error())?;
+    Ok(())
+}
+
+fn is_waiting_for_hold(entry: &QueueEntry) -> bool {
+    entry.allow_queue || (entry.state == "queued" && entry.staged_files != "[]")
+}
+
+fn revoke_agent_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    agent_id: &str,
+) -> Result<(), ErrorBody> {
+    let has_other = has_another_agent(transaction, channel_id, agent_id)?;
+    give_up_agent(transaction, channel_id, agent_id)?;
+    if !has_other {
+        mark_membership_revoked(transaction, channel_id)?;
+        hold_waiting_channel_in_transaction(transaction, channel_id, "membership_revoked")?;
+        return Ok(());
+    }
+    let entries = channel_queue_entries(transaction, channel_id)?;
+    let mut held = HashSet::new();
+    for entry in &entries {
+        if entry.sender_agent_id == agent_id && is_waiting_for_hold(entry) {
+            move_to_held(transaction, entry, "membership_revoked")?;
+            held.insert(entry.message_id.clone());
+        } else {
+            hold_answer(transaction, entry, &mut held, "membership_revoked")?;
+        }
+    }
     Ok(())
 }
 
@@ -2281,19 +2306,16 @@ fn hold_answer(
 
 /// Demote a server-refused `remote_self` agent to `remote_peer` and, if no
 /// other local `remote_self` agent remains in the channel, stop the channel and
-/// mark it `membership_revoked`. Mirrors the atomic membership update performed
-/// by `hold_draft` for consented sends (SC50-002 / LC50D-002).
+/// mark it `membership_revoked`, atomically holding remaining waiting rows for
+/// that agent or channel so `expire_queued` cannot destroy them (SC50-002 /
+/// LC50D-002 / LC53-002).
 pub fn record_membership_revoked(
     connection: &mut Connection,
     channel_id: &str,
     agent_id: &str,
 ) -> Result<(), ErrorBody> {
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let has_other = has_another_agent(&transaction, channel_id, agent_id)?;
-    give_up_agent(&transaction, channel_id, agent_id)?;
-    if !has_other {
-        mark_membership_revoked(&transaction, channel_id)?;
-    }
+    revoke_agent_in_transaction(&transaction, channel_id, agent_id)?;
     transaction.commit().map_err(|_| journal_error())?;
     Ok(())
 }
@@ -2320,21 +2342,8 @@ pub fn hold_agent_drafts(
     channel_id: &str,
     agent_id: &str,
 ) -> Result<(), ErrorBody> {
-    if !has_another_agent(connection, channel_id, agent_id)? {
-        return hold_channel_drafts(connection, channel_id, "membership_revoked").map(|_| ());
-    }
-    let entries = channel_queue_entries(connection, channel_id)?;
     let transaction = connection.transaction().map_err(|_| journal_error())?;
-    let mut held = HashSet::new();
-    for entry in &entries {
-        if entry.sender_agent_id == agent_id {
-            move_to_held(&transaction, entry, "membership_revoked")?;
-            held.insert(entry.message_id.clone());
-        } else {
-            hold_answer(&transaction, entry, &mut held, "membership_revoked")?;
-        }
-    }
-    give_up_agent(&transaction, channel_id, agent_id)?;
+    revoke_agent_in_transaction(&transaction, channel_id, agent_id)?;
     transaction.commit().map_err(|_| journal_error())
 }
 
@@ -2376,10 +2385,10 @@ pub fn clear_membership_revoked(
     Ok(())
 }
 
-/// Move one queued row to `held_drafts` as `stale_generation` and record the
-/// server-observed archive phase on its channel in the same transaction
-/// (F-040). A `channel_not_open` refusal proves the channel is archived; the
-/// rest of its queue is then held by the local barrier without another request.
+/// Move one queued row to `held_drafts` as `stale_generation`, record the
+/// server-observed archive phase on its channel, and atomically hold all
+/// remaining queued/uncertain rows on that channel in the same transaction
+/// (F-040, LC53-002).
 pub fn hold_draft_archived(
     connection: &mut Connection,
     entry: &QueueEntry,
@@ -2387,6 +2396,7 @@ pub fn hold_draft_archived(
     let transaction = connection.transaction().map_err(|_| journal_error())?;
     move_to_held(&transaction, entry, "stale_generation")?;
     mark_archived_in_transaction(&transaction, &entry.channel_id)?;
+    hold_waiting_channel_in_transaction(&transaction, &entry.channel_id, "stale_generation")?;
     transaction.commit().map_err(|_| journal_error())?;
     Ok(())
 }
@@ -2458,6 +2468,26 @@ pub fn hold_channel_in_transaction(
         move_to_held(transaction, entry, reason)?;
     }
     Ok(entries.len())
+}
+
+/// Move every waiting (consented or queued attachment-staged) row of one
+/// channel to `held_drafts` inside a caller-owned transaction (S4-R3,
+/// LC53-002). Non-consented rows without queued attachments stay in `outbox`
+/// so receipt reconciliation settles them as `accepted` or `not_committed`.
+pub fn hold_waiting_channel_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    channel_id: &str,
+    reason: &str,
+) -> Result<usize, ErrorBody> {
+    let entries = channel_queue_entries(transaction, channel_id)?;
+    let mut held = 0;
+    for entry in &entries {
+        if is_waiting_for_hold(entry) {
+            move_to_held(transaction, entry, reason)?;
+            held += 1;
+        }
+    }
+    Ok(held)
 }
 
 /// Hold every queued, uncertain or held reply whose parent or thread the server
@@ -6552,22 +6582,48 @@ mod tests {
     fn a_message_keeps_its_place_until_it_is_sent() {
         let mut journal = crate::journal::Journal::open_in_memory().unwrap();
         let (context, _) = remote_fixture(&mut journal);
+        // Add a second local agent on the same channel so revoking `context`
+        // holds `context`'s waiting work and dependent replies without holding
+        // `other_context`'s unrelated queued row `zero` (LC53-002).
+        let peer_id = Uuid::new_v4().to_string();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'peer-agent', '2026-01-01T00:00:00Z')",
+                params![&peer_id],
+            )
+            .unwrap();
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'peer-agent', 'remote_self', '2026-01-01T00:00:00Z')",
+                params![&context.channel_id, &peer_id],
+            )
+            .unwrap();
+        let peer_context = Context {
+            agent_id: peer_id,
+            agent: "peer-agent".into(),
+            ..context.clone()
+        };
         // Falling, so that no order by ID can pass.
         let mut next = 0xffff;
-        let mut send = |journal: &mut crate::journal::Journal, parent: Option<&str>| {
-            next -= 1;
-            let operation_id = format!("{next:08x}-0000-4000-8000-000000000000");
-            let mut fields = send_fields(&operation_id, true, "synthetic");
-            let Some(parent) = parent else {
-                return send_remote(journal.connection_mut(), &context, &fields);
+        let mut send_as =
+            |journal: &mut crate::journal::Journal, ctx: &Context, parent: Option<&str>| {
+                next -= 1;
+                let operation_id = format!("{next:08x}-0000-4000-8000-000000000000");
+                let mut fields = send_fields(&operation_id, true, "synthetic");
+                let Some(parent) = parent else {
+                    return send_remote(journal.connection_mut(), ctx, &fields);
+                };
+                fields.remove("to");
+                fields.insert("parent_id".into(), json!(parent));
+                fields.insert("kind".into(), json!("status"));
+                fields.insert("subject".into(), json!("working"));
+                fields.insert("requires_response".into(), json!(false));
+                reply_remote(journal.connection_mut(), ctx, &fields)
             };
-            fields.remove("to");
-            fields.insert("parent_id".into(), json!(parent));
-            fields.insert("kind".into(), json!("status"));
-            fields.insert("subject".into(), json!("working"));
-            fields.insert("requires_response".into(), json!(false));
-            reply_remote(journal.connection_mut(), &context, &fields)
-        };
         let queued = |journal: &crate::journal::Journal| -> Vec<String> {
             channel_queue_entries(journal.connection(), &context.channel_id)
                 .unwrap()
@@ -6579,10 +6635,12 @@ mod tests {
             let source = resubmit_source(journal.connection(), operation_id).unwrap();
             resubmit_commit(journal.connection_mut(), &source)
         };
-        let zero = send(&mut journal, None).unwrap().operation_id;
-        let question = send(&mut journal, None).unwrap();
-        let reply = send(&mut journal, Some(&question.message_id)).unwrap();
-        let last = send(&mut journal, Some(&reply.message_id)).unwrap();
+        let zero = send_as(&mut journal, &peer_context, None)
+            .unwrap()
+            .operation_id;
+        let question = send_as(&mut journal, &context, None).unwrap();
+        let reply = send_as(&mut journal, &peer_context, Some(&question.message_id)).unwrap();
+        let last = send_as(&mut journal, &peer_context, Some(&reply.message_id)).unwrap();
         let [one, two, three] = [&question, &reply, &last].map(|sent| sent.operation_id.clone());
 
         // One that still waits gets new time where it stands.
@@ -6617,8 +6675,10 @@ mod tests {
         assert_eq!(ids, [Some(&*one), Some(&*two), Some(&*three)]);
 
         // Meanwhile another one is sent, and nobody can answer what is held.
-        let other = send(&mut journal, None).unwrap().operation_id;
-        let refused = send(&mut journal, Some(&reply.message_id)).unwrap_err();
+        let other = send_as(&mut journal, &peer_context, None)
+            .unwrap()
+            .operation_id;
+        let refused = send_as(&mut journal, &peer_context, Some(&reply.message_id)).unwrap_err();
         assert_eq!(refused.code, "invalid_parent");
 
         // They go back in their order only, and to their places.
@@ -6640,7 +6700,9 @@ mod tests {
             queued(&journal),
             [&zero, &one, &two, &other].map(Clone::clone)
         );
-        let next = send(&mut journal, None).unwrap().operation_id;
+        let next = send_as(&mut journal, &peer_context, None)
+            .unwrap()
+            .operation_id;
         assert_eq!(queued(&journal), [zero, one, two, other, next]);
     }
 
@@ -8503,5 +8565,166 @@ mod tests {
             !joined.contains("sqlite_autoindex_outbox_1"),
             "channel_pending_operation_ids must not scan sqlite_autoindex_outbox_1, got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn cycle53_archive_and_revocation_barriers_hold_sibling_queued_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = crate::journal::Journal::open(dir.path().join("journal.sqlite")).unwrap();
+        let setup_channel = |conn: &Connection, tag: &str| {
+            let profile_id = Uuid::new_v4().to_string();
+            let channel_id = Uuid::new_v4().to_string();
+            let remote_id = Uuid::new_v4().to_string();
+            let agent_a = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO profiles (profile_id, name, origin, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, 'https://example.test', 'signed_in', 'connected', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&profile_id, tag],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channels (channel_id, profile_id, remote_channel_id, name, generation, desired_state, observed_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 'running', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![&channel_id, &profile_id, &remote_id, tag],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agents (agent_id, display_name, created_at)
+                 VALUES (?1, 'agent-a', '2026-01-01T00:00:00Z')",
+                params![&agent_a],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                 VALUES (?1, ?2, 'agent-a', 'remote_self', '2026-01-01T00:00:00Z')",
+                params![&channel_id, &agent_a],
+            )
+            .unwrap();
+            (profile_id, channel_id, remote_id, agent_a)
+        };
+        let insert_queued = |conn: &Connection, ch: &str, ag: &str, payload: &str| {
+            let op = Uuid::new_v4().to_string();
+            let msg = Uuid::new_v4().to_string();
+            let sql = format!(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at, allow_queue,
+                  queued_at, expires_at, payload, may_have_arrived)
+                 VALUES ({NEXT_PLACE}, ?1, ?2, ?3, ?4, 1, 'd', '[]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                         '2026-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?5, 0)"
+            );
+            conn.execute(&sql, params![ch, ag, &op, &msg, payload])
+                .unwrap();
+            (op, msg)
+        };
+
+        // 1. hold_draft_archived holds sibling queued rows on the same channel so
+        //    expire_queued cannot destroy them.
+        {
+            let (_p, ch, _r, ag) = setup_channel(journal.connection(), "c53-arch");
+            let (op1, _m1) = insert_queued(journal.connection(), &ch, &ag, r#"{"body":"m1"}"#);
+            let (op2, _m2) = insert_queued(journal.connection(), &ch, &ag, r#"{"body":"m2"}"#);
+            let entry2 = queue_entry(journal.connection(), &op2).unwrap().unwrap();
+            hold_draft_archived(journal.connection_mut(), &entry2).unwrap();
+            let _ = expire_queued(journal.connection());
+            for op in [&op1, &op2] {
+                let reason: String = journal
+                    .connection()
+                    .query_row(
+                        "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                        params![op],
+                        |r| r.get(0),
+                    )
+                    .expect("hold_draft_archived must hold all queued rows on channel");
+                assert_eq!(reason, "stale_generation");
+            }
+        }
+
+        // 2. record_membership_revoked (last agent) holds sibling queued rows atomically.
+        {
+            let (_p, ch, _r, ag) = setup_channel(journal.connection(), "c53-rev-last");
+            let (op1, _m1) = insert_queued(journal.connection(), &ch, &ag, r#"{"body":"m1"}"#);
+            record_membership_revoked(journal.connection_mut(), &ch, &ag).unwrap();
+            let _ = expire_queued(journal.connection());
+            let reason: String = journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    params![&op1],
+                    |r| r.get(0),
+                )
+                .expect("record_membership_revoked must hold sibling queued rows when last agent");
+            assert_eq!(reason, "membership_revoked");
+        }
+
+        // 3. hold_draft("membership_revoked") (last agent) holds unrelated threads' queued rows.
+        {
+            let (_p, ch, _r, ag) = setup_channel(journal.connection(), "c53-hd-last");
+            let (op1, _m1) = insert_queued(journal.connection(), &ch, &ag, r#"{"body":"m1"}"#);
+            let (op2, _m2) = insert_queued(journal.connection(), &ch, &ag, r#"{"body":"m2"}"#);
+            let entry2 = queue_entry(journal.connection(), &op2).unwrap().unwrap();
+            hold_draft(journal.connection_mut(), &entry2, "membership_revoked").unwrap();
+            let _ = expire_queued(journal.connection());
+            let reason: String = journal
+                .connection()
+                .query_row(
+                    "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                    params![&op1],
+                    |r| r.get(0),
+                )
+                .expect("hold_draft membership_revoked must hold other threads when last agent");
+            assert_eq!(reason, "membership_revoked");
+        }
+
+        // 4. record_membership_revoked (multi-agent) holds the revoked agent's
+        //    queued rows and replies answering them while keeping the surviving
+        //    agent's unrelated rows in outbox.
+        {
+            let (_p, ch, _r, ag_a) = setup_channel(journal.connection(), "c53-rev-multi");
+            let ag_b = Uuid::new_v4().to_string();
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO agents (agent_id, display_name, created_at)
+                     VALUES (?1, 'agent-b', '2026-01-01T00:00:00Z')",
+                    params![&ag_b],
+                )
+                .unwrap();
+            journal
+                .connection()
+                .execute(
+                    "INSERT INTO memberships (channel_id, agent_id, display_name, origin, joined_at)
+                     VALUES (?1, ?2, 'agent-b', 'remote_self', '2026-01-01T00:00:00Z')",
+                    params![&ch, &ag_b],
+                )
+                .unwrap();
+            let (op_a, msg_a) = insert_queued(journal.connection(), &ch, &ag_a, r#"{"body":"a"}"#);
+            let reply_payload = serde_json::json!({"body": "reply", "reply_to": msg_a}).to_string();
+            let (op_reply, _) = insert_queued(journal.connection(), &ch, &ag_b, &reply_payload);
+            let (op_b_keep, _) =
+                insert_queued(journal.connection(), &ch, &ag_b, r#"{"body":"keep"}"#);
+            record_membership_revoked(journal.connection_mut(), &ch, &ag_a).unwrap();
+            for op in [&op_a, &op_reply] {
+                let reason: String = journal
+                    .connection()
+                    .query_row(
+                        "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                        params![op],
+                        |r| r.get(0),
+                    )
+                    .expect("revoked agent row and reply to it must be held");
+                assert_eq!(reason, "membership_revoked");
+            }
+            let still_queued: i64 = journal
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE operation_id = ?1 AND state = 'queued'",
+                    params![&op_b_keep],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(still_queued, 1);
+        }
     }
 }

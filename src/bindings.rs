@@ -1053,7 +1053,24 @@ pub fn set_observed_lifecycle(
     if updated != 1 {
         return Err(unknown_channel());
     }
-    if generation > 0 {
+    let final_observed: String = transaction
+        .query_row(
+            "SELECT observed_state FROM channels WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| journal_error())?;
+    if final_observed == "archived" {
+        // An observed archive bars every waiting (consented or queued
+        // attachment-staged) row on the channel regardless of whether the
+        // refusal carried a generation (LC53-002), while leaving non-consented
+        // receipt-only rows in `outbox` for settlement.
+        crate::messages::hold_waiting_channel_in_transaction(
+            &transaction,
+            channel_id,
+            "stale_generation",
+        )?;
+    } else if final_observed != "purged" && final_observed != "detached" && generation > 0 {
         crate::messages::hold_older_generation_in_transaction(
             &transaction,
             channel_id,
@@ -3376,5 +3393,41 @@ mod tests {
         let parsed: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["body"], "keep");
         assert_eq!(parsed["staged_files"], serde_json::json!(["f1"]));
+
+        // LC53-002 / LC53B-001: observed_state == "archived" with generation == 0
+        // (from channel_not_open refusals) must also atomically hold queued rows.
+        journal
+            .connection()
+            .execute(
+                "UPDATE channels SET desired_state = 'running', observed_state = 'running'
+                 WHERE channel_id = ?1",
+                params![channel_id],
+            )
+            .unwrap();
+        let op2 = "00000000-0000-4000-8000-0000000000f2";
+        let msg2 = "00000000-0000-4000-8000-0000000000m2";
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO outbox
+                 (rowid, channel_id, sender_agent_id, operation_id, message_id, generation,
+                  digest, staged_files, state, created_at, updated_at, allow_queue,
+                  queued_at, expires_at, payload, may_have_arrived)
+                 VALUES (2, ?1, ?2, ?3, ?4, 2, 'd2', '[]', 'queued',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
+                         '2026-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '{\"body\":\"gen0\"}', 0)",
+                params![channel_id, agent_id, op2, msg2],
+            )
+            .unwrap();
+        set_observed_lifecycle(journal.connection_mut(), channel_id, "archived", 0).unwrap();
+        let reason2: String = journal
+            .connection()
+            .query_row(
+                "SELECT reason FROM held_drafts WHERE operation_id = ?1",
+                params![op2],
+                |r| r.get(0),
+            )
+            .expect("archived with generation == 0 must atomically hold channel outbox rows");
+        assert_eq!(reason2, "stale_generation");
     }
 }

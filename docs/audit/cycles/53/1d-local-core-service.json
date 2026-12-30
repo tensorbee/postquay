@@ -1,0 +1,143 @@
+{
+  "summary": "Completed read-only Round 53 Pass 1d audit of src/service.rs lines 14003..25346 (history_policy_command through #[cfg(test)] mod tests) and traced outbound execution paths through src/sync.rs, src/messages.rs, src/bindings.rs, src/sync_quarantine.rs, src/workers.rs, src/retention.rs, src/wake.rs, src/snapshot.rs, src/legacy/adapter.rs, src/client/http.rs, and server routes. Verified all Cycle 52 fixed-pending-review items in scope (SC52-001/LC52-001/LC52C-001/LC52D-001, SC52-002, SC52-003, LC52B-001). Found 3 confirmed defects: (1) LC53D-001 (P2): prepare_queue_entries fails to hold barred allow_queue=false queued attachment rows, stranding them in outbox indefinitely and blocking subsequent thread entries in a perpetual reconcile loop (incomplete LC52B-001 fix); (2) LC53D-002 (P2): parse_events_page omits sequence/head/generation bounds checks (parallel to SC52-003) and parse_snapshot_page omits generation < 1 validation, enabling a malformed events page with head_seq < 0 or next_after_seq > head_seq to trigger destructive false SERVER_REGRESSION quarantine and delete all local events; (3) LC53D-003 (P3): rearm_stale_tombstone uses the overly broad sync::purge_target predicate, triggering unsolicited FetchTombstone network requests on stopped freshly reattached channels when a pre-detach tombstone probe completes or times out.",
+  "findings": [
+    {
+      "id": "LC53D-001",
+      "title": "prepare_queue_entries leaves barred allow_queue=false queued attachment rows stranded in outbox and blocks thread reconciliation (incomplete LC52B-001 fix)",
+      "category": "messaging-integrity",
+      "location": "src/service.rs:23764-23824 (prepare_queue_entries)",
+      "evidence": "Remote attachment sends default to allow_queue = false (0) with expires_at = NULL, state = 'queued', staged_files != '[]', and non-empty upload_progress rows (src/messages.rs:437, 536, 762-776; src/service.rs:10126 notes attaching files is consent for background transfer). Every other S4-R3 hold site checks entry.allow_queue || (entry.state == \"queued\" && entry.staged_files != \"[]\") (messages::hold_profile_drafts_with_reason at src/messages.rs:2631-2633, drain_pending_revoked_holds at src/service.rs:7857-7858 and 7893-7894, hold_after_revocation at src/service.rs:24646-24648) or holds unconditionally on barrier_for (PendingUpload::poll at src/service.rs:5249-5256). However, prepare_queue_entries at src/service.rs:23805-23823 only checks `if entry.allow_queue` when messages::barrier_for(...) returns Ok(Some(reason)), then falls through to `if has_pending_upload { waiting.insert(entry.thread_id); continue; }`. Meanwhile, resume_uploads skips non-running or non-sendable channels (src/service.rs:6327-6339), and expire_queued_excluding never expires rows with expires_at IS NULL.",
+      "reproduction": "1. On a running remote channel (generation 1), stage a remote send/reply with an attachment and default allow_queue=false so outbox holds state='queued', allow_queue=0, expires_at=NULL, staged_files!='[]' and upload_progress has rows, while the upload is not active in pending_uploads (e.g. after daemon restart, channel stop, or UploadEnd::Waiting). 2. Record an S4-R3 barrier on the channel without raising generation or holding all rows—for example, another operation receives channel_not_open and calls messages::hold_draft_archived (src/messages.rs:2383-2420), setting channels.desired_state='stopped' and observed_state='archived' while leaving the attachment row in outbox. 3. Optionally have a younger outbox entry in the same thread (e.g. an uncertain row needing receipt reconciliation or an allow_queue=true row). 4. Observe background_queue_reconcile -> prepare_queue_entries: barrier_for returns Ok(Some(\"stale_generation\")), `if entry.allow_queue` is false, `if has_pending_upload` inserts entry.thread_id into waiting and continues. The attachment row is never moved to held_drafts, resume_uploads skips it because channel_running is false, and any younger entry in the same thread hits `waiting.contains(&entry.thread_id)` setting `again = true` and causing background_queue_reconcile to reschedule reconcile_soon every QUEUE_BACKOFF indefinitely.",
+      "root_cause": "The LC52B-001 fix in prepare_queue_entries guarded holding barred rows with `if entry.allow_queue` alone instead of the codebase's standard S4-R3 predicate `entry.allow_queue || (entry.state == \"queued\" && entry.staged_files != \"[]\")`.",
+      "impact": "Violates S4-R3 pause-barrier durability: barred remote attachment drafts sent without --allow-queue stay permanently stranded in outbox (never surfaced in held_drafts, never expired, never resumed), pin spool quota, permanently block receipt reconciliation or holding of any younger outbox rows in the same thread, and trigger an indefinite background_queue_reconcile retry loop every QUEUE_BACKOFF when a younger thread row is present.",
+      "recommendation": "In prepare_queue_entries (src/service.rs:23805-23816), update the Ok(Some(reason)) branch to hold both consented rows and queued attachment rows: `let waits_for_files = entry.state == \"queued\" && entry.staged_files != \"[]\"; if entry.allow_queue || waits_for_files { if messages::hold_draft(journal.connection_mut(), &entry, reason).is_err() { again = true; waiting.insert(entry.thread_id); } continue; }`. Keep non-consented uncertain rows (which may already have been published) on the receipt-only reconciliation path.",
+      "tradeoffs": "None; aligns prepare_queue_entries with PendingUpload::poll, hold_profile_drafts_with_reason, drain_pending_revoked_holds, and hold_after_revocation while keeping uncertain non-consented rows on receipt-only reconciliation.",
+      "verification": "Add a unit test in src/service.rs that stages an allow_queue=false queued attachment row (with upload_progress) and a second younger row in the same thread on an archived channel (same generation, observed_state='archived'), runs prepare_queue_entries, and asserts the attachment row moves to held_drafts with reason='stale_generation', its spool/upload_progress rows survive, the younger row is not blocked in waiting, and `again` is false.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC53D-002",
+      "title": "parse_events_page omits sequence/head/generation bounds checks (parallel to SC52-003), allowing malformed events pages to trigger destructive false regression quarantine",
+      "category": "sync-integrity",
+      "location": "src/sync.rs:1165-1185 (parse_events_page), src/sync.rs:1187-1220 (parse_snapshot_page), src/service.rs:23002-23090 (apply_events_page)",
+      "evidence": "While SC52-003 added bounds validation to parse_snapshot_page (src/sync.rs:1203-1208: snapshot_head < 0 || visible_from_seq < 0 || next_after_seq < 0 || (has_more && next_after_seq > snapshot_head)), parse_events_page (src/sync.rs:1165-1185) parses next_after_seq, head_seq, generation, and visible_from_seq with integer(...) and performs zero bounds checks. Both parse_events_page and parse_snapshot_page also omit checking generation < 1. In apply_events_page (src/service.rs:23002-23090), a parsed page with head_seq < 0 and generation >= 1 records the negative head in sync_runtime.record_head, enters ingest_events_notifying (src/sync.rs:2025-2040), triggers regression() (src/sync.rs:1960: server_head < local_cursor), and executes apply_regression -> sync_quarantine::quarantine_regression (src/sync_quarantine.rs:47-109), which commits a transaction quarantining every queued/uncertain/held draft and executing DELETE FROM events WHERE channel_id = ?1 AND sequence > -1. Likewise, a page with contiguous events advancing next_after_seq > head_seq (e.g., cursor at 0, events=[seq=1], next_after_seq=1, head_seq=0) passes regression() and contiguity checks (src/sync.rs:2069-2092) and commits last_seq = 1 > head_seq = 0, causing the next healthy page (head_seq = 0) to trigger a false SERVER_REGRESSION quarantine. A page with next_after_seq < 0 and head_seq >= local_cursor hits the Duplicate branch (src/sync.rs:2053-2065) and silently resets cursor state to idle (clearing last_error and drain_pending). A page with generation < 1 pollutes sync_runtime.record_head/coordination cache and then fails mid-transaction in SQLite CHECK (generation >= 1) with local_record_failed instead of failing closed as invalid_response.",
+      "reproduction": "1. On a running synced remote channel with local_cursor >= 0, local events, and pending/held drafts, feed apply_events_page a 200 JSON body {\"events\":[],\"next_after_seq\":0,\"head_seq\":-1,\"generation\":1,\"visible_from_seq\":1,\"has_more\":false}. parse_events_page succeeds, regression() returns SERVER_REGRESSION, and quarantine_regression commits: all local events are deleted and every pending/held draft is permanently moved to sync_quarantine. 2. Alternatively, with local_cursor = 0, feed a 200 JSON body with events=[seq=1], next_after_seq=1, head_seq=0, generation=1, visible_from_seq=1, has_more=false. ingest_events_notifying commits last_seq=1; the next healthy response with head_seq=0 triggers SERVER_REGRESSION quarantine. 3. Feed generation=0 to apply_events_page or apply_snapshot_page; it mutates runtime head/coordination state and aborts with local_record_failed on the SQLite CHECK constraint rather than invalid_response.",
+      "root_cause": "SC52-003 validated numeric invariants only in parse_snapshot_page (and omitted generation < 1 there), leaving the sibling parse_events_page parser without equivalent non-negative and consistency checks before downstream regression and cursor-advance logic.",
+      "impact": "A single malformed or corrupted 200 events response from a buggy server or intermediary destroys all local event rows for the channel, permanently quarantines all queued/uncertain/held drafts (requiring manual operator export/discard), resets retention/retirement cursors, or advances last_seq past head_seq so the next healthy page causes the same destructive quarantine.",
+      "recommendation": "In parse_events_page (src/sync.rs:1165-1185), validate `head_seq < 0 || visible_from_seq < 0 || next_after_seq < 0 || generation < 1 || next_after_seq > head_seq` and return Err(invalid_remote_response()). In parse_snapshot_page (src/sync.rs:1187-1220), also reject `generation < 1` with Err(invalid_remote_response()).",
+      "tradeoffs": "None; every compliant server response has generation >= 1, non-negative sequence fields, and next_after_seq <= head_seq.",
+      "verification": "Add unit tests in src/sync.rs and src/service.rs covering parse_events_page/apply_events_page with head_seq = -1, next_after_seq = -1, visible_from_seq = -1, next_after_seq > head_seq, and generation = 0 (and parse_snapshot_page/apply_snapshot_page with generation = 0), asserting invalid_response is returned with zero journal/quarantine/event mutations and unchanged cursor/runtime head.",
+      "severity": "P2",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    },
+    {
+      "id": "LC53D-003",
+      "title": "rearm_stale_tombstone uses overly broad sync::purge_target, issuing unsolicited tombstone network probes on stopped freshly reattached channels",
+      "category": "reliability-recovery",
+      "location": "src/service.rs:1541-1560 (rearm_stale_tombstone), src/service.rs:1583-1596 (give_up), src/service.rs:21047-21050 (resolve_deferred Tombstone)",
+      "evidence": "channel_reattach is documented as leaving the channel stopped and never contacting the server (src/service.rs:2451-2452, 9480-9514; src/bindings.rs:1174) and calls sync_runtime.reset_channel(channel_id) to clear purge_due and bump the channel epoch. Normal purge-check scheduling in collect_purge_checks (src/service.rs:23884-23915) only schedules tombstone probes for running channels (sync::running_targets) or channels with pending outbox/held rows (messages::channels_with_pending). In contrast, rearm_stale_tombstone (src/service.rs:1541-1560) checks sync::purge_target(journal.connection(), channel_id) (src/sync.rs:3233-3242), whose predicate is simply `c.detached_at IS NULL AND c.observed_state <> 'purged'`, matching any stopped remote channel on a signed-in profile even when desired_state = 'stopped', drain_pending = 0, and there are zero pending outbox/held rows.",
+      "reproduction": "1. On a running remote channel C, let background_purge_checks submit DeferredKind::Tombstone at epoch e. 2. Before that probe completes or times out, run channel_detach (epoch e+1, detached_at set, cache/pending cleared) followed by channel_reattach (epoch e+2, detached_at cleared, desired_state='stopped', observed_state='stopped', zero pending rows). 3. When the in-flight epoch-e Tombstone probe completes in resolve_deferred (src/service.rs:21047-21050) or times out in give_up (src/service.rs:1583-1596), epoch != sync_runtime.epoch(C) calls rearm_stale_tombstone. 4. sync::purge_target returns Ok(Some(_)) for stopped reattached channel C, inserting C into sync_runtime.purge_due. On the next tick, background_purge_checks issues an unsolicited FetchTombstone HTTP request to the server for C.",
+      "root_cause": "SC52-001 reused sync::purge_target inside rearm_stale_tombstone without restricting re-arming to channels that actually owe a purge probe (running/draining channels, channels with pending outbox/held rows, or channels awaiting revocation/purge confirmation).",
+      "impact": "Violates the channel_reattach contract ('leaves the channel stopped and never contacts the server') by issuing an unsolicited remote FetchTombstone request (and 30-second retry loop if offline) for a stopped, freshly reattached channel with no pending work whenever a pre-detach probe finishes or times out after reattach.",
+      "recommendation": "Restrict rearm_stale_tombstone to re-arm purge_due only when sync::purge_target returns Some AND at least one of the following holds: sync::follow_up_target returns Some, messages::channel_pending_operation_ids is non-empty, or the channel's observed_state/last_error is 'membership_revoked'. Otherwise leave the stopped channel unarmed until channel_start calls require_purge_check.",
+      "tradeoffs": "Minimal extra journal read on the rare stale-epoch Tombstone completion path; preserves SC52-001 re-arming for running/draining channels, channels with pending outbox/held drafts, and membership_revoked channels while honoring channel_reattach's offline/stopped contract.",
+      "verification": "Add a service unit test that places a Tombstone probe in flight at epoch e, runs channel_detach (--remove-cache) then channel_reattach, resolves/times out the epoch-e probe, and asserts sync_runtime.purge_due does NOT contain the reattached channel and background_purge_checks submits no FetchTombstone job.",
+      "severity": "P3",
+      "confidence": "high",
+      "status": "confirmed",
+      "effort": "small",
+      "regression_risk": "low"
+    }
+  ],
+  "strengths": [
+    "S4-R3 revocation, logout, and transient SQLite-failure resilience across apply_worker_status_guarded, DeferredKind::Logout, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, and hold_after_revocation is remarkably thorough, preserving revocation_epoch and ranking revocations above ordinary token expiry or locked-store transitions.",
+    "SC52-002 composite cursor progress validation in apply_retirements_page (src/service.rs:22802-22813) accurately handles (revision, message_id.is_none(), message_id) ordering and prevents infinite pagination loops on malformed retirement feeds.",
+    "SC52-001 stale-epoch re-arming for Sync and Retirements (rearm_stale_sync and rearm_stale_retirements in src/service.rs:1529-1575) consistently uses sync::follow_up_target across resolve_deferred and give_up, keeping manually stopped, detached, purged, and revoked channels unarmed while preventing starvation of active draining channels.",
+    "Local retention scheduler (run_local_policy_due_at) and legacy share integration properly protect unpublished legacy messages because legacy::adapter::messages_on_share (src/legacy/adapter.rs:1666-1686) only includes state='published' legacy_publish rows, so local_preview_inner treats pending/held publications as local_only_history.",
+    "DeferredKind::LifecycleAction atomically advances channel generation and holds older-generation outbox rows via bindings::set_observed_lifecycle (src/bindings.rs:1013-1053), while WakeSupervisor::stop_closed (src/wake.rs:1013-1056) and CoordinationCache::block generation checks (src/snapshot.rs:256-259) close out running launchers and stale coordination reads."
+  ],
+  "coverage": [
+    {
+      "module": "src/service.rs:14003-25346",
+      "depth": "full",
+      "note": "Read every line of the assigned range (history_policy_command through #[cfg(test)] mod tests), including local retention scheduling, history retrieval/cancel/job_status, apply_worker_status/guarded, apply_reconcile, all resolve_deferred arms, profile_access/worker_profile/remote_profile, apply_regression, apply_retirements_page, apply_tombstone, apply_events_page, apply_snapshot_page, prepare_queue_entries, collect_purge_checks, stop_departed_channel, note_membership_revoked, background_purge_checks, background_retirement_checks, background_queue_reconcile, hold_after_revocation, and hold_publish_after_revocation. Verified prior Cycle 52 fixes: SC52-002 verified at src/service.rs:22802-22813; SC52-001/LC52-001/LC52C-001/LC52D-001 verified at src/service.rs:1529-1609, 9268-9275, 21047-21050, 21121-21124, 21188-21202 (with rearm_stale_tombstone over-broadness reported as LC53D-003); SC52-003 verified at src/service.rs:23150-23156 (with parallel events-page gap reported as LC53D-002); LC52B-001 partially verified at src/service.rs:20634-20675 and 23805-23816 (incomplete allow_queue-only guard reported as LC53D-001)."
+    },
+    {
+      "module": "src/service.rs:800-3200,4001-11200,13201-14002",
+      "depth": "partial",
+      "note": "Traced daemon_loop, rearm_stale_*, give_up, PendingUpload, resume_uploads, queue_pending_auth_loss, drain_pending_logout, drain_pending_stream_auth, drain_pending_revoked_holds, channel_start/stop/detach/reattach, send/reply attachment staging, and history_apply_command to verify invariants and callers of the assigned range."
+    },
+    {
+      "module": "src/sync.rs:1-4200",
+      "depth": "full",
+      "note": "Audited SyncRuntime, parse_events_page (LC53D-002), parse_snapshot_page (SC52-003 verified at 1187-1220; generation < 1 gap noted in LC53D-002), parse_retirement_feed, apply_retirements, snapshot_non_advancing, regression/snapshot_regression, ingest_events_notifying, ingest_snapshot, rehydrate_thread, running_targets, follow_up_target, purge_target (LC53D-003), and plan."
+    },
+    {
+      "module": "src/messages.rs:450-1200,1901-3800",
+      "depth": "partial",
+      "note": "Verified send_remote_with_attachments, reply_remote_with_attachments, stage_remote (allow_queue=0 / expires_at=NULL for attachment sends), barrier_for, hold_draft_archived, hold_channel_drafts, hold_retired_in_transaction, hold_older_generation_in_transaction, move_to_held, and hold_profile_drafts_with_reason (evidence for LC53D-001)."
+    },
+    {
+      "module": "src/bindings.rs:801-2400",
+      "depth": "partial",
+      "note": "Verified set_observed_lifecycle atomic transaction (LC52B-001 at src/bindings.rs:1013-1053), detach, reattach, apply_purged, channel_detached, channel_purged, and adopt_remote_channel."
+    },
+    {
+      "module": "src/sync_quarantine.rs:1-400",
+      "depth": "full",
+      "note": "Verified quarantine_regression and quarantine_rows transaction behavior, confirming that head_seq < 0 with generation >= 1 commits full event deletion and draft quarantine (LC53D-002)."
+    },
+    {
+      "module": "src/wake.rs:1-1600",
+      "depth": "partial",
+      "note": "Verified WakeSupervisor::stop_closed, cancel_channel, cancel_profile, cancel_binding, and request_wake against DeferredKind::LifecycleAction and channel stop/detach/logout paths."
+    },
+    {
+      "module": "src/snapshot.rs:1-800",
+      "depth": "partial",
+      "note": "Verified CoordinationCache::block staleness on generation change, invalidate, and note_transition."
+    },
+    {
+      "module": "src/retention.rs:1-1600",
+      "depth": "partial",
+      "note": "Verified local_preview_inner, local_policy_set/status/due/record_run/pause, and apply_local_rows."
+    },
+    {
+      "module": "src/legacy/adapter.rs:1-3000",
+      "depth": "partial",
+      "note": "Verified messages_on_share (lines 1666-1686) excludes unpublished legacy_publish rows, protecting pending publications during scheduled local retention trims."
+    },
+    {
+      "module": "src/workers.rs:401-3600",
+      "depth": "partial",
+      "note": "Verified WorkerRequest/WorkerOutcome/WorkerFailure contracts, fetch_events, fetch_snapshot, fetch_tombstone, fetch_retirements, and is_passing/needs_a_sign_in."
+    },
+    {
+      "module": "src/client/http.rs:1-400",
+      "depth": "partial",
+      "note": "Verified refusal() proxy body handling (lines 148-159) converts non-JSON 408/429/500/502-504 bodies to Value::Null so apply_events_page/apply_snapshot_page parse \"null\" and fall back cleanly to remote_unavailable."
+    },
+    {
+      "module": "src/server/routes/channels.rs, src/server/sync.rs, src/server/lifecycle.rs, src/server/purge.rs, src/schema.sql, src/schema_012.sql",
+      "depth": "skimmed",
+      "note": "Cross-checked server wire formats (events, snapshot, retirements, tombstone, archive/restore/purge generation bump) and SQLite CHECK constraints (generation >= 1, last_seq >= 0)."
+    }
+  ],
+  "checks_run": [
+    "Static end-to-end read-only code review of src/service.rs:14003-25346 and outbound call targets in /tmp/pq-audit/neon (commit c45349a)",
+    "Direct verification of Cycle 52 fixed-pending-review findings in review-context/findings.md (LC52B-001, SC52-001, LC52-001, LC52C-001, LC52D-001, SC52-002, SC52-003) against snapshot source",
+    "Adversarial trace of S4-R3 outbox/upload hold paths, sync response parsing and regression quarantine paths, stale-epoch tombstone/sync/retirement re-arming, lifecycle/wake/coordination cache interactions, and local retention vs legacy publication invariants"
+  ],
+  "limitations": [
+    "Strictly read-only static audit per brief rules: no cargo test, cargo check, fuzzing, or runtime execution was performed.",
+    "Lines 1-800, 3201-4000, 11201-13200, and the #[cfg(test)] mod tests section (lines 25347+) of src/service.rs were not read in full as they lie outside the assigned Pass 1d range."
+  ],
+  "release_blockers": []
+}
