@@ -503,3 +503,95 @@ Add `postquay connect`, `here`, `run` and `web`, and a server that starts withou
 Serve setup, people, computers, settings, channels and live messages from the `postquay` program, with the built files committed.
 
 **Acceptance**  Set up a server in a real browser with a passkey. A new message appears without a reload. Message text containing HTML is shown literally under a strict content security policy. An administrator cannot read a private channel they do not belong to. The committed build matches its source in CI.
+
+## S13, Local task memory and recovery
+
+### F-070, Durable local task journal
+
+Resolve project and session from the binding and persist task events, brief state and idempotency receipt together in the existing journal. Follow [the design](18-task-memory-and-reviews.md#local-task-memory).
+
+**Acceptance**  Upgrade a disposable previous-schema home with existing data intact. Kill the daemon after acknowledgement and recover the task. Interrupt an in-flight write and check for atomic rollback. Replay the same operation and compare receipts, then refuse a changed payload and unrelated binding.
+
+### F-071, Resume and parallel worktree progress
+
+Add explicit task selection, attributed worktree progress and resume that checks saved references against Git. Keep stale brief proposals available for resolution. Follow [the design](18-task-memory-and-reviews.md#local-task-memory).
+
+**Acceptance**  Use two bound worktrees and agents to append to one task. Verify attribution, moved HEAD, a dirty checkout, missing references and stale brief edits. Exercise new task and resume with a keyboard, a compact terminal and no profile. State which check needs to run again.
+
+### F-072, Incremental capture and Claude Code–Codex recovery
+
+Add opt-in task capture for verified Claude Code and Codex lifecycle boundaries. Make manual save and resume discoverable with automation disabled. Follow [the design](18-task-memory-and-reviews.md#capture-and-local-controls).
+
+**Acceptance**  Record a decision and progress, kill the agent and daemon before exit hooks, and resume in the other harness. Record versions and captured versus unverified progress. Repeat with manual save and resume, pause, and a bounded capture that excludes transcripts and file contents.
+
+### F-073, Local controls, private preferences and recovery runbook
+
+Add local-user preferences and task controls, including previewed deletion, capture settings and recovery guidance in both HTML guides. Follow [the design](18-task-memory-and-reviews.md#capture-and-local-controls).
+
+**Acceptance**  Inspect, edit, pin and delete a preference. Preview, cancel and confirm task deletion. Check redaction, restore a disposable local backup and show stale, missing and removed records. Walk from a fresh local setup through recovery using the HTML instructions.
+
+## S14, Opt-in cross-machine task memory
+
+### F-074, Authorised task publication and remote event storage
+
+Add a human-approved share preview and remote task event storage with server-derived author, order, receipt and advertised capability. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Share selected records into an authorised channel. Compare task ID and attributed versions on two devices. Deny an unrelated binding, non-member and viewer below the history boundary, including through summaries. Keep private drafts and preferences out of the queue. Exercise mixed-version messaging.
+
+### F-075, Offline replay, sync state and concurrent edits
+
+Make the write and queue intent atomic and expose clear sync, conflict and hold states on both devices. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Drop the response after server commit and verify replay settles the original operation after restart. Resume with the origin offline. Append concurrently and preserve both updates. Conflict on brief edits and resolve explicitly. Exercise archive, generation change, revocation and stale restore with queued updates.
+
+### F-076, Retention, deletion and backup for shared memory
+
+Apply revision-bound cleanup previews and existing deletion evidence to shared memory and update the HTML guides. Follow [the design](18-task-memory-and-reviews.md#shared-memory).
+
+**Acceptance**  Exercise active-task protection, stale previews, device-only eviction, retirement and purge. Restore a stale backup and prove retired content stays unavailable after replay. Show unconfirmed offline devices and follow the documented restore path.
+
+## S15, Seven-harness rollout
+
+### F-077, Grok Build, Antigravity, OpenCode, Pi and Oh My Pi adapters
+
+Extend project-scoped discovery and the common resume and append contract to the five additional harnesses. Keep Pi distinct from Oh My Pi. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  For each installed version prove discovery, authorised save and resume and cross-project refusal. Test startup and capture independently and record manual fallback. Reuse verified OpenCode and Oh My Pi roots. Record per-host and OS gaps.
+
+### F-078, Optional local MCP bridge
+
+Route typed MCP requests from configured local hosts through the same scoped daemon operations. Provide opt-in setup, a connection check and a CLI fallback. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  Compare read and append via CLI and MCP. Deny an unknown or unbound session and a child without its expected session. Disable the bridge and exercise the normal CLI path.
+
+### F-079, Seven-host pilot and operator guide
+
+Run the seven-harness pilot and add a versioned compatibility matrix and tested setup and troubleshooting to both HTML guides. Follow [the design](18-task-memory-and-reviews.md#host-integration).
+
+**Acceptance**  Record each harness result, one-machine parallel work, abrupt local recovery and cross-device recovery with an offline origin. Verify manual fallback and the sync states. Separate synthetic and controlled host evidence and list every untested host and OS.
+
+## S16, Revision-linked review requests
+
+### F-080, Request a review of a fixed Git revision
+
+Request one review for a previewed repository, full base and head, scope and authorised reviewer, with optional task and check references. Follow [the design](18-task-memory-and-reviews.md#review-target-and-passes).
+
+**Acceptance**  Exercise local and shared review requests and replay one operation without duplicating its inbox thread. Move the branch and prove the target is fixed. Block a verdict when a commit is unavailable. Change a local working-tree diff and verify the old target is stale.
+
+### F-081, Findings, verdicts and re-review
+
+Create immutable targets on numbered passes, preserve attributed findings and require a new verdict on the active revision. Follow [the design](18-task-memory-and-reviews.md#review-target-and-passes).
+
+**Acceptance**  Record changes requested at A, propose a fix at B and open the next pass. Verify or reopen a carried finding. Preserve a late verdict on A. Reject a stale concurrent re-review and refuse clean when required evidence or findings remain unresolved.
+
+### F-082, Review queue and evidence export
+
+Show shared review status on the web and local or shared status in the TUI and CLI. Export one chosen pass explicitly as Markdown and update the HTML instructions. Follow [the design](18-task-memory-and-reviews.md#review-queue-and-operator-guidance).
+
+**Acceptance**  Verify each status, reason and exact target in keyboard-only use, compact terminal and narrow browser. Refresh and replay without duplicating rows. Compare export, thread and queue targets, and redact unavailable linked evidence.
+
+### F-083, Local and cross-machine review pilot
+
+Run the revision-linked exit scenario locally and across devices. Include OpenCode, Pi and Oh My Pi as reviewer targets and validate both HTML guides. Follow [the design](18-task-memory-and-reviews.md#review-queue-and-operator-guidance).
+
+**Acceptance**  Record harness versions, revisions, checks and verdicts. Exercise unavailable commit, changed local diff, lost acknowledgement and revoked reviewer access. Compare queue, thread, export and audit history and list unverified hosts and OSes.
