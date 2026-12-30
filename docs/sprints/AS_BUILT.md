@@ -73,3 +73,4 @@ Completion evidence lives in one tracked fragment per F-ID. Keep existing record
 - S12 · [F-069 Server web app](as-built/S12/F-069.md) · 2026-12-27
 - S13 · [F-070 Durable local task journal](as-built/S13/F-070.md) · 2026-12-30
 - S13 · [F-071 Resume and parallel worktree progress](as-built/S13/F-071.md) · 2026-12-30
+- S13 · [F-072 Incremental capture and Claude Code–Codex recovery](as-built/S13/F-072.md) · 2026-12-30

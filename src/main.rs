@@ -54,6 +54,7 @@ mod spool;
 mod supervisor;
 mod sync;
 mod sync_quarantine;
+mod task_capture;
 mod task_checkout;
 mod task_memory;
 mod task_tui;

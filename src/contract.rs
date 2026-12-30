@@ -167,6 +167,7 @@ pub fn features(context: &Context, grant: &Grant) -> Value {
             && grant.allows("release"),
         "coordination": remote && grant.allows("coordination"),
         "handovers": remote && grant.allows("transition"),
+        "task_capture": grant.allows("memory_read") && grant.allows("memory_write"),
         // F-051: the real per-binding wake state is filled in by the service;
         // the static default is the local-notification mode.
         "wake": {"enabled": false, "verified": false, "host": Value::Null, "mode": "local"},

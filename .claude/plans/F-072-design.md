@@ -6,7 +6,7 @@ Add opt-in task capture for verified Claude Code and Codex lifecycle boundaries.
 
 ## Design
 
-Follow [Capture and local controls](../../docs/hld/18-task-memory-and-reviews.md#capture-and-local-controls). Inspect runtime skills, host adapters and agent command contract on the integration base before implementation.
+Follow [Capture and local controls](../../docs/hld/18-task-memory-and-reviews.md#capture-and-local-controls). Keep manual create, save and resume in the common CLI. An operator opts in by selecting a task at session launch and adding a project-local Stop hook. A session can stage one bounded, volatile progress summary for that selected task. At a normal Stop, the hook uses the inherited session and sends a content-free signal. The daemon saves the staged summary through the ordinary progress event and durable receipt path. The hook discards the host's event fields after identifying Stop. It cannot read a transcript or retain a model reply automatically. Provide capture status, an operator pause that clears the staged summary, and a manual fallback. [Claude Code Stop](https://code.claude.com/docs/en/hooks#stop) · [Codex Stop](https://learn.chatgpt.com/docs/hooks#stop).
 
 ## Tests
 

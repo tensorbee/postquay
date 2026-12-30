@@ -2879,10 +2879,22 @@ pub fn folder_binding(path: &str) -> Result<Value, ServiceError> {
     request_with("folder_binding", json!({"path": path}), false)
 }
 
-pub fn session_launch(binding_id: &str, ttl_seconds: u64) -> Result<Value, ServiceError> {
+pub fn session_launch(
+    binding_id: &str,
+    ttl_seconds: u64,
+    capture_task: Option<&str>,
+) -> Result<Value, ServiceError> {
+    let mut fields = json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds});
+    if let Some(task) = capture_task {
+        fields["capture_task"] = json!(task);
+    }
+    request_with("session_launch", fields, false)
+}
+
+pub fn session_pause_capture(session_id: &str) -> Result<Value, ServiceError> {
     request_with(
-        "session_launch",
-        json!({"binding_id": binding_id, "ttl_seconds": ttl_seconds}),
+        "session_pause_capture",
+        json!({"session_id": session_id}),
         false,
     )
 }
@@ -8142,6 +8154,9 @@ fn dispatch_async(
             | "memory_resume"
             | "memory_list"
             | "memory_edit_brief"
+            | "memory_stage"
+            | "memory_stop"
+            | "memory_capture_status"
             | "context"
             | "send"
             | "reply"
@@ -8521,6 +8536,7 @@ fn dispatch_async(
                         "command",
                         "binding_id",
                         "ttl_seconds",
+                        "capture_task",
                     ],
                 )?;
                 let binding_id = &*standard_id(field(value, "binding_id")?);
@@ -8553,7 +8569,20 @@ fn dispatch_async(
                         )
                     }
                 };
+                let capture_task = value
+                    .get("capture_task")
+                    .map(|task| {
+                        crate::task_memory::require_task(
+                            journal.connection(),
+                            &context.channel_id,
+                            task.as_str().ok_or_else(invalid_payload)?,
+                        )
+                    })
+                    .transpose()?;
                 let (grant, capability) = sessions.create(&context, &identity, ttl_seconds)?;
+                if let Some(task) = capture_task.clone() {
+                    sessions.enable_capture(&grant.session_id, task);
+                }
                 let expires_in_seconds = grant.expires_in_seconds();
                 let expires_at = grant.expires_at_epoch;
                 Ok(json!({
@@ -8570,7 +8599,16 @@ fn dispatch_async(
                     "expires_in_seconds": expires_in_seconds,
                     "expires_at": expires_at,
                     "capability": capability,
+                    "capture_task": capture_task,
                 }))
+            })();
+            (command_result(request_id, result), false)
+        }
+        "session_pause_capture" => {
+            let result = (|| {
+                reject_fields(value, &["version", "request_id", "command", "session_id"])?;
+                let id = standard_id(field(value, "session_id")?);
+                Ok(json!({"paused": sessions.pause_capture(&id)?}))
             })();
             (command_result(request_id, result), false)
         }
@@ -10112,14 +10150,23 @@ fn dispatch_async(
             })();
             (command_result(request_id, result), false)
         }
-        "memory_create" | "memory_append" | "memory_resume" | "memory_list"
-        | "memory_edit_brief" => {
+        "memory_create"
+        | "memory_append"
+        | "memory_resume"
+        | "memory_list"
+        | "memory_edit_brief"
+        | "memory_stage"
+        | "memory_stop"
+        | "memory_capture_status" => {
             let result = (|| {
                 reject_fields(
                     value,
                     &["version", "request_id", "command", "session", "input"],
                 )?;
-                let action = if matches!(command, "memory_resume" | "memory_list") {
+                let action = if matches!(
+                    command,
+                    "memory_resume" | "memory_list" | "memory_capture_status"
+                ) {
                     "memory_read"
                 } else {
                     "memory_write"
@@ -10138,6 +10185,28 @@ fn dispatch_async(
                         &grant,
                         serde_json::from_value(input).map_err(|_| invalid_payload())?,
                     ),
+                    "memory_stage" => crate::task_capture::Capture::stage(
+                        sessions.capture(&grant.session_id),
+                        serde_json::from_value(input).map_err(|_| invalid_payload())?,
+                    ),
+                    "memory_stop" => {
+                        if input != json!({}) {
+                            return Err(invalid_payload());
+                        }
+                        crate::task_capture::Capture::stop(
+                            sessions.capture(&grant.session_id),
+                            journal.connection_mut(),
+                            &grant,
+                        )
+                    }
+                    "memory_capture_status" => {
+                        if input != json!({}) {
+                            return Err(invalid_payload());
+                        }
+                        Ok(sessions
+                            .capture(&grant.session_id)
+                            .map_or_else(|| json!({"enabled": false}), |capture| capture.state()))
+                    }
                     "memory_edit_brief" => crate::task_memory::edit_brief(
                         journal.connection_mut(),
                         &grant,

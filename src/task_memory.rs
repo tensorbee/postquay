@@ -18,13 +18,13 @@ pub struct Create {
     goal: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Append {
-    operation_id: String,
-    task_id: String,
-    kind: String,
-    text: String,
+    pub(crate) operation_id: String,
+    pub(crate) task_id: String,
+    pub(crate) kind: String,
+    pub(crate) text: String,
     base_commit: Option<String>,
     checkout_dirty: Option<bool>,
     #[serde(default)]
@@ -75,7 +75,7 @@ fn valid_reference(value: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn id(value: &str) -> Result<String, ErrorBody> {
+pub(crate) fn id(value: &str) -> Result<String, ErrorBody> {
     Uuid::parse_str(value)
         .map(|id| id.to_string())
         .map_err(|_| ErrorBody::invalid_payload())
@@ -121,21 +121,28 @@ pub fn create(db: &mut Connection, actor: Actor<'_>, input: Create) -> Result<Va
     )
 }
 
-pub fn append(db: &mut Connection, grant: &Grant, input: Append) -> Result<Value, ErrorBody> {
-    if !matches!(
-        input.kind.as_str(),
-        "decision" | "progress" | "blocker" | "check"
-    ) || input.text.trim().is_empty()
-        || input.references.len() > 16
-        || input.text.len() + input.references.iter().map(String::len).sum::<usize>() > MAX_BYTES
-        || input
-            .base_commit
-            .as_ref()
-            .is_some_and(|head| !valid_commit(head))
-        || input.references.iter().any(|path| !valid_reference(path))
-    {
-        return Err(ErrorBody::invalid_payload());
+impl Append {
+    pub(crate) fn validate(&self) -> Result<(), ErrorBody> {
+        if !matches!(
+            self.kind.as_str(),
+            "decision" | "progress" | "blocker" | "check"
+        ) || self.text.trim().is_empty()
+            || self.references.len() > 16
+            || self.text.len() + self.references.iter().map(String::len).sum::<usize>() > MAX_BYTES
+            || self
+                .base_commit
+                .as_ref()
+                .is_some_and(|head| !valid_commit(head))
+            || self.references.iter().any(|path| !valid_reference(path))
+        {
+            return Err(ErrorBody::invalid_payload());
+        }
+        Ok(())
     }
+}
+
+pub fn append(db: &mut Connection, grant: &Grant, input: Append) -> Result<Value, ErrorBody> {
+    input.validate()?;
     write(
         db,
         grant.into(),
@@ -261,6 +268,22 @@ fn write(db: &mut Connection, actor: Actor<'_>, input: Write<'_>) -> Result<Valu
         "task_id": task_id, "event_id": event_id, "operation_id": operation_id,
         "sequence": sequence, "saved_at": saved_at,
     }))
+}
+
+pub(crate) fn require_task(
+    db: &Connection,
+    channel_id: &str,
+    task_id: &str,
+) -> Result<String, ErrorBody> {
+    let task_id = id(task_id)?;
+    let found: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE channel_id = ?1 AND task_id = ?2)",
+            params![channel_id, task_id],
+            |row| row.get(0),
+        )
+        .map_err(journal_error)?;
+    if found { Ok(task_id) } else { Err(not_found()) }
 }
 
 pub fn resume(

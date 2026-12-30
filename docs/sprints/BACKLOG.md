@@ -77,7 +77,7 @@ Valid states are `pending`, `in-progress` and `done`. A dash means unassigned or
 | F-069 | Server web app | S12 | L | done | - | F-025, F-066, F-067 |
 | F-070 | Durable local task journal | S13 | M | done | - | F-015, F-049 |
 | F-071 | Resume and parallel worktree progress | S13 | M | done | - | F-070 |
-| F-072 | Incremental capture and Claude Code–Codex recovery | S13 | L | pending | - | F-071, F-050 |
+| F-072 | Incremental capture and Claude Code–Codex recovery | S13 | L | done | - | F-071, F-050 |
 | F-073 | Local controls, private preferences and recovery runbook | S13 | M | pending | - | F-071, F-072 |
 | F-074 | Authorised task publication and remote event storage | S14 | L | pending | - | F-070, F-073, F-066 |
 | F-075 | Offline replay, sync state and concurrent edits | S14 | L | pending | - | F-074, F-071 |

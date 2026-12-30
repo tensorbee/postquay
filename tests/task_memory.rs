@@ -314,3 +314,116 @@ fn task_resume_distinguishes_worktrees_and_keeps_conflicting_briefs() {
     assert_eq!(resumed["brief_proposals"][0]["title"], "Competing proposal");
     assert_eq!(resumed["brief_proposals"][0]["binding_id"], second);
 }
+
+#[test]
+fn opted_in_session_stages_only_its_selected_task_and_saves_once_at_stop() {
+    let home = agent::home();
+    let _daemon = agent::start(&home);
+    agent::wait_ready(&home);
+    let (root, binding) = project(&home, "capture");
+    let (unrelated, other_binding) = project(&home, "capture-refused");
+    let make_task = || {
+        let input = json!({
+            "operation_id": Uuid::new_v4().to_string(),
+            "title": "Turn capture",
+            "goal": "Verify one approved checkpoint.",
+        });
+        ok(agent::session_run_stdin(
+            &home,
+            &root,
+            &binding,
+            &["agent", "memory", "create", "--stdin", "--json"],
+            input.to_string().as_bytes(),
+        ))["task_id"]
+            .as_str()
+            .expect("task ID")
+            .to_owned()
+    };
+    let task = make_task();
+    let another_task = make_task();
+    let input = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "task_id": task,
+        "kind": "progress",
+        "text": "Bounded saved progress",
+    });
+    let stage = ["agent", "memory", "stage", "--stdin", "--json"];
+    error(
+        agent::session_run_stdin(&home, &root, &binding, &stage, input.to_string().as_bytes()),
+        "capture_disabled",
+    );
+    error(
+        agent::run_in(
+            &home,
+            &unrelated,
+            &[
+                "session",
+                "launch",
+                "--binding",
+                &other_binding,
+                "--capture-task",
+                &task,
+                "--",
+                "true",
+            ],
+        ),
+        "not_found",
+    );
+    std::fs::write(root.join("stage.json"), input.to_string()).expect("write staged update");
+    let mut wrong = input.clone();
+    wrong["task_id"] = json!(another_task);
+    std::fs::write(root.join("wrong.json"), wrong.to_string()).expect("write unrelated update");
+
+    let launch = [
+        "session",
+        "launch",
+        "--binding",
+        &binding,
+        "--capture-task",
+        &task,
+        "--",
+        "sh",
+        "-eu",
+        "-c",
+        r#"
+bin=$1
+if "$bin" agent memory stage --stdin --json < wrong.json > wrong.out; then
+    exit 1
+fi
+"$bin" agent memory stage --stdin --json < stage.json > staged.out
+printf '%s' '{"hook_event_name":"SessionEnd"}' | "$bin" agent memory capture-stop --stdin
+"$bin" agent memory capture-status --json > before.out
+printf '%s' '{"hook_event_name":"Stop","transcript_path":"/excluded","last_assistant_message":"Excluded host text"}' | "$bin" agent memory capture-stop --stdin
+"$bin" agent memory capture-status --json > after.out
+"$bin" agent memory stage --stdin --json < stage.json > replay.out
+printf '%s' '{"hook_event_name":"Stop"}' | "$bin" agent memory capture-stop --stdin
+"$bin" agent memory capture-status --json > repeated.out
+"#,
+        "capture-fixture",
+        env!("CARGO_BIN_EXE_postquay"),
+    ];
+    let result = agent::run_in(&home, &root, &launch);
+    assert!(result.status.success(), "{result:?}");
+    let stored = |name| {
+        serde_json::from_slice::<Value>(&std::fs::read(root.join(name)).expect("capture output"))
+            .expect("JSON capture result")
+    };
+    assert_eq!(stored("wrong.out")["error"]["code"], "invalid_payload");
+    assert_eq!(stored("staged.out")["data"]["has_unsaved_summary"], true);
+    assert!(stored("before.out")["data"]["latest_checkpoint"].is_null());
+    assert_eq!(stored("after.out")["data"]["has_unsaved_summary"], false);
+    assert_eq!(
+        stored("after.out")["data"]["latest_checkpoint"],
+        stored("repeated.out")["data"]["latest_checkpoint"]
+    );
+    let resumed = ok(agent::session_run_in(
+        &home,
+        &root,
+        &binding,
+        &["agent", "memory", "resume", "--task", &task, "--json"],
+    ));
+    let events = resumed["events"].as_array().expect("task history");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["text"], "Turn checkpoint\nBounded saved progress");
+    assert!(!resumed.to_string().contains("Excluded host text"));
+}

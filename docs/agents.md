@@ -227,3 +227,38 @@ Local journal schema 23 adds the task and event tables. Back up the local journa
 From a bound folder, `postquay tui tasks` opens the local task list. Press `n` to create a task, use the arrow keys to select a task and press Enter to resume. The agent equivalent is `postquay agent memory list --json` followed by resume with the selected ID.
 
 Updates may include `base_commit`, `checkout_dirty` and a list of repository-relative `references`. Resume reports the current checkout and compares its state with the saved records for that binding. A check is a saved claim, and a moved or dirty checkout or an unavailable reference means the check needs to run again. To edit the brief, use `postquay agent memory edit-brief --stdin --json` with `operation_id`, `task_id`, `expected_revision`, `title` and `goal`. A stale edit returns its proposal ID and preserves the proposed text beside the current brief. To reconcile it, read both versions, then explicitly submit the chosen text against the current revision.
+
+### Optional turn checkpoints in Claude Code and Codex
+
+First create or choose a task with `postquay tui tasks`. Copy the task ID and use the approved binding for this workspace. Manual save and resume work with a normal `postquay run` launch. Turn checkpoints require an explicit opt-in at launch:
+
+```console
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- claude
+postquay session launch --binding BINDING_UUID --capture-task TASK_ID -- codex
+```
+
+Add this `Stop` group to your project-local `.claude/settings.local.json` or trusted `.codex/hooks.json`. Keep any existing hook groups. In Codex, review and trust the exact command in `/hooks`. Ensure the hook can find the provisioned `postquay` on its PATH.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "postquay agent memory capture-stop --stdin",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+To prepare a checkpoint, send a short progress summary through `postquay agent memory stage --stdin --json` using the same fields as a progress append and the task selected at launch. `postquay agent memory capture-status --json` reports the selected task, whether a summary is waiting and the latest committed checkpoint in this launch. The Stop hook saves the staged summary after a normally completed turn. Postquay takes the summary from the stage call and discards the host event data. Keep decisions and time-sensitive progress durable with `memory append` as they happen. A crash before Stop can lose the staged summary.
+
+Pause from an operator shell with `postquay session pause-capture SESSION_ID` using the session ID printed at launch. Pausing clears the waiting summary. Manual append and resume remain available in the same session. Start a new approved launch to turn capture back on. If a host skips the hook or loses its inherited session, check the capture status and save progress explicitly.
+
+Linux test coverage at these hook boundaries is Claude Code 2.1.358 and Codex CLI 0.179.0, using synthetic providers on loopback. Verify the hook with a short summary after any host upgrade. [Claude Code Stop](https://code.claude.com/docs/en/hooks#stop) · [Codex Stop and hook trust](https://learn.chatgpt.com/docs/hooks#stop).

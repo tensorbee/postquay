@@ -151,6 +151,7 @@ impl Grant {
 pub struct Sessions {
     grants: HashMap<String, Grant>,
     by_id: HashMap<String, String>,
+    capture: HashMap<String, crate::task_capture::Capture>,
 }
 
 impl Sessions {
@@ -232,6 +233,25 @@ impl Sessions {
         self.grants.get(&hash).cloned().ok_or_else(session_invalid)
     }
 
+    pub(crate) fn enable_capture(&mut self, session_id: &str, task_id: String) {
+        self.capture.insert(
+            session_id.to_owned(),
+            crate::task_capture::Capture::new(task_id),
+        );
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        session_id: &str,
+    ) -> Option<&mut crate::task_capture::Capture> {
+        self.capture.get_mut(session_id)
+    }
+
+    pub(crate) fn pause_capture(&mut self, session_id: &str) -> Result<bool, ErrorBody> {
+        self.check(session_id)?;
+        Ok(self.capture.remove(session_id).is_some())
+    }
+
     pub fn revoke(&mut self, session_id: &str) -> Result<bool, ErrorBody> {
         self.prune();
         let Some(hash) = self.by_id.get(session_id).cloned() else {
@@ -244,6 +264,7 @@ impl Sessions {
             return Ok(false);
         }
         grant.revoked_at = Some(Instant::now());
+        self.capture.remove(session_id);
         Ok(true)
     }
 
@@ -280,6 +301,7 @@ impl Sessions {
     }
 
     fn remove(&mut self, session_id: &str) {
+        self.capture.remove(session_id);
         if let Some(hash) = self.by_id.remove(session_id) {
             self.grants.remove(&hash);
         }
@@ -302,6 +324,7 @@ impl Sessions {
         for (hash, session_id) in expired {
             self.grants.remove(&hash);
             self.by_id.remove(&session_id);
+            self.capture.remove(&session_id);
         }
     }
 

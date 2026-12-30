@@ -75,3 +75,4 @@ Generated from done stories and completion records.
 | F-069 | Server web app | S12 | L | not measured | 2026-12-27 |
 | F-070 | Durable local task journal | S13 | M | not measured | 2026-12-30 |
 | F-071 | Resume and parallel worktree progress | S13 | M | not measured | 2026-12-30 |
+| F-072 | Incremental capture and Claude Code–Codex recovery | S13 | L | not measured | 2026-12-30 |

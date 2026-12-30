@@ -341,6 +341,8 @@ enum Route {
     AgentMemoryWrite(&'static str),
     AgentMemoryResume(String, Option<i64>),
     AgentMemoryList(Option<String>),
+    AgentMemoryStop,
+    AgentMemoryCaptureStatus,
     AgentAttachment(String, i64),
     AgentClaim(String, bool),
     AgentRenew(String, bool),
@@ -410,10 +412,12 @@ enum Route {
     SessionLaunch {
         binding: String,
         ttl_seconds: u64,
+        capture_task: Option<String>,
         program: String,
         args: Vec<String>,
     },
     SessionRevoke(String),
+    SessionPauseCapture(String),
     Connect(onboard::ConnectOptions),
     Here(onboard::HereOptions),
     Web(onboard::WebOptions),
@@ -532,6 +536,17 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 Ok(input) => service_result(service::task_memory(command, session, input)),
                 Err(error) => failure(error),
             }
+        }
+        Route::AgentMemoryStop => agent_memory_stop(session.as_deref()),
+        Route::AgentMemoryCaptureStatus => {
+            let Some(session) = session.as_deref() else {
+                return failure(no_session());
+            };
+            service_result(service::task_memory(
+                "memory_capture_status",
+                session,
+                serde_json::json!({}),
+            ))
         }
         Route::AgentMemoryList(after) => {
             let Some(session) = session.as_deref() else {
@@ -661,9 +676,21 @@ pub fn run(args: Vec<String>) -> ExitCode {
         Route::SessionLaunch {
             binding,
             ttl_seconds,
+            capture_task,
             program,
             args,
-        } => session_launch(binding, ttl_seconds, program, args, true, None),
+        } => session_launch(
+            binding,
+            ttl_seconds,
+            program,
+            args,
+            true,
+            None,
+            capture_task.as_deref(),
+        ),
+        Route::SessionPauseCapture(session_id) => {
+            service_result(service::session_pause_capture(&session_id))
+        }
         Route::SessionRevoke(session_id) => session_revoke(&session_id),
         Route::Connect(options) => onboard::connect(options),
         Route::Here(options) => onboard::here(options),
@@ -3316,6 +3343,9 @@ fn route_session(args: &[String]) -> Route {
     match args {
         [command, rest @ ..] if command == "launch" => parse_launch(rest),
         [command, session_id] if command == "revoke" => Route::SessionRevoke(session_id.clone()),
+        [command, session_id] if command == "pause-capture" => {
+            Route::SessionPauseCapture(session_id.clone())
+        }
         [] => Route::Failure(ErrorBody::missing_command()),
         _ => Route::Failure(ErrorBody::unsupported()),
     }
@@ -3332,6 +3362,7 @@ fn parse_launch(args: &[String]) -> Route {
     }
 
     let mut binding = None;
+    let mut capture_task = None;
     let mut ttl_seconds = session::DEFAULT_TTL_SECONDS;
     let mut index = 0;
     while index < options.len() {
@@ -3341,6 +3372,16 @@ fn parse_launch(args: &[String]) -> Route {
                     return Route::Failure(ErrorBody::invalid_session_launch());
                 };
                 binding = Some(value.clone());
+                index += 2;
+            }
+            "--capture-task" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Route::Failure(ErrorBody::invalid_session_launch());
+                };
+                let Ok(id) = Uuid::parse_str(value) else {
+                    return Route::Failure(ErrorBody::invalid_payload());
+                };
+                capture_task = Some(id.to_string());
                 index += 2;
             }
             "--ttl" => {
@@ -3369,6 +3410,7 @@ fn parse_launch(args: &[String]) -> Route {
     Route::SessionLaunch {
         binding,
         ttl_seconds,
+        capture_task,
         program: program_args[0].clone(),
         args: program_args[1..].to_vec(),
     }
@@ -3395,6 +3437,9 @@ fn route_device(args: &[String]) -> Route {
 }
 
 fn route_agent(args: &[String]) -> Route {
+    if exact(args, &["memory", "capture-stop", "--stdin"]) {
+        return Route::AgentMemoryStop;
+    }
     match args.first().map(String::as_str) {
         Some("rename") => {
             return match parse_command_args(
@@ -3501,6 +3546,12 @@ fn route_agent(args: &[String]) -> Route {
         }
         "memory" if exact(args, &["memory", "append", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_append")
+        }
+        "memory" if exact(args, &["memory", "stage", "--stdin", "--json"]) => {
+            Route::AgentMemoryWrite("memory_stage")
+        }
+        "memory" if exact(args, &["memory", "capture-status", "--json"]) => {
+            Route::AgentMemoryCaptureStatus
         }
         "memory" if exact(args, &["memory", "edit-brief", "--stdin", "--json"]) => {
             Route::AgentMemoryWrite("memory_edit_brief")
@@ -5432,11 +5483,12 @@ fn session_launch(
     args: Vec<String>,
     announce: bool,
     folder: Option<&str>,
+    capture_task: Option<&str>,
 ) -> ExitCode {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return failure(ErrorBody::unsupported_platform());
     }
-    let value = match service::session_launch(&binding, ttl_seconds) {
+    let value = match service::session_launch(&binding, ttl_seconds, capture_task) {
         Ok(value) => value,
         Err(error) => return service_failure(error),
     };
@@ -5462,6 +5514,7 @@ fn session_launch(
         "channel": data.get("channel").cloned().unwrap_or(serde_json::Value::Null),
         "agent": data.get("agent").cloned().unwrap_or(serde_json::Value::Null),
         "expires_in_seconds": data.get("expires_in_seconds").cloned().unwrap_or(serde_json::Value::Null),
+        "capture_task": data.get("capture_task").cloned().unwrap_or(serde_json::Value::Null),
     });
     if announce {
         eprintln!("{info}");
@@ -5583,6 +5636,41 @@ fn auth_server_error(status: u16, body: &Value) -> ErrorBody {
             false,
             "The service returned an invalid response.",
         ),
+    }
+}
+
+fn agent_memory_stop(session: Option<&str>) -> ExitCode {
+    #[derive(serde::Deserialize)]
+    struct StopInput {
+        hook_event_name: String,
+    }
+
+    let mut input = Vec::new();
+    const HOOK_INPUT_BYTES: usize = 256 * 1024;
+    if io::stdin()
+        .take(HOOK_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut input)
+        .is_err()
+        || input.len() > HOOK_INPUT_BYTES
+    {
+        eprintln!("Postquay could not read the Stop event. Use memory append to save progress.");
+        return ExitCode::FAILURE;
+    }
+    let Ok(event) = serde_json::from_slice::<StopInput>(&input) else {
+        eprintln!("Postquay could not read the Stop event. Use memory append to save progress.");
+        return ExitCode::FAILURE;
+    };
+    let Some(session) = session.filter(|_| event.hook_event_name == "Stop") else {
+        return ExitCode::SUCCESS;
+    };
+    match service::task_memory("memory_stop", session, serde_json::json!({})) {
+        Ok(value) if value["ok"] == true => ExitCode::SUCCESS,
+        _ => {
+            eprintln!(
+                "Postquay could not save the turn checkpoint. Use memory append to save progress."
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -6008,7 +6096,6 @@ All commands:
                                 Open the offline sandbox preview. --plain
                                 selects ASCII glyphs with no colour.
   postquay tui [--no-color] [--plain] [--no-alt-screen]
-  postquay tui tasks             Create or resume a task in the bound folder.
                                 Open the live local operator view and controls;
                                 C H T J V L open coordination, handover,
                                 transfer, join, departure and detach; Y opens
@@ -6024,6 +6111,7 @@ All commands:
                                 SIGTERM exits 143 and SIGHUP exits 129.
                                 A window below 64x20 shows a resize hint and
                                 blocks every change.
+  postquay tui tasks             Create or resume a task in the bound folder.
   postquay service start        Run the foreground local service.
   postquay service run          Run under the login supervisor.
   postquay service status       Query the running service.
@@ -6452,7 +6540,9 @@ All commands:
                 --account-id UUID --operation-id UUID --json
                                 Reassign a channel agent to an active member;
                                 needs an active device grant (409 otherwise).
-  postquay session launch --binding BINDING_UUID [--ttl SECONDS] -- PROGRAM ARGS
+  postquay session launch --binding BINDING_UUID [--ttl SECONDS]
+                          [--capture-task TASK_ID] -- PROGRAM ARGS
+  postquay session pause-capture SESSION_ID
                                 Launch a program with an approved local session.
   postquay session revoke SESSION_ID
                                 Revoke an approved local session.
@@ -6579,6 +6669,9 @@ All commands:
   postquay agent memory list [--after ID] --json
   postquay agent memory resume --task ID [--before SEQUENCE] --json
   postquay agent memory edit-brief --stdin --json
+  postquay agent memory stage --stdin --json
+  postquay agent memory capture-status --json
+  postquay agent memory capture-stop --stdin
                                 Read a caller-scoped operation receipt; a
                                 transfer receipt is readable by the target and
                                 the outgoing holder.
